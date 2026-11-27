@@ -1,6 +1,6 @@
 import * as path from 'path';
 import {
-  BackupAlert, BackupConfigAnswer, BackupFamilyStatus, Bot, ConnectionsAnswer, FleetBackupStatus, Held, MemoryAnswer, MigrateView, Outcome, RestoreAnswer,
+  BackupAlert, BackupConfigAnswer, BackupFamilyStatus, Bot, ConnectionsAnswer, CutDismissAnswer, FleetBackupStatus, Held, KeptAnswer, KeptOpView, KeptSetView, MemoryAnswer, MigrateView, Outcome, RestoreAnswer,
   MachineLogin, RestorePreview, ReplicaAnswer, ReplicationStatus, SeedView,
   SwitchAnswer,
 } from './api';
@@ -142,10 +142,242 @@ export function databaseBadges(bot: Bot, when: When): Badge[] {
   ];
 }
 
+const LANE_VERB: Record<string, string> = { update: 'Update', restart: 'Restart', build: 'Build', delete: 'Delete' };
+
+// The lane badge (:1591).
+export function laneBadges(bot: Bot, when: When): Badge[] {
+  const lane = bot.lane;
+  if (!lane) return [];
+  const started = when(Date.parse(lane.startedAt ?? ''));
+  if (lane.op === 'delete') {
+    return [{ text: 'Delete unfinished', title: `A Delete${lane.keepData ? ' that keeps the data' : ''} started ${started} did not finish. Its containers, image or compose may already be gone. Start, Update and Build are refused until Delete is run again.`, danger: true }];
+  }
+  if (!lane.interrupted) return [];
+  const verb = LANE_VERB[lane.op ?? ''] ?? 'operation';
+  const back = lane.wasRunning && bot.status !== 'running' ? ' The bot was running before it; Update or Start brings it back.' : '';
+  return [{ text: `${verb} unfinished`, title: `The last ${verb} (started ${started}) did not finish before the manager last restarted.${back}`, danger: true }];
+}
+
+// cutOpText (:4492).
+export function cutOpText(cut: NonNullable<Bot['cutOp']>, when: When): string {
+  if (cut.unknown) return "The manager could not read its record of running operations, so whether a manager restart cut an operation on this bot can't be confirmed. Check the bot's state and its logs.";
+  return `A ${cut.op} started ${when(Date.parse(cut.startedAt ?? ''))} was running when the manager restarted, so its outcome can't be confirmed. Check the bot's state and its logs.`;
+}
+
+// The cut badge (:1600): an interrupted lane's badge already names a cut update, restart or build.
+export function cutOpBadges(bot: Bot, when: When): Badge[] {
+  const cut = bot.cutOp;
+  if (!cut || bot.activeOp || (bot.lane?.interrupted && !cut.unknown && bot.lane.op === cut.op)) return [];
+  const op = cut.unknown ? '' : cut.op ?? 'operation';
+  return [{
+    text: cut.unknown ? 'Last operation unknown' : `${op.charAt(0).toUpperCase()}${op.slice(1)} cut by restart`,
+    title: `${cutOpText(cut, when)} Open Build logs (G) and press X to dismiss this note; starting a new operation on the bot also clears it.`,
+    danger: true,
+  }];
+}
+
+// The pending badge (:1587).
+export function pendingBadges(bot: Bot): Badge[] {
+  if (!bot.pendingApply) return [];
+  return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates only the containers whose definition changed; Restart recreates everything.', danger: false }];
+}
+
+/** The card's badges before the database ones, in the page's order (:1688): lane, cut, pending. */
+export function botNoteBadges(bot: Bot, when: When): Badge[] {
+  return [...laneBadges(bot, when), ...cutOpBadges(bot, when), ...pendingBadges(bot)];
+}
+
+/** The bot's dismiss outcome (dismissCutOp, :4510). */
+export function cutDismissOutcome(r: Outcome<CutDismissAnswer>): { ok: boolean | null; text: string } {
+  if (r.ok === null) return { ok: null, text: "No answer from the manager, so the dismiss can't be confirmed. Read the bot again before trying again." };
+  const res = r.ok === true ? r.value : { success: false, error: r.text };
+  if (res.success !== true) return { ok: false, text: res.error || 'The note was not cleared' };
+  if (!res.dismissed) return { ok: true, text: 'No cut note stood, so nothing was dismissed.' };
+  return { ok: true, text: res.warning ? `Note dismissed, but ${res.warning}.` : 'Note dismissed.' };
+}
+
+// The source dropdown's name (:1568, getRepoName :1749).
+export function sourceName(source: NonNullable<Bot['source']>): string {
+  const repo = source.url ? (source.url.replace(/\/\/([^@]+)@/, '//').match(/\/([^/]+?)(?:\.git)?$/)?.[1] ?? source.url) : '';
+  return source.composeName || repo || source.id || 'unnamed source';
+}
+
+export const WEB_STARTING = "starting (the bot's web UI has not reported reachable yet)";
+
 // databaseButtonHtml (:2541).
 export function hasDatabaseScreen(bot: Bot): boolean {
-  const own = bot.fleetBackup || bot.fleetDbReplica || bot.fleetDbReplicaSeed || bot.fleetWorker || bot.hasDbBackups;
+  const own = bot.fleetBackup || bot.fleetDbReplica || bot.fleetDbReplicaSeed || bot.fleetWorker || bot.hasDbBackups || hasKeptData(bot);
   return !!own || !!bot.appHooks;
+}
+
+// databaseButtonHtml's kept (:2549).
+export function hasKeptData(bot: Bot): boolean {
+  return (!!bot.keptSets && bot.keptSets.length > 0) || !!bot.keptOp;
+}
+
+// keptOpName (:2660).
+export function keptOpName(op: string | undefined): string {
+  return op === 'new-start' ? 'Start on a new database' : op === 'put-back' ? 'Put back' : op === 'delete' ? 'Delete' : 'Keep it';
+}
+
+// keptSetDate (:2665): a set's id is the time it was set aside, as keptData.ts's keptDate writes it.
+export function keptSetDate(id: string | undefined): string {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})[-:](\d{2})/.exec(String(id || ''));
+  return m ? `${m[1]} ${m[2]}:${m[3]} UTC` : String(id || '');
+}
+
+// keptSetLine (:2670).
+export function keptSetLine(set: KeptSetView): string {
+  const parts = [
+    set.db ? `database volume ${set.db.volume}` : set.copy ? `live copy volume ${set.copy.volume}` : '',
+    set.folder ? `data folder ${set.folder}` : '',
+  ].filter(Boolean);
+  return `${keptSetDate(set.id)}, set aside by ${keptOpName(set.by)}: ${parts.length ? parts.join(', ') : 'no volume or folder, only its join record'}`;
+}
+
+// keptStartShown (:2684): the bot is Off and settled (or unsettled only by a missing dbm_admin role), no record is open,
+// and it keeps its data in a database.
+export function keptStartShown(bot: Bot): boolean {
+  const m = bot.maintenance;
+  if (!bot.appHooks || bot.keptOp || !m || m.state !== 'off' || !(m.settled || bot.keptNoAdminOff === true)) return false;
+  return !!(bot.fleetDb || bot.fleetDbReplica || bot.fleetWorker || bot.dataPlace === 'outside');
+}
+
+// keptStartConfirmText (:2690).
+export function keptStartQuestion(bot: Bot): string[] {
+  const variant = bot.keptStartVariant || null;
+  const first = variant === 'main'
+    ? "The bot's database is stopped, and its volume and the bot's data folder are kept as they are, the folder under the name data.kept-<the start's time>. A new empty database starts on a new volume with the same login, so the Database URL does not change."
+    : variant === 'copy'
+      ? "This machine's live copy is stopped, and its volume and the bot's data folder are kept as they are; this machine holds no live copy afterwards."
+      : variant === 'folder'
+        ? "The bot's data folder is kept as it is, under a new name, and its database is not changed."
+        : "The manager can't confirm what this start keeps: when the bot list was last read, the bot's settings could not be read or named no database to start again. The start reads them again and refuses if that is still so.";
+  return [
+    'Start on a new database?',
+    `${first} The bot gets a new data folder that holds maintenance.json${bot.fleetJoin ? ", and the join's certificate files," : ''} so its next start is a maintenance boot. The bot stays stopped, and its State becomes Running.${bot.keptNoAdminOff === true ? " Its Off is not confirmed because the database has no dbm_admin role; the start first checks, as the bot's own role and without writing, that no session of the bot uses the database." : ''}`,
+    'Put back returns the kept database and folder; Delete removes them after a dump.',
+  ];
+}
+
+// keptPutBackConfirmText (:2702).
+export const keptPutBackQuestion = (date: string) => [
+  `Put back the kept data of ${date}?`,
+  'What is in use now is kept the same way, and the kept database and folder are used again. The bot stays Off.',
+];
+
+// keptDeleteConfirmText (:2706).
+export const keptDeleteQuestion = (date: string) => [
+  `Delete the kept data of ${date}?`,
+  "The kept database is copied to a scratch volume, the copy is dumped and the dump is restored in a throwaway database to check it; the kept folder is archived and the archive checked. Only then are the volume and the folder removed. The dump and the archive stay in this manager's backups folder.",
+];
+
+// The page runs an open record again and keeps a Delete with no question; here a key that sends asks first.
+export const keptAgainQuestion = (doing: string) => [
+  `Run the ${doing} again?`,
+  'It goes on from the step the open record reached; the Kept data lines name what is done so far.',
+];
+
+export const keptKeepQuestion = (date: string) => [
+  `Stop the Delete of the kept data of ${date} (Keep it)?`,
+  'Nothing more is deleted: the kept data stays under Kept data. A dump or archive the Delete made so far stays in the backups folder. Refused once the removal began.',
+];
+
+/** What the busy line and a no-answer name (keptStart, keptPutBack, keptDelete and keptKeep's doing, :2830 to :2853). */
+export function keptDoing(op: 'new-start' | 'put-back' | 'delete' | 'keep', date = ''): string {
+  return op === 'new-start' ? 'Start on a new database'
+    : op === 'put-back' ? `Put back of the kept data of ${date}`
+      : op === 'delete' ? `Delete of the kept data of ${date}` : 'stopping that Delete (Keep it)';
+}
+
+// keptAnswer (:2812): the route's text and its warning, or its error.
+export function keptOutcome(what: string, doing: string, r: Outcome<KeptAnswer>): { ok: boolean | null; text: string } {
+  if (r.ok === null) return { ok: null, text: `No answer from the manager (${r.text}); the ${doing} may still be running. Read the Kept data lines again before trying again.` };
+  const res: KeptAnswer = r.ok === true ? r.value : { success: false, error: r.text };
+  if (res.success !== true) return { ok: false, text: res.error || `${what} was refused` };
+  const text = res.text || `${what} finished.`;
+  return { ok: true, text: res.warning ? `${text} ${res.warning}` : text };
+}
+
+// keptStepWords (:2711): the steps an open record reached, in the words of keptData.ts.
+export function keptStepWords(rec: KeptOpView): string[] {
+  const parts = rec.parts || [];
+  const store = parts.includes('db') ? 'db' : parts.includes('copy') ? 'copy' : null;
+  const folder = parts.includes('folder');
+  let order: string[];
+  let words: Array<[string, string | null]>;
+  if (rec.op === 'delete') {
+    order = ['recorded', 'copy-made', 'dumped', 'scratch-gone', 'checked', 'archived', 'archive-checked', 'removing'];
+    words = [
+      ['copy-made', store ? 'the kept database was copied to a scratch volume' : null],
+      ['dumped', store ? 'the copy was dumped' : null],
+      ['scratch-gone', store ? 'the scratch copy was removed' : null],
+      ['checked', store ? 'the dump restored cleanly in a throwaway database' : null],
+      ['archived', folder ? 'the kept folder was archived' : null],
+      ['archive-checked', folder ? 'the archive matched the kept folder' : null],
+      ['removing', 'the removal began'],
+    ];
+  } else if (rec.op === 'new-start' && !rec.undo) {
+    order = ['recorded', 'db-stopped', 'db-out', 'swapped', 'folder', 'db-in', 'db-up', 'login'];
+    words = [
+      ['db-stopped', store === 'db' ? 'the database was stopped' : store === 'copy' ? 'the live copy was stopped' : null],
+      ['db-out', store ? 'its service was taken out of the compose' : null],
+      ['swapped', 'the earlier data was recorded as kept'],
+      ['folder', 'the new data folder was made'],
+      ['folder', 'the data folder was set aside'],
+      ['folder', 'the new data folder is in use'],
+      ['db-in', store === 'db' ? "the new database's service was written" : null],
+      ['db-up', store === 'db' ? 'the new database started' : null],
+      ['db-up', store === 'db' && rec.keptSsl === true ? 'TLS is on' : null],
+      ['login', store === 'db' ? 'its login is open' : null],
+    ];
+  } else {
+    order = ['recorded', 'db-stopped', 'db-out', 'swapped', 'folder', 'db-in', 'settled'];
+    words = [
+      ['db-stopped', store === 'db' ? 'the database in use was stopped' : store === 'copy' ? 'the live copy in use was stopped' : null],
+      ['db-out', store ? 'its service was taken out of the compose' : null],
+      ['swapped', 'the kept data was recorded as in use and the data in use as kept'],
+      ['folder', !folder ? null : rec.folderMissing ? 'the data folder was found missing and left so' : 'the data folders were exchanged'],
+      ['db-in', store === 'db' ? "the database's service was written" : store === 'copy' ? "the live copy's service was written and it started" : null],
+      ['settled', 'the Off order ran'],
+    ];
+  }
+  const at = order.indexOf(rec.step ?? '');
+  return words.filter(([step, w]) => w && at >= order.indexOf(step)).map(([, w]) => w as string);
+}
+
+// keptOpenLineText (:2758): a Delete that stopped on one of its whole sentences shows that sentence alone.
+export function keptOpenLineText(rec: KeptOpView): string {
+  if (rec.op === 'delete' && rec.lastError && /^[A-Z]/.test(rec.lastError)) return rec.lastError;
+  const done = keptStepWords(rec);
+  const store = (rec.parts || []).some((p) => p === 'db' || p === 'copy');
+  const lead = rec.op === 'delete' ? 'Delete' : rec.op === 'new-start' && !rec.undo ? 'Start on a new database' : 'Put back';
+  const head = rec.lastError ? `${lead} stopped before it finished: ${rec.lastError}.` : `${lead} has not finished: it runs now, or the manager restarted while it ran.`;
+  const next = rec.op === 'delete'
+    ? (rec.step !== 'removing' ? 'Run it again to go on, or Keep it to stop here.' : 'Run it again to go on.')
+    : rec.op === 'new-start' && !rec.undo && rec.lastError && rec.folderGone
+      ? `Run it again to go on, or Put back to ${store ? 'return to the earlier database' : 'close this'}; the data folder stays missing. Until one of them finishes, the bot stays stopped and Start is refused.`
+      : rec.op === 'new-start' && !rec.undo
+        ? 'Run it again to go on, or Put back to return to the earlier database and data folder; until one of them finishes, the bot stays stopped and Start is refused.'
+        : rec.undo
+          ? 'Run it again to finish going back to the earlier data; until it finishes, the bot stays stopped and Start is refused.'
+          : 'Run it again to go on, or Put back again to reverse it; until one of them finishes, the bot stays stopped and Start is refused.';
+  return `${head} Done so far: ${done.length ? done.join(', ') : 'nothing'}. ${next}`;
+}
+
+// keptDataHtml (:2776): the Kept data section; its buttons are rows of A Actions. Empty when the page shows none.
+export function keptDataLines(bot: Bot): DbLine[] {
+  const sets = bot.keptSets || [];
+  const rec = bot.keptOp || null;
+  const last = bot.keptLast || null;
+  const start = keptStartShown(bot);
+  if (!sets.length && !rec && !last && !start) return [];
+  return [
+    ...(rec ? [err(keptOpenLineText(rec))] : []),
+    ...sets.map((s) => tip(keptSetLine(s))),
+    ...(last && !rec ? [{ text: `Last, at ${keptSetDate(last.at)}: ${last.text ?? ''}`, ...(last.outcome === 'failed' ? { error: true } : {}) }] : []),
+    ...(start ? [tip('Start on a new database is in A Actions.')] : []),
+  ];
 }
 
 export type DbLayout = 'none' | 'copy' | 'main';

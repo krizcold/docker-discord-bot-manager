@@ -1,4 +1,5 @@
 import { Bot } from './api';
+import { sourceName, WEB_STARTING } from './dbtext';
 
 /** Data column: only what the list route says; "-" when it says nothing, and null from the route means its env store read failed. */
 export function dataText(bot: Bot, detail = false): string {
@@ -45,6 +46,27 @@ export function updateText(bot: Bot): string {
   if (bot.sourceType === 'docker-image') return '-';
   if (bot.updateAvailable) return bot.behindBy ? `available, ${bot.behindBy} commits behind` : 'available';
   return 'none';
+}
+
+const short = (commit: string) => commit.substring(0, 7);
+
+/** The page's source tag and commit line (index.html:1564 to :1638): built commit, the source's commit, its name or image. */
+export function versionText(bot: Bot): string {
+  if (bot.sourceType === 'docker-image') return `Image ${bot.imageRef || '-'}`;
+  const from = bot.source ? `source ${sourceName(bot.source)}` : 'its source is not in the source list';
+  const built = bot.lastBuiltCommit ? `Built ${short(bot.lastBuiltCommit)}` : 'Not built yet';
+  const at = bot.source && bot.sourceHead ? ` at ${short(bot.sourceHead)}` : '';
+  return `${built}; ${from}${at}`;
+}
+
+/** The page's Open button (index.html:1697): the bot's web address while it runs. */
+export function webPageText(bot: Bot): string {
+  if (bot.status !== 'running' || !(bot.publicUrl || bot.webOpenUrl || bot.hostPort)) return '-';
+  if (!bot.webUiReady) return WEB_STARTING;
+  const path = bot.webUiPath || '/';
+  if (bot.publicUrl) return bot.publicUrl + path;
+  if (bot.webOpenUrl) return bot.webOpenUrl;
+  return `port ${bot.hostPort} on this machine, path ${path}`;
 }
 
 // Each width is the longest text the column shows plus one space: Status "replica-remove" (the longest op name),

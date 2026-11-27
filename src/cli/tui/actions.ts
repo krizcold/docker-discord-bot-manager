@@ -1,6 +1,6 @@
 import { Bot, LaneResult, laneName, Outcome, ProvisionBody, ReplicaStatus, ReplicationStatus, SwitchAnswer } from './api';
 import { CodeField } from './codes';
-import { DbLayout, loginWho } from './dbtext';
+import { DbLayout, keptDoing, keptOpName, keptSetDate, keptStartShown, loginWho } from './dbtext';
 import { editField, Field, field, FieldKey, showField } from './field';
 import { wrap } from './install';
 
@@ -30,7 +30,13 @@ export type ActionRow =
   | { kind: 'push'; label: string }
   | { kind: 'showcode'; label: string }
   | { kind: 'remove-login'; label: string; login: string }
-  | { kind: 'renew-code'; label: string };
+  | { kind: 'renew-code'; label: string }
+  | { kind: 'kept-again'; label: string; op: 'new-start' | 'put-back' | 'delete'; set: string; date: string }
+  | { kind: 'kept-reverse'; label: string; set: string; date: string }
+  | { kind: 'kept-keep'; label: string; date: string }
+  | { kind: 'kept-putback'; label: string; set: string; date: string }
+  | { kind: 'kept-delete'; label: string; set: string; date: string }
+  | { kind: 'kept-start'; label: string };
 
 /** The screen's newest reads the rows are built from; a read that failed or has not landed offers nothing. */
 export interface ActionReads {
@@ -45,9 +51,35 @@ export interface ActionReads {
 export function actionRows(layout: DbLayout, reads: ActionReads, bot?: Bot): ActionRow[] {
   // The page shows the move code once, under the Move buttons (:3660); a code held after Esc is shown from here.
   const held: ActionRow[] = reads.moveCodeHeld ? [{ kind: 'showcode', label: 'Show the move code' }] : [];
-  if (layout === 'copy') return [...held, ...copyRows(reads, bot), ...copySwitchRows(reads)];
-  if (layout !== 'main') return held;
-  return [...held, ...mainRows(reads), ...mainSwitchRows(reads, bot)];
+  const kept = bot ? keptRows(bot) : [];
+  if (layout === 'copy') return [...held, ...copyRows(reads, bot), ...copySwitchRows(reads), ...kept];
+  if (layout !== 'main') return [...held, ...kept];
+  return [...held, ...mainRows(reads), ...mainSwitchRows(reads, bot), ...kept];
+}
+
+// keptDataHtml's buttons (:2785 to :2800): the open record's Run it again, Put back and Keep it, each set's Put back and
+// Delete, then Start on a new database. The section comes last in every layout.
+function keptRows(bot: Bot): ActionRow[] {
+  const rows: ActionRow[] = [];
+  const rec = bot.keptOp;
+  if (rec) {
+    const date = keptSetDate(rec.set);
+    const back = rec.op === 'put-back' && rec.asideSet ? rec.asideSet : rec.set;
+    // An undo of a new-start goes on through put-back (:2786 to :2788); the server refuses new-start while it is open.
+    const again = rec.op === 'delete' ? 'delete' : rec.op === 'new-start' && !rec.undo ? 'new-start' : 'put-back';
+    rows.push({ kind: 'kept-again', label: `Run it again: ${keptDoing(again, date)}`, op: again, set: rec.set, date });
+    if (rec.op !== 'delete' && !rec.undo) {
+      rows.push({ kind: 'kept-reverse', label: `Put back the kept data of ${keptSetDate(back)} (reverses the open ${keptOpName(rec.op)})`, set: rec.set, date: keptSetDate(back) });
+    }
+    if (rec.op === 'delete' && rec.step !== 'removing') rows.push({ kind: 'kept-keep', label: `Keep it: stop the Delete of the kept data of ${date}`, date });
+  }
+  for (const set of bot.keptSets || []) {
+    const date = keptSetDate(set.id);
+    rows.push({ kind: 'kept-putback', label: `Put back the kept data of ${date}`, set: set.id, date });
+    rows.push({ kind: 'kept-delete', label: `Delete the kept data of ${date}`, set: set.id, date });
+  }
+  if (keptStartShown(bot)) rows.push({ kind: 'kept-start', label: 'Start on a new database' });
+  return rows;
 }
 
 // renderFleetSwitch (:3577): a switch read that failed shows its line and no button (:3584); the page fills the panel

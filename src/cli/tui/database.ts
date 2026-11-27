@@ -3,7 +3,7 @@ import {
   ActionResult, BackupEntry, Bot, botName, decommissionDb, dismissRestoreNotice, FleetBackupStatus, Outcome, readConnections, readFleetBackups,
   cancelSeed, dropReplicationSlot, finishRetire, joinFleet, provisionReplica, ProvisionBody, readJoinCode, readMaintenance, readMemory, readReplica, readReplication,
   readRestorePreview, readSwitch, removeReplica, ReplicationStatus, reseedCopy, restoreBackup, saveBackupConfig, setReplication,
-  laneCall, lanePath, LaneResult, rejoinCopy, removeMachineLogin, renewJoinCode,
+  laneCall, lanePath, LaneResult, rejoinCopy, removeMachineLogin, renewJoinCode, KeptAnswer, keptDelete, keptKeep, keptNewStart, keptPutBack,
 } from './api';
 import {
   ActionRow, actionRows, boundOutcome, SeedCancelAnswer, boundReadFailure, DISABLE_QUESTION, disableOutcome, dropOutcome, dropQuestion, EnableForm, enableOutcome,
@@ -21,6 +21,7 @@ import {
   connectionLineText, copyInText, DbLayout, DbLine, DECOMMISSION_LINES, decommissionOutcome, DISMISS_LINES, dismissOutcome, emptyBackupsText,
   restoreConfirmLines, restoreOutcome, restoreSharersText, RESTORE_TIP, scheduleOutcome, fleetBackupErrorLines, formatBackupSize, hostDataRoot, hostPathLines, layoutOf,
   memoryLineText, moveOutText, placeText, replicaLines, replicationLines, seedBannerLines, stateLineText, switchLines, timeIn, When,
+  keptAgainQuestion, keptDataLines, keptDeleteQuestion, keptDoing, keptKeepQuestion, keptOpName, keptOutcome, keptPutBackQuestion, keptStartQuestion,
 } from './dbtext';
 import { clock } from './format';
 import { wrap } from './install';
@@ -736,9 +737,41 @@ export class DatabaseScreen {
     this.changed();
   }
 
+  // keptAnswer (:2812): one POST held until the operation ends; Esc leaves, and the outcome then reaches the bot screen.
+  private kept(lines: string[], yes: string, what: string, doing: string, send: () => Promise<Outcome<KeptAnswer>>): void {
+    this.ask(lines, yes, () => {
+      void this.act(`The manager works on ${doing}; the result shows here when it finishes. Esc leaves this screen; the outcome then shows on the bot screen.`, true,
+        async () => keptOutcome(what, doing, await send()));
+    });
+  }
+
+  private takeKept(row: ActionRow): boolean {
+    const bot = this.bot();
+    if (row.kind === 'kept-start' && bot) {
+      this.kept(keptStartQuestion(bot), 'Y Start on a new database', 'Start on a new database', keptDoing('new-start'), () => keptNewStart(this.client, this.botId));
+    } else if (row.kind === 'kept-putback') {
+      this.kept(keptPutBackQuestion(row.date), 'Y Put back', 'Put back', keptDoing('put-back', row.date), () => keptPutBack(this.client, this.botId, row.set, false));
+    } else if (row.kind === 'kept-reverse') {
+      this.kept(keptPutBackQuestion(row.date), 'Y Put back', 'Put back', keptDoing('put-back', row.date), () => keptPutBack(this.client, this.botId, row.set, true));
+    } else if (row.kind === 'kept-delete') {
+      this.kept(keptDeleteQuestion(row.date), 'Y Delete', 'Delete', keptDoing('delete', row.date), () => keptDelete(this.client, this.botId, row.set, false));
+    } else if (row.kind === 'kept-keep') {
+      this.kept(keptKeepQuestion(row.date), 'Y Keep it', 'Keep it', keptDoing('keep'), () => keptKeep(this.client, this.botId));
+    } else if (row.kind === 'kept-again') {
+      const doing = keptDoing(row.op, row.date);
+      const what = keptOpName(row.op);
+      const send = row.op === 'delete' ? () => keptDelete(this.client, this.botId, row.set, true)
+        : row.op === 'new-start' ? () => keptNewStart(this.client, this.botId)
+          : () => keptPutBack(this.client, this.botId, row.set, false);
+      this.kept(keptAgainQuestion(doing), 'Y Run it again', what, doing, send);
+    } else return false;
+    return true;
+  }
+
   // The press sends what the row was built from: the slot, the seed's startedAt and parked.
   private take(row: ActionRow): void {
     this.actions = null;
+    if (this.takeKept(row)) return;
     if (row.kind === 'enable') {
       this.enableForm = new EnableForm();
       this.notice = null;
@@ -874,7 +907,7 @@ export class DatabaseScreen {
       void this.act('Removing the env pins.', true, async () => retireOutcome(await finishRetire(this.client, this.botId) as Outcome<CopyAnswer>));
       return;
     }
-    this.seedCancel({ startedAt: row.startedAt, parked: row.parked }, 0);
+    if (row.kind === 'seed') this.seedCancel({ startedAt: row.startedAt, parked: row.parked }, 0);
   }
 
   // cancelReplicaSeed (:3410): each question the route asks is a further dialog, sent again with the seed it names; a
@@ -1059,8 +1092,15 @@ export class DatabaseScreen {
     say(stateLineText((this.got.state as never) ?? null));
     say(this.overdue('memory'));
     say(memoryLineText((this.got.memory as never) ?? null));
+    const kept = () => {
+      const k = keptDataLines(bot);
+      if (k.length === 0) return;
+      out.push({ text: '' }, { text: 'Kept data' });
+      sayAll(k);
+    };
     if (layout === 'none') {
       say(placeText(bot));
+      kept();
       return out;
     }
     if (layout === 'copy') {
@@ -1080,6 +1120,7 @@ export class DatabaseScreen {
         say('Backups kept on this machine: dumps of the live copy (copy-) and dumps taken while this machine held the main database. Restoring one needs a machine that holds the main database.');
         this.backupLines(inner, out, bot, this.backups());
       }
+      kept();
       return out;
     }
     say(this.overdue('connections'));
@@ -1111,6 +1152,7 @@ export class DatabaseScreen {
     out.push({ text: '' }, { text: 'Move' });
     say(this.overdue('switch'));
     sayAll(switchLines(bot, (this.got.switch as never) ?? null));
+    kept();
     return out;
   }
 

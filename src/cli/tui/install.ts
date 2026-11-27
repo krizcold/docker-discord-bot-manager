@@ -86,7 +86,7 @@ export function wrap(text: string, width: number, indent = ''): string[] {
   return out;
 }
 
-function sameUrl(a: string | undefined, b: string): boolean {
+export function sameUrl(a: string | undefined, b: string): boolean {
   const norm = (u: string | undefined) => String(u || '').replace(/\/+$/, '').replace(/\.git$/, '').replace(/\/\/([^@]+)@/, '//');
   return norm(a) === norm(b);
 }

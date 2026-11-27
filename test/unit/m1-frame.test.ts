@@ -60,7 +60,7 @@ describe('m1 bot list', () => {
     expect(f.split('\n')[0].startsWith('+ Bot Manager - box1 -')).toBe(true);
     expect(f).toMatch(/Bots\s+Status\s+Data\s+Copy\s+Last backup/);
     expect(f).toMatch(/> mybot\s+running\s+-\s+-\s+-/);
-    expect(keyBar(f)).toMatch(/^\| Enter Open {2}I Install {2}V Vault {2}M Manager {2}Q Quit\s+\|$/);
+    expect(keyBar(f)).toMatch(/^\| Enter Open {2}I Install {2}V Vault {2}M Manager {2}N Sources {2}Q Quit\s+\|$/);
     await v.press(DOWN);
     expect(selectedRow(v.frame())).toBe('imgbot');
     v.unmount();
@@ -93,13 +93,13 @@ describe('m1 bot list', () => {
 
   it('hands off from the list and the bot screen with their state when a command is named', async () => {
     const v = await start(twoBots(), undefined, true);
-    expect(keyBar(v.frame())).toMatch(/^\| Enter Open {2}I Install {2}V Vault {2}M Manager {2}H Hand-off {2}Q Quit\s+\|$/);
+    expect(keyBar(v.frame())).toMatch(/^\| Enter Open {2}I Install {2}V Vault {2}M Manager {2}N Sources {2}H Hand-off {2}Q Quit\s+\|$/);
     await v.press(DOWN, 'h');
     expect(v.onHandOff).toHaveBeenCalledWith({ screen: 'list', index: 1 });
     v.unmount();
     const b = await start(twoBots(), undefined, true);
     await b.press('\r');
-    expect(b.frame().split('\n').slice(-3, -1).join(' ')).toMatch(/G Build logs {2}T State {2}O Console {2}F Files\s.*H Hand-off\s.*Esc Back/);
+    expect(b.frame().split('\n').slice(-3, -1).join(' ')).toMatch(/G Build logs {2}T State\W+O Console {2}F Files\s.*H Hand-off\s.*Esc Back/);
     await b.press('h');
     expect(b.onHandOff).toHaveBeenCalledWith({ screen: 'bot', index: 0, botId: 'b1' });
     b.unmount();
@@ -113,7 +113,7 @@ describe('m1 bot screen', () => {
     const f = v.frame();
     expect(f).toContain('Name         mybot');
     const bar = f.split('\n').slice(-3, -1).map((l) => l.replace(/^\| /, '').replace(/\s*\|$/, '').trim()).join('  ');
-    expect(bar).toMatch(/S Stop {2}R Restart {2}B Build {2}U Update {2}L Logs {2}G Build logs {2}T State {2}O Console {2}F Files {2}Esc Back {2}Q Quit/);
+    expect(bar).toMatch(/S Stop {2}R Restart {2}B Build {2}U Update {2}N Source and updates {2}L Logs {2}G Build logs {2}T State {2}O Console {2}F Files {2}Esc Back {2}Q Quit/);
     expect(bar).not.toMatch(/Install|Database/);
     v.unmount();
   });

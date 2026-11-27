@@ -7,6 +7,7 @@ import type { DeleteScreen } from './botdelete';
 import type { FilesBusy, FilesScreen } from './files';
 import type { InstallWizard } from './install';
 import type { ManagerFollow, ManagerReads, ManagerScreen } from './manager';
+import type { SourcesScreen, SourceUpdatesScreen } from './sources';
 import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
 import type { WebAuthScreen } from './webauth';
@@ -52,7 +53,7 @@ export class Session {
   deploymentMode: string | null = null;
   notice: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
-  held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen } = {};
+  held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen } = {};
   /** The version and deployment reads the Manager screen shows (manager.ts). */
   manager: ManagerReads = {
     version: { reading: false, value: null, error: null },

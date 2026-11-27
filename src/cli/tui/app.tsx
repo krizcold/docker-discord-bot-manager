@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type * as Ink from 'ink';
 import {
-  ActionKind, Bot, botName, buildFrameLine, buildLogPath, Container, containerFrameLine, containerLogPath, listContainers, readContainers, StreamLines,
+  ActionKind, Bot, botName, buildFrameLine, buildLogPath, Container, containerFrameLine, containerLogPath, dismissCutOp, listContainers, readContainers, StreamLines,
 } from './api';
 import { runningContainers } from './shell';
 import { DeleteExit, DeleteScreen } from './botdelete';
 import { WebAuthExit, WebAuthScreen } from './webauth';
 import { isForwardDelete } from './field';
-import { clock, copyText, dataText, lastBackupText, listHeader, listRow, statusText, updateText } from './format';
+import { clock, copyText, dataText, lastBackupText, listHeader, listRow, statusText, updateText, versionText, webPageText } from './format';
 import { codeScreen, CodeShown, PASTE_OFF, PASTE_ON, PasteReader } from './codes';
 import { ConfigEditor, ConfigExit, ConfigOptions } from './configedit';
 import { DatabaseExit, DatabaseOptions, DatabaseScreen } from './database';
 import { Dialog } from './dialog';
-import { databaseBadges, hasDatabaseScreen, heldWarningText, hostDataRoot, orphanLines, startOffRefusal, stateName, timeIn } from './dbtext';
+import {
+  botNoteBadges, cutDismissOutcome, cutOpText, databaseBadges, hasDatabaseScreen, heldWarningText, hostDataRoot, orphanLines, startOffRefusal, stateName, timeIn,
+} from './dbtext';
 import { StateExit, StateOptions, StateScreen } from './statescreen';
 import { EditRequest } from './editbody';
 import { EditorExit, EditorOptions, EnvEditor } from './envedit';
@@ -20,11 +22,12 @@ import { FilesExit, FilesOptions, FilesScreen } from './files';
 import { InstallWizard, WizardExit, WizardOptions, wrap } from './install';
 import { ManagerExit, ManagerScreen } from './manager';
 import { Session } from './session';
+import { SourcesExit, SourcesOptions, SourcesScreen, SourceUpdatesScreen } from './sources';
 import { VaultExit, VaultOptions, VaultScreen } from './vaultscreen';
 
 export type InkApi = typeof Ink;
 
-export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager';
+export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager' | 'sources' | 'sourceupdates';
 
 export interface FrameState {
   screen: Screen;
@@ -55,6 +58,7 @@ export interface AppProps {
   vaultOptions?: VaultOptions;
   databaseOptions?: DatabaseOptions;
   stateOptions?: StateOptions;
+  sourcesOptions?: SourcesOptions;
   /** Writes a terminal mode sequence (bracketed paste on and off); Ink's stdout by default. */
   writeMode?: (sequence: string) => void;
 }
@@ -142,17 +146,35 @@ const HANDOFF_KEY = 'H Hand-off';
 const SHELL_READ_MS = 20_000;
 const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
 
-const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', restart: 'Restart', build: 'Build', update: 'Update' };
+const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', restart: 'Restart', build: 'Build', update: 'Update', apply: 'Apply' };
 
 // The held warning (index.html:3740) joins the question when the bot holds changes it could not save.
 function confirmText(kind: ActionKind, bot: Bot): string[] {
   const name = botName(bot);
-  const action = kind === 'stop' ? 'stop' : kind === 'update' ? 'update' : 'restart';
+  const action = kind === 'stop' ? 'stop' : kind === 'update' ? 'update' : kind === 'apply' ? 'apply' : 'restart';
   const warning = heldWarningText(bot, action);
   const head = kind === 'stop' ? [`Stop ${name}?`, '', 'The bot goes offline until it is started again.']
     : kind === 'update' ? [`Update ${name}?`, '', 'The bot is recreated from its source.']
-      : [`Restart ${name}?`, '', 'The bot goes offline while its containers restart.'];
+      : kind === 'apply' ? [`Apply the pending change to ${name}?`, '', 'Only the containers whose definition changed are recreated.']
+        : [`Restart ${name}?`, '', 'The bot goes offline while its containers restart.'];
   return warning ? [...head, '', warning] : head;
+}
+
+const CANCELLED: Partial<Record<ActionKind, (name: string) => string>> = {
+  stop: (name) => `Cancelled: ${name} was not stopped.`,
+  update: (name) => `Cancelled: ${name} was not updated.`,
+  restart: (name) => `Cancelled: ${name} was not restarted.`,
+  apply: (name) => `Cancelled: the pending change was not applied to ${name}.`,
+};
+
+// The page's build log window offers Dismiss note when its idle frame names a cut operation (index.html:4434).
+export function canDismissCut(bot: Bot): boolean {
+  return !!bot.cutOp && !bot.activeOp;
+}
+
+// Apply is the page's button on a running bot that holds a pending change (index.html:1707).
+export function canApply(bot: Bot, busy: boolean): boolean {
+  return !busy && !bot.activeOp && bot.status === 'running' && bot.pendingApply === true;
 }
 
 function waitingText(kind: ActionKind, name: string): string {
@@ -162,6 +184,7 @@ function waitingText(kind: ActionKind, name: string): string {
     restart: `Asked the manager to restart ${name}; waiting for the result.`,
     build: `Asked the manager to build ${name}; waiting for the result.`,
     update: `Asked the manager to update ${name} from its source; waiting for the result.`,
+    apply: `Asked the manager to apply the pending change to ${name}; waiting for the result.`,
   }[kind];
 }
 
@@ -185,11 +208,13 @@ const BOT_FRAMES: Screen[] = ['bot', 'delete', 'webauth', 'confirm', 'action', '
 
 function botKeys(bot: Bot, busy: boolean, hasRun: boolean, canHandOff: boolean, deleting: boolean): string {
   const keys: string[] = [];
+  if (canApply(bot, busy)) keys.push('A Apply');
   if (!busy) {
     keys.push(bot.status === 'running' || bot.status === 'starting' ? 'S Stop' : 'S Start', 'R Restart', 'B Build');
     if (bot.sourceType !== 'docker-image') keys.push('U Update');
   }
   if (hasRun) keys.push('P Progress');
+  if (bot.sourceType !== 'docker-image') keys.push('N Source and updates');
   keys.push('L Logs', 'G Build logs', ...(hasDatabaseScreen(bot) ? ['D Database'] : []), 'T State', ...(bot.status === 'running' ? ['O Console'] : []), ...(canBrowseFiles(bot) ? ['F Files'] : []), ...(bot.publicUrl ? ['W Web login'] : []), ...(canEditEnv(bot, busy) ? ['E Env', 'C Config'] : []), ...(canDelete(bot, busy) && !deleting ? ['X Delete'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Esc Back', 'Q Quit');
   return keys.join('  ');
 }
@@ -199,7 +224,7 @@ export function createApp(ink: InkApi) {
 
   return function App({
     machine, session, initial, onHandOff, canHandOff = false, now = Date.now, wizardOptions, envOptions, configOptions, vaultOptions, databaseOptions, stateOptions, onEdit,
-    writeMode, onShell, shellOptions, filesOptions,
+    sourcesOptions, writeMode, onShell, shellOptions, filesOptions,
   }: AppProps) {
     const { exit } = useApp();
     const { stdout } = useStdout();
@@ -221,6 +246,8 @@ export function createApp(ink: InkApi) {
     const deleteScreen = { get current() { return held.delete ?? null; }, set current(v: DeleteScreen | null) { held.delete = v ?? undefined; } };
     const webAuthScreen = { get current() { return held.webAuth ?? null; }, set current(v: WebAuthScreen | null) { held.webAuth = v ?? undefined; } };
     const managerScreen = { get current() { return held.manager ?? null; }, set current(v: ManagerScreen | null) { held.manager = v ?? undefined; } };
+    const sourcesScreen = { get current() { return held.sources ?? null; }, set current(v: SourcesScreen | null) { held.sources = v ?? undefined; } };
+    const updatesScreen = { get current() { return held.sourceUpdates ?? null; }, set current(v: SourceUpdatesScreen | null) { held.sourceUpdates = v ?? undefined; } };
 
     // Registered before useInput's listener, so the raw sequence of each key is known when useInput runs.
     useEffect(() => {
@@ -257,6 +284,7 @@ export function createApp(ink: InkApi) {
     const shellRead = useRef<{ botId: string; from: Screen; token: number } | null>(null);
     const shellSeq = useRef(0);
     const shellPick = useRef<{ botId: string; list: Container[] } | null>(null);
+    const dismissing = useRef(new Set<string>());
     // Set once the frame handed the terminal to a shell: no key acts in the gap before the frame unmounts.
     const leaving = useRef(false);
     useEffect(() => {
@@ -591,6 +619,32 @@ export function createApp(ink: InkApi) {
       setState((s) => ({ ...s, screen: 'list', notice: undefined }));
     };
 
+    const openSources = () => {
+      sourcesScreen.current?.close();
+      const screen = new SourcesScreen(session, { timeZone: databaseOptions?.timeZone, ...sourcesOptions });
+      sourcesScreen.current = screen;
+      screen.open();
+      go({ screen: 'sources' });
+    };
+
+    const openUpdates = (b: Bot) => {
+      updatesScreen.current?.close();
+      const screen = new SourceUpdatesScreen(session, b.id, b);
+      updatesScreen.current = screen;
+      screen.open();
+      go({ screen: 'sourceupdates' });
+    };
+
+    const afterSources = (out: SourcesExit, to: 'list' | 'bot') => {
+      if (!out) return;
+      if ('quit' in out) {
+        exit();
+        return;
+      }
+      setScroll(0);
+      setState((s) => ({ ...s, screen: to, notice: undefined }));
+    };
+
     const afterFiles = (out: FilesExit) => {
       if (!out) return;
       filesScreen.current?.close();
@@ -678,6 +732,15 @@ export function createApp(ink: InkApi) {
         afterManager(managerScreen.current ? managerScreen.current.key(input, key) : { leave: true });
         return;
       }
+      if (state.screen === 'sources') {
+        afterSources(sourcesScreen.current ? sourcesScreen.current.key(input, key, isForwardDelete(raw.current)) : { leave: true }, 'list');
+        return;
+      }
+      if (state.screen === 'sourceupdates') {
+        const u = updatesScreen.current;
+        afterSources(u && u.botId === state.botId ? u.key(input, key) : { leave: true }, 'bot');
+        return;
+      }
       if (state.screen === 'files') {
         afterFiles(filesScreen.current ? filesScreen.current.key(input, key, isForwardDelete(raw.current)) : { leave: true });
         return;
@@ -725,7 +788,7 @@ export function createApp(ink: InkApi) {
         }
         confirmDialog.current = null;
         if (out === 'yes' && d) d.run();
-        else go({ screen: 'bot', notice: `Cancelled: ${bot ? botName(bot) : 'the bot'} was not ${state.kind === 'stop' ? 'stopped' : state.kind === 'update' ? 'updated' : 'restarted'}.` });
+        else go({ screen: 'bot', notice: (CANCELLED[state.kind ?? 'restart'] ?? CANCELLED.restart!)(bot ? botName(bot) : 'the bot') });
         return;
       }
       if (k === 'q') {
@@ -749,6 +812,19 @@ export function createApp(ink: InkApi) {
         else if (state.screen !== 'list') go({ screen: 'bot' });
         return;
       }
+      if (state.screen === 'buildlogs') {
+        if (k === 'x' && bot && canDismissCut(bot) && !dismissing.current.has(bot.id)) {
+          const id = bot.id;
+          dismissing.current.add(id);
+          session.notice = `Asked the manager to dismiss the cut note of ${botName(bot)}.`;
+          session.changed();
+          void dismissCutOp(session.client, id).then((r) => {
+            dismissing.current.delete(id);
+            reportFor(id)(cutDismissOutcome(r));
+          });
+        }
+        return;
+      }
       if (state.screen === 'list') {
         if (k === 'i' && canInstall) {
           wizard.current = new InstallWizard(session.client, () => session.changed(), wizardOptions);
@@ -758,6 +834,10 @@ export function createApp(ink: InkApi) {
         }
         if (k === 'm' && canInstall) {
           openManager();
+          return;
+        }
+        if (k === 'n' && canInstall) {
+          openSources();
           return;
         }
         if (k === 'v' && canInstall) {
@@ -805,6 +885,7 @@ export function createApp(ink: InkApi) {
         if (bot.status !== 'running') go({ notice: 'Start the bot to open a console.' });
         else readShell(bot, 'bot');
       } else if (k === 'w') openWebAuth(bot);
+      else if (k === 'n' && bot.sourceType !== 'docker-image') openUpdates(bot);
       else if (k === 'x') askDelete(bot);
       else if (k === 'd' && hasDatabaseScreen(bot)) {
         database.current?.close();
@@ -831,7 +912,11 @@ export function createApp(ink: InkApi) {
         }
       }
       else if (session.busy(bot.id)) return;
-      else if (k === 's') {
+      else if (k === 'a') {
+        if (!canApply(bot, false)) return;
+        if (heldWarningText(bot, 'apply')) askConfirm('apply');
+        else act('apply');
+      } else if (k === 's') {
         if (bot.status === 'running' || bot.status === 'starting') askConfirm('stop');
         else if (startOffRefusal(bot)) go({ notice: startOffRefusal(bot) });
         else act('start');
@@ -848,7 +933,7 @@ export function createApp(ink: InkApi) {
     useInput(useCallback((input: string, key: Ink.Key) => onInputRef.current(input, key), []));
 
     const listKeys = (rows: boolean) =>
-      [...(rows ? ['Enter Open'] : []), ...(canInstall ? ['I Install', 'V Vault', 'M Manager'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Q Quit'].join('  ');
+      [...(rows ? ['Enter Open'] : []), ...(canInstall ? ['I Install', 'V Vault', 'M Manager', 'N Sources'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Q Quit'].join('  ');
 
     const buildView = (room: number): View => {
       let notice = state.notice ?? session.notice ?? undefined;
@@ -879,6 +964,15 @@ export function createApp(ink: InkApi) {
       if (state.screen === 'manager') {
         if (managerScreen.current) return managerScreen.current.view(innerWidth(size.columns), room, notice);
         return { body: ['The Manager screen is not open.'], keys: 'Esc Back  Q Quit', notice };
+      }
+      if (state.screen === 'sources') {
+        if (sourcesScreen.current) return sourcesScreen.current.view(innerWidth(size.columns), room, notice);
+        return { body: ['The Sources screen is not open.'], keys: 'Esc Back  Q Quit', notice };
+      }
+      if (state.screen === 'sourceupdates') {
+        const u = updatesScreen.current;
+        if (u && u.botId === state.botId) return u.view(innerWidth(size.columns), room, notice);
+        return { body: ['The Source and updates screen is not open.'], keys: 'Esc Back  Q Quit', notice };
       }
       if (state.screen === 'files') {
         if (filesScreen.current) return filesScreen.current.view(innerWidth(size.columns), room, notice);
@@ -926,12 +1020,15 @@ export function createApp(ink: InkApi) {
           ['Copy', copyText(bot)],
           ['Last backup', lastBackupText(bot, t, true)],
           ['Update', updateText(bot)],
+          ['Version', versionText(bot)],
+          ['Web page', webPageText(bot)],
         ].flatMap(([label, value]) => fieldLines(label, value, innerWidth(size.columns)));
         if (readFailed) body.push('', readFailed, `The values above were read at ${clock(session.list.readAt ?? t)}.`);
         // A route's text can be longer than the notice line; it goes under the values, whole, before the badge lines.
         const longNotice = !!notice && notice.length > innerWidth(size.columns);
         if (longNotice) body.push('', ...wrap(notice!, innerWidth(size.columns)));
-        const badges = databaseBadges(bot, timeIn(databaseOptions?.timeZone));
+        const when = timeIn(databaseOptions?.timeZone);
+        const badges = [...botNoteBadges(bot, when), ...databaseBadges(bot, when)];
         if (badges.length) body.push('');
         for (const b of badges) {
           body.push(`${b.danger ? '! ' : ''}${b.text}`);
@@ -996,6 +1093,13 @@ export function createApp(ink: InkApi) {
       const s = stream.current;
       const head = state.screen === 'buildlogs' ? `Build log of ${name}` : `Logs of ${state.container ?? ''}`;
       const lines = [...s.lines, ...(s.end ? ['', s.end.text] : [])];
+      if (state.screen === 'buildlogs') {
+        const note = canDismissCut(bot) && bot.cutOp ? wrap(cutOpText(bot.cutOp, timeIn(databaseOptions?.timeZone)), innerWidth(size.columns)) : [];
+        const longNotice = !!notice && notice.length > innerWidth(size.columns);
+        const tail = [...(note.length ? ['', ...note] : []), ...(longNotice ? ['', ...wrap(notice!, innerWidth(size.columns))] : [])];
+        const keys = canDismissCut(bot) ? `X Dismiss note  ${SCROLL_KEYS}` : SCROLL_KEYS;
+        return { body: [head, '', ...scrollWindow(lines, Math.max(room - 2 - tail.length, 1), scroll), ...tail], keys, notice: longNotice ? undefined : notice };
+      }
       return { body: [head, '', ...scrollWindow(lines, room - 2, scroll)], keys: SCROLL_KEYS };
     };
     const codeView = state.screen === 'code' && codeShown.current ? codeScreen(codeShown.current, size.columns, size.rows) : null;

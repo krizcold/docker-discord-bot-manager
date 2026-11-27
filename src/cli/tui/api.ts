@@ -31,7 +31,73 @@ export interface Bot {
   lastStartAt?: number;
   publicUrl?: string;
   webAuth?: WebAuthMode;
+  webOpenUrl?: string | null;
+  hostPort?: number;
+  webUiPath?: string;
+  webUiReady?: boolean;
+  pendingApply?: boolean;
+  lane?: LaneView | null;
+  cutOp?: CutOpView | null;
+  lastBuiltCommit?: string;
+  sourceHead?: string | null;
+  imageRef?: string;
+  source?: { id?: string; composeName?: string; url?: string } | null;
+  sourceId?: string | null;
+  autoUpdate?: boolean;
+  autoUpdateInterval?: number;
+  autoUpdateHour?: number;
+  keptSets?: KeptSetView[];
+  keptOp?: KeptOpView | null;
+  keptLast?: KeptLastView | null;
+  /** What Start on a new database would keep (bots.ts keptStartFields); null when the list could not tell. */
+  keptStartVariant?: 'main' | 'copy' | 'folder' | null;
+  keptNoAdminOff?: boolean;
+  fleetJoin?: unknown;
 }
+
+/** A kept set (src/types/index.ts KeptDataSet), with the fields its line names. */
+export interface KeptSetView {
+  id: string;
+  by?: string;
+  folder?: string | null;
+  db?: { volume?: string } | null;
+  copy?: { volume?: string } | null;
+}
+
+/** An open Start on a new database, Put back or Delete (src/types/index.ts KeptOpRecord). */
+export interface KeptOpView {
+  op: 'new-start' | 'put-back' | 'delete';
+  set: string;
+  asideSet?: string;
+  step?: string;
+  parts?: string[];
+  undo?: true;
+  keptSsl?: boolean;
+  folderMissing?: true;
+  folderGone?: true;
+  lastError?: string;
+}
+
+/** The last kept operation's outcome (src/types/index.ts KeptLast). */
+export interface KeptLastView {
+  op?: string;
+  set?: string;
+  outcome?: 'done' | 'failed';
+  text?: string;
+  at?: string;
+}
+
+/** A destructive lane in flight or cut short (src/types/index.ts:556). */
+export interface LaneView {
+  op?: string;
+  wasRunning?: boolean;
+  keepData?: boolean;
+  startedAt?: string;
+  interrupted?: boolean;
+}
+
+/** An operation a manager restart cut (containerManager.ts CutOp). */
+export type CutOpView = { op?: string; startedAt?: string; unknown?: undefined } | { unknown: true };
 
 export type WebAuthMode = 'auto' | 'managed' | 'public';
 
@@ -118,7 +184,8 @@ export interface FleetDbView {
   pushBroken?: { at?: string; safetyDump?: string } | null;
 }
 
-export type ActionKind = 'start' | 'stop' | 'restart' | 'build' | 'update';
+/** 'apply' is the start route on a running bot that holds a pending change (containerManager.ts startBotImpl). */
+export type ActionKind = 'start' | 'stop' | 'restart' | 'build' | 'update' | 'apply';
 
 export interface ActionResult {
   ok: boolean | null;
@@ -140,11 +207,12 @@ const WAIT_MS = 120_000;
 const BUILD_WAIT_MS = 30 * 60_000;
 
 // The same routes, events and limits as the dbm verbs in commands.ts.
-const LIFECYCLE: Record<Exclude<ActionKind, 'stop'>, { success: string; fail: string; waitMs: number }> = {
-  start: { success: 'bot:started', fail: 'bot:start-failed', waitMs: WAIT_MS },
-  restart: { success: 'bot:restarted', fail: 'bot:restart-failed', waitMs: WAIT_MS },
-  build: { success: 'bot:built', fail: 'bot:build-failed', waitMs: BUILD_WAIT_MS },
-  update: { success: 'bot:rebuilt', fail: 'bot:pull-failed', waitMs: BUILD_WAIT_MS },
+const LIFECYCLE: Record<Exclude<ActionKind, 'stop'>, { route: string; success: string; fail: string; waitMs: number }> = {
+  start: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: WAIT_MS },
+  restart: { route: 'restart', success: 'bot:restarted', fail: 'bot:restart-failed', waitMs: WAIT_MS },
+  build: { route: 'build', success: 'bot:built', fail: 'bot:build-failed', waitMs: BUILD_WAIT_MS },
+  update: { route: 'update', success: 'bot:rebuilt', fail: 'bot:pull-failed', waitMs: BUILD_WAIT_MS },
+  apply: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: WAIT_MS },
 };
 
 export function botName(bot: Bot): string {
@@ -184,7 +252,7 @@ export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploy
   return { bots: body.bots as Bot[], deploymentMode: mode };
 }
 
-const VERB: Record<ActionKind, string> = { start: 'start', stop: 'stop', restart: 'restart', build: 'build', update: 'update' };
+const VERB: Record<ActionKind, string> = { start: 'start', stop: 'stop', restart: 'restart', build: 'build', update: 'update', apply: 'apply the pending change to' };
 
 function doneText(kind: ActionKind, name: string, warning?: unknown): string {
   const base = {
@@ -193,6 +261,7 @@ function doneText(kind: ActionKind, name: string, warning?: unknown): string {
     restart: `Restarted ${name}.`,
     build: `Built ${name}.`,
     update: `Updated ${name} from its source.`,
+    apply: `Applied the pending change to ${name}.`,
   }[kind];
   return typeof warning === 'string' && warning ? `${base} Warning: ${warning}` : base;
 }
@@ -204,6 +273,7 @@ function unknownText(kind: ActionKind, name: string): string {
     restart: `whether ${name} restarted`,
     build: `whether the build of ${name} finished`,
     update: `whether the update of ${name} finished`,
+    apply: `whether the pending change was applied to ${name}`,
   }[kind];
 }
 
@@ -237,7 +307,7 @@ export async function lifecycleAction(
   try {
     const outcome = await waitForEvent(client, { successTypes: [spec.success], failTypes: [spec.fail], timeoutMs: spec.waitMs }, async () => {
       phase = 'sent';
-      const res = await client.request('POST', `/api/bots/${bot.id}/${kind}`);
+      const res = await client.request('POST', `/api/bots/${bot.id}/${spec.route}`);
       const b = res.body as { success?: boolean; opId?: unknown } | null;
       if (!res.ok || !b || b.success === false) {
         phase = 'refused';
@@ -253,7 +323,7 @@ export async function lifecycleAction(
     return { ok: false, text: `Could not ${VERB[kind]} ${name}: ${typeof d?.error === 'string' && d.error ? d.error : 'the manager gave no reason'}` };
   } catch (err) {
     const reason = why(err);
-    if (phase === 'connecting') return { ok: false, text: `Could not reach the manager (${reason}), so ${name} was not asked to ${VERB[kind]}.` };
+    if (phase === 'connecting') return { ok: false, text: `Could not reach the manager (${reason}), so ${kind === 'apply' ? `the pending change was not applied to ${name}` : `${name} was not asked to ${VERB[kind]}`}.` };
     if (phase === 'refused') return { ok: false, text: `Could not ${VERB[kind]} ${name}: ${reason}` };
     if (phase === 'sent') return { ok: null, text: `can't confirm ${unknownText(kind, name)}: the manager did not answer (${reason}).` };
     const tail = err instanceof WaitTimeoutError ? '; it may still be running' : '';
@@ -378,6 +448,9 @@ export interface Source {
   imageRef?: string;
   isCloned?: boolean;
   cloneError?: string | null;
+  autoUpdate?: boolean;
+  lastChecked?: string | null;
+  lastCommitHash?: string | null;
 }
 
 /** The page's getRepoName: the last path part of a git URL, without .git or credentials. */
@@ -745,6 +818,46 @@ export async function fetchSource(client: Client, id: string): Promise<Outcome<F
   if (r.ok !== true) return r;
   if (failed(r.value)) return { ok: false, text: bodyError(r.value, 'Fetch failed') };
   return { ok: true, value: r.value as FetchAnswer };
+}
+
+/** PUT /api/sources/:id (sources.ts:96): url and branch, or autoUpdate. */
+export async function updateSource(client: Client, id: string, body: { url?: string; branch?: string; autoUpdate?: boolean }, fallback: string): Promise<Outcome<Source>> {
+  const r = await call(client, 'PUT', `/api/sources/${id}`, body);
+  if (r.ok !== true) return r;
+  if (failed(r.value)) return { ok: false, text: bodyError(r.value, fallback) };
+  return { ok: true, value: r.value.source as Source };
+}
+
+/** DELETE /api/sources/:id (sources.ts:126). */
+export async function removeSource(client: Client, id: string): Promise<Outcome<true>> {
+  const r = await call(client, 'DELETE', `/api/sources/${id}`);
+  if (r.ok !== true) return r;
+  if (failed(r.value)) return { ok: false, text: bodyError(r.value, 'Failed to remove source') };
+  return { ok: true, value: true };
+}
+
+/** PUT /api/bots/:id/source (bots.ts:382). */
+export async function setBotSource(client: Client, botId: string, sourceId: string): Promise<Outcome<true>> {
+  const r = await call(client, 'PUT', `/api/bots/${botId}/source`, { sourceId });
+  if (r.ok !== true) return r;
+  if (failed(r.value)) return { ok: false, text: bodyError(r.value, 'Failed to change source') };
+  return { ok: true, value: true };
+}
+
+export interface AutoUpdateAnswer {
+  autoUpdate?: boolean;
+  autoUpdateInterval?: number;
+  autoUpdateHour?: number;
+  rebuildInProgress?: boolean;
+  message?: string;
+}
+
+/** PUT /api/bots/:id/auto-update (bots.ts:1646): enabled always, with the interval or the hour when one changes. */
+export async function setAutoUpdate(client: Client, botId: string, body: { enabled: boolean; interval?: number; hour?: number }, fallback: string): Promise<Outcome<AutoUpdateAnswer>> {
+  const r = await call(client, 'PUT', `/api/bots/${botId}/auto-update`, body);
+  if (r.ok !== true) return r;
+  if (failed(r.value)) return { ok: false, text: bodyError(r.value, fallback) };
+  return { ok: true, value: r.value as AutoUpdateAnswer };
 }
 
 export interface EnvHint {
@@ -1634,6 +1747,45 @@ export async function dismissRestoreNotice(client: Client, botId: string, at: st
   const r = await call(client, 'DELETE', `/api/bots/${botId}/fleet-backups/restore-error?at=${encodeURIComponent(at)}`);
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as { success?: boolean; error?: string; dismissed?: boolean } };
+}
+
+export type CutDismissAnswer = { success?: boolean; error?: string; dismissed?: boolean; warning?: string };
+
+/** DELETE /api/bots/:id/cut-op (bots.ts:919), dismissCutOp (containerManager.ts:2622). */
+export async function dismissCutOp(client: Client, botId: string): Promise<Outcome<CutDismissAnswer>> {
+  const r = await call(client, 'DELETE', `/api/bots/${botId}/cut-op`);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as CutDismissAnswer };
+}
+
+/** sendKept (bots.ts:1857): 200 with text and maybe warning, or the status with error (open while the record stays open). */
+export type KeptAnswer = { success?: boolean; text?: string; warning?: string; error?: string; open?: boolean };
+
+// The kept routes answer when the operation ends (a Delete copies, dumps and checks first), so no time limit.
+async function keptCall(client: Client, path: string, body: Record<string, unknown>): Promise<Outcome<KeptAnswer>> {
+  const r = await call(client, 'POST', path, body);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as KeptAnswer };
+}
+
+/** POST /api/bots/:id/fleet-db/new-start (bots.ts:1866), startOnNewDatabase; with a record open it goes on with it. */
+export function keptNewStart(client: Client, botId: string): Promise<Outcome<KeptAnswer>> {
+  return keptCall(client, `/api/bots/${botId}/fleet-db/new-start`, {});
+}
+
+/** POST /api/bots/:id/fleet-db/kept/:set/put-back (bots.ts:1875); `reverse` reverses the open record of that set. */
+export function keptPutBack(client: Client, botId: string, setId: string, reverse: boolean): Promise<Outcome<KeptAnswer>> {
+  return keptCall(client, `/api/bots/${botId}/fleet-db/kept/${encodeURIComponent(setId)}/put-back`, { reverse });
+}
+
+/** POST /api/bots/:id/fleet-db/kept/:set/delete (bots.ts:1885); `again` runs an open Delete again. */
+export function keptDelete(client: Client, botId: string, setId: string, again: boolean): Promise<Outcome<KeptAnswer>> {
+  return keptCall(client, `/api/bots/${botId}/fleet-db/kept/${encodeURIComponent(setId)}/delete`, { again });
+}
+
+/** POST /api/bots/:id/fleet-db/kept/abandon (bots.ts:1895), Keep it on an open Delete. */
+export function keptKeep(client: Client, botId: string): Promise<Outcome<KeptAnswer>> {
+  return keptCall(client, `/api/bots/${botId}/fleet-db/kept/abandon`, {});
 }
 
 /** POST /api/bots/:id/fleet-db/decommission (bots.ts:1817), decommissionFleetDb (fleetReplica.ts:1664). */

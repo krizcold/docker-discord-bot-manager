@@ -430,10 +430,10 @@ describe('m3 key bar', () => {
     expect(keyLines('Q Quit', 75)).toEqual(['Q Quit']);
   });
 
-  // The stopped bot's bar, X Delete included, is 113 characters.
-  it('keeps the bar on one line at 120 columns', async () => {
+  // The stopped bot's bar, X Delete included, is 135 characters.
+  it('keeps the bar on one line at 140 columns', async () => {
     const f = base();
-    const v = await start(f, { rows: 24, columns: 120 });
+    const v = await start(f, { rows: 24, columns: 140 });
     await v.press(ENTER);
     await v.until('Name mybot');
     expect(keyBar(v.frame())).toMatch(/S Start {2}R Restart.*Q Quit/);

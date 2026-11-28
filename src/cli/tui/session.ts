@@ -7,6 +7,9 @@ import type { DeleteScreen } from './botdelete';
 import type { FilesBusy, FilesScreen } from './files';
 import type { InstallWizard } from './install';
 import type { ManagerFollow, ManagerReads, ManagerScreen } from './manager';
+import type { Screen } from './app';
+import type { BotSettingsScreen } from './botsettings';
+import type { EditRequest } from './editbody';
 import type { SourcesScreen, SourceUpdatesScreen } from './sources';
 import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
@@ -53,7 +56,7 @@ export class Session {
   deploymentMode: string | null = null;
   notice: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
-  held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen } = {};
+  held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen; settings?: BotSettingsScreen } = {};
   /** The version and deployment reads the Manager screen shows (manager.ts). */
   manager: ManagerReads = {
     version: { reading: false, value: null, error: null },
@@ -82,6 +85,10 @@ export class Session {
   orphans: OrphanRead | null = null;
   /** The Database screen's call running per bot, so a screen opened again during a held restore waits for it. */
   dbBusy = new Map<string, { text: string; escape: boolean }>();
+  /** The Bot settings write running per bot, so a reopened screen sends nothing until it answers. */
+  settingsBusy = new Map<string, string>();
+  /** Hands an edit to nano through the mounted frame: a held screen outlives the frame that opened it. */
+  openEditor: ((from: Screen, request: EditRequest) => boolean) | null = null;
   /** The code field that has focus: it takes the keys first and receives a bracketed paste. */
   codeFocus: CodeField | null = null;
   /** The bots whose last provision or re-seed got no answer and are being read again (the page's provisionChecking). */
@@ -137,6 +144,7 @@ export class Session {
     this.held.delete?.close();
     this.held.webAuth?.close();
     this.held.manager?.close();
+    this.held.settings?.close();
     this.managerFollow?.stop();
     this.codeFocus = null;
     this.moveCodes.clear();

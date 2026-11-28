@@ -22,12 +22,17 @@ import { FilesExit, FilesOptions, FilesScreen } from './files';
 import { InstallWizard, WizardExit, WizardOptions, wrap } from './install';
 import { ManagerExit, ManagerScreen } from './manager';
 import { Session } from './session';
+import { BotSettingsScreen, SettingsExit, SettingsOptions, startSettingsText } from './botsettings';
+import { BackupsSection } from './settingsbackups';
+import { CredentialsSection } from './settingscreds';
+import { KeyFilesSection } from './settingskeyfiles';
+import { ReposSection } from './settingsrepos';
 import { SourcesExit, SourcesOptions, SourcesScreen, SourceUpdatesScreen } from './sources';
 import { VaultExit, VaultOptions, VaultScreen } from './vaultscreen';
 
 export type InkApi = typeof Ink;
 
-export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager' | 'sources' | 'sourceupdates';
+export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager' | 'sources' | 'sourceupdates' | 'settings';
 
 export interface FrameState {
   screen: Screen;
@@ -59,6 +64,7 @@ export interface AppProps {
   databaseOptions?: DatabaseOptions;
   stateOptions?: StateOptions;
   sourcesOptions?: SourcesOptions;
+  settingsOptions?: SettingsOptions;
   /** Writes a terminal mode sequence (bracketed paste on and off); Ink's stdout by default. */
   writeMode?: (sequence: string) => void;
 }
@@ -203,6 +209,11 @@ export function canDelete(bot: Bot, busy: boolean): boolean {
   return canEditEnv(bot, busy);
 }
 
+// Every setting is read and written by the bot's console in its running container (M7 decision 14).
+export function canOpenSettings(bot: Bot, busy: boolean): boolean {
+  return !!bot.botSettings && !busy && !bot.activeOp && bot.status === 'running';
+}
+
 // Screens without a held object of their own: a bot removed by a delete sends them to the list.
 const BOT_FRAMES: Screen[] = ['bot', 'delete', 'webauth', 'confirm', 'action', 'containers', 'logs', 'buildlogs', 'shell'];
 
@@ -215,7 +226,7 @@ function botKeys(bot: Bot, busy: boolean, hasRun: boolean, canHandOff: boolean, 
   }
   if (hasRun) keys.push('P Progress');
   if (bot.sourceType !== 'docker-image') keys.push('N Source and updates');
-  keys.push('L Logs', 'G Build logs', ...(hasDatabaseScreen(bot) ? ['D Database'] : []), 'T State', ...(bot.status === 'running' ? ['O Console'] : []), ...(canBrowseFiles(bot) ? ['F Files'] : []), ...(bot.publicUrl ? ['W Web login'] : []), ...(canEditEnv(bot, busy) ? ['E Env', 'C Config'] : []), ...(canDelete(bot, busy) && !deleting ? ['X Delete'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Esc Back', 'Q Quit');
+  keys.push('L Logs', 'G Build logs', ...(hasDatabaseScreen(bot) ? ['D Database'] : []), 'T State', ...(bot.status === 'running' ? ['O Console'] : []), ...(canOpenSettings(bot, busy) ? ['K Bot settings'] : []), ...(canBrowseFiles(bot) ? ['F Files'] : []), ...(bot.publicUrl ? ['W Web login'] : []), ...(canEditEnv(bot, busy) ? ['E Env', 'C Config'] : []), ...(canDelete(bot, busy) && !deleting ? ['X Delete'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Esc Back', 'Q Quit');
   return keys.join('  ');
 }
 
@@ -224,7 +235,7 @@ export function createApp(ink: InkApi) {
 
   return function App({
     machine, session, initial, onHandOff, canHandOff = false, now = Date.now, wizardOptions, envOptions, configOptions, vaultOptions, databaseOptions, stateOptions, onEdit,
-    sourcesOptions, writeMode, onShell, shellOptions, filesOptions,
+    sourcesOptions, writeMode, onShell, shellOptions, filesOptions, settingsOptions,
   }: AppProps) {
     const { exit } = useApp();
     const { stdout } = useStdout();
@@ -248,6 +259,7 @@ export function createApp(ink: InkApi) {
     const managerScreen = { get current() { return held.manager ?? null; }, set current(v: ManagerScreen | null) { held.manager = v ?? undefined; } };
     const sourcesScreen = { get current() { return held.sources ?? null; }, set current(v: SourcesScreen | null) { held.sources = v ?? undefined; } };
     const updatesScreen = { get current() { return held.sourceUpdates ?? null; }, set current(v: SourceUpdatesScreen | null) { held.sourceUpdates = v ?? undefined; } };
+    const settingsScreen = { get current() { return held.settings ?? null; }, set current(v: BotSettingsScreen | null) { held.settings = v ?? undefined; } };
 
     // Registered before useInput's listener, so the raw sequence of each key is known when useInput runs.
     useEffect(() => {
@@ -287,6 +299,18 @@ export function createApp(ink: InkApi) {
     const dismissing = useRef(new Set<string>());
     // Set once the frame handed the terminal to a shell: no key acts in the gap before the frame unmounts.
     const leaving = useRef(false);
+    const onEditRef = useRef(onEdit);
+    onEditRef.current = onEdit;
+    const frameEdit = useRef((from: Screen, request: EditRequest): boolean => {
+      const hand = onEditRef.current;
+      if (stateRef.current.screen !== from || leaving.current || !hand) return false;
+      hand({ ...stateRef.current, notice: undefined }, request);
+      return true;
+    }).current;
+    session.openEditor = frameEdit;
+    useEffect(() => () => {
+      if (session.openEditor === frameEdit) session.openEditor = null;
+    }, []);
     useEffect(() => {
       const r = shellRead.current;
       if (r && (r.botId !== state.botId || r.from !== state.screen)) shellRead.current = null;
@@ -521,10 +545,8 @@ export function createApp(ink: InkApi) {
     const openFiles = (b: Bot) => {
       filesScreen.current?.close();
       const screen: FilesScreen = new FilesScreen(session.client, () => session.changed(), b.id, session, (request) => {
-        if (filesScreen.current !== screen || stateRef.current.screen !== 'files' || leaving.current) return false;
-        if (!onEdit) return false;
-        onEdit({ ...stateRef.current, notice: undefined }, request);
-        return true;
+        if (filesScreen.current !== screen) return false;
+        return session.openEditor?.('files', request) ?? false;
       }, (text) => reportFor(b.id)({ text }), filesOptions);
       filesScreen.current = screen;
       screen.open();
@@ -645,6 +667,36 @@ export function createApp(ink: InkApi) {
       setState((s) => ({ ...s, screen: to, notice: undefined }));
     };
 
+    // A key file read lands later; nano opens only while this Bot settings screen is the one shown.
+    const openSettings = (b: Bot) => {
+      settingsScreen.current?.close();
+      const openEditor = (request: EditRequest): boolean => {
+        if (settingsScreen.current !== screen) return false;
+        return session.openEditor?.('settings', request) ?? false;
+      };
+      const screen: BotSettingsScreen = new BotSettingsScreen(
+        session, b.id, b,
+        (ctx) => [new ReposSection(ctx), new CredentialsSection(ctx), new KeyFilesSection(ctx), new BackupsSection(ctx)],
+        databaseOptions?.timeZone,
+        { openEditor, options: settingsOptions },
+      );
+      settingsScreen.current = screen;
+      screen.open();
+      go({ screen: 'settings' });
+    };
+
+    const afterSettings = (out: SettingsExit) => {
+      if (!out) return;
+      settingsScreen.current?.close();
+      settingsScreen.current = null;
+      if ('quit' in out) {
+        exit();
+        return;
+      }
+      setScroll(0);
+      setState((s) => ({ ...s, screen: 'bot', notice: undefined }));
+    };
+
     const afterFiles = (out: FilesExit) => {
       if (!out) return;
       filesScreen.current?.close();
@@ -739,6 +791,11 @@ export function createApp(ink: InkApi) {
       if (state.screen === 'sourceupdates') {
         const u = updatesScreen.current;
         afterSources(u && u.botId === state.botId ? u.key(input, key) : { leave: true }, 'bot');
+        return;
+      }
+      if (state.screen === 'settings') {
+        const st = settingsScreen.current;
+        afterSettings(st && st.botId === state.botId ? st.key(input, key, isForwardDelete(raw.current)) : { leave: true });
         return;
       }
       if (state.screen === 'files') {
@@ -884,6 +941,11 @@ export function createApp(ink: InkApi) {
       } else if (k === 'o') {
         if (bot.status !== 'running') go({ notice: 'Start the bot to open a console.' });
         else readShell(bot, 'bot');
+      } else if (k === 'k') {
+        if (!bot.botSettings) go({ notice: `${botName(bot)} has no bot settings: its app declares no console the manager can run.` });
+        else if (bot.status !== 'running') go({ notice: startSettingsText(botName(bot)) });
+        else if (canOpenSettings(bot, session.busy(bot.id))) openSettings(bot);
+        else go({ notice: `${botName(bot)} is busy; its bot settings open once the action ends.` });
       } else if (k === 'w') openWebAuth(bot);
       else if (k === 'n' && bot.sourceType !== 'docker-image') openUpdates(bot);
       else if (k === 'x') askDelete(bot);
@@ -973,6 +1035,11 @@ export function createApp(ink: InkApi) {
         const u = updatesScreen.current;
         if (u && u.botId === state.botId) return u.view(innerWidth(size.columns), room, notice);
         return { body: ['The Source and updates screen is not open.'], keys: 'Esc Back  Q Quit', notice };
+      }
+      if (state.screen === 'settings') {
+        const st = settingsScreen.current;
+        if (st && st.botId === state.botId) return st.view(innerWidth(size.columns), room, notice);
+        return { body: ['The Bot settings screen is not open.'], keys: 'Esc Back  Q Quit', notice };
       }
       if (state.screen === 'files') {
         if (filesScreen.current) return filesScreen.current.view(innerWidth(size.columns), room, notice);

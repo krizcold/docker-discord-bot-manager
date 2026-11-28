@@ -333,6 +333,69 @@ const HANDLERS: Record<string, Handler> = {
   'config get': (c) => simple(c, 'GET', `/api/bots/${need(c, 0, 'id')}/config`),
   'config set': (c) => simple(c, 'PUT', `/api/bots/${need(c, 0, 'id')}/config`, parseBody(c, true)),
 
+  // --- bot settings (run by the bot's own console in its container) ---
+  'settings repos': (c) => simple(c, 'GET', `${settingsPath(c)}/repos`),
+  'settings repo-add': async (c) => {
+    const base = settingsPath(c);
+    const name = need(c, 1, 'name');
+    const url = need(c, 2, 'url');
+    const branch = flagStr(c.flags, 'branch');
+    const token = c.flags['token-stdin'] ? await readSecretLine('--token-stdin') : undefined;
+    return simple(c, 'POST', `${base}/repos`, { name, url, ...(branch ? { branch } : {}), ...(token !== undefined ? { githubToken: token } : {}) });
+  },
+  'settings repo-set': async (c) => {
+    const base = settingsPath(c);
+    const repoId = need(c, 1, 'repoId');
+    if (c.flags['token-stdin'] && c.flags['clear-token']) fail('give --token-stdin or --clear-token, not both', EXIT_USAGE);
+    const body: Record<string, unknown> = {};
+    const name = flagStr(c.flags, 'name');
+    const branch = flagStr(c.flags, 'branch');
+    const enabled = flagStr(c.flags, 'enabled');
+    if (name !== undefined) body.name = name;
+    if (branch !== undefined) body.branch = branch;
+    if (enabled !== undefined) {
+      if (enabled !== 'true' && enabled !== 'false') fail('--enabled must be true or false', EXIT_USAGE);
+      body.enabled = enabled === 'true';
+    }
+    if (c.flags['clear-token']) body.githubToken = null;
+    if (c.flags['token-stdin']) body.githubToken = await readSecretLine('--token-stdin');
+    if (Object.keys(body).length === 0) fail('give at least one of --name, --branch, --enabled, --token-stdin, --clear-token', EXIT_USAGE);
+    return simple(c, 'PATCH', `${base}/repos/${encodeURIComponent(repoId)}`, body);
+  },
+  'settings repo-remove': (c) => simple(c, 'DELETE', `${settingsPath(c)}/repos/${encodeURIComponent(need(c, 1, 'repoId'))}`),
+  'settings repo-refresh': (c) => simple(c, 'POST', `${settingsPath(c)}/repos/${encodeURIComponent(need(c, 1, 'repoId'))}/refresh`),
+  'settings installed': (c) => simple(c, 'GET', `${settingsPath(c)}/installed`),
+  'settings credentials': (c) => simple(c, 'GET', `${settingsPath(c)}/credentials`),
+  'settings credentials-set': async (c) => {
+    const base = settingsPath(c);
+    const module = need(c, 1, 'module');
+    if (!c.flags.stdin) fail('settings credentials-set reads {"KEY": "value" or null, ...} from stdin: give --stdin', EXIT_USAGE);
+    let credentials: unknown;
+    try {
+      credentials = JSON.parse(await readStdinText('--stdin'));
+    } catch {
+      return fail('--stdin: the keys must be one JSON object', EXIT_USAGE);
+    }
+    if (!credentials || typeof credentials !== 'object' || Array.isArray(credentials)) fail('--stdin: the keys must be one JSON object', EXIT_USAGE);
+    return simple(c, 'PATCH', `${base}/credentials/${encodeURIComponent(module)}`, { credentials });
+  },
+  'settings credentials-clear': (c) => simple(c, 'DELETE', `${settingsPath(c)}/credentials/${encodeURIComponent(need(c, 1, 'module'))}`),
+  'settings keyfiles': (c) => simple(c, 'GET', `${settingsPath(c)}/keyfiles`),
+  'settings keyfile-get': (c) => simple(c, 'GET', `${settingsPath(c)}/keyfiles/file?path=${encodeURIComponent(need(c, 1, 'path'))}`),
+  'settings keyfile-put': async (c) => {
+    const base = settingsPath(c);
+    const path = need(c, 1, 'path');
+    const sha = flagStr(c.flags, 'sha');
+    if (!sha) fail('--sha <sha of the text you edited> is required (settings keyfile-get prints it)', EXIT_USAGE);
+    if (!c.flags.stdin) fail('settings keyfile-put reads the file text from stdin: give --stdin', EXIT_USAGE);
+    const text = await readStdinText('--stdin');
+    return simple(c, 'PUT', `${base}/keyfiles/file`, { path, text, sha });
+  },
+  'settings backups': (c) => simple(c, 'GET', `${settingsPath(c)}/backups`),
+  'settings backup-restore': (c) => simple(c, 'POST', `${settingsPath(c)}/backups/restore`, { name: need(c, 1, 'name') }),
+  'settings backup-download': (c) => backupFileJob(c, 'backups/download', { name: need(c, 1, 'name') }),
+  'settings backup-restore-file': (c) => backupFileJob(c, 'backups/restore-file', { file: need(c, 1, 'file') }),
+
   // --- vault ---
   'vault list': (c) => simple(c, 'GET', '/api/vault'),
   'vault values': (c) => simple(c, 'GET', '/api/vault/all-values'),
@@ -385,6 +448,73 @@ const HANDLERS: Record<string, Handler> = {
     process.exit(EXIT_OK);
   },
 };
+
+function settingsPath(ctx: Ctx): string {
+  return `/api/bots/${encodeURIComponent(need(ctx, 0, 'bot'))}/settings`;
+}
+
+const FILE_JOB_POLL_MS = 2000;
+const FILE_JOB_WAIT_MS = 3 * 3600_000;
+
+interface FileJobBody { success?: boolean; job?: { state?: string; startedAt?: string; text?: string } | null; error?: string }
+
+/**
+ * Starts a download or a restore from a file. Without --wait it reports only that the job started; with --wait it
+ * reads the job every 2 seconds until it ends and exits 0 only when it is done.
+ */
+async function backupFileJob(ctx: Ctx, route: string, body: Record<string, string>): Promise<void> {
+  const base = settingsPath(ctx);
+  const res = await ctx.client.request('POST', `${base}/${route}`, { body });
+  if (!ctx.flags.wait || !res.ok) emit(res, ctx.flags);
+  const startedAt = (res.body as FileJobBody | null)?.job?.startedAt;
+  const deadline = Date.now() + timeoutMs(ctx, FILE_JOB_WAIT_MS);
+  let last = res.body as FileJobBody | null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, FILE_JOB_POLL_MS));
+    let got: CliResponse;
+    try {
+      got = await ctx.client.request('GET', `${base}/backups/download`);
+    } catch {
+      continue;
+    }
+    if (!got.ok) continue;
+    last = got.body as FileJobBody | null;
+    const job = last?.job;
+    if (!job || job.startedAt !== startedAt) {
+      fail("the job is no longer in the manager's record (the manager may have restarted); read dbm settings backups to see the state", EXIT_ERR);
+    }
+    if (job.state === 'running') continue;
+    if (jsonMode(ctx.flags)) printJson(last);
+    else process.stdout.write(`${job.text ?? job.state}\n`);
+    process.exit(job.state === 'done' ? EXIT_OK : EXIT_ERR);
+  }
+  printJson(last);
+  fail('the job is still running; read dbm settings backups to see when it ends', EXIT_TIMEOUT);
+}
+
+/** The most a value read from stdin may hold; the bot's own --stdin takes 64 KiB. */
+const STDIN_MAX = 64 * 1024;
+
+/** All of stdin as text, so a value never appears in argv. */
+async function readStdinText(flag: string): Promise<string> {
+  if (process.stdin.isTTY) fail(`${flag} reads from a pipe or a file: ... | dbm ... ${flag}`, EXIT_USAGE);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+    size += buf.length;
+    if (size > STDIN_MAX) fail(`${flag}: stdin holds more than ${STDIN_MAX / 1024} KiB`, EXIT_USAGE);
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/** One secret line from stdin, its line ending dropped. */
+async function readSecretLine(flag: string): Promise<string> {
+  const text = (await readStdinText(flag)).replace(/\r?\n$/, '');
+  if (text === '' || /[\r\n]/.test(text)) fail(`${flag}: give exactly one line on stdin`, EXIT_USAGE);
+  return text;
+}
 
 function parseBody(ctx: Ctx, required: boolean): unknown {
   const raw = flagStr(ctx.flags, 'body');

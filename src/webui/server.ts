@@ -10,6 +10,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import http from 'http';
 import type { Duplex } from 'stream';
 import { createBotRoutes, createSystemRoutes, createValidationRoutes } from './routes/bots';
+import { createBotSettingsRoutes } from './routes/botSettings';
 import { createSourceRoutes } from './routes/sources';
 import { createVaultRoutes } from './routes/vault';
 import { createConfigRoutes } from './routes/config';
@@ -71,6 +72,7 @@ export function createServer(gate: Gate): { app: Express; server: http.Server; l
   // API Routes
   app.use('/api/sources', createSourceRoutes(wss));
   app.use('/api/bots', createBotRoutes(wss));
+  app.use('/api/bots', createBotSettingsRoutes());
   app.use('/api', createValidationRoutes());
   app.use('/api/vault', createVaultRoutes());
   app.use('/api/system', createSystemRoutes());

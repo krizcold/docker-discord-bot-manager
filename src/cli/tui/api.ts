@@ -15,6 +15,8 @@ export interface Bot {
   fleetWorker?: boolean;
   hasDbBackups?: boolean;
   appHooks?: boolean;
+  /** Served by the list: the app declares a console the manager runs Bot settings through. */
+  botSettings?: boolean;
   maintenance?: { state?: string; message?: string; settled?: boolean; orderedAt?: string; lastError?: string | null; held?: Held | null } | null;
   maintenanceDrift?: string | null;
   fenceStuck?: string | null;
@@ -1793,4 +1795,369 @@ export async function decommissionDb(client: Client, botId: string): Promise<Out
   const r = await call(client, 'POST', `/api/bots/${botId}/fleet-db/decommission`, {});
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as { success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string } };
+}
+
+/** The limits of the Bot settings routes (routes/botSettings.ts): reads, writes, and a repository add or refresh. */
+export const SETTINGS_TIMES = { readMs: 30_000, writeMs: 60_000, repoGitMs: 150_000, restoreMs: 100_000 };
+// The route answers once its own limit passes; the terminal waits that long plus the exec's start and the reply.
+const SETTINGS_MARGIN_MS = 10_000;
+
+/**
+ * A Bot settings route's answer: done, refused with nothing changed (not running, an older bot, the bot's own
+ * refusal), `unsure` when the manager could not confirm what the bot did, null when the manager did not answer.
+ * `botStatus` is the HTTP status of the bot's own refusal.
+ */
+export type SettingsAnswer<T> =
+  | { ok: true; value: T }
+  | { ok: false; text: string; botStatus?: number }
+  | { ok: 'unsure'; text: string }
+  | { ok: null; text: string };
+
+/** A Bot settings route's whole body when it answers success; `isUnsure` sorts the other answers. */
+async function settingsRaw(client: Client, method: string, botId: string, path: string, limitMs: number, body: unknown, isUnsure: (b: Body, status: number | null) => boolean): Promise<SettingsAnswer<Body>> {
+  const r = await send(client, method, `/api/bots/${encodeURIComponent(botId)}/settings/${path}`, body, limitMs + SETTINGS_MARGIN_MS);
+  if (r.outcome.ok !== true) return r.outcome;
+  const b = r.outcome.value;
+  if (b.success === true) return { ok: true, value: b };
+  const error = bodyError(b, `the manager answered HTTP ${r.status}`);
+  return isUnsure(b, r.status) ? { ok: 'unsure', text: error } : { ok: false, text: error };
+}
+
+const consoleUnsure = (b: Body, status: number | null): boolean => b.cantConfirm === true || status === null || status >= 500;
+
+async function settingsCall(client: Client, method: string, botId: string, path: string, limitMs: number, body?: unknown): Promise<SettingsAnswer<Body>> {
+  const r = await send(client, method, `/api/bots/${encodeURIComponent(botId)}/settings/${path}`, body, limitMs + SETTINGS_MARGIN_MS);
+  if (r.outcome.ok !== true) return r.outcome;
+  const b = r.outcome.value;
+  if (b.success === true) {
+    const answer = b.answer;
+    return { ok: true, value: answer && typeof answer === 'object' && !Array.isArray(answer) ? (answer as Body) : {} };
+  }
+  const error = bodyError(b, `the manager answered HTTP ${r.status}`);
+  if (b.cantConfirm === true || r.status === null || r.status >= 500) return { ok: 'unsure', text: error };
+  return { ok: false, text: error, ...(b.refused === true ? { botStatus: r.status } : {}) };
+}
+
+/** A module repository as the bot's GET /api/appstore/repos lists it; `githubToken` is '***' when one is set. */
+export interface ModuleRepo {
+  id: string;
+  name: string;
+  url: string;
+  branch: string;
+  enabled: boolean;
+  githubToken: string | null;
+  lastRefreshed: string | null;
+}
+
+/** One key of a module in the bot's credentials listing; `set` is null when the module's file cannot be read. */
+export interface CredentialKey {
+  key: string;
+  set: boolean | null;
+  inManifest: boolean;
+  type?: string;
+  required?: boolean;
+  description?: string;
+}
+
+/** One module of the bot's GET /api/appstore/credentials; it never holds a value. */
+export interface CredentialModule {
+  module: string;
+  displayName: string | null;
+  installed: boolean;
+  file: { state: 'none' | 'read' | 'unreadable'; error?: string };
+  keys: CredentialKey[];
+  missingRequired: string[] | null;
+}
+
+const strOf = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+function repoOf(v: unknown): ModuleRepo | null {
+  if (!v || typeof v !== 'object') return null;
+  const r = v as Record<string, unknown>;
+  if (typeof r.id !== 'string' || !r.id) return null;
+  return {
+    id: r.id,
+    name: strOf(r.name) || r.id,
+    url: strOf(r.url) ?? '',
+    branch: strOf(r.branch) ?? '',
+    enabled: r.enabled !== false,
+    githubToken: typeof r.githubToken === 'string' && r.githubToken ? r.githubToken : null,
+    lastRefreshed: strOf(r.lastRefreshed) ?? null,
+  };
+}
+
+// Only the listing's named fields are kept, so a value the bot would wrongly send never reaches a view.
+function credentialModuleOf(v: unknown): CredentialModule | null {
+  if (!v || typeof v !== 'object') return null;
+  const m = v as Record<string, unknown>;
+  if (typeof m.module !== 'string' || !m.module) return null;
+  const file = (m.file && typeof m.file === 'object' ? m.file : {}) as Record<string, unknown>;
+  const state = file.state === 'read' || file.state === 'unreadable' ? file.state : 'none';
+  const keys = (Array.isArray(m.keys) ? m.keys : [])
+    .filter((k): k is Record<string, unknown> => !!k && typeof k === 'object' && typeof (k as Record<string, unknown>).key === 'string')
+    .map((k): CredentialKey => ({
+      key: k.key as string,
+      set: k.set === true ? true : k.set === false ? false : null,
+      inManifest: k.inManifest !== false,
+      ...(strOf(k.type) ? { type: strOf(k.type) } : {}),
+      ...(k.required === true ? { required: true } : {}),
+      ...(strOf(k.description) ? { description: strOf(k.description) } : {}),
+    }));
+  return {
+    module: m.module,
+    displayName: strOf(m.displayName) || null,
+    installed: m.installed === true,
+    file: state === 'unreadable' ? { state, error: strOf(file.error) ?? 'the file cannot be read' } : { state },
+    keys,
+    missingRequired: Array.isArray(m.missingRequired) ? m.missingRequired.filter((k): k is string => typeof k === 'string') : null,
+  };
+}
+
+/** GET /api/bots/:id/settings/repos: the bot's module repositories. */
+export async function readModuleRepos(client: Client, botId: string): Promise<SettingsAnswer<ModuleRepo[]>> {
+  const r = await settingsCall(client, 'GET', botId, 'repos', SETTINGS_TIMES.readMs);
+  if (r.ok !== true) return r;
+  if (!Array.isArray(r.value.repositories)) return { ok: 'unsure', text: 'the answer held no repository list' };
+  return { ok: true, value: r.value.repositories.map(repoOf).filter((x): x is ModuleRepo => x !== null) };
+}
+
+const moduleCount = (b: Body): number | null => (Array.isArray(b.modules) ? b.modules.length : null);
+
+/** POST /api/bots/:id/settings/repos: the bot tests the address, adds it, then clones it and reads its modules. */
+export async function addModuleRepo(client: Client, botId: string, body: { name: string; url: string; branch?: string; githubToken?: string }): Promise<SettingsAnswer<{ modules: number | null }>> {
+  const r = await settingsCall(client, 'POST', botId, 'repos', SETTINGS_TIMES.repoGitMs, body);
+  return r.ok === true ? { ok: true, value: { modules: moduleCount(r.value) } } : r;
+}
+
+/** PATCH /api/bots/:id/settings/repos/:repoId with only the fields that change; a null token clears it. */
+export function setModuleRepo(client: Client, botId: string, repoId: string, body: { name?: string; branch?: string; enabled?: boolean; githubToken?: string | null }): Promise<SettingsAnswer<Body>> {
+  return settingsCall(client, 'PATCH', botId, `repos/${encodeURIComponent(repoId)}`, SETTINGS_TIMES.writeMs, body);
+}
+
+/** DELETE /api/bots/:id/settings/repos/:repoId: the entry and its clone; modules installed from it stay. */
+export function removeModuleRepo(client: Client, botId: string, repoId: string): Promise<SettingsAnswer<Body>> {
+  return settingsCall(client, 'DELETE', botId, `repos/${encodeURIComponent(repoId)}`, SETTINGS_TIMES.writeMs);
+}
+
+/** An installed module as the bot's GET /api/appstore/installed lists it, with the repository id it came from. */
+export interface InstalledModule {
+  name: string;
+  installedFrom: string | null;
+}
+
+/** GET /api/bots/:id/settings/installed: the bot's installed modules. */
+export async function readInstalledModules(client: Client, botId: string): Promise<SettingsAnswer<InstalledModule[]>> {
+  const r = await settingsCall(client, 'GET', botId, 'installed', SETTINGS_TIMES.readMs);
+  if (r.ok !== true) return r;
+  if (!Array.isArray(r.value.modules)) return { ok: 'unsure', text: 'the answer held no module list' };
+  return {
+    ok: true,
+    value: r.value.modules
+      .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object' && typeof (m as Record<string, unknown>).name === 'string')
+      .map((m) => ({ name: m.name as string, installedFrom: strOf(m.installedFrom) ?? null })),
+  };
+}
+
+/** POST /api/bots/:id/settings/repos/:repoId/refresh: the bot pulls the repository and reads its modules again. */
+export async function refreshModuleRepo(client: Client, botId: string, repoId: string): Promise<SettingsAnswer<{ modules: number | null }>> {
+  const r = await settingsCall(client, 'POST', botId, `repos/${encodeURIComponent(repoId)}/refresh`, SETTINGS_TIMES.repoGitMs);
+  return r.ok === true ? { ok: true, value: { modules: moduleCount(r.value) } } : r;
+}
+
+/** GET /api/bots/:id/settings/credentials: every module that declares or stores keys, each key set or not set. */
+export async function readModuleCredentials(client: Client, botId: string): Promise<SettingsAnswer<CredentialModule[]>> {
+  const r = await settingsCall(client, 'GET', botId, 'credentials', SETTINGS_TIMES.readMs);
+  if (r.ok !== true) return r;
+  if (!Array.isArray(r.value.modules)) return { ok: 'unsure', text: 'the answer held no module list' };
+  return { ok: true, value: r.value.modules.map(credentialModuleOf).filter((x): x is CredentialModule => x !== null) };
+}
+
+/** PATCH /api/bots/:id/settings/credentials/:module, a JSON Merge Patch: a text value sets a key, null removes it. */
+export function patchModuleCredentials(client: Client, botId: string, module: string, credentials: Record<string, string | null>): Promise<SettingsAnswer<Body>> {
+  return settingsCall(client, 'PATCH', botId, `credentials/${encodeURIComponent(module)}`, SETTINGS_TIMES.writeMs, { credentials });
+}
+
+/** DELETE /api/bots/:id/settings/credentials/:module: every key of the module. */
+export function clearModuleCredentials(client: Client, botId: string, module: string): Promise<SettingsAnswer<Body>> {
+  return settingsCall(client, 'DELETE', botId, `credentials/${encodeURIComponent(module)}`, SETTINGS_TIMES.writeMs);
+}
+
+/** One file of the bot's GET /api/keyfiles: its state, never its text. */
+export interface KeyFileRow {
+  path: string;
+  kind: 'repos' | 'credentials';
+  module: string | null;
+  state: 'none' | 'read' | 'unreadable';
+  /** Why it cannot be read, for `unreadable`. */
+  error: string | null;
+  /** Why a save of the same text would be refused, for a file the bot reads. */
+  problem: string | null;
+}
+
+function keyFileRowOf(v: unknown): KeyFileRow | null {
+  if (!v || typeof v !== 'object') return null;
+  const f = v as Record<string, unknown>;
+  if (typeof f.path !== 'string' || !f.path) return null;
+  return {
+    path: f.path,
+    kind: f.kind === 'repos' ? 'repos' : 'credentials',
+    module: strOf(f.module) ?? null,
+    state: f.state === 'read' || f.state === 'unreadable' ? f.state : 'none',
+    error: strOf(f.error) ?? null,
+    problem: strOf(f.problem) ?? null,
+  };
+}
+
+/** GET /api/bots/:id/settings/keyfiles: the files the bot keeps keys in. */
+export async function readKeyFiles(client: Client, botId: string): Promise<SettingsAnswer<KeyFileRow[]>> {
+  const r = await settingsCall(client, 'GET', botId, 'keyfiles', SETTINGS_TIMES.readMs);
+  if (r.ok !== true) return r;
+  if (!Array.isArray(r.value.files)) return { ok: 'unsure', text: 'the answer held no file list' };
+  return { ok: true, value: r.value.files.map(keyFileRowOf).filter((x): x is KeyFileRow => x !== null) };
+}
+
+/** GET /api/bots/:id/settings/keyfiles/file?path=: the text (empty for a file not made yet) and the sha a save sends back. */
+export async function readKeyFile(client: Client, botId: string, path: string): Promise<SettingsAnswer<{ exists: boolean; text: string; sha: string }>> {
+  const r = await settingsCall(client, 'GET', botId, `keyfiles/file?path=${encodeURIComponent(path)}`, SETTINGS_TIMES.readMs);
+  if (r.ok !== true) return r;
+  const sha = strOf(r.value.sha);
+  const text = r.value.text;
+  if (!sha || (text !== null && typeof text !== 'string')) return { ok: 'unsure', text: 'the answer held no text and sha' };
+  return { ok: true, value: { exists: typeof text === 'string', text: typeof text === 'string' ? text : '', sha } };
+}
+
+/** PUT /api/bots/:id/settings/keyfiles/file: the bot stores the text when it fits its kind and the file is still at sha. */
+export function saveKeyFile(client: Client, botId: string, body: { path: string; text: string; sha: string }): Promise<SettingsAnswer<Body>> {
+  return settingsCall(client, 'PUT', botId, 'keyfiles/file', SETTINGS_TIMES.writeMs, body);
+}
+
+/** One of the bot's own backups as its GET /api/backups lists it (routes/backups.ts shownSnapshot). */
+export interface BotSnapshot {
+  name: string;
+  kind: string | null;
+  takenAt: number | null;
+  files: number | null;
+  bytes: number | null;
+  test: 'passed' | 'failed' | null;
+  state: 'complete' | 'damaged';
+  cause: string | null;
+}
+
+/** An archive in the manager's backups folder of the bot (botBackupFiles.ts listArchives). */
+export interface FolderArchive {
+  file: string;
+  bytes: number;
+  modifiedAt: string;
+  sha256: string | null;
+}
+
+/** The bot's download or restore-from-file job in the manager (botBackupFiles.ts FileJob). */
+export interface BackupFileJob {
+  kind: 'download' | 'restore-file';
+  name: string;
+  file: string;
+  state: 'running' | 'done' | 'failed' | 'unconfirmed';
+  bytes: number;
+  total: number | null;
+  text: string;
+}
+
+export interface BotBackups {
+  /** Whether the bot keeps its data in files; its own backups exist only then. */
+  json: boolean;
+  snapshots: BotSnapshot[];
+  /** The bot's restore: whether one runs, and its own line for what it is doing or how it ended. */
+  restore: { running: boolean; name: string | null; line: string | null } | null;
+  notes: string[];
+  /** The folder in the manager's data folder, `backups/<botId>/bot-backups`. */
+  folder: string;
+  archives: FolderArchive[];
+  archivesError: string | null;
+  job: BackupFileJob | null;
+}
+
+const numOf = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+function snapshotOf(v: unknown): BotSnapshot | null {
+  if (!v || typeof v !== 'object') return null;
+  const s = v as Record<string, unknown>;
+  if (typeof s.name !== 'string' || !s.name) return null;
+  return {
+    name: s.name,
+    kind: strOf(s.kind) ?? null,
+    takenAt: numOf(s.takenAt),
+    files: numOf(s.files),
+    bytes: numOf(s.bytes),
+    test: s.test === 'passed' || s.test === 'failed' ? s.test : null,
+    state: s.state === 'complete' ? 'complete' : 'damaged',
+    cause: strOf(s.cause) ?? null,
+  };
+}
+
+function archiveOf(v: unknown): FolderArchive | null {
+  if (!v || typeof v !== 'object') return null;
+  const a = v as Record<string, unknown>;
+  if (typeof a.file !== 'string' || !a.file || typeof a.bytes !== 'number') return null;
+  return { file: a.file, bytes: a.bytes, modifiedAt: strOf(a.modifiedAt) ?? '', sha256: strOf(a.sha256) ?? null };
+}
+
+export function fileJobOf(v: unknown): BackupFileJob | null {
+  if (!v || typeof v !== 'object') return null;
+  const j = v as Record<string, unknown>;
+  if (j.kind !== 'download' && j.kind !== 'restore-file') return null;
+  const state = j.state === 'running' || j.state === 'done' || j.state === 'failed' ? j.state : 'unconfirmed';
+  return { kind: j.kind, name: strOf(j.name) ?? '', file: strOf(j.file) ?? '', state, bytes: numOf(j.bytes) ?? 0, total: numOf(j.total), text: strOf(j.text) ?? '' };
+}
+
+/** GET /api/bots/:id/settings/backups: the bot's own backups, and beside them the archives in its backups folder. */
+export async function readBotBackups(client: Client, botId: string): Promise<SettingsAnswer<BotBackups>> {
+  const r = await settingsRaw(client, 'GET', botId, 'backups', SETTINGS_TIMES.readMs, undefined, consoleUnsure);
+  if (r.ok !== true) return r;
+  const b = r.value;
+  const answer = (b.answer && typeof b.answer === 'object' ? b.answer : {}) as Body;
+  if (typeof answer.json !== 'boolean') return { ok: 'unsure', text: 'the answer did not say where the bot keeps its data' };
+  const restore = answer.restore && typeof answer.restore === 'object' ? (answer.restore as Body) : null;
+  return {
+    ok: true,
+    value: {
+      json: answer.json,
+      snapshots: (Array.isArray(answer.snapshots) ? answer.snapshots : []).map(snapshotOf).filter((x): x is BotSnapshot => x !== null),
+      restore: restore ? { running: restore.running === true, name: strOf(restore.name) ?? null, line: strOf(restore.line) ?? null } : null,
+      notes: Array.isArray(answer.notes) ? answer.notes.filter((n): n is string => typeof n === 'string') : [],
+      folder: strOf(b.folder) ?? `backups/${botId}/bot-backups`,
+      archives: (Array.isArray(b.archives) ? b.archives : []).map(archiveOf).filter((x): x is FolderArchive => x !== null),
+      archivesError: strOf(b.archivesError) ?? null,
+      job: fileJobOf(b.job),
+    },
+  };
+}
+
+/** POST /api/bots/:id/settings/backups/restore: the bot's own answer, a restore started or already running. */
+export async function restoreBotBackup(client: Client, botId: string, name: string): Promise<SettingsAnswer<{ state: string | null; name: string | null; note: string | null }>> {
+  const r = await settingsCall(client, 'POST', botId, 'backups/restore', SETTINGS_TIMES.restoreMs, { name });
+  if (r.ok !== true) return r;
+  return { ok: true, value: { state: strOf(r.value.state) ?? null, name: strOf(r.value.name) ?? null, note: strOf(r.value.note) ?? null } };
+}
+
+// A start the manager refused copied or sent nothing; only its own can't-confirm answer and no answer are unsure.
+const fileJobUnsure = (b: Body, status: number | null): boolean => b.cantConfirm === true || status === null;
+
+async function fileJobCall(client: Client, method: string, botId: string, path: string, body?: unknown): Promise<SettingsAnswer<BackupFileJob | null>> {
+  const r = await settingsRaw(client, method, botId, path, SETTINGS_TIMES.readMs, body, fileJobUnsure);
+  return r.ok === true ? { ok: true, value: fileJobOf(r.value.job) } : r;
+}
+
+/** POST /api/bots/:id/settings/backups/download: the manager starts copying the backup into its folder. */
+export function startBackupDownload(client: Client, botId: string, name: string): Promise<SettingsAnswer<BackupFileJob | null>> {
+  return fileJobCall(client, 'POST', botId, 'backups/download', { name });
+}
+
+/** GET /api/bots/:id/settings/backups/download: the bot's download or restore-from-file job, read in the manager alone. */
+export function readBackupFileJob(client: Client, botId: string): Promise<SettingsAnswer<BackupFileJob | null>> {
+  return fileJobCall(client, 'GET', botId, 'backups/download');
+}
+
+/** POST /api/bots/:id/settings/backups/restore-file: the manager starts sending the archive to the bot. */
+export function startRestoreFromFile(client: Client, botId: string, file: string): Promise<SettingsAnswer<BackupFileJob | null>> {
+  return fileJobCall(client, 'POST', botId, 'backups/restore-file', { file });
 }

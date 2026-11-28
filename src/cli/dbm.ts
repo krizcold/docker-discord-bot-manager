@@ -20,6 +20,13 @@ Bots:     bots list | info <id> | create (--source <id>|--image <ref> --name N) 
           bots web-auth <id> <auto|managed|public> | port <id|name>
 Env:      env get <id> | set <id> KEY=VAL [KEY=VAL ...] | unset <id> KEY
 Config:   config get <id> | set <id> --body '{"files":[...]}'
+Settings: settings repos <id> | repo-add <id> <name> <url> [--branch B] [--token-stdin] | repo-remove|repo-refresh <id> <repoId>
+          settings repo-set <id> <repoId> [--name N] [--branch B] [--enabled true|false] [--token-stdin | --clear-token]
+          settings installed <id> (each installed module and the repository it came from)
+          settings credentials <id> | credentials-set <id> <module> --stdin ({"KEY":"value" or null} on stdin) | credentials-clear <id> <module>
+          settings keyfiles <id> | keyfile-get <id> <path> | keyfile-put <id> <path> --sha S --stdin (the text on stdin)
+          settings backups <id> | backup-restore <id> <name>
+          settings backup-download <id> <name> [--wait] | backup-restore-file <id> <name>.tar.gz [--wait]
 Vault:    vault list | values | set <key> <value> | update <key> <value> | rm <key>
 Manager:  manager version | manager update [--wait] | deployment | health
 Raw:      api <METHOD> <path> [--body JSON]

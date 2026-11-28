@@ -83,12 +83,19 @@ export interface AppHooksSpec {
   stateFile?: string;
 }
 
+/** The app's own console in its running container: the command the manager runs a verb with, the verb's words after it. */
+export interface AppConsoleSpec {
+  command: string[];
+}
+
 export interface AppCapabilityManifest {
   match: SourceMatch;
   companionDb?: CompanionDbSpec;
   /** The guided install and edit rows for this app's fleet settings, rendered verbatim. */
   wizardFields?: WizardEnvVar[];
   hooks?: AppHooksSpec;
+  /** The manager offers Bot settings only for an app that declares its console. */
+  console?: AppConsoleSpec;
 }
 
 /** The lifecycle actions an app implementing the hook contract must serve. */
@@ -221,6 +228,7 @@ const superModularDiscordBot: AppCapabilityManifest = {
     portEnvKey: 'WEBUI_PORT',
     stateFile: 'maintenance.json',
   },
+  console: { command: ['node', '/app/dist/cli/smdb.js'] },
 };
 
 export const APP_CAPABILITIES: AppCapabilityManifest[] = [

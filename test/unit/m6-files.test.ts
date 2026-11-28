@@ -377,6 +377,25 @@ describe('m6 files: editing a file', () => {
     w.unmount();
   });
 
+  it('after a remount, Enter on the held edit hands it to the frame now mounted', async () => {
+    const f = base();
+    const v = await openFiles(f, { edit: 'manual' });
+    await v.press(...toConfig, ENTER);
+    await v.until(() => v.edits.length === 1, 'the hand-off');
+    const state = v.edits[0].state;
+    v.unmount();
+    v.edits[0].request.done({ ok: true, changed: true, body: 'kept\n' });
+    const w = await start(f, { session: v.session, initial: state, edit: 'manual' });
+    await w.untilText('Y Save');
+    await w.press(ESC);
+    await w.untilText('Edited, not saved');
+    await w.press(ENTER);
+    await w.until(() => w.edits.length === 1, 'the hand-off from the new frame');
+    expect(w.edits[0].request.body).toBe('kept\n');
+    expect(v.edits).toHaveLength(1);
+    w.unmount();
+  });
+
   it('closing the Files screen drops the held edit', async () => {
     const v = await openFiles(base(), { edit: 'manual' });
     await v.press(...toConfig, ENTER);

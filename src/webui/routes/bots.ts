@@ -239,6 +239,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           // Whether this app declares lifecycle hooks, so the UI knows if the
           // one-click surfaces can work at all before offering them.
           appHooks: hasAppHooks(bot),
+          // Bot settings run through the app's own console, so they are offered only for an app that declares one.
+          botSettings: !!findAppCapabilities(bot.sourceUrl)?.console,
           // The Database window's data line for a hooks bot with no managed database.
           ...(hasAppHooks(bot) && !bot.fleetDb && !bot.fleetDbReplica ? { dataPlace: dataPlace(bot) } : {}),
           // The variant Start on a new database would run, and whether its Off is unsettled only by a missing dbm_admin.

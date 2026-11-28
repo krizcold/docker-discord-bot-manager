@@ -4,9 +4,11 @@
 #   ./dbm.sh                           # the terminal application, when run in a terminal
 #   ./dbm.sh bots list                 # exec into the manager container
 #   DBM_CONTAINER=name ./dbm.sh ...    # override the container name
-#   DBM_LOCAL=1 ./dbm.sh --port 8090   # host-native (dev build in ./dist)
+#   MANAGER_SOCKET=/tmp/dbm/manager.sock DBM_LOCAL=1 ./dbm.sh bots list
+#                                      # host-native (dev build in ./dist), with the
+#                                      # MANAGER_SOCKET the native manager was started with
 #
-# Runs only against loopback inside the target host; nothing remote.
+# dbm reaches the manager only over its local socket; nothing remote.
 set -euo pipefail
 
 if [ "${DBM_LOCAL:-}" = "1" ]; then

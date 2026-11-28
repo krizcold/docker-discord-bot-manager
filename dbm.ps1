@@ -3,15 +3,9 @@
 #   ./dbm.ps1                              # the terminal application, when run in a terminal
 #   ./dbm.ps1 bots list                    # exec into the manager container
 #   $env:DBM_CONTAINER="name"; ./dbm.ps1   # override the container name
-#   $env:DBM_LOCAL="1"; ./dbm.ps1 --port 8090   # host-native (dev build in .\dist)
 #
-# Runs only against loopback inside the target host; nothing remote.
+# dbm reaches the manager only over its local socket inside the container; nothing remote.
 param([Parameter(ValueFromRemainingArguments = $true)] $Args)
-
-if ($env:DBM_LOCAL -eq "1") {
-  node "$PSScriptRoot/dist/cli/dbm.js" @Args
-  exit $LASTEXITCODE
-}
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
   [Console]::Error.WriteLine("[Error] docker is not on PATH, so dbm cannot reach the manager container.")

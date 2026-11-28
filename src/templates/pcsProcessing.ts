@@ -1274,8 +1274,7 @@ export function publishHostPort(
  * caddy-docker-proxy labels so the bundled Caddy (remote-access stack) serves it at
  * `host` over automatic TLS. Used in docker mode only when a public base domain is
  * configured. The bot keeps its localhost host-port too (tunnel fallback).
- * `forwardAuth` gates the vhost behind the stack's Authelia (same labels as the
- * manager's own vhost in docker-compose.remote.yml).
+ * `forwardAuth` gates the vhost behind the stack's Authelia.
  */
 export function attachBotToProxy(
   composeContent: string,

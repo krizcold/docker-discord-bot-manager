@@ -1,9 +1,11 @@
 # Standalone deployment (no Yundera / CasaOS).
 #
-# Runs the Bot Manager on a plain machine with Docker. It binds to localhost only
-# and has NO authentication - keep it on a trusted machine. For secure remote
-# access use the remote stack instead (docker-compose.remote.yml; see "Server on
-# Linux" in README.md). Do NOT expose it on 0.0.0.0 without your own auth proxy.
+# Runs the Bot Manager on a plain machine with Docker. It publishes no port and has
+# no web page: open it with ./dbm.ps1 (Windows) or ./dbm.sh (Linux) in this folder.
+# Its port answers only the bots' three hooks, over the dbm_internal network. Bots'
+# web UIs bind to localhost with no login - keep it on a trusted machine. For bots
+# on a public server use the remote stack (docker-compose.remote.yml; see "Server
+# on Linux" in README.md).
 #
 # REQUIRED: set HOST_DATA_DIR to an ABSOLUTE host path (forward slashes), matching
 # the data bind below. The manager controls a sibling-container daemon, which
@@ -14,8 +16,8 @@
 #   Linux:                 export HOST_DATA_DIR=/opt/dbm/data BUILD_COMMIT=$(git rev-parse HEAD)
 #
 #   docker compose -f docker-compose.standalone.yml up -d --build
-#   (BUILD_COMMIT stamps the image with the commit it is built from, which the header's version shows)
-#   open http://127.0.0.1:8090
+#   (BUILD_COMMIT stamps the image with the commit it is built from, which the Manager screen's version shows)
+#   ./dbm.ps1   or   ./dbm.sh
 
 name: discordbotmanager-standalone
 
@@ -42,8 +44,6 @@ services:
       PORT: "8080"
       DEPLOYMENT_MODE: docker        # force standalone docker mode (no CasaOS)
       HOST_DATA_DIR: ${HOST_DATA_DIR:?set HOST_DATA_DIR to an absolute host path (e.g. C:/dbm/data or /opt/dbm/data)}
-    ports:
-      - "127.0.0.1:8090:8080"        # localhost only; no gateway, no auth
     volumes:
       # Docker daemon socket. The manager is a Linux container, so it talks to the
       # daemon over the unix socket - this same line works on Linux AND on Windows

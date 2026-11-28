@@ -44,7 +44,7 @@ describe('M9: the Yundera terminal service in the compose and the image', () => 
     const members = Object.keys(y.services).filter((name) => list(y.services[name].networks).includes('terminal')).sort();
     expect(members).toEqual(['discordbotmanager', 'discordbotmanagerterminal']);
     expect(list(app.networks)).not.toContain('terminal');
-    expect(list(shield.networks).sort()).toEqual(['internal', 'pcs', 'terminal']);
+    expect(list(shield.networks).sort()).toEqual(['pcs', 'terminal']);
   });
 
   it('4. it publishes nothing, holds no privilege and runs as the user the manager gives the socket to', () => {
@@ -82,10 +82,11 @@ describe('M9: the Yundera terminal service in the compose and the image', () => 
   it("6. it gets the manager's socket path and data paths, and no check hook", () => {
     const env = term.environment || {};
     expect(app.environment.MANAGER_SOCKET).toBe('/run/dbm/manager.sock');
-    expect(env.DBM_SOCKET).toBe(app.environment.MANAGER_SOCKET);
+    expect(env.MANAGER_SOCKET).toBe(app.environment.MANAGER_SOCKET);
+    expect(env.DBM_SOCKET).toBeUndefined();
     const termMount = mountsOf(term, 'manager_socket')[0] || {};
     const appMount = mountsOf(app, 'manager_socket')[0] || {};
-    expect(under(String(env.DBM_SOCKET), String(termMount.target))).toBe(true);
+    expect(under(String(env.MANAGER_SOCKET), String(termMount.target))).toBe(true);
     expect(under(String(app.environment.MANAGER_SOCKET), String(appMount.target))).toBe(true);
     expect(env.DATA_DIR).toBe(app.environment.DATA_DIR);
     expect(env.HOST_DATA_DIR).toBe(app.environment.HOST_DATA_DIR);
@@ -103,9 +104,8 @@ describe('M9: the Yundera terminal service in the compose and the image', () => 
     expect(y.volumes.manager_socket?.external).toBeUndefined();
   });
 
-  it("8. AppShield's backend is the manager's gate alias or the terminal service", () => {
-    expect(['discordbotmanagerapp-gate', 'discordbotmanagerterminal']).toContain(shield.environment.BACKEND_HOST);
-    expect(app.networks.internal.aliases).toContain('discordbotmanagerapp-gate');
+  it("8. AppShield's backend is the terminal service", () => {
+    expect(shield.environment.BACKEND_HOST).toBe('discordbotmanagerterminal');
     expect(term.container_name).toBe('discordbotmanagerterminal');
     expect(shield.environment.BACKEND_PORT).toBe('8080');
   });

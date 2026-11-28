@@ -5,7 +5,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -Path $PSScriptRoot
 
-$compose = if ((Test-Path .env) -and (Select-String -Path .env -Pattern '^PUBLIC_HOST=' -Quiet)) {
+$compose = if ((Test-Path .env) -and (Select-String -Path .env -Pattern '^AUTHELIA_HOST=' -Quiet)) {
   'docker-compose.remote.yml'
 } else {
   'docker-compose.standalone.yml'
@@ -53,14 +53,15 @@ $composeExit = $LASTEXITCODE
 if ($null -eq $prevBuildCommit) { Remove-Item Env:BUILD_COMMIT -ErrorAction SilentlyContinue } else { $env:BUILD_COMMIT = $prevBuildCommit }
 if ($composeExit -ne 0) { throw "docker compose build failed (exit $composeExit) - see the errors above." }
 
-# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The manager
-# answers on loopback inside its own container; a manager that is not running has nothing to cut short.
+# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The running
+# container's own dbm asks it, so the probe speaks that image's transport; a manager that is not running has
+# nothing to cut short.
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 $running = docker ps --format '{{.Names}}' 2>$null
 $ErrorActionPreference = $prevEap
 if ($running -contains 'discordbotmanagerapp') {
-  $probe = "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/api/manager/lanes').then(r=>r.json()).then(b=>{if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');}).catch(()=>process.exit(2))"
+  $probe = "let b;try{b=JSON.parse(require('child_process').execSync('node /app/dist/cli/dbm.js api GET /api/manager/lanes --json',{encoding:'utf8',stdio:['ignore','pipe','ignore']}));}catch(e){process.exit(2);}if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');"
   $ErrorActionPreference = 'Continue'
   $answer = docker exec discordbotmanagerapp node -e $probe 2>$null
   $probeExit = $LASTEXITCODE

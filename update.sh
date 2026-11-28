@@ -12,8 +12,8 @@ info() { printf '%s==>%s %s\n' "$c_bold" "$c_off" "$*"; }
 ok()   { printf '%s[ok]%s %s\n' "$c_grn" "$c_off" "$*"; }
 die()  { printf '%s[x]%s %s\n'  "$c_red" "$c_off" "$*" >&2; exit 1; }
 
-# Remote stack if a public host is configured, otherwise the standalone stack.
-if [ -f .env ] && grep -q '^PUBLIC_HOST=' .env; then COMPOSE="docker-compose.remote.yml"; else COMPOSE="docker-compose.standalone.yml"; fi
+# Remote stack if an Authelia host is configured, otherwise the standalone stack.
+if [ -f .env ] && grep -q '^AUTHELIA_HOST=' .env; then COMPOSE="docker-compose.remote.yml"; else COMPOSE="docker-compose.standalone.yml"; fi
 [ -f "$COMPOSE" ] || die "$COMPOSE not found - run this from the cloned repo root."
 info "Updating via $COMPOSE"
 
@@ -33,12 +33,13 @@ old_auth="$(auth_hash)"
 info "Pulling latest code..."
 git -c safe.directory='*' pull --ff-only || die "git pull failed - resolve it by hand, then re-run."
 
-# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The manager
-# answers on loopback inside its own container; a manager that is not running has nothing to cut short.
+# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The running
+# container's own dbm asks it, so the probe speaks that image's transport; a manager that is not running has
+# nothing to cut short.
 lane_check() {
   docker ps --format '{{.Names}}' 2>/dev/null | grep -qx discordbotmanagerapp || return 0
   local answer
-  answer="$(docker exec discordbotmanagerapp node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/api/manager/lanes').then(r=>r.json()).then(b=>{if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');}).catch(()=>process.exit(2))" 2>/dev/null)" \
+  answer="$(docker exec discordbotmanagerapp node -e "let b;try{b=JSON.parse(require('child_process').execSync('node /app/dist/cli/dbm.js api GET /api/manager/lanes --json',{encoding:'utf8',stdio:['ignore','pipe','ignore']}));}catch(e){process.exit(2);}if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');" 2>/dev/null)" \
     || die "The manager did not say whether a database lane is running, so the stack was not recreated. Wait and re-run, or stop the manager first (docker stop discordbotmanagerapp) and re-run."
   [ -z "$answer" ] || die "The stack was not recreated: $answer, and a recreate would cut it short. Re-run once it ends."
 }

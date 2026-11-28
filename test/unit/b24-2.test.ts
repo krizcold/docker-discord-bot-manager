@@ -181,7 +181,7 @@ describe.skipIf(process.platform === 'win32')('update.sh', () => {
     fs.mkdirSync(path.join(repo, 'authelia'), { recursive: true });
     fs.copyFileSync(path.join(root, 'update.sh'), path.join(repo, 'update.sh'));
     fs.writeFileSync(path.join(repo, 'docker-compose.remote.yml'), 'services: {}\n');
-    fs.writeFileSync(path.join(repo, '.env'), 'PUBLIC_HOST=x\n');
+    fs.writeFileSync(path.join(repo, '.env'), 'AUTHELIA_HOST=x\n');
     fs.writeFileSync(path.join(repo, 'authelia', 'configuration.yml'), 'a: 1\n');
     fs.writeFileSync(path.join(repo, 'authelia', 'users_database.yml'), 'users: {}\n');
     const log = path.join(tmp, 'sh-calls');

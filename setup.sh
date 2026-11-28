@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # Bot Manager - automated public install for a Linux VPS (e.g. Contabo).
-# Stands up the manager UI behind Caddy (automatic TLS) + Authelia (login + MFA)
-# from docker-compose.remote.yml. Re-runnable: run it again to reconfigure, e.g. to
+# Stands up the manager, with the bots' web pages behind Caddy (automatic TLS) +
+# Authelia (login + MFA), from docker-compose.remote.yml. The manager itself has no
+# web page: open it with ssh, then sudo ./dbm.sh. Re-runnable: run it again to reconfigure, e.g. to
 # switch between sslip.io and your own domain. The manual steps in README.md remain
 # the advanced alternative; this script does exactly what they describe.
 #
@@ -153,12 +154,12 @@ ok "Data dir ready: $HOST_DATA_DIR (root owned $PUID:$PGID; per-bot files chowne
 
 # ── Hostname / domain ─────────────────────────────────────────────────────────
 prev_cookie_domain="$(env_get COOKIE_DOMAIN)"
-prev_domain_base="$(env_get BOT_DOMAIN_BASE)"; [ -n "$prev_domain_base" ] || prev_domain_base="$(env_get PUBLIC_HOST)"
+prev_domain_base="$(env_get BOT_DOMAIN_BASE)"
 case "$prev_domain_base" in
   ''|*.sslip.io) domain_default=1 ;;
   *) domain_default=2 ;;
 esac
-info "How should the manager be reached over HTTPS?"
+info "How should the bots' web pages be reached over HTTPS?"
 say  "  1) sslip.io           - no domain, derived from this server's public IP (quick start)"
 say  "  2) your own domain    - sturdier certs/cookies (recommended for anything you keep)"
 while :; do
@@ -176,21 +177,20 @@ if [ "$domain_choice" = "2" ]; then
   read -rp "Base domain (e.g. example.com)${domain_prev:+ [$domain_prev]}: " BASE_DOMAIN
   BASE_DOMAIN="${BASE_DOMAIN:-$domain_prev}"
   [ -n "$BASE_DOMAIN" ] || die "A domain is required for option 2."
-  # Everything the system uses lives under a dedicated dbot. sub-level: the manager,
-  # the auth portal, and every bot. One wildcard covers them all, and the rest of
-  # <domain> - apex, other subdomains, AND the session cookie - stays entirely free.
+  # Everything the system serves lives under a dedicated dbot. sub-level: the login
+  # page and every bot. One wildcard covers them all, and the rest of <domain> - apex,
+  # other subdomains, AND the session cookie - stays entirely free.
   BOT_DOMAIN_BASE="dbot.$BASE_DOMAIN"
   COOKIE_DOMAIN="$BOT_DOMAIN_BASE"
-  PUBLIC_HOST="manager.$BOT_DOMAIN_BASE"
   AUTHELIA_HOST="auth.$BOT_DOMAIN_BASE"
   vps_ip="$(detect_public_ip)" || vps_ip=""
   info "Point ONE DNS record at this server${vps_ip:+ ($vps_ip)}:"
-  say  "    A   *.$BOT_DOMAIN_BASE   -> ${vps_ip:-<server IP>}   (covers manager, auth, and every bot; leaves $BASE_DOMAIN free)"
+  say  "    A   *.$BOT_DOMAIN_BASE   -> ${vps_ip:-<server IP>}   (covers the login page and every bot; leaves $BASE_DOMAIN free)"
   read -rp "Press Enter once DNS is set (or to continue and set it later) ... " _
   if [ -n "$vps_ip" ]; then
-    resolved="$(getent ahostsv4 "$PUBLIC_HOST" 2>/dev/null | awk '{print $1; exit}')"
-    if [ "$resolved" = "$vps_ip" ]; then ok "$PUBLIC_HOST resolves to $vps_ip."
-    else warn "Could not confirm $PUBLIC_HOST -> $vps_ip (got '${resolved:-nothing}'). If DNS is still propagating, or sits behind a proxy/floating IP, this may be fine; TLS needs it to resolve to this server."; fi
+    resolved="$(getent ahostsv4 "$AUTHELIA_HOST" 2>/dev/null | awk '{print $1; exit}')"
+    if [ "$resolved" = "$vps_ip" ]; then ok "$AUTHELIA_HOST resolves to $vps_ip."
+    else warn "Could not confirm $AUTHELIA_HOST -> $vps_ip (got '${resolved:-nothing}'). If DNS is still propagating, or sits behind a proxy/floating IP, this may be fine; TLS needs it to resolve to this server."; fi
   fi
 else
   info "Detecting this server's public IPv4 ..."
@@ -202,7 +202,6 @@ else
   # sslip.io resolves any label chain, so the whole dbot. sub-level needs no record.
   BOT_DOMAIN_BASE="dbot.$dash_ip.sslip.io"
   COOKIE_DOMAIN="$BOT_DOMAIN_BASE"
-  PUBLIC_HOST="manager.$BOT_DOMAIN_BASE"
   AUTHELIA_HOST="auth.$BOT_DOMAIN_BASE"
   ok "sslip.io hosts derived from $vps_ip (dotted subdomains of $COOKIE_DOMAIN)."
   warn "sslip.io shares a global Let's Encrypt budget and is a Public-Suffix-List candidate - use a real domain for anything you keep."
@@ -253,16 +252,6 @@ for name in $SECRET_NAMES; do
 done
 ok "Authelia secrets present and non-empty (3)."
 
-# Shared secret Caddy injects as X-DBM-Gateway so the manager can reject direct
-# (non-Caddy) traffic from bot containers on the shared Docker networks.
-MANAGER_GATEWAY_SECRET="$(env_get MANAGER_GATEWAY_SECRET)"
-if [ -z "$MANAGER_GATEWAY_SECRET" ]; then
-  info "Generating MANAGER_GATEWAY_SECRET ..."
-  MANAGER_GATEWAY_SECRET="$(gen_secret)"
-  [ -n "$MANAGER_GATEWAY_SECRET" ] || die "MANAGER_GATEWAY_SECRET is empty - generation failed."
-fi
-ok "Manager gateway secret ready."
-
 # ── Contact email + timezone ──────────────────────────────────────────────────
 email_default="$(env_get ACME_EMAIL)"
 read -rp "Contact email (Let's Encrypt + admin)${email_default:+ [$email_default]}: " ACME_EMAIL
@@ -279,7 +268,7 @@ mfa_in="${mfa_in:-$mfa_default}"
 case "$mfa_in" in
   [Nn]*)
     ACCESS_POLICY="one_factor"
-    warn "Password-only login: this UI controls the Docker socket (root on this host). Re-run setup.sh to turn MFA back on."
+    warn "Password-only login: the bots' web pages then open with the password alone. Re-run setup.sh to turn MFA back on."
     ;;
   *) ACCESS_POLICY="two_factor" ;;
 esac
@@ -291,7 +280,7 @@ elif [ ! -f "$USERS_DB" ] || grep -q 'REPLACE_WITH_GENERATED_HASH' "$USERS_DB"; 
 
 if [ "$need_password" -eq 1 ]; then
   while :; do
-    read_secret ADMIN_PW  "Set a NEW admin password (your web login will be admin / this password): "
+    read_secret ADMIN_PW  "Set a NEW admin password (the bots' web pages log in as admin / this password): "
     read_secret ADMIN_PW2 "Confirm password: "
     [ -n "$ADMIN_PW" ] || { warn "Password cannot be empty."; continue; }
     [ "$(printf '%s' "$ADMIN_PW" | wc -c)" -lt 128 ] || { warn "Password must be under 128 bytes (the argon2 hasher reads no more)."; continue; }
@@ -302,7 +291,7 @@ if [ "$need_password" -eq 1 ]; then
   ADMIN_HASH="$(gen_hash "$ADMIN_PW")"
   [ -n "$ADMIN_HASH" ] || die "Failed to generate the password hash."
   cat > "$USERS_DB" <<EOF
-# Single admin user for the Bot Manager remote gateway. Generated by setup.sh.
+# Single admin user for the bots' web pages behind Authelia. Generated by setup.sh.
 # 'password' is an argon2id hash; the user must stay in group 'admins'.
 users:
   admin:
@@ -328,24 +317,23 @@ if [ -n "$prev_cookie_domain" ] && [ "$prev_cookie_domain" != "$COOKIE_DOMAIN" ]
 fi
 cat > "$ENV_FILE" <<EOF
 HOST_DATA_DIR=$HOST_DATA_DIR
-PUBLIC_HOST=$PUBLIC_HOST
 AUTHELIA_HOST=$AUTHELIA_HOST
 COOKIE_DOMAIN=$COOKIE_DOMAIN
 ACME_EMAIL=$ACME_EMAIL
 TZ=$TZ_VAL
 BOT_DOMAIN_BASE=$BOT_DOMAIN_BASE
-MANAGER_GATEWAY_SECRET=$MANAGER_GATEWAY_SECRET
 ACCESS_POLICY=$ACCESS_POLICY
 EOF
 ok "Wrote $ENV_FILE"
 
 # ── Deploy ────────────────────────────────────────────────────────────────────
-# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The manager
-# answers on loopback inside its own container; a manager that is not running has nothing to cut short.
+# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The running
+# container's own dbm asks it, so the probe speaks that image's transport; a manager that is not running has
+# nothing to cut short.
 lane_check() {
   docker ps --format '{{.Names}}' 2>/dev/null | grep -qx discordbotmanagerapp || return 0
   local answer
-  answer="$(docker exec discordbotmanagerapp node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/api/manager/lanes').then(r=>r.json()).then(b=>{if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');}).catch(()=>process.exit(2))" 2>/dev/null)" \
+  answer="$(docker exec discordbotmanagerapp node -e "let b;try{b=JSON.parse(require('child_process').execSync('node /app/dist/cli/dbm.js api GET /api/manager/lanes --json',{encoding:'utf8',stdio:['ignore','pipe','ignore']}));}catch(e){process.exit(2);}if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');" 2>/dev/null)" \
     || die "The manager did not say whether a database lane is running, so the stack was not recreated. Wait and re-run, or stop the manager first (docker stop discordbotmanagerapp) and re-run."
   [ -z "$answer" ] || die "The stack was not recreated: $answer, and a recreate would cut it short. Re-run once it ends."
 }
@@ -427,7 +415,7 @@ if [ "$ACCESS_POLICY" = "two_factor" ]; then
     ok "TOTP device registered for 'admin'. Re-run this script to re-show it; --reset-mfa for a new device."
   else
     totp_err="$(docker exec authelia authelia storage user totp export uri 2>&1 >/dev/null | tail -n2)"
-    warn "Could not register the TOTP device automatically${totp_err:+ ($totp_err)}. Re-run this script once the stack is healthy, or register in the web UI (the code Authelia 'emails' lands in: docker exec authelia cat /data/notification.txt)."
+    warn "Could not register the TOTP device automatically${totp_err:+ ($totp_err)}. Re-run this script once the stack is healthy, or register it in Authelia's login page (the code Authelia 'emails' lands in: docker exec authelia cat /data/notification.txt)."
   fi
 fi
 
@@ -447,12 +435,13 @@ cat <<EOF
 
 ${c_grn}${c_bold}Done.${c_off}
 
-  Manager URL : https://$PUBLIC_HOST
-  Login       : $login_line
+  Open the manager: ssh to this server, then \`cd $SCRIPT_DIR && sudo ./dbm.sh\`
+  Bots' web pages : https://<bot name>.$BOT_DOMAIN_BASE
+  Their login     : $login_line
 $mfa_line
 
   Reminders:
     - If TLS fails: open inbound 80 + 443 in Contabo's external firewall panel (separate from this host).
-$( [ "$domain_choice" = "2" ] && printf '    - One DNS A record covers it all: the wildcard *.dbot. -> this server (manager, auth, and every bot live under it). No apex *. record, no other records.\n' )
+$( [ "$domain_choice" = "2" ] && printf '    - One DNS A record covers it all: the wildcard *.dbot. -> this server (the login page and every bot live under it). No apex *. record, no other records.\n' )
     - Reconfigure any time (including switching domain mode): sudo ./setup.sh
 EOF

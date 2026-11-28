@@ -19,7 +19,7 @@ RUN npm install
 # Copy source code
 COPY . .
 
-# Build TypeScript + copy static assets (the build script handles both)
+# Compile TypeScript (the build script is plain tsc)
 RUN npm run build
 
 # Stage 2: Runtime (built for each target platform)
@@ -50,13 +50,18 @@ COPY --from=builder /app/dist ./dist
 # Create data directory
 RUN mkdir -p /data/data/bots
 
-# Expose port
+# The local socket's folder. Docker copies this mode into a new named volume, and on Yundera the terminal
+# service's user 1000 must pass through it to reach the socket.
+RUN mkdir -p /run/dbm && chmod 0755 /run/dbm
+
+# The port answers only the bots' three hooks
 EXPOSE 8080
 
 # Set environment variables
 ENV NODE_ENV=production
 ENV DATA_DIR=/data/data
 ENV PORT=8080
+ENV MANAGER_SOCKET=/run/dbm/manager.sock
 # The commit this image was built from: the self-update and CI pass it, so
 # the version surface can tell the running build from the checkout beside it.
 ARG BUILD_COMMIT=

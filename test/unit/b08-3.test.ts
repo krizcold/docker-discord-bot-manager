@@ -1,7 +1,6 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import * as vm from 'vm';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -571,57 +570,5 @@ describe('dbm manager update --wait', () => {
     const r = await run({ open: true, postHangs: true, versions: [{ bootId: 'b1' }] });
     expect(r.code).toBe(1);
     expect(r.out).toContain('cannot be confirmed');
-  });
-});
-
-describe('the page finishes a reconnect from lastUpdate', () => {
-  const html = fs.readFileSync(path.join(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const pageFunction = (name: string): string => {
-    let start = html.indexOf(`function ${name}(`);
-    if (html.slice(start - 6, start) === 'async ') start -= 6;
-    let i = html.indexOf('{', html.indexOf(')', start));
-    for (let depth = 0; ; i++) {
-      if (html[i] === '{') depth++;
-      else if (html[i] === '}' && --depth === 0) return html.slice(start, i + 1);
-    }
-  };
-  const page = (version: unknown) => {
-    const els: Record<string, any> = {};
-    const el = () => ({ textContent: '', disabled: false, classList: { add() {}, remove() {}, contains: () => true } });
-    for (const id of ['manager-update-log', 'manager-update-title', 'manager-update-close', 'manager-updating-pill', 'manager-update-reload']) els[id] = el();
-    const toasts: string[] = [];
-    const ctx = vm.createContext({
-      managerUpdating: true, managerUpdatePoll: null, managerUpdateBaseline: { bootId: '1', opId: 'op1' },
-      api: async () => version, showMessage: (_t: string, m: string) => toasts.push(m), clearInterval: () => {},
-      reloadWhenSafe: () => {}, document: { getElementById: (id: string) => els[id] || null },
-    });
-    vm.runInContext(['appendManagerLog', 'finishManagerUpdate', 'finishFromLastUpdate', 'resolveManagerReconnect'].map(pageFunction).join('\n'), ctx);
-    return { ctx, els, toasts };
-  };
-  const after = async (version: unknown) => {
-    const p = page(version);
-    await p.ctx.resolveManagerReconnect(true);
-    return { updating: vm.runInContext('managerUpdating', p.ctx), title: p.els['manager-update-title'].textContent, toasts: p.toasts };
-  };
-
-  it('a new bootId with the target applied reads updated', async () => {
-    const r = await after({ success: true, bootId: '2', lastUpdate: { opId: 'op1', state: 'applied', message: 'Updated' } });
-    expect(r.title).toBe('Bot Manager updated');
-  });
-
-  it('a new bootId on another commit reads did not apply', async () => {
-    const r = await after({ success: true, bootId: '2', lastUpdate: { opId: 'op1', state: 'not-applied', message: 'x' } });
-    expect(r.title).toBe('Update did not apply');
-  });
-
-  it('a new bootId whose recreate is still running keeps following it', async () => {
-    const r = await after({ success: true, bootId: '2', lastUpdate: { opId: 'op1', state: 'pending' } });
-    expect(r.updating).toBe(true);
-    expect(r.toasts).toEqual([]);
-  });
-
-  it('an outcome that cannot be confirmed is never titled a failure', async () => {
-    const r = await after({ success: true, bootId: '1', updateInProgress: false, lastUpdate: { opId: 'op1', state: 'unknown', message: 'x' } });
-    expect(r.title).toBe('Update outcome unknown');
   });
 });

@@ -24,7 +24,6 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vm from 'vm';
 
 let dataDir = '';
 beforeEach(() => {
@@ -120,60 +119,6 @@ describe('vault readers report a broken vault.json', () => {
   });
 });
 
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  let start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) return '';
-  if (pageHtml.slice(start - 6, start) === 'async ') start -= 6;
-  let i = pageHtml.indexOf('(', start);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '(') depth++;
-    else if (pageHtml[i] === ')' && --depth === 0) break;
-  }
-  i = pageHtml.indexOf('{', i);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-
-const loaderCtx = (extra: any) => {
-  const ctx: any = vm.createContext({
-    showMessage: () => {}, renderBots: () => {}, renderSourceSidebar: () => {}, renderVault: () => {},
-    busyBots: new Set(), sortSources: (s: any) => s, setTimeout: () => 0, clearTimeout: () => {},
-    botsRetryTimer: null, sourcesRetryTimer: null, vaultRetryTimer: null, ...extra,
-  });
-  return ctx;
-};
-
-describe('UI loaders keep the last good list on a failed read', () => {
-  it('loadBots keeps the bots and records the error', async () => {
-    const ctx = loaderCtx({ bots: [{ id: 'b1', status: 'running' }], sources: [], botsLoadError: null,
-      api: async () => ({ success: false, error: 'instances.json cannot be read' }) });
-    vm.runInContext(pageFunction('loadBots'), ctx);
-    await ctx.loadBots();
-    expect(ctx.bots.map((b: any) => b.id)).toEqual(['b1']);
-    expect(ctx.botsLoadError).toMatch(/instances\.json/);
-  });
-
-  it('loadSources keeps the sources when the manager cannot be reached', async () => {
-    const ctx = loaderCtx({ sources: [{ id: 's1' }], sourcesLoadError: null, api: async () => { throw new Error('offline'); } });
-    vm.runInContext(pageFunction('loadSources'), ctx);
-    await ctx.loadSources();
-    expect(ctx.sources.map((s: any) => s.id)).toEqual(['s1']);
-    expect(ctx.sourcesLoadError).toBeTruthy();
-  });
-
-  it('loadVault keeps the groups and records the error', async () => {
-    const ctx = loaderCtx({ vaultGroups: [{ id: 'g1', entries: [] }], vaultHealth: {}, vaultLoadError: null,
-      api: async () => ({ success: false, error: 'boom' }) });
-    vm.runInContext(pageFunction('loadVault'), ctx);
-    await ctx.loadVault();
-    expect(ctx.vaultGroups.map((g: any) => g.id)).toEqual(['g1']);
-    expect(ctx.vaultLoadError).toMatch(/boom/);
-  });
-});
-
 describe('B09-2 review: an unreadable store is not a missing value', () => {
   it('hasRequiredEnvVars on a torn storage.json reports the broken store and nothing missing', async () => {
     const dir = path.join(dataDir, 'bots', 'b1', 'env');
@@ -193,32 +138,5 @@ describe('B09-2 review: an unreadable store is not a missing value', () => {
     const fb = await import('../../src/instance/fleetBackup');
     const inst: any = { id: 'b1', sourceUrl: '', fleetDb: { containerName: 'pg' } };
     expect(fb.fleetBackupScopeState(inst)).toBeNull();
-  });
-
-  const popupHtml = async (scoped: boolean | null) => {
-    const content: any = { innerHTML: '' };
-    const ctx = loaderCtx({
-      bots: [{ id: 'b1', displayName: 'B1', fleetDb: { containerName: 'pg' }, fleetBackup: { enabled: true, hour: 4, scoped, main: null } }],
-      fleetBackupBotId: null, fleetBackupStoredKeep: null,
-      document: { getElementById: (id: string) => id === 'fleet-backup-content' ? content : { classList: { remove: () => {} } } },
-      escapeHtml: (s: string) => String(s), formatBackupSize: () => '', jsArg: (s: string) => JSON.stringify(s),
-      renderSeedBanner: () => {}, renderFleetReplication: () => {}, renderFleetSwitch: () => {}, refreshStateLine: () => {}, renderMemoryLine: () => {}, renderKeptData: () => {}, renderConnectionLine: () => {}, backupStatusHtml: () => '',
-      api: async () => ({ success: true, backups: [] }),
-    });
-    for (const fn of ['showFleetBackups', 'fleetBackupListHtml', 'fleetBackupErrorHtml']) vm.runInContext(pageFunction(fn), ctx);
-    await ctx.showFleetBackups('b1');
-    return content.innerHTML as string;
-  };
-
-  it('the backups popup says paused when the URL could not be read', async () => {
-    const html = await popupHtml(null);
-    expect(html).toContain('Scheduled dumps are paused: the stored database URL could not be read');
-    expect(html).not.toContain('does not point at');
-  });
-
-  it('the backups popup says skipped when the URL is out of scope', async () => {
-    const html = await popupHtml(false);
-    expect(html).toContain('does not point at the database this manager provisioned');
-    expect(html).not.toContain('could not be read');
   });
 });

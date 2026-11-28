@@ -49,11 +49,11 @@ vi.mock('../../src/instance/migrate', async (importOriginal) => ({
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vm from 'vm';
 import * as dbLogin from '../../src/instance/dbLogin';
 import * as envManager from '../../src/env/manager';
 import * as maintenance from '../../src/instance/maintenance';
 import { createBotRoutes } from '../../src/webui/routes/bots';
+import { keptStartQuestion, keptStartShown } from '../../src/cli/tui/dbtext';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { resetDocker } from './nm2-docker';
 import { clearRegistry } from './nm2-harness';
@@ -62,46 +62,6 @@ import { offOrder, resetSeed, seedMain } from './nm31-seed';
 import { offOrderNoAdmin, resetOwner } from './nm34-seed';
 
 afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
-
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  let start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`no function ${name}`);
-  if (pageHtml.slice(start - 6, start) === 'async ') start -= 6;
-  let i = pageHtml.indexOf('(', start);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '(') depth++;
-    else if (pageHtml[i] === ')' && --depth === 0) break;
-  }
-  i = pageHtml.indexOf('{', i);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-
-const PAGE_FNS = ['keptStartShown', 'keptStartVariant', 'keptStartConfirmText', 'keptAnswer', 'keptStart', 'mergeBotState', 'onBotMaintenance'];
-
-/** The page's functions over `bots`, as the page holds them after a list load. */
-const page = (bots: unknown[]) => {
-  const confirms: string[] = [];
-  const ctx = vm.createContext({
-    api: async () => ({ success: true, text: 'done' }),
-    showMessage: () => {},
-    showNoAnswer: () => {},
-    confirm: (t: string) => { confirms.push(t); return false; },
-    loadBots: async () => {},
-    clearActiveOp: () => {},
-    redraw: () => {},
-    refreshStateLine: () => {},
-    setTimeout: () => 0,
-    bots,
-    document: { getElementById: () => ({ innerHTML: '', textContent: '', isConnected: true, classList: { remove: () => {}, add: () => {} } }) },
-    Array, String, Number, JSON, Date, Math, Object, encodeURIComponent,
-  });
-  vm.runInContext(['escapeHtml', 'jsArg', ...PAGE_FNS].map(pageFunction).join('\n'), ctx);
-  return { ctx, confirms };
-};
 
 const router = createBotRoutes({ clients: new Set() } as any);
 const call = async (method: 'get' | 'put', routePath: string, params: Record<string, string>, body: unknown = {}): Promise<{ status: number; body: any }> => {
@@ -168,8 +128,7 @@ describe('nm34 ui: the button and its confirm', () => {
     await naOff();
     const bot = await listed();
     expect(bot.maintenance).toMatchObject({ state: 'off', settled: false });
-    const { ctx } = page([bot]);
-    expect(ctx.keptStartShown(bot)).toBe(true);
+    expect(keptStartShown(bot)).toBe(true);
   });
 
   it('keptStartShown (2 of 2): an Off unsettled for another reason does not show it', async () => {
@@ -177,18 +136,14 @@ describe('nm34 ui: the button and its confirm', () => {
     const bot = await listed();
     expect(bot.maintenance).toMatchObject({ state: 'off', settled: false });
     expect(bot.keptNoAdminOff).toBe(false);
-    const { ctx } = page([bot]);
-    expect(ctx.keptStartShown(bot)).toBe(false);
+    expect(keptStartShown(bot)).toBe(false);
   });
 
   it('confirm: the NA Off adds the sentence before Put back\'s line', async () => {
     await naOff();
     const bot = await listed();
-    const { ctx, confirms } = page([bot]);
     const text = `Start on a new database?\n\n${MAIN_FIRST} The bot gets a new data folder that holds maintenance.json so its next start is a maintenance boot. The bot stays stopped, and its State becomes Running.${SENTENCE}\n\nPut back returns the kept database and folder; Delete removes them after a dump.`;
-    expect(ctx.keptStartConfirmText(bot)).toBe(text);
-    await ctx.keptStart('a');
-    expect(confirms).toEqual([text]);
+    expect(keptStartQuestion(bot).join('\n\n')).toBe(text);
   });
 });
 
@@ -201,8 +156,7 @@ describe('nm34 ui: the list route', () => {
     expect(bot.keptStartVariant).toBe('folder');
     expect(bot.maintenance).toMatchObject({ state: 'off', settled: false });
     expect(bot.keptNoAdminOff).toBe(false);
-    const { ctx } = page([bot]);
-    expect(ctx.keptStartShown(bot)).toBe(false);
+    expect(keptStartShown(bot)).toBe(false);
   });
 
   it('list (1 of 2): keptNoAdminOff true for the NA Off, beside the variant', async () => {
@@ -218,38 +172,29 @@ describe('nm34 ui: the list route', () => {
     expect(bot.maintenance).toMatchObject({ state: 'off', settled: true });
     expect(bot.keptNoAdminOff).toBe(false);
     expect(bot.keptStartVariant).toBe('main');
-    const { ctx } = page([bot]);
-    expect(ctx.keptStartConfirmText(bot)).not.toContain(SENTENCE);
+    expect(keptStartQuestion(bot).join('\n\n')).not.toContain(SENTENCE);
   });
 });
 
-describe('nm34 ui: bot:maintenance through onBotMaintenance', () => {
-  it('merge (1 of 2): a payload carrying keptNoAdminOff true shows the button', async () => {
+describe('nm34 ui: bot:maintenance carries keptNoAdminOff', () => {
+  it('merge (1 of 2): an NA Off after another Off sends keptNoAdminOff true, and the list then shows the button', async () => {
     await otherOff();
-    const bots = [await listed()];
-    const { ctx } = page(bots);
-    expect(ctx.keptStartShown(ctx.bots[0])).toBe(false);
+    expect(keptStartShown(await listed())).toBe(false);
     const r = await offOrderNoAdmin('a');
     h.maintListener!('a', r, true);
     const [payload] = payloads('bot:maintenance');
     expect(payload.keptNoAdminOff).toBe(true);
-    ctx.onBotMaintenance(payload);
-    expect(ctx.bots[0].keptNoAdminOff).toBe(true);
-    expect(ctx.keptStartShown(ctx.bots[0])).toBe(true);
+    expect(keptStartShown(await listed())).toBe(true);
   });
 
-  it('merge (2 of 2): a payload carrying keptNoAdminOff false replaces the stale true and hides the button', async () => {
+  it('merge (2 of 2): another Off after an NA Off sends keptNoAdminOff false, and the list then hides the button', async () => {
     await naOff();
-    const bots = [await listed()];
-    const { ctx } = page(bots);
-    expect(ctx.keptStartShown(ctx.bots[0])).toBe(true);
+    expect(keptStartShown(await listed())).toBe(true);
     await otherOff(false);
     h.maintListener!('a', { settled: false, text: 'x' }, true);
     const [payload] = payloads('bot:maintenance');
     expect(payload.keptNoAdminOff).toBe(false);
-    ctx.onBotMaintenance(payload);
-    expect(ctx.bots[0].keptNoAdminOff).toBe(false);
-    expect(ctx.keptStartShown(ctx.bots[0])).toBe(false);
+    expect(keptStartShown(await listed())).toBe(false);
   });
 });
 

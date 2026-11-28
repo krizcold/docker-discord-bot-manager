@@ -37,7 +37,7 @@ import { createBotRoutes } from '../../src/webui/routes/bots';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, registryPath } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
-import { CONTAINER, dataDirOf, db, pageOpenLine, resetSeed, seedMain, stored, treeOf, composePathOf } from './nm31-seed';
+import { CONTAINER, dataDirOf, db, openLine, resetSeed, seedMain, stored, treeOf, composePathOf } from './nm31-seed';
 import { answerOrders, Before, bot, fwd, keptAfterStart, LATER, pressBack, resetBack } from './nm31-back';
 import { offOrderNoAdmin, owner, resetOwner, scriptOf, useOwner } from './nm34-seed';
 import { FIXTURE_CRT, FIXTURE_KEY, NOSSL, NOT_RUNNING, P, resetTls, restart, tlsFake, tlsOf } from './nm36-tls';
@@ -339,11 +339,11 @@ describe('nm36 run: the TLS step stops, then Run again', () => {
     expect(s()).toMatchObject({ saved: true, loaded: true });
   });
 
-  it('R11: R5\'s open record: the page\'s open line equals the answer\'s error', async () => {
+  it('R11: R5\'s open record: the terminal\'s open line equals the answer\'s error', async () => {
     await fixture();
     tlsFake.openssl = 'fail';
     const answer = await press() as { error: string };
-    expect(pageOpenLine(bot().keptOp)).toBe(answer.error);
+    expect(openLine(bot().keptOp)).toBe(answer.error);
     expect(answer.error).toContain(KEPT_TEXT.nTls(OPENSSL_FAIL));
   });
 });

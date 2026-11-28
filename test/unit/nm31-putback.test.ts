@@ -41,7 +41,7 @@ import { addFleetPostgresService } from '../../src/templates/pcsProcessing';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, registryPath, seedBot } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
-import { app, composePathOf, COPY_CONTAINER, COPY_VOLUME, CONTAINER, dataDirOf, OFF_MESSAGE, pageOpenLine, patchRegistry, resetSeed, SMDB, treeOf } from './nm31-seed';
+import { app, composePathOf, COPY_CONTAINER, COPY_VOLUME, CONTAINER, dataDirOf, OFF_MESSAGE, openLine, patchRegistry, resetSeed, SMDB, treeOf } from './nm31-seed';
 import {
   asideDir, Before, bot, fwd, keptAfterStart, LATER, LATER_STAMP, login, orders, pressBack, resetBack, stored,
 } from './nm31-back';
@@ -725,7 +725,7 @@ describe('nm31 put back: code review 6', () => {
     });
   }
 
-  it('B11 (code review 6): a Put back stopped at P8 with T-N-RUNS, then Run it again: while P8 reads the app the record has no reason and the page says it has not finished', async () => {
+  it('B11 (code review 6): a Put back stopped at P8 with T-N-RUNS, then Run it again: while P8 reads the app the record has no reason and the open line says it has not finished', async () => {
     await keptAfterStart('main');
     appStartsAtP7();
     expect(await pressBack()).toEqual(opened(RUNS));
@@ -737,7 +737,7 @@ describe('nm31 put back: code review 6', () => {
     const atP8 = seen[seen.length - 1];
     expect(atP8.step).toBe('settled');
     expect(atP8.lastError).toBeUndefined();
-    expect(pageOpenLine(atP8).startsWith('Put back has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
+    expect(openLine(atP8).startsWith('Put back has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
   });
 
   it('B11 (code review 6): a reverse stopped at P8 with T-N-RUNS, then Run it again: while P8 reads the app the record has no reason', async () => {
@@ -755,7 +755,7 @@ describe('nm31 put back: code review 6', () => {
     const atP8 = seen[seen.length - 1];
     expect(atP8.step).toBe('settled');
     expect(atP8.lastError).toBeUndefined();
-    expect(pageOpenLine(atP8).startsWith('Put back has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
+    expect(openLine(atP8).startsWith('Put back has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
   });
 
   it('B11 (code review 6): a Put back stopped before P4 with T-N-RUNS, then Run it again: the record at the \'settled\' save has no reason', async () => {
@@ -773,18 +773,18 @@ describe('nm31 put back: code review 6', () => {
     const again = await pressBack();
     expect(seen, JSON.stringify(again)).toHaveLength(1);
     expect(seen[0].lastError).toBeUndefined();
-    expect(pageOpenLine(seen[0]).startsWith('Put back has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
+    expect(openLine(seen[0]).startsWith('Put back has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
     expect(again).toMatchObject({ success: true });
   });
 
-  it('C19 (code review 6): a step after the swap that throws answers the 500 text and saves the reason the page line names', async () => {
+  it('C19 (code review 6): a step after the swap that throws answers the 500 text and saves the reason the open line names', async () => {
     await keptAfterStart('main');
     vi.spyOn(containerManager, 'writeFleetDbService').mockImplementation(async () => { throw new Error('boom'); });
     expect(await pressBack()).toEqual({ success: false, status: 500, error: 'Put back stopped on an unexpected error: boom' });
     const rec = stored().keptOp;
     expect(rec.step).toBe('folder');
     expect(rec.lastError).toBe('an unexpected error (boom)');
-    expect(pageOpenLine(rec).startsWith('Put back stopped before it finished: an unexpected error (boom). Done so far: ')).toBe(true);
+    expect(openLine(rec).startsWith('Put back stopped before it finished: an unexpected error (boom). Done so far: ')).toBe(true);
     expect(keptRunningOp('a')).toBeNull();
   });
 });

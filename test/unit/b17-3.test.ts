@@ -3,7 +3,6 @@ import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { parseDocument } from 'yaml';
-import * as vm from 'vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   addConfigFileBinds, applyUserConfigOverrides, createVolumeDirectories, newDeliveryReport, prepareDockerBotFiles,
@@ -239,64 +238,6 @@ describe('B17-3 casaos: a compose-declared bind over a kept file', () => {
 });
 
 describe('B17-3 the config editor sends a repo-template card only when it differs from what was loaded', () => {
-  const html = fs.readFileSync(path.join(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fn = (name: string): string => {
-    const at = html.indexOf(`function ${name}(`);
-    expect(at).toBeGreaterThanOrEqual(0);
-    let i = html.indexOf('{', html.indexOf(')', at));
-    for (let depth = 0; ; i++) {
-      if (html[i] === '{') depth++;
-      else if (html[i] === '}' && --depth === 0) return html.slice(at, i + 1);
-    }
-  };
-  const unescape = (t: string) => t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
-  // A card as the DOM holds it after rendering: its inputs carry the rendered values.
-  const card = (out: string) => {
-    const tpl = out.match(/data-template="([^"]*)"/);
-    const p = out.match(/class="cf-path"[^>]*value="([^"]*)"/);
-    const ta = out.match(/<textarea class="cf-body[^>]*>([\s\S]*?)<\/textarea>/);
-    const els: Record<string, any> = {
-      '.cf-path': { value: p ? unescape(p[1]) : '' },
-      '.cf-body': { value: ta ? unescape(ta[1]) : '' },
-      '.cf-writable': { checked: /class="cf-writable" checked/.test(out) },
-      '.cf-enabled': { checked: /class="cf-enabled" checked/.test(out) },
-    };
-    return { dataset: tpl ? { template: tpl[1] } : {}, querySelector: (sel: string) => els[sel] };
-  };
-  const setup = () => {
-    const blocks: any[] = [];
-    const ctx: any = vm.createContext({ window: {}, document: { querySelectorAll: () => blocks } });
-    vm.runInContext('const cfTemplateOrig = new Map(); let cfTemplateSeq = 0;\n'
-      + ['escapeHtml', 'buildConfigFileBlockHtml', 'registerTemplateOrig', 'configFileReadOnly', 'collectConfigFiles'].map(fn).join('\n')
-      + '\nthis.render = buildConfigFileBlockHtml; this.collect = collectConfigFiles;', ctx);
-    return { ctx, blocks };
-  };
-  const LIST = 'items:\n  - a\n  - b\n';
-  const tplCard = (ctx: any, p: string) => card(ctx.render(p, LIST, true, true, null, 'yaml', null, false, undefined, true));
-
-  it('an untouched template card is not sent, so the host file is left as it is', () => {
-    const { ctx, blocks } = setup();
-    blocks.push(tplCard(ctx, '/app/list.yml'));
-    expect(ctx.collect('#config-editor-rows')).toEqual([]);
-  });
-
-  it('a guided list edit written into the body from code is sent', () => {
-    const { ctx, blocks } = setup();
-    const b = tplCard(ctx, '/app/list.yml');
-    blocks.push(b);
-    b.querySelector('.cf-body').value = 'items:\n  - a\n';
-    expect(JSON.parse(JSON.stringify(ctx.collect('#config-editor-rows')))).toEqual([{ path: '/app/list.yml', body: 'items:\n  - a\n', readOnly: true, enabled: true }]);
-  });
-
-  it('a template card turned off or made writable is sent; a stored card is always sent', () => {
-    const { ctx, blocks } = setup();
-    const off = tplCard(ctx, '/app/a.yml');
-    off.querySelector('.cf-enabled').checked = false;
-    const rw = tplCard(ctx, '/app/b.yml');
-    rw.querySelector('.cf-writable').checked = true;
-    blocks.push(off, rw, card(ctx.render('/app/c.yml', LIST, true, true, null, 'yaml', null, false, undefined, false)));
-    expect(ctx.collect('#config-editor-rows').map((f: any) => f.path)).toEqual(['/app/a.yml', '/app/b.yml', '/app/c.yml']);
-  });
 
   it('the config list marks only rows with no stored body as repo templates', async () => {
     process.env.DATA_DIR = path.join(tmp, 'mgr');

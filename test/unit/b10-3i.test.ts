@@ -1,6 +1,5 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vm from 'vm';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
@@ -206,90 +205,5 @@ describe('B10-3i a record that cannot be read is reported as unknown', () => {
     containerManager.loadOpRecords();
     expect(containerManager.cutOpOf('b1')).toEqual({ unknown: true });
     errors.mockRestore();
-  });
-});
-
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  const start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`no function ${name}`);
-  let i = pageHtml.indexOf('{', pageHtml.indexOf(')', start));
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-
-const page = () => {
-  const children: any[] = [];
-  const body: any = {
-    children, scrollTop: 0, clientHeight: 0, scrollHeight: 0,
-    appendChild: (l: any) => children.push(l),
-    removeChild: () => children.shift(),
-    get firstChild() { return children[0]; },
-    set innerHTML(_v: string) { children.length = 0; },
-  };
-  const footerKids: any[] = [{ textContent: 'status' }, { textContent: 'Close' }];
-  const footer: any = {
-    querySelector: (sel: string) => footerKids.find(k => sel === '.terminal-dismiss-cut' && /terminal-dismiss-cut/.test(k.className || '')) || null,
-    insertBefore: (n: any, ref: any) => footerKids.splice(footerKids.indexOf(ref), 0, n),
-    get lastElementChild() { return footerKids[footerKids.length - 1]; },
-  };
-  const sources: any[] = [];
-  class FakeEventSource {
-    static CLOSED = 2;
-    readyState = 1;
-    onopen: any; onmessage: any; onerror: any;
-    constructor(public url: string) { sources.push(this); }
-    close() { this.readyState = 2; }
-  }
-  const status: string[] = [];
-  const ctx = vm.createContext({
-    EventSource: FakeEventSource, setInterval: () => 1, clearInterval: () => {},
-    document: {
-      getElementById: (id: string) => (id === 'terminal-body' ? body : null),
-      querySelector: (sel: string) => (sel === '#terminal-popup .terminal-footer' ? footer : null),
-      createElement: () => ({ setAttribute() {} }),
-      body: { appendChild() {} },
-    },
-    escapeHtml: (t: string) => t, closeTerminalPopup: () => {}, updateTerminalSilence: () => {},
-    setTerminalStatus: (t: string) => status.push(t), resetTerminalSilence: () => {},
-    terminalEventSource: null, terminalTickTimer: null, terminalBotId: null, terminalOp: null,
-    terminalFinished: false, terminalBootId: null, terminalPendingClear: false,
-  });
-  vm.runInContext(['openTerminalPopup', 'streamBuildLogs', 'appendWithHousekeeping', 'renderProgressLine',
-    'addTerminalLog', 'markTerminalComplete', 'cutOpText', 'showTerminalCutOp'].map(pageFunction).join('\n'), ctx);
-  const lines = (): string[] => children.map((c) => c.textContent);
-  const connect = (frames: any[]) => {
-    vm.runInContext('streamBuildLogs("b1")', ctx);
-    const es = sources.at(-1);
-    es.onopen();
-    for (const f of frames) es.onmessage({ data: JSON.stringify(f) });
-  };
-  return { lines, status, connect, footerKids };
-};
-
-describe('B10-3i the build-logs popup after a restart that cut an op', () => {
-  it('names the cut op and its unknown outcome instead of Idle, and offers a dismiss', () => {
-    const p = page();
-    p.connect([{ type: 'idle', status: 'stopped', cutOp: { op: 'build', startedAt: '2026-10-25T10:00:00.000Z' }, bootId: 'x' }]);
-    expect(p.status.at(-1)).toBe('build cut by a restart - bot is stopped');
-    expect(p.status.some(s => /^Idle/.test(s))).toBe(false);
-    expect(p.lines().some(l => /A build started .* was running when the manager restarted, so its outcome can't be confirmed/.test(l))).toBe(true);
-    expect(p.footerKids.some(k => k.textContent === 'Dismiss note')).toBe(true);
-  });
-
-  it('an unknown record says the last operation is unknown', () => {
-    const p = page();
-    p.connect([{ type: 'idle', status: 'unknown', cutOp: { unknown: true }, bootId: 'x' }]);
-    expect(p.status.at(-1)).toBe('Last operation unknown');
-    expect(p.lines().some(l => /can't be confirmed/.test(l))).toBe(true);
-  });
-
-  it('an idle frame with no cut op still says Idle', () => {
-    const p = page();
-    p.connect([{ type: 'idle', status: 'stopped', bootId: 'x' }]);
-    expect(p.status.at(-1)).toBe('Idle - bot is stopped');
-    expect(p.footerKids.length).toBe(2);
   });
 });

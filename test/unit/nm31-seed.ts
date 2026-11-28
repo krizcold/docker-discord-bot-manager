@@ -4,6 +4,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { expect, vi } from 'vitest';
+import type { KeptOpView } from '../../src/cli/tui/api';
+import { keptOpenLineText } from '../../src/cli/tui/dbtext';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as dbLogin from '../../src/instance/dbLogin';
@@ -184,19 +186,7 @@ export function treeOf(dir: string): Record<string, string> {
 
 export { stored };
 
-/** The page's keptOpenLineText, run on a record as the page holds it. */
-export function pageOpenLine(rec: unknown): string {
-  const vm = require('vm') as typeof import('vm');
-  const html = (require('fs') as typeof import('fs')).readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fn = (name: string): string => {
-    const start = html.indexOf(`function ${name}(`);
-    let i = html.indexOf('{', html.indexOf(')', start));
-    for (let depth = 0; ; i++) {
-      if (html[i] === '{') depth++;
-      else if (html[i] === '}' && --depth === 0) return html.slice(start, i + 1);
-    }
-  };
-  const ctx = vm.createContext({});
-  vm.runInContext(`${fn('keptStepWords')}\n${fn('keptOpenLineText')}\nthis.line = keptOpenLineText;`, ctx);
-  return (ctx as { line: (r: unknown) => string }).line(rec);
+/** The terminal's keptOpenLineText, run on a record as the route sends it. */
+export function openLine(rec: unknown): string {
+  return keptOpenLineText(JSON.parse(JSON.stringify(rec)) as KeptOpView);
 }

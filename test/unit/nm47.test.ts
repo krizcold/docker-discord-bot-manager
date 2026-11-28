@@ -834,7 +834,7 @@ describe('F2: the address list is read where the main moved', () => {
     expect(join().readFrom).toBeUndefined();
   });
 
-  it('the Database window names the machine the list was read from, in both clients', async () => {
+  it('the Database screen names the machine the list was read from', async () => {
     docker.main.inRecovery = true;
     await runFleetCopyTick(Date.now());
     const at = new Date(join().addressesReadAt!).toISOString().slice(0, 16).replace('T', ' ');
@@ -842,8 +842,6 @@ describe('F2: the address list is read where the main moved', () => {
     expect(joinView(bot())).toMatchObject({ listSource: line, host: 'main.invalid' });
     expect(JSON.stringify(joinStateLines(joinView(bot()) as any))).toContain(line);
     expect(listSourceText({ ...join(), addressesReadAt: undefined })).toContain('(c.invalid:15435), which answered');
-    const html = fs.readFileSync(path.join(__dirname, '../../src/webui/public/index.html'), 'utf-8');
-    expect(html).toContain('escapeHtml(join.listSource)');
   });
 
   it('Join with a pasted code ends the source line and takes the generation it reads', async () => {

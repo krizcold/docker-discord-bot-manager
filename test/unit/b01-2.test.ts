@@ -40,7 +40,6 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vm from 'vm';
 import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
@@ -228,126 +227,6 @@ describe('renaming a stored secret in the editor', () => {
   });
 });
 
-// A named function's source from the page's inline script, by balanced braces.
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  let start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`no function ${name}`);
-  if (pageHtml.slice(start - 6, start) === 'async ') start -= 6;
-  let i = pageHtml.indexOf('(', start);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '(') depth++;
-    else if (pageHtml[i] === ')' && --depth === 0) break;
-  }
-  i = pageHtml.indexOf('{', i);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-const runPage = (names: string[], globals: Record<string, unknown>): vm.Context => {
-  const ctx = vm.createContext({ ...globals });
-  vm.runInContext(names.map(pageFunction).join('\n'), ctx);
-  return ctx;
-};
-
-type FakeRow = { key: string; value: string; sensitive?: boolean; originalKey?: string };
-const editorPage = (rows: FakeRow[], stored: string[], answer: any) => {
-  const sent: any[] = [];
-  const messages: string[][] = [];
-  const els = rows.map((r) => {
-    const key = { value: r.key, dataset: r.originalKey ? { originalKey: r.originalKey } : {} };
-    const val = { value: r.value, dataset: r.sensitive ? { sensitive: 'true' } : {} };
-    return { classList: { contains: () => false }, querySelector: (s: string) => (s === '.env-key' ? key : s === '.env-value' ? val : null) };
-  });
-  const btn = { disabled: false, textContent: 'Save', isConnected: true };
-  const ctx = runPage(['botLabel', 'envEditorRemovedKeys', 'semanticWrapper', 'semanticEnvValue', 'saveEnvEditor'], {
-    document: { querySelectorAll: () => els, querySelector: () => btn, getElementById: () => ({ classList: { contains: () => false }, querySelector: () => null }) },
-    semanticEnvKey: () => null,
-    envEditorInitial: {},
-    envEditorStored: stored,
-    envEditorBotId: 'b1',
-    envEditorSeq: 0,
-    bots: [],
-    api: async (method: string, url: string, body: any) => { sent.push({ method, url, body }); return answer; },
-    showMessage: (type: string, text: string) => { messages.push([type, text]); },
-    hideEnvEditor: () => {},
-    loadBots: () => {},
-    confirm: () => true,
-  });
-  return { save: () => (ctx as any).saveEnvEditor(), sent, messages };
-};
-
-describe('the env editor page', () => {
-  it('parses', () => {
-    const scripts = [...pageHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-    expect(scripts.length).toBeGreaterThan(0);
-    for (const src of scripts) expect(() => new Function(src)).not.toThrow();
-  });
-
-  it('sends the stored keys whose rows were removed or renamed, and names what the server removed', async () => {
-    const page = editorPage(
-      [{ key: 'A', value: '1', originalKey: 'A' }, { key: 'C2', value: '3', originalKey: 'C' }, { key: 'NEW', value: 'n' }],
-      ['A', 'B', 'C'],
-      { success: true, removed: ['B', 'C'] },
-    );
-    await page.save();
-    expect(page.sent).toHaveLength(1);
-    expect(page.sent[0].body.vars).toEqual({ A: '1', C2: '3', NEW: 'n' });
-    expect(page.sent[0].body.removed).toEqual(['B', 'C']);
-    expect(page.sent[0].body.renamed).toEqual({});
-    expect(page.messages).toEqual([['success', 'Environment variables of b1 saved; removed B, C']]);
-  });
-
-  it('sends a renamed blank secret as a rename, never as a blank value', async () => {
-    const page = editorPage(
-      [{ key: 'BOT_TOKEN', value: '', sensitive: true, originalKey: 'API_TOKEN' }],
-      ['API_TOKEN'],
-      { success: true, removed: ['API_TOKEN'] },
-    );
-    await page.save();
-    expect(page.sent[0].body.vars).toEqual({});
-    expect(page.sent[0].body.removed).toEqual(['API_TOKEN']);
-    expect(page.sent[0].body.renamed).toEqual({ BOT_TOKEN: 'API_TOKEN' });
-  });
-
-  it('shows the server error when a key stays stored', async () => {
-    const page = editorPage([], ['A'], { success: false, removed: [], stillStored: ['A'], error: 'could not edit x, so A is still stored' });
-    await page.save();
-    expect(page.messages).toEqual([['error', 'b1: could not edit x, so A is still stored']]);
-  });
-});
-
-describe('the Remove toast', () => {
-  const removePage = (env: boolean, answer: any) => {
-    const messages: string[][] = [];
-    const checks: Record<string, boolean> = { 'delete-also-data': false, 'delete-also-env': env };
-    const ctx = runPage(['confirmDeleteBot'], {
-      bots: [], deleteBotId: 'b1', busyBots: new Set(), isTransientStatus: () => false,
-      document: { getElementById: (id: string) => ({ checked: checks[id] }) },
-      hideDeleteModal: () => {}, renderBots: () => {}, loadBots: () => {},
-      api: async () => answer,
-      showMessage: (type: string, text: string) => { messages.push([type, text]); },
-    });
-    return { run: () => (ctx as any).confirmDeleteBot(), messages };
-  };
-
-  it('says deleted only when the server confirmed it', async () => {
-    const yes = removePage(true, { success: true, envDeleted: true });
-    await yes.run();
-    expect(yes.messages).toEqual([['success', 'Bot removed (data preserved); environment values deleted']]);
-    const unsure = removePage(true, { success: true, envDeleted: false });
-    await unsure.run();
-    expect(unsure.messages[0][1]).toContain('could not be confirmed');
-  });
-
-  it('says copied to the vault when the values were kept', async () => {
-    const kept = removePage(false, { success: true, vaulted: true, envDeleted: false });
-    await kept.run();
-    expect(kept.messages).toEqual([['success', 'Bot removed (data preserved); environment values copied to the vault']]);
-  });
-});
-
 describe('a rename that would overwrite', () => {
   it('refuses with nothing saved when the new name is already stored', async () => {
     const res = await call('put', '/:id/env', {
@@ -356,18 +235,6 @@ describe('a rename that would overwrite', () => {
     });
     expect(res.status).toBe(409);
     expect(envManager.getEnvVars('b1')).toEqual({ KEEP_ME: 'k', OLD_FLAG: 'yes', OTHER: 'o', API_TOKEN: 'fake-token-value' });
-  });
-
-  it('is refused by the page when two rows hold the same key', async () => {
-    const page = editorPage(
-      [{ key: 'SAME', value: '', sensitive: true, originalKey: 'API_TOKEN' }, { key: 'SAME', value: 'x' }],
-      ['API_TOKEN'],
-      { success: true },
-    );
-    await page.save();
-    expect(page.sent).toHaveLength(0);
-    expect(page.messages[0][0]).toBe('error');
-    expect(page.messages[0][1]).toContain('SAME');
   });
 });
 
@@ -405,16 +272,5 @@ describe('renames that free their own target', () => {
     const env = envManager.getEnvVars('b1');
     expect(env).toHaveProperty('OTHER', 'fake-token-value');
     expect(env).not.toHaveProperty('API_TOKEN');
-  });
-
-  it('the page sends a deleted row as removed even when another row is renamed onto its name', async () => {
-    const page = editorPage(
-      [{ key: 'OTHER', value: '', sensitive: true, originalKey: 'API_TOKEN' }],
-      ['OTHER', 'API_TOKEN'],
-      { success: true, removed: ['API_TOKEN'] },
-    );
-    await page.save();
-    expect(page.sent[0].body.removed).toEqual(['OTHER', 'API_TOKEN']);
-    expect(page.sent[0].body.renamed).toEqual({ OTHER: 'API_TOKEN' });
   });
 });

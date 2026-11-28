@@ -6,7 +6,7 @@ import { createApp } from '../../src/cli/tui/app';
 import { Session } from '../../src/cli/tui/session';
 import { Bot } from '../../src/cli/tui/api';
 import { botNoteBadges, cutDismissOutcome, timeIn } from '../../src/cli/tui/dbtext';
-import { versionText, webPageText } from '../../src/cli/tui/format';
+import { versionText, webPageText, webPortText } from '../../src/cli/tui/format';
 import { bot, FakeScript, fakeClient, listBody, nextOpId, ok, refused, script } from './m1-fake';
 
 const App = createApp(ink);
@@ -174,5 +174,35 @@ describe('m8 1a: G9 and G10, the version and the web page', () => {
     expect(web({ publicUrl: 'https://a.example.com', webUiReady: false })).toMatch(/^starting/);
     expect(web({ hostPort: 3001, status: 'stopped' })).toBe('-');
     expect(web({})).toBe('-');
+  });
+});
+
+describe('m8 1a: G10, the web UI port outside the login (the page\'s Open title)', () => {
+  const offLoop = { bind: '0.0.0.0', loopback: false };
+  const onLoop = { bind: '127.0.0.1', loopback: true };
+  const port = (over: Record<string, unknown>, pb: { bind: string; loopback: boolean } | null) =>
+    webPortText(bot({ webUiReady: true, ...over }) as unknown as Bot, pb);
+
+  it('the bot screen says Authelia does not cover the port published on 0.0.0.0 beside the HTTPS address', async () => {
+    const sc = script({
+      reply: (method, path) => method === 'GET' && path === '/api/bots'
+        ? ok({ ...(listBody([bot({ publicUrl: 'https://mybot.dbot.example.com', hostPort: 18080, webUiReady: true })]) as object), portBind: offLoop })
+        : refused(404, { success: false, error: 'Bot not found' }),
+    });
+    const v = await start(sc);
+    await v.press('\r');
+    expect(v.frame()).toMatch(/Web page\s+https:\/\/mybot\.dbot\.example\.com\//);
+    expect(v.flat()).toContain("Web port Bots deployed while BOT_PORT_BIND is 0.0.0.0 publish their web UI port (this bot's port is 18080) on 0.0.0.0, where the Authelia login does not cover it");
+    v.unmount();
+  });
+
+  it('names the address for a port without a domain, and says nothing beside a loopback HTTPS address', () => {
+    expect(port({ hostPort: 18080 }, offLoop)).toMatch(/is 0\.0\.0\.0 publish .*18080\) on 0\.0\.0\.0, where other machines that reach that address can open it/);
+    expect(port({ hostPort: 18080 }, onLoop)).toMatch(/BOT_PORT_BIND is 127\.0\.0\.1 publish their web UI port only on the server itself/);
+    expect(port({ hostPort: 18080 }, null)).toMatch(/^can't confirm which address/);
+    expect(port({ publicUrl: 'https://a.example.com', hostPort: 18080 }, onLoop)).toBeNull();
+    for (const pb of [offLoop, onLoop]) expect(port({ hostPort: 18080 }, pb)).toContain('a bot deployed under another bind keeps it until it is rebuilt');
+    expect(port({ hostPort: 18080, status: 'stopped' }, offLoop)).toBeNull();
+    expect(port({ hostPort: 18080, webUiReady: false }, offLoop)).toBeNull();
   });
 });

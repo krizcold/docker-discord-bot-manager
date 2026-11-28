@@ -119,10 +119,6 @@ vi.mock('../../src/instance/appHookClient', async (importOriginal) => ({
     return h.hook(body);
   },
 }));
-
-import * as fs from 'fs';
-import * as path from 'path';
-import * as vm from 'vm';
 import { runMaintenanceOrder, resetMaintenanceState, maintenanceStatus, MAINTENANCE_TIMING } from '../../src/instance/maintenance';
 
 const SMDB = 'https://github.com/x/fully-modular-discord-bot';
@@ -177,50 +173,5 @@ describe('NM8 state: the GET answer carries what the bot said about the changes 
     h.hook = () => ({ ok: false, unknown: true, error: 'maintenance sent, no answer within 30 s' });
     await runMaintenanceOrder('b1', 'maintenance', '');
     expect(((await maintenanceStatus(h.inst, null)) as any).held).toBeNull();
-  });
-});
-
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  let start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`no function ${name}`);
-  let i = pageHtml.indexOf('(', start);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '(') depth++;
-    else if (pageHtml[i] === ')' && --depth === 0) break;
-  }
-  i = pageHtml.indexOf('{', i);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-const page = () => {
-  const ctx = vm.createContext({ String, Number });
-  vm.runInContext(['escapeHtml', 'stateName', 'heldLineText', 'migrateName', 'migrateHtml', 'stateWindowHtml'].map(pageFunction).join('\n'), ctx);
-  return ctx as any;
-};
-
-describe('NM8 state: the saved line in the State window', () => {
-  const ctx = page();
-  it.each([
-    ['S1', { state: 'yes' }, "The bot's last answer: it saved every change it held."],
-    ['S2', { state: 'no', guilds: 2, files: 3 }, 'The bot reports changes it could not save: 2 guild(s), 3 file(s). Its log names them.'],
-    ['S3', { state: 'unknown' }, "The manager can't confirm the bot saved the changes it holds: its last answer did not say."],
-    ['S4', { state: 'stopped' }, 'The bot was stopped without confirming that it saved what it held.'],
-    ['S5 not-running', { state: 'not-running' }, ''],
-    ['S5 none', null, ''],
-    ['S6', { state: 'no', guilds: 1, files: 0, note: 'Guild g1 was refused.' }, "The bot reports changes it could not save: 1 guild(s), 0 file(s). Its log names them. The bot's note: Guild g1 was refused."],
-  ])('%s', (_n, held, text) => {
-    expect(ctx.heldLineText(held)).toBe(text);
-  });
-
-  it('the window shows the line, escaped, and none without a reading', () => {
-    const info = { state: 'maintenance', kind: 'json', message: '' };
-    const withLine = ctx.stateWindowHtml({ id: 'b1', displayName: 'B1' }, { ...info, held: { state: 'unknown', note: '<b>x</b>' } });
-    expect(withLine).toContain(ctx.escapeHtml("The manager can't confirm the bot saved the changes it holds: its last answer did not say. The bot's note: <b>x</b>"));
-    const without = ctx.stateWindowHtml({ id: 'b1', displayName: 'B1' }, { ...info, held: null });
-    expect(without).not.toContain("The bot's last answer");
-    expect(without).not.toContain('id="state-held"');
   });
 });

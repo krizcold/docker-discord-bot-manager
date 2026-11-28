@@ -55,7 +55,7 @@ import { docker, resetDocker } from './nm2-docker';
 import { holder } from './dump-fake';
 import { clearRegistry, dumpsDir, registryPath, seedBot } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
-import { app, COPY_VOLUME, dataDirOf, pageOpenLine, resetSeed, SMDB, treeOf } from './nm31-seed';
+import { app, COPY_VOLUME, dataDirOf, openLine, resetSeed, SMDB, treeOf } from './nm31-seed';
 import { fwd, keptAfterStart, LATER, resetBack, stored, Variant } from './nm31-back';
 
 const OLD = 'bota-fleet-postgres-data';
@@ -890,18 +890,18 @@ describe('nm31 delete: code review 6', () => {
     const again = await deleteKept('a', set(), { again: true });
     expect(seen, JSON.stringify(again)).toHaveLength(1);
     expect(seen[0].lastError).toBeUndefined();
-    expect(pageOpenLine(seen[0]).startsWith('Delete has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
+    expect(openLine(seen[0]).startsWith('Delete has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
     expectDeleted(again, { volume: OLD, folder: true });
   });
 
-  it('C19 (code review 6): a removal that throws answers the 500 text and saves the reason the page line names', async () => {
+  it('C19 (code review 6): a removal that throws answers the 500 text and saves the reason the open line names', async () => {
     await kept('main');
     h.remove.throws = true;
     expect(await deleteKept('a', set())).toEqual({ success: false, status: 500, error: 'Delete stopped on an unexpected error: the manager stopped here' });
     const rec = stored().keptOp;
     expect(rec.step).toBe('removing');
     expect(rec.lastError).toBe('an unexpected error (the manager stopped here)');
-    const line = pageOpenLine(rec);
+    const line = openLine(rec);
     expect(line.startsWith('Delete stopped before it finished: an unexpected error (the manager stopped here). Done so far: ')).toBe(true);
     expect(line.endsWith(' Run it again to go on.')).toBe(true);
     expect(keptRunningOp('a')).toBeNull();

@@ -62,7 +62,7 @@ import { createBotRoutes } from '../../src/webui/routes/bots';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry } from './nm2-harness';
 import { MountAnswer, resetRun, run } from './nm31-run';
-import { CONTAINER, composePathOf, dataDirOf, db, pageOpenLine, resetSeed, seedMain, stored, treeOf } from './nm31-seed';
+import { CONTAINER, composePathOf, dataDirOf, db, openLine, resetSeed, seedMain, stored, treeOf } from './nm31-seed';
 import { answerOrders, Before, bot, fwd, LATER, pressBack, resetBack } from './nm31-back';
 import { resetTls, tlsFake } from './nm36-tls';
 import type { KeptOpRecord } from '../../src/types';
@@ -501,10 +501,10 @@ describe('nm37 run: what the operator does next', () => {
     }]);
   });
 
-  it('R12: the page\'s open line equals the answer\'s error', async () => {
+  it('R12: the terminal\'s open line equals the answer\'s error', async () => {
     const { answer, reason } = await m2();
     const error = expectOpen(answer, reason);
-    expect(pageOpenLine(bot().keptOp)).toBe(error);
+    expect(openLine(bot().keptOp)).toBe(error);
     expect(error).toContain(`docker shows volume bota-fleet-postgres-data at the database's data folder, not the new volume ${V()}, so the manager wrote nothing into that database, and did not start the container bota-fleet-postgres; remove it in a shell with docker rm bota-fleet-postgres, then run it again, so that compose makes the container anew from the deployed compose. Done so far: `);
   });
 

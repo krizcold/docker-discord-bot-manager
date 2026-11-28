@@ -39,7 +39,6 @@ vi.mock('../../src/instance/fleetReplica', async (importOriginal) => ({
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vm from 'vm';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
@@ -490,308 +489,6 @@ describe('NM22 the delete route answers the notes as warning (R24)', () => {
   it('a delete that found no bot answers 404 with no warning', async () => {
     h.deleteImpl = async (notes) => { notes.push(DEL_LOGIN); return false; };
     expect(await del()).toEqual({ status: 404, body: { success: false, error: 'Bot not found' } });
-  });
-});
-
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  let start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`no function ${name}`);
-  if (pageHtml.slice(start - 6, start) === 'async ') start -= 6;
-  let i = pageHtml.indexOf('(', start);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '(') depth++;
-    else if (pageHtml[i] === ')' && --depth === 0) break;
-  }
-  i = pageHtml.indexOf('{', i);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-
-type PageEl = { innerHTML: string; textContent: string; value?: string; disabled?: boolean; isConnected: boolean; checked?: boolean };
-const page = (names: string[], answers: unknown[], extra: Record<string, unknown> = {}) => {
-  const els: Record<string, PageEl> = {};
-  const calls: Array<[string, string, unknown]> = [];
-  const confirms: string[] = [];
-  const messages: string[][] = [];
-  const reads: string[] = [];
-  const ctx = vm.createContext({
-    api: async (method: string, url: string, body?: unknown) => {
-      calls.push([method, url, body]);
-      const a = answers.shift();
-      if (a instanceof Error) throw a;
-      return a;
-    },
-    confirm: (text: string) => { confirms.push(text); return extra.confirmAnswer !== false; },
-    window: { confirm: (text: string) => { confirms.push(text); return extra.confirmAnswer !== false; } },
-    showMessage: (type: string, text: string) => { messages.push([type, text]); },
-    showNoAnswer: (op: string) => { messages.push(['noanswer', op]); },
-    renderFleetReplication: (id: string) => { reads.push(`replication:${id}`); },
-    renderFleetSwitch: () => {},
-    loadBots: async () => {},
-    panelHasEntry: () => false,
-    setTimeout: () => 0,
-    fleetBackupBotId: 'm',
-    bots: [],
-    document: { getElementById: (id: string) => (els[id] ??= { innerHTML: '', textContent: '', isConnected: true }) },
-    navigator: { clipboard: { writeText: async () => undefined } },
-    Array, String, Number, JSON, Date, Math, Object, encodeURIComponent,
-    ...extra,
-  });
-  vm.runInContext(['escapeHtml', 'jsArg', ...names].map(pageFunction).join('\n'), ctx);
-  return { ctx: ctx as any, els, calls, confirms, messages, reads };
-};
-const noAnswer = () => Object.assign(new Error('No answer from the manager'), { noAnswer: true });
-const lines = (html: string) => [...html.matchAll(/<div class="(?:env-tip|error-message)"[^>]*>(.*?)<\/div>/g)].map(m => m[1].replace(/<button[^>]*>[^<]*<\/button>/g, '').replace(/<[^>]+>/g, '').trim());
-const buttonsOf = (html: string) => [...html.matchAll(/<button [^>]*>([^<]*)<\/button>/g)].map(m => m[1]);
-
-describe('NM22 the Machine logins list (3.11 as R4 amends it)', () => {
-  const entry = (over: Record<string, unknown>) => ({ login: A, own: false, member: true, canLogin: true, slot: SA, slotState: 'absent', machine: 'copy-a', address: 'a.invalid:15433', client: null, ...over });
-  const render = async (logins: unknown, extraReplication: Record<string, unknown> = {}) => {
-    const answer = { success: true, replication: { enabled: true, publicHost: 'main.example', hostPort: 5433, live: { sslOn: true, standbys: [], slots: [], slotWalKeep: '4096MB', ...(logins === undefined ? {} : { logins }) }, ...extraReplication } };
-    const p = page(['renderFleetReplication'], [answer]);
-    await p.ctx.renderFleetReplication('m');
-    return p.els['fleet-replication-body'].innerHTML as string;
-  };
-
-  it('one line per state, the own login marked, a Remove button on every other line', async () => {
-    const html = await render([
-      entry({ login: OWN, own: true, slot: null, machine: 'main.example' }),
-      entry({ slotState: 'active', client: '10.0.0.9' }),
-      entry({ login: 'smdb_copy_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', slotState: 'kept', machine: null }),
-      entry({ login: 'smdb_copy_cccccccccccccccccccccccccccccccc', slotState: 'lost', machine: 'copy-c' }),
-      entry({ login: 'smdb_copy_dddddddddddddddddddddddddddddddd', slotState: 'absent', machine: 'copy-d' }),
-      entry({ login: 'smdb_copy_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', canLogin: false, machine: 'copy-e' }),
-      entry({ login: 'smdb_copy_ffffffffffffffffffffffffffffffff', member: false, canLogin: false, machine: null }),
-    ]);
-    const at = lines(html).indexOf('Machine logins');
-    expect(at).toBeGreaterThanOrEqual(0);
-    expect(lines(html).slice(at + 1, at + 8)).toEqual([
-      `main.example (${OWN}) (this machine): no slot`,
-      `copy-a (${A}): streaming from 10.0.0.9`,
-      'no address listed (smdb_copy_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb): not connected',
-      'copy-c (smdb_copy_cccccccccccccccccccccccccccccccc): not connected',
-      'copy-d (smdb_copy_dddddddddddddddddddddddddddddddd): no slot',
-      'copy-e (smdb_copy_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee): closed (replication was disabled)',
-      'no address listed (smdb_copy_ffffffffffffffffffffffffffffffff): blocked, not removed yet',
-    ]);
-    expect(buttonsOf(html).filter(b => b === 'Remove')).toHaveLength(6);
-    expect(html).not.toContain(`removeMachineLogin('m', &quot;${OWN}&quot;)`);
-    expect(html).toContain(`removeMachineLogin('m', &quot;${A}&quot;)`);
-  });
-
-  it('a list the main could not read says so', async () => {
-    expect(lines(await render(undefined))).toContain('The machine logins could not be read.');
-  });
-
-  it('New join code sits beside Copy join code', async () => {
-    const b = buttonsOf(await render([]));
-    expect(b.indexOf('New join code')).toBe(b.indexOf('Copy join code') + 1);
-  });
-
-  it('the unfinished-Disable notice names the join login and the machines\' logins (R11)', async () => {
-    const since = '2026-11-01T10:00:00.000Z';
-    const html = await render([], { disablingSince: since });
-    expect(lines(html)).toContain(`A Disable of replication started on ${new Date(since).toLocaleString()} did not finish: some of its steps may already have run (the join login and the machines' logins may be closed, the copies' slots dropped). Press Disable replication to finish it.`);
-  });
-});
-
-describe('NM22 Remove on the page (3.11)', () => {
-  const url = `/bots/m/fleet-replication/logins/${A}`;
-  it('an inactive login: one call, RM-DONE, the list read again', async () => {
-    const p = page(['removeMachineLogin'], [{ success: true, text: DONE }]);
-    await p.ctx.removeMachineLogin('m', A);
-    expect(p.calls).toEqual([['DELETE', url, { confirm: false }]]);
-    expect(p.confirms).toEqual([]);
-    expect(p.messages).toEqual([['success', DONE]]);
-    expect(p.reads).toEqual(['replication:m']);
-  });
-
-  it('a streaming login: RM-CONFIRM asked, then the call again with confirm', async () => {
-    const q = `The machine with the login ${A} streams from this database now (copy-a). Remove it?`;
-    const p = page(['removeMachineLogin'], [{ success: false, needsConfirm: true, error: q }, { success: true, text: DONE }]);
-    await p.ctx.removeMachineLogin('m', A);
-    expect(p.confirms).toEqual([q]);
-    expect(p.calls).toEqual([['DELETE', url, { confirm: false }], ['DELETE', url, { confirm: true }]]);
-    expect(p.messages).toEqual([['success', DONE]]);
-  });
-
-  it('the confirm declined: nothing removed, one call', async () => {
-    const p = page(['removeMachineLogin'], [{ success: false, needsConfirm: true, error: 'Q' }], { confirmAnswer: false });
-    await p.ctx.removeMachineLogin('m', A);
-    expect(p.calls).toHaveLength(1);
-    expect(p.messages).toEqual([['info', 'Nothing was removed']]);
-  });
-
-  it('a refusal or a failed step is shown as the server gave it', async () => {
-    const p = page(['removeMachineLogin'], [{ success: false, error: stepText('dropping the login', 'out of shared memory') }]);
-    await p.ctx.removeMachineLogin('m', A);
-    expect(p.messages).toEqual([['error', stepText('dropping the login', 'out of shared memory')]]);
-    expect(p.reads).toEqual(['replication:m']);
-  });
-
-  it('no answer: the manager may still be running it, and the list is read again', async () => {
-    const p = page(['removeMachineLogin'], [noAnswer()]);
-    await p.ctx.removeMachineLogin('m', A);
-    expect(p.messages).toEqual([['noanswer', 'login removal']]);
-    expect(p.reads).toEqual(['replication:m']);
-  });
-});
-
-describe('NM22 the join code\'s note and New join code on the page (R43, R47, E32)', () => {
-  const NOTE = "Some logins carry session settings of their own, which the manager's sessions override: smdb_copies (press Enable replication).";
-  const COPIED = 'Join code copied. It holds database passwords: paste it only into your own managers.';
-  const JC = 'The logins that machines get with the join code are not set up as the manager needs (function-acl), so no join code was made; press Enable replication to set them up again';
-  const RENEW_ASK = "Make a new join code? The current code stops adding machines at once, and its open sessions on this database are ended. This machine's own login also gets a new password. Machines that joined already keep their own logins.";
-
-  it('copy with a note: one warning message holding both texts', async () => {
-    const p = page(['fetchJoinCode', 'copyJoinCode'], [{ success: true, joinCode: 'smdbjoin1.abc', note: NOTE }]);
-    await p.ctx.copyJoinCode('m');
-    expect(p.messages).toEqual([['warning', `${COPIED} ${NOTE}`]]);
-  });
-
-  it('copy without a note: the success message alone', async () => {
-    const p = page(['fetchJoinCode', 'copyJoinCode'], [{ success: true, joinCode: 'smdbjoin1.abc' }]);
-    await p.ctx.copyJoinCode('m');
-    expect(p.messages).toEqual([['success', COPIED]]);
-  });
-
-  it('show with a note: the code in the field and the note as one warning; without a note no message', async () => {
-    const p = page(['fetchJoinCode', 'showJoinCode'], [{ success: true, joinCode: 'smdbjoin1.abc', note: NOTE }, { success: true, joinCode: 'smdbjoin1.def' }]);
-    await p.ctx.showJoinCode('m');
-    expect(p.els['fleet-join-code-shown'].innerHTML).toContain('smdbjoin1.abc');
-    expect(p.messages).toEqual([['warning', NOTE]]);
-    await p.ctx.showJoinCode('m');
-    expect(p.els['fleet-join-code-shown'].innerHTML).toContain('smdbjoin1.def');
-    expect(p.messages).toHaveLength(1);
-  });
-
-  it.each(['copyJoinCode', 'showJoinCode'])('%s on a refused fetch: one error message; on no answer, the no-answer message', async (fn) => {
-    const p = page(['fetchJoinCode', fn], [{ success: false, error: JC }, { success: false }, noAnswer()]);
-    await p.ctx[fn]('m');
-    await p.ctx[fn]('m');
-    await p.ctx[fn]('m');
-    expect(p.messages).toEqual([['error', JC], ['error', 'No join code was made'], ['noanswer', 'join code']]);
-  });
-
-  it('New join code asks RENEW-ASK, renews, then fetches and shows the code with RENEW-DONE', async () => {
-    const p = page(['fetchJoinCode', 'renewJoinCode'], [{ success: true, text: RENEW_DONE }, { success: true, joinCode: 'smdbjoin1.new' }]);
-    await p.ctx.renewJoinCode('m');
-    expect(p.confirms).toEqual([RENEW_ASK]);
-    expect(p.calls).toEqual([['POST', '/bots/m/fleet-replication/join-code/renew', {}], ['GET', '/bots/m/fleet-replication/join-code', undefined]]);
-    expect(p.els['fleet-join-code-shown'].innerHTML).toContain('smdbjoin1.new');
-    expect(p.messages).toEqual([['success', RENEW_DONE]]);
-  });
-
-  it('New join code with a note: one warning message holding both texts', async () => {
-    const p = page(['fetchJoinCode', 'renewJoinCode'], [{ success: true, text: RENEW_DONE }, { success: true, joinCode: 'smdbjoin1.new', note: NOTE }]);
-    await p.ctx.renewJoinCode('m');
-    expect(p.messages).toEqual([['warning', `${RENEW_DONE} ${NOTE}`]]);
-  });
-
-  it('E32 the fetch after the renewal is refused or gets no answer: RENEW-NOCODE in one error message', async () => {
-    const refused = page(['fetchJoinCode', 'renewJoinCode'], [{ success: true, text: RENEW_DONE }, { success: false, error: JC }]);
-    await refused.ctx.renewJoinCode('m');
-    expect(refused.messages).toEqual([['error', `${RENEW_DONE} But the code could not be shown: ${JC}`]]);
-    const lost = page(['fetchJoinCode', 'renewJoinCode'], [{ success: true, text: RENEW_DONE }, noAnswer()]);
-    await lost.ctx.renewJoinCode('m');
-    expect(lost.messages).toEqual([['error', `${RENEW_DONE} But the code could not be shown: the manager did not answer`]]);
-  });
-
-  it('the confirm declined: no call; a refused renewal: its error alone, no fetch', async () => {
-    const declined = page(['fetchJoinCode', 'renewJoinCode'], [], { confirmAnswer: false });
-    await declined.ctx.renewJoinCode('m');
-    expect(declined.calls).toEqual([]);
-    const err = 'The join code was not renewed (x); the current code still works, and nothing was changed.';
-    const refused = page(['fetchJoinCode', 'renewJoinCode'], [{ success: false, error: err }]);
-    await refused.ctx.renewJoinCode('m');
-    expect(refused.calls).toHaveLength(1);
-    expect(refused.messages).toEqual([['error', err]]);
-  });
-
-  it('New join code with no answer: the no-answer message, no fetch', async () => {
-    const p = page(['fetchJoinCode', 'renewJoinCode'], [noAnswer()]);
-    await p.ctx.renewJoinCode('m');
-    expect(p.calls).toHaveLength(1);
-    expect(p.messages).toEqual([['noanswer', 'join code renewal']]);
-  });
-});
-
-describe('NM22 the replication panel\'s refresh keeps a shown join code (code review 1 lane B finding 1)', () => {
-  const enabled = () => ({ success: true, replication: { enabled: true, publicHost: 'main.example', hostPort: 5433, live: { sslOn: true, standbys: [], slots: [], slotWalKeep: '4096MB', logins: [] } } });
-  const panel = (answers: unknown[]) => {
-    const timers: Array<() => void> = [];
-    const els: Record<string, any> = {};
-    els['fleet-join-code-shown'] = { innerHTML: '', textContent: '', isConnected: true };
-    els['fleet-replication-body'] = {
-      innerHTML: '', textContent: '', isConnected: true,
-      querySelector: (sel: string) => sel === '#fleet-join-code-shown textarea' && els['fleet-join-code-shown'].innerHTML.includes('<textarea') ? {} : null,
-    };
-    const p = page(['renderFleetReplication', 'fetchJoinCode', 'renewJoinCode', 'showJoinCode', 'hideJoinCode'], answers, {
-      setTimeout: (fn: () => void) => { timers.push(fn); return timers.length; },
-      document: { getElementById: (id: string) => (els[id] ??= { innerHTML: '', textContent: '', isConnected: true }) },
-    });
-    const reads = () => p.calls.filter(c => c[0] === 'GET' && c[1] === '/bots/m/fleet-replication').length;
-    const tick = async () => { timers.shift()!(); for (let i = 0; i < 5; i++) await Promise.resolve(); };
-    return { ...p, els, timers, reads, tick };
-  };
-
-  it('after New join code the next tick leaves the code in the field and checks again; after Hide it refreshes', async () => {
-    const p = panel([enabled(), { success: true, text: RENEW_DONE }, { success: true, joinCode: 'smdbjoin1.new' }, enabled()]);
-    await p.ctx.renderFleetReplication('m');
-    expect(p.timers).toHaveLength(1);
-    await p.ctx.renewJoinCode('m');
-    expect(p.els['fleet-join-code-shown'].innerHTML).toContain('smdbjoin1.new');
-    await p.tick();
-    expect(p.reads()).toBe(1);
-    expect(p.els['fleet-join-code-shown'].innerHTML).toContain('smdbjoin1.new');
-    expect(p.timers).toHaveLength(1);
-    p.ctx.hideJoinCode();
-    await p.tick();
-    expect(p.reads()).toBe(2);
-  });
-
-  it('after Show the next tick leaves the code in the field and checks again', async () => {
-    const p = panel([enabled(), { success: true, joinCode: 'smdbjoin1.abc' }, enabled()]);
-    await p.ctx.renderFleetReplication('m');
-    await p.ctx.showJoinCode('m');
-    await p.tick();
-    await p.tick();
-    expect(p.reads()).toBe(1);
-    expect(p.els['fleet-join-code-shown'].innerHTML).toContain('smdbjoin1.abc');
-    expect(p.timers).toHaveLength(1);
-  });
-});
-
-describe('NM22 the delete\'s warning and the Disable confirm on the page (R36, R11)', () => {
-  const W = `Its login ${OWN} stays on the main at main.invalid:15432 until the main's operator removes it in the Database window, which also drops its slot and any row left.`;
-  const del = (answer: unknown) => {
-    const checks: Record<string, boolean> = { 'delete-also-data': true, 'delete-also-env': false };
-    return page(['confirmDeleteBot'], [answer], {
-      bots: [], deleteBotId: 'b1', busyBots: new Set(), isTransientStatus: () => false,
-      document: { getElementById: (id: string) => ({ checked: checks[id] }) },
-      hideDeleteModal: () => {}, renderBots: () => {},
-    });
-  };
-
-  it('a delete with a warning: one message of type warning holding both texts', async () => {
-    const p = del({ success: true, vaulted: false, envDeleted: false, warning: W });
-    await p.ctx.confirmDeleteBot();
-    expect(p.messages).toEqual([['warning', `Bot removed. ${W}`]]);
-  });
-
-  it('a delete without a warning: the success message as before', async () => {
-    const p = del({ success: true, vaulted: false, envDeleted: false });
-    await p.ctx.confirmDeleteBot();
-    expect(p.messages).toEqual([['success', 'Bot removed']]);
-  });
-
-  it('the Disable confirm names the join login and every machine\'s login (R11)', async () => {
-    const p = page(['disableFleetReplication'], [{ success: true }], { confirmAnswer: false });
-    await p.ctx.disableFleetReplication('m');
-    expect(p.confirms).toEqual(['Disable replication?\n\nRefused while a copy streams or a seed copies this database, or while a backup or restore runs. Otherwise the inactive copies\' slots are dropped and the join login and every machine\'s login are closed at once; the published port closes at the next restart, and a database URL that names this database is set back to its private form then.']);
   });
 });
 
@@ -1246,7 +943,7 @@ describe('NM68 the status read gives each login its last list read', () => {
   });
 });
 
-describe('NM68 the Machine logins lines on the page and in the terminal', () => {
+describe('NM68 the Machine logins lines in the terminal', () => {
   const SINCE = '2026-12-12T20:05:00Z';
   const states = [
     tLogin({ login: OWN, own: true, slot: null, machine: 'main.example', read: null }),
@@ -1259,12 +956,6 @@ describe('NM68 the Machine logins lines on the page and in the terminal', () => 
     const r = tReplication(logins) as any;
     if (reads !== undefined) r.live.reads = reads;
     return r;
-  };
-  const pageLines = async (logins: unknown, reads: unknown) => {
-    const p = page(['renderFleetReplication'], [{ success: true, replication: withReads(logins, reads) }]);
-    await p.ctx.renderFleetReplication('m');
-    const all = lines(p.els['fleet-replication-body'].innerHTML as string);
-    return all.slice(all.indexOf('Machine logins'), all.findIndex(l => l.startsWith('Join code:')));
   };
   const termLines = (logins: unknown, reads: unknown) => {
     const all = replicationLines({ ok: true, value: { replication: withReads(logins, reads) as never } }, () => 'then').map(l => l.text);
@@ -1279,33 +970,30 @@ describe('NM68 the Machine logins lines on the page and in the terminal', () => 
     `SMDB Test on y.example.net (${N_D}): streaming from 100.64.0.7; last read the database list 12 minutes ago`,
   ];
 
-  it('the four states and the own line, with the record begun at a time', async () => {
-    expect(await pageLines(states, { state: 'recorded', since: SINCE })).toEqual(expected(new Date(SINCE).toLocaleString()));
+  it('the four states and the own line, with the record begun at a time', () => {
     expect(termLines(states, { state: 'recorded', since: SINCE })).toEqual(expected('then'));
   });
 
-  it('the record missing or unreadable: one line under the heading, and no read part on a login without a read', async () => {
+  it('the record missing or unreadable: one line under the heading, and no read part on a login without a read', () => {
     const two = [states[1], states[3]];
     const tail = [`SMDB Test (${A}): no slot; last read the database list 5 minutes ago`, `no address listed (${N_C}): not connected`];
     const none = ['Machine logins', 'This database does not record yet when each machine last read the database list.', ...tail];
-    expect(await pageLines(two, { state: 'none' })).toEqual(none);
     expect(termLines(two, { state: 'none' })).toEqual(none);
     const unread = ['Machine logins', 'When each machine last read the database list could not be read (permission denied for table list_reads).', ...tail];
-    expect(await pageLines(two, { state: 'unread', reason: 'permission denied for table list_reads' })).toEqual(unread);
     expect(termLines(two, { state: 'unread', reason: 'permission denied for table list_reads' })).toEqual(unread);
     expect(replicationLines({ ok: true, value: { replication: withReads(two, { state: 'unread', reason: 'x' }) as never } }, () => 'then').find(l => l.text.startsWith('When each machine'))!.error).toBe(true);
   });
 
-  it('a status from an older manager, with no record at all: the lines as before', async () => {
+  it('a status from an older manager, with no record at all: the lines as before', () => {
     const old = [tLogin({ machine: 'copy-a' })];
-    expect(await pageLines(old, undefined)).toEqual(['Machine logins', `copy-a (${A}): no slot`]);
     expect(termLines(old, undefined)).toEqual(['Machine logins', `copy-a (${A}): no slot`]);
   });
 
-  it('the page and the terminal give the same words at each boundary of the time', async () => {
-    for (const s of [59, 60, 119 * 60, 120 * 60, 47 * 3600, 48 * 3600]) {
+  it('the terminal gives the words at each boundary of the time', () => {
+    const words: [number, string][] = [[59, 'less than a minute ago'], [60, '1 minute ago'], [119 * 60, '119 minutes ago'], [120 * 60, '2 hours ago'], [47 * 3600, '47 hours ago'], [48 * 3600, '2 days ago']];
+    for (const [s, ago] of words) {
       const one = [tLogin({ read: { machine: 'm', bot: 'b', at: '2026-12-12T20:00:00Z', agoSeconds: s } })];
-      expect(await pageLines(one, { state: 'recorded', since: SINCE })).toEqual(termLines(one, { state: 'recorded', since: SINCE }));
+      expect(termLines(one, { state: 'recorded', since: SINCE })).toEqual(['Machine logins', `b on m (${A}): no slot; last read the database list ${ago}`]);
     }
   });
 

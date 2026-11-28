@@ -37,7 +37,7 @@ import { clearRegistry, registryPath, seedBot } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
 import {
   app, answerDatabase, composePathOf, COPY_CONTAINER, COPY_VOLUME, CONTAINER, dataDirOf, db, OFF_MESSAGE, offOrder, psqlAnswer, resetSeed,
-  pageOpenLine, seedCopy, seedExternal, seedMain, SMDB, stored, treeOf,
+  openLine, seedCopy, seedExternal, seedMain, SMDB, stored, treeOf,
 } from './nm31-seed';
 import { writeCertFiles } from '../../src/instance/fleetJoin';
 import { COPY_PEM, FIXTURE_PEM } from './join-fake';
@@ -1000,7 +1000,7 @@ describe('nm31 start: code review 3', () => {
     await swappedWithDataGone();
     const answer = await press();
     expect(answer).toEqual(openedGone(false, ['the new data folder was made']));
-    expect(stored().keptOp.folderGone).toBe(true); // A10 page line (code review 3): the page reads the gone case from the record
+    expect(stored().keptOp.folderGone).toBe(true); // A10 (code review 3): the open line reads the gone case from the record
     expect((answer as { error: string }).error).not.toContain('and data folder');
   });
 
@@ -1011,7 +1011,7 @@ describe('nm31 start: code review 3', () => {
     const answer = await press();
     expect(answer).toEqual(openedGone(true, ['the new data folder was made']));
     expect((answer as { error: string }).error).not.toContain('database without it');
-    expect(stored().keptOp.folderGone).toBe(true); // A10 page line (code review 3)
+    expect(stored().keptOp.folderGone).toBe(true); // A10 (code review 3)
   });
 
   it('C12 (code review 3): a reverse that stops after a missing-folder step keeps saying so after the folder is put back outside', async () => {
@@ -1043,23 +1043,6 @@ describe('nm31 start: code review 4', () => {
     fs.rmSync(dataDirOf('a'), { recursive: true });
   }
 
-  /** The page's keptOpenLineText, run on a record as the page holds it. */
-  function pageOpenLine(rec: unknown): string {
-    const vm = require('vm') as typeof import('vm');
-    const html = (require('fs') as typeof import('fs')).readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-    const fn = (name: string): string => {
-      const start = html.indexOf(`function ${name}(`);
-      let i = html.indexOf('{', html.indexOf(')', start));
-      for (let depth = 0; ; i++) {
-        if (html[i] === '{') depth++;
-        else if (html[i] === '}' && --depth === 0) return html.slice(start, i + 1);
-      }
-    };
-    const ctx = vm.createContext({});
-    vm.runInContext(`${fn('keptStepWords')}\n${fn('keptOpenLineText')}\nthis.line = keptOpenLineText;`, ctx);
-    return (ctx as { line: (r: unknown) => string }).line(rec);
-  }
-
   it('B10 (code review 4): a reverse that found the data folder missing ends done saying so when a folder has appeared there since', async () => {
     await seedExternal('a', { certs: true });
     answerDatabase();
@@ -1087,7 +1070,7 @@ describe('nm31 start: code review 4', () => {
     expect(treeOf(dataDirOf('a'))).toEqual({ 'state.json': '{}' });
   });
 
-  it('C16 (code review 4): a start resumed after T-N-GONE clears folderGone and the old reason with its first save, so the page shows the general tail', async () => {
+  it('C16 (code review 4): a start resumed after T-N-GONE clears folderGone and the old reason with its first save, so the open line shows the general tail', async () => {
     await seedExternal('a', { certs: true });
     answerDatabase();
     failRename((from) => from === dataDirOf('a'), 'the manager stopped here');
@@ -1110,7 +1093,7 @@ describe('nm31 start: code review 4', () => {
     expect(mid.step).toBe('folder');
     expect(mid.folderGone).toBeUndefined();
     expect(mid.lastError).toBeUndefined();
-    const line = pageOpenLine(mid);
+    const line = openLine(mid);
     expect(line.startsWith('Start on a new database has not finished: it runs now, or the manager restarted while it ran.')).toBe(true);
     expect(line.endsWith('Run it again to go on, or Put back to return to the earlier database and data folder; until one of them finishes, the bot stays stopped and Start is refused.')).toBe(true);
     expect(line).not.toContain('stays missing');
@@ -1163,7 +1146,7 @@ describe('nm31 start: code review 5', () => {
 });
 
 describe('nm31 start: code review 6', () => {
-  it('C19 (code review 6): a step that throws after the record is open answers the 500 text and saves the reason the page line names', async () => {
+  it('C19 (code review 6): a step that throws after the record is open answers the 500 text and saves the reason the open line names', async () => {
     await seedMain();
     answerDatabase();
     vi.spyOn(containerManager, 'takeFleetDbServicesOut').mockImplementation(() => { throw new Error('boom'); });
@@ -1171,7 +1154,7 @@ describe('nm31 start: code review 6', () => {
     const rec = stored().keptOp;
     expect(rec.step).toBe('db-stopped');
     expect(rec.lastError).toBe('an unexpected error (boom)');
-    expect(pageOpenLine(rec).startsWith('Start on a new database stopped before it finished: an unexpected error (boom). Done so far: the database was stopped.')).toBe(true);
+    expect(openLine(rec).startsWith('Start on a new database stopped before it finished: an unexpected error (boom). Done so far: the database was stopped.')).toBe(true);
     expect(keptRunningOp('a')).toBeNull();
   });
 });

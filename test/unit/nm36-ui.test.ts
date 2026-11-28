@@ -10,25 +10,12 @@ const h = vi.hoisted(() => {
 });
 
 import * as fs from 'fs';
-import * as path from 'path';
-import * as vm from 'vm';
 import { KEPT_TEXT, newStartDone } from '../../src/instance/keptData';
+import { keptOpenLineText, keptStepWords } from '../../src/cli/tui/dbtext';
+import type { KeptOpView } from '../../src/cli/tui/api';
 import type { KeptOpRecord, KeptStep } from '../../src/types';
 
 afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
-
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  const start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`no function ${name}`);
-  let i = pageHtml.indexOf('{', pageHtml.indexOf(')', start));
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-const ctx = vm.createContext({}) as { keptStepWords: (r: unknown) => string[]; keptOpenLineText: (r: unknown) => string };
-vm.runInContext(`${pageFunction('keptStepWords')}\n${pageFunction('keptOpenLineText')}\nthis.keptStepWords = keptStepWords; this.keptOpenLineText = keptOpenLineText;`, ctx);
 
 const SET_ID = '2026-11-17T12-00-00-000Z';
 const DATA_DIR = '/data/bots/bota/data';
@@ -36,22 +23,22 @@ const rec = (over: Partial<KeptOpRecord>): KeptOpRecord => ({
   op: 'new-start', set: SET_ID, stamp: SET_ID, startedAt: '2026-11-17T12:00:00.000Z', parts: ['db', 'folder'], dataDir: DATA_DIR,
   outDir: `${DATA_DIR}.kept-${SET_ID}`, inDir: `${DATA_DIR}.new-${SET_ID}`, offMessage: '', sharers: [], step: 'recorded', ...over,
 });
-/** The record as the page gets it: through JSON, so an absent field stays absent. */
-const asPage = (r: KeptOpRecord) => JSON.parse(JSON.stringify(r));
+/** The record as the terminal gets it: through JSON, so an absent field stays absent. */
+const asView = (r: KeptOpRecord): KeptOpView => JSON.parse(JSON.stringify(r));
 
 const STEPS: KeptStep[] = ['recorded', 'db-stopped', 'db-out', 'swapped', 'folder', 'db-in', 'db-up', 'login'];
 const PARTS: Array<KeptOpRecord['parts']> = [['db', 'folder'], ['copy', 'folder'], ['folder']];
 const SSL: Array<boolean | undefined> = [true, false, undefined];
 
 describe('nm36 ui: the TLS step word', () => {
-  it('U1: newStartDone equals the page\'s keptStepWords for every part set, step and keptSsl; TLS is on exactly for db, true, db-up or login', () => {
+  it('U1: newStartDone equals the terminal\'s keptStepWords for every part set, step and keptSsl; TLS is on exactly for db, true, db-up or login', () => {
     let cases = 0;
     for (const parts of PARTS) {
       for (const step of STEPS) {
         for (const keptSsl of SSL) {
           const r = rec({ parts, step, ...(keptSsl === undefined ? {} : { keptSsl }) });
           const words = newStartDone(r);
-          expect(ctx.keptStepWords(asPage(r)), `${parts} ${step} ${keptSsl}`).toEqual(words);
+          expect(keptStepWords(asView(r)), `${parts} ${step} ${keptSsl}`).toEqual(words);
           const want = parts.includes('db') && keptSsl === true && (step === 'db-up' || step === 'login');
           expect(words.includes('TLS is on'), `${parts} ${step} ${keptSsl}`).toBe(want);
           if (want) expect(words[words.indexOf('the new database started') + 1]).toBe('TLS is on');
@@ -62,11 +49,11 @@ describe('nm36 ui: the TLS step word', () => {
     expect(cases).toBe(72);
   });
 
-  it('U2: the page\'s open line equals nOpen for keptSsl true at db-up and at login', () => {
+  it('U2: the terminal\'s open line equals nOpen for keptSsl true at db-up and at login', () => {
     for (const step of ['db-up', 'login'] as KeptStep[]) {
       const r = rec({ step, keptSsl: true, lastError: "the bot's login on the new database could not be opened (x)" });
-      expect(ctx.keptOpenLineText(asPage(r))).toBe(KEPT_TEXT.nOpen(r.lastError!, newStartDone(r)));
-      expect(ctx.keptOpenLineText(asPage(r))).toContain('the new database started, TLS is on');
+      expect(keptOpenLineText(asView(r))).toBe(KEPT_TEXT.nOpen(r.lastError!, newStartDone(r)));
+      expect(keptOpenLineText(asView(r))).toContain('the new database started, TLS is on');
     }
   });
 

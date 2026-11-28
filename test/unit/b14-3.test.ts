@@ -1,6 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
-import * as vm from 'vm';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -204,45 +203,5 @@ describe('R9-12: the copy\'s last dump is reported', () => {
     await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id: 'a' }, query: {}, body: {} }, res);
     expect(res.statusCode).toBe(200);
     expect(res.body.copyBackup?.lastFile).toBe(copyFile);
-  });
-});
-
-describe('R9-12: the copy banner names its last dump', () => {
-  const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fn = (name: string): string => {
-    const start = pageHtml.indexOf(`function ${name}(`);
-    return start < 0 ? '' : pageHtml.slice(start, pageHtml.indexOf('\n    }\n', start) + 6);
-  };
-  const copyFamilyFns = ['backupTime', 'backupTestHtml', 'backupAlertHtml', 'backupStatusHtml', 'copyDumpHtml'].map(fn).join('\n');
-  const run = (info: unknown): string =>
-    vm.runInNewContext(`${copyFamilyFns}\ncopyDumpHtml(info)`, { info, escapeHtml: (s: string) => s });
-  const info = (over: Record<string, unknown> = {}) => ({ family: 'copy', role: 'live copy', enabled: true, hour: 4, paused: false, lastFile: null, lastAt: null, dataAt: null, lastError: null, failingSince: null, listError: null, test: null, alerts: { dumps: null, test: null }, ...over });
-
-  it('names a fresh last dump', () => {
-    const out = run(info({ lastAt: Date.now() - 3600000, lastFile: 'copy-hourly-x.dump' }));
-    expect(out).toMatch(/last backup of this copy: copy-hourly-x\.dump/i);
-    expect(out).not.toContain('error-message');
-  });
-
-  it('says no dump exists yet', () => {
-    expect(run(info())).toMatch(/no backup yet/i);
-  });
-
-  it('says scheduled dumps are off', () => {
-    expect(run(info({ enabled: false }))).toMatch(/off/);
-  });
-
-  it('shows the last failure', () => {
-    expect(run(info({ lastError: 'pg_dump exited with code 1' }))).toContain('pg_dump exited with code 1');
-  });
-
-  it('shows the last failure and an unreadable backup folder together', () => {
-    const out = run(info({ lastError: 'pg_dump exited with code 1', listError: 'The backup folder for a could not be read: EACCES' }));
-    expect(out).toContain('pg_dump exited with code 1');
-    expect(out).toContain('EACCES');
-    expect(out).not.toMatch(/no backup yet/i);
-    const old = run(info({ listError: 'The backup folder for a could not be read: EIO' }));
-    expect(old).not.toMatch(/no backup yet/i);
-    expect(old).toContain('EIO');
   });
 });

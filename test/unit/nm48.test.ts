@@ -101,7 +101,7 @@ const promoted = () => {
   tmp.copy = 'false||7001|2|0/5000000';
 };
 const gone = (at: string) => { delete certs[at]; delete tmp.peers[at]; };
-/** A press; with confirm, a question bound to its reads is confirmed once more with them, as both UIs do. */
+/** A press; with confirm, a question bound to its reads is confirmed once more with them, as the terminal does. */
 const press = async (confirm = false) => {
   const r = await takeOverMain('c', { confirm });
   return confirm && r.needsConfirm && r.confirmRead ? takeOverMain('c', { confirm, confirmRead: r.confirmRead }) : r;
@@ -452,9 +452,8 @@ describe('review 1', () => {
     expect((await takeOverMain('c', { confirm: true, confirmRead: again.confirmRead })).success).toBe(true);
   });
 
-  it('both UIs send the reads of the question back with the confirm, and the route passes them on', () => {
+  it('the terminal sends the reads of the question back with the confirm, and the route passes them on', () => {
     const src = (f: string) => fs.readFileSync(`${__dirname}/../../src/${f}`, 'utf-8');
-    expect(src('webui/public/index.html')).toContain("...(res.confirmRead ? { confirmRead: res.confirmRead } : {}) });");
     expect(src('cli/tui/database.ts')).toContain('...(r.confirmRead !== undefined ? { confirmRead: r.confirmRead } : {}) } };');
     expect(src('webui/routes/bots.ts')).toContain("...(typeof confirmRead === 'string' ? { confirmRead } : {}) }, admit));");
   });

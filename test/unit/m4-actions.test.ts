@@ -4,7 +4,7 @@ import * as ink from 'ink';
 import { render } from 'ink-testing-library';
 import { createApp } from '../../src/cli/tui/app';
 import type { DatabaseOptions } from '../../src/cli/tui/database';
-import { restoreOutcome, restoreSharersText } from '../../src/cli/tui/dbtext';
+import { restoreConfirmLines, restoreOutcome, restoreSharersText } from '../../src/cli/tui/dbtext';
 import { Session } from '../../src/cli/tui/session';
 import { botList, fake, Fake, noAnswer, ok, refused, Reply } from './m2-fake';
 import {
@@ -255,6 +255,12 @@ describe('m4 restore', () => {
     expect(t({ generation: 6 })).toContain(". The database's main generation is 6 now, above the dump's and the one it had before the restore");
     expect(restoreSharersText({ ok: true, value: { success: true, instances: [{ id: 'b1', displayName: 'mybot', running: true }] } }, 'b1')).toBe('No other instance on this manager shares it');
     expect(restoreSharersText({ ok: true, value: { success: true, instances: [{ id: 'b3', displayName: 'x', running: null }] } }, 'b1')).toContain('x (docker did not answer)');
+  });
+
+  it('the question allows a dump with no counts file only when its rows could not be counted (NM52)', () => {
+    const [head, body] = restoreConfirmLines(FILE1, 'S');
+    expect(head).toBe(`Restore "${FILE1}"?`);
+    expect(body).toContain(' A dump whose counts file is missing (an uploaded backup whose rows could not be counted has none and is allowed), unreadable or does not fit the dump is refused before anything changes.');
   });
 });
 

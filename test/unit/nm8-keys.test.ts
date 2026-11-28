@@ -79,14 +79,6 @@ async function fresh() {
   return { cm, bc, cw, fr, bf };
 }
 
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFn = (name: string): string => {
-  const start = pageHtml.indexOf(`function ${name}(`);
-  expect(start, name).toBeGreaterThan(-1);
-  return pageHtml.slice(start, pageHtml.indexOf('\n    }\n', start) + 6);
-};
-const pageAlertLine = (a: unknown) => require('vm').runInNewContext(`${['backupTime', 'backupAlertHtml'].map(pageFn).join('\n')}\nbackupAlertHtml(a)`, { escapeHtml: (s: string) => `[${s}]`, a }) as string;
-
 const quiet = () => (['log', 'warn', 'error'] as const).forEach(k => vi.spyOn(console, k).mockImplementation(() => {}));
 
 beforeEach(() => {
@@ -230,7 +222,7 @@ describe('NM8 outcomes: what the bot answered is kept and shown', () => {
     expect(bodies[0].key).toBe(`b:backup-main-test:${NOW - H}`);
   });
 
-  it('O7 when the manager stops waiting: the fixed lines in the Database window and on the panel, no Fleet view or retry', async () => {
+  it('O7 when the manager stops waiting: the fixed line, no Fleet view or retry', async () => {
     writeRegistry();
     answer = 'hang';
     const m = await fresh();
@@ -239,7 +231,6 @@ describe('NM8 outcomes: what the bot answered is kept and shown', () => {
     expect(a).toMatchObject({ dm: 'unknown', dmAt: NOW });
     expect(a.dmError).toBeUndefined();
     expect(m.bf.dmOutcomeText(a)).toBe("Whether the owner was messaged can't be confirmed: the bot took the message but did not answer in time.");
-    expect(pageAlertLine(a)).toBe("<div class=\"env-tip\">The bot did not answer within 30 s, so the manager can't confirm the owner got the message.</div>");
   });
 
   it('O7b the copy watch keeps the same fixed line when the manager stops waiting', async () => {
@@ -262,7 +253,7 @@ describe('NM8 outcomes: what the bot answered is kept and shown', () => {
     expect(lines).toEqual(['[FleetBackup] Message to the owner of B about main:test: unknown (the bot did not answer within 30 s)']);
   });
 
-  it("O7e a 503 unknown with a reason keeps the bot's reason in both windows", async () => {
+  it("O7e a 503 unknown with a reason keeps the bot's reason", async () => {
     writeRegistry();
     answer = { status: 503, body: { unknown: true, error: 'x' } };
     const m = await fresh();
@@ -270,36 +261,10 @@ describe('NM8 outcomes: what the bot answered is kept and shown', () => {
     const a = stored().fleetBackupAlerts['main:test'];
     expect(a).toMatchObject({ dm: 'unknown', dmError: 'x' });
     expect(m.bf.dmOutcomeText(a)).toBe("Whether the owner was messaged can't be confirmed: x.");
-    expect(pageAlertLine(a)).toContain('[x]');
   });
 
   it('O7c a post with no place reads as a Discord message', async () => {
     const { bf } = await fresh();
     expect(bf.dmOutcomeText({ dm: 'sent' })).toBe('The owner was sent a Discord message.');
-  });
-});
-
-describe('NM8 outcomes on the page: the backup alert lines', () => {
-  const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fn = (name: string): string => {
-    const start = pageHtml.indexOf(`function ${name}(`);
-    expect(start, name).toBeGreaterThan(-1);
-    return pageHtml.slice(start, pageHtml.indexOf('\n    }\n', start) + 6);
-  };
-  const src = ['backupTime', 'backupAlertHtml'].map(fn).join('\n');
-  const line = (a: unknown) => require('vm').runInNewContext(`${src}\nbackupAlertHtml(a)`, { escapeHtml: (s: string) => `[${s}]`, a }) as string;
-  const T0 = Date.UTC(2026, 9, 31, 4, 10);
-  const when = `[${new Date(T0).toLocaleString()}]`;
-  const alert = (over: Record<string, unknown>) => ({ kind: 'test', text: 'x', since: T0, dm: 'sent', dmAt: T0, ...over });
-
-  it.each([
-    ['P1', alert({ dmPlace: 'channel' }), `The owner was sent a message in the owner messages channel at ${when}.`],
-    ['P2', alert({ dmPlace: 'dm' }), `The owner was sent a DM at ${when}.`],
-    ['P2b', alert({}), `The owner was sent a Discord message at ${when}.`],
-    ['P3', alert({ dmRepeat: true }), `At ${when} the bot answered that it had already posted this message, so it posted nothing new.`],
-    ['P4', alert({ dmPlace: 'dm', dmNote: 'The channel refused.' }), `The owner was sent a DM at ${when}. The bot's note: [The channel refused.]`],
-    ['P7', alert({ dm: 'unknown', dmError: 'Discord did not answer within 20 s' }), "The manager can't confirm the owner got the message: [Discord did not answer within 20 s]."],
-  ])('%s', (_n, a, text) => {
-    expect(line(a)).toBe(`<div class="env-tip">${text}</div>`);
   });
 });

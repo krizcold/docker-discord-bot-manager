@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { trackLanes } from './lanes';
 import { TEST_WAIT_MS } from './wait';
-import * as vm from 'vm';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -163,23 +162,6 @@ describe('B19-1h: a Disable keeps the non-TLS lines an Enable kept where the nex
     expect(bot().fleetDb!.replication!.keptPlain).toEqual(['10.5.0.7']);
     expect(bot().fleetDb!.keptPlain).toBeUndefined();
   });
-
-  it('the Disable toast says the kept addresses still connect without TLS until a start', async () => {
-    const page = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-    const start = page.indexOf('async function disableFleetReplication(');
-    const source = page.slice(start, page.indexOf('\n    }\n', start) + 6);
-    const messages: string[][] = [];
-    const ctx = vm.createContext({
-      confirm: () => true, document: { getElementById: () => null },
-      api: async () => ({ success: true, restartRequired: true, plainClientsKept: 1 }),
-      showMessage: (t: string, m: string) => messages.push([t, m]),
-      showNoAnswer: () => {}, renderFleetReplication: () => {}, loadBots: () => {}, fleetBackupBotId: null,
-    });
-    vm.runInContext(source, ctx);
-    await ctx.disableFleetReplication('b1b1b1b1-0000-4000-8000-000000000001');
-    expect(messages[0][0]).toBe('success');
-    expect(messages[0][1]).toMatch(/keeps admitting connections without TLS from 1 address\(es\).*until a start finds none of them/);
-  });
 });
 
 describe('B06-1b: a dump error shown on the card carries no secret', () => {
@@ -234,42 +216,5 @@ describe('B26-3d: an off-loopback bind beside a domain base says Authelia does n
     const text = warn.mock.calls.map(c => String(c[0])).join('\n');
     expect(text).toContain('reachable from other hosts');
     expect(text).not.toContain('Authelia');
-  });
-
-  const page = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fnStart = page.indexOf('function openButtonTitle(');
-  const fnSource = fnStart < 0 ? '' : page.slice(fnStart, page.indexOf('\n    }\n', fnStart) + 6);
-  const title = (portBind: unknown, hostPort: number | null, viaPublicUrl: boolean): string =>
-    vm.runInNewContext(`${fnSource}\nopenButtonTitle(bot, viaPublicUrl)`, { portBind, bot: { hostPort }, viaPublicUrl });
-
-  it('the Open title over the HTTPS address names the port Authelia does not cover', () => {
-    const text = title({ bind: '0.0.0.0', loopback: false }, 18080, true);
-    expect(text).toContain('18080');
-    expect(text).toContain('0.0.0.0');
-    expect(text).toMatch(/Authelia login does not cover it/);
-  });
-
-  it('the disabled Open title never claims a 127.0.0.1 bind on an off-loopback bind', () => {
-    const text = title({ bind: '0.0.0.0', loopback: false }, 18080, false);
-    expect(text).not.toContain('127.0.0.1');
-    expect(text).not.toMatch(/only reachable from the server itself/);
-    expect(title({ bind: '127.0.0.1', loopback: true }, 18080, false)).toMatch(/BOT_PORT_BIND is 127\.0\.0\.1 publish their web UI port only on the server itself/);
-    expect(title({ bind: '127.0.0.1', loopback: true }, 18080, true)).toBe("Open the bot's web UI");
-  });
-
-  it('the Open titles state the bind per deploy, never as this bot\'s bind', () => {
-    const loop = title({ bind: '127.0.0.1', loopback: true }, 18080, false);
-    expect(loop).not.toMatch(/web UI port is bound to/);
-    expect(loop).toMatch(/deployed while BOT_PORT_BIND is 127\.0\.0\.1/);
-    expect(loop).toMatch(/deployed under another bind keeps it until it is rebuilt/);
-    for (const viaPublicUrl of [true, false]) {
-      const off = title({ bind: '0.0.0.0', loopback: false }, 18080, viaPublicUrl);
-      expect(off).not.toMatch(/this one: 18080\) on that address/);
-      expect(off).toMatch(/deployed under another bind keeps it until it is rebuilt/);
-    }
-  });
-
-  it('both Open buttons take their title from it', () => {
-    expect(page.match(/title="\$\{escapeHtml\(openButtonTitle\(bot, (true|false)\)\)\}">Open</g)?.length).toBe(2);
   });
 });

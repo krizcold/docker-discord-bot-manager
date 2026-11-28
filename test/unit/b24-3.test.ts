@@ -126,9 +126,4 @@ describe('an untested database is not reported as a failed connection', () => {
     expect(src).toContain('result.notTested ? null : sslModeHint(target)');
     expect(src).toContain('notTested: true');
   });
-  it('the env editor asks about an untested database without calling it a failed test', () => {
-    const src = fs.readFileSync(path.join(root, 'src/webui/public/index.html'), 'utf8');
-    expect(src).toContain('check && check.notTested');
-    expect(src).toContain('The database could not be tested:\\n${msg}\\n\\nSave anyway?');
-  });
 });

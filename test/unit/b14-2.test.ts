@@ -1,6 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pollUntil } from './wait';
-import * as vm from 'vm';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -356,31 +355,4 @@ describe('R1-J37 and R8-J6: a stale-primary re-seed destroys only after a fenced
     expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/rejoining as a copy again takes it over/);
     expect(fleetBackup.getFleetFenceStuck('a')).not.toMatch(/a restore again/);
   });
-});
-
-describe('R1-J37: the seed banner names the safety dump', () => {
-  const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const start = pageHtml.indexOf('function seedDumpHtml(');
-  const body = start < 0 ? '' : pageHtml.slice(start, pageHtml.indexOf('\n    }\n', start) + 6);
-  const run = (seed: Record<string, unknown>): string => vm.runInNewContext(`${body}\nseedDumpHtml(seed)`, { seed, escapeHtml: (s: string) => s });
-
-  it('names the dump kept with the backups', () => {
-    expect(body).not.toBe('');
-    expect(run({ safetyDump: 'pre-reseed-x.dump' })).toContain('pre-reseed-x.dump');
-  });
-
-  it('says nothing when no dump was taken', () => {
-    expect(body).not.toBe('');
-    expect(run({})).toBe('');
-  });
-});
-
-describe('R8-J6: the confirms name the fenced dump', () => {
-  const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fn = (name: string) => pageHtml.slice(pageHtml.indexOf(`function ${name}(`), pageHtml.indexOf('\n    }\n', pageHtml.indexOf(`function ${name}(`)));
-  for (const name of ['restoreFleetBackupFile', 'decommissionFleetDb', 'reseedStalePrimary']) {
-    it(`${name} says the dump is taken under the write fence`, () => {
-      expect(fn(name)).toMatch(/under a write fence/);
-    });
-  }
 });

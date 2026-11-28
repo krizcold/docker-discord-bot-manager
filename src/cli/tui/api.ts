@@ -239,19 +239,25 @@ export async function listBots(client: Client): Promise<Bot[]> {
   return (await readBotList(client)).bots;
 }
 
-/** GET /api/bots (bots.ts:153): the bots and, when the manager could decide it, the deployment mode (bots.ts:242). */
-export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploymentMode: string | null }> {
+/** The manager's BOT_PORT_BIND now, as GET /api/bots reports it (bots.ts:258). */
+export interface PortBind { bind: string; loopback: boolean }
+
+/** GET /api/bots (bots.ts:153): the bots, the deployment mode when the manager could decide it (bots.ts:242), and BOT_PORT_BIND. */
+export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploymentMode: string | null; portBind: PortBind | null }> {
   let res: CliResponse;
   try {
     res = await client.request('GET', '/api/bots');
   } catch (err) {
     throw new Error(why(err));
   }
-  const body = res.body as { success?: boolean; bots?: unknown; deploymentMode?: unknown } | null;
+  const body = res.body as { success?: boolean; bots?: unknown; deploymentMode?: unknown; portBind?: { bind?: unknown; loopback?: unknown } } | null;
   if (!res.ok || !body || typeof body !== 'object' || body.success === false) throw new Error(errorText(res));
   if (!Array.isArray(body.bots)) throw new Error('the answer held no bot list');
   const mode = typeof body.deploymentMode === 'string' && body.deploymentMode ? body.deploymentMode : null;
-  return { bots: body.bots as Bot[], deploymentMode: mode };
+  const pb = body.portBind;
+  const portBind = pb && typeof pb === 'object' && typeof pb.bind === 'string' && pb.bind && typeof pb.loopback === 'boolean'
+    ? { bind: pb.bind, loopback: pb.loopback } : null;
+  return { bots: body.bots as Bot[], deploymentMode: mode, portBind };
 }
 
 const VERB: Record<ActionKind, string> = { start: 'start', stop: 'stop', restart: 'restart', build: 'build', update: 'update', apply: 'apply the pending change to' };

@@ -2,7 +2,6 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import * as vm from 'vm';
 
 const st = vi.hoisted(() => ({ bots: [] as any[], deletedBots: [] as any[] }));
 
@@ -68,71 +67,5 @@ describe('recover-envs reads what the install will save', () => {
     const r = await routeCall('/recover-envs', { name: 'Beta' });
     expect(r.envs.length).toBe(2);
     expect(r.sources).toEqual({ vault: 1, compose: 1 });
-  });
-});
-
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  let start = pageHtml.indexOf(`function ${name}(`);
-  if (pageHtml.slice(start - 6, start) === 'async ') start -= 6;
-  let i = pageHtml.indexOf('(', start);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '(') depth++;
-    else if (pageHtml[i] === ')' && --depth === 0) break;
-  }
-  i = pageHtml.indexOf('{', i);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-
-const row = (key: string, autowired = false) => {
-  const keyEl = { value: key };
-  const valueEl = { value: 'orig' };
-  return {
-    valueEl,
-    el: {
-      classList: { contains: (c: string) => autowired && c === 'env-autowired' },
-      querySelector: (s: string) => s === '.env-key' ? keyEl : s === '.env-value' ? valueEl : null,
-    },
-  };
-};
-
-describe('Load envs in the wizard', () => {
-  it('asks for the selected source, leaves auto-wired rows alone, names them and counts only loaded rows', async () => {
-    const auto = row('FLEET_SECRET', true);
-    const plain = row('TOKEN');
-    const detail = { textContent: '' };
-    const urls: string[] = [];
-    const added: string[] = [];
-    const container = { querySelectorAll: () => [auto.el, plain.el], querySelector: () => null };
-    const ctx = vm.createContext({
-      installSourceId: 's1', installSeq: 1, urls, Event: class {}, Object, Array, Set,
-      api: async (_m: string, u: string) => {
-        urls.push(u);
-        return { success: true, envs: [
-          { key: 'FLEET_SECRET', value: 'old', source: 'vault' },
-          { key: 'TOKEN', value: 't', source: 'vault' },
-          { key: 'NEW', value: 'n', source: 'compose' },
-        ], sources: { vault: 2, compose: 5 } };
-      },
-      setEnvInputValue: (el: any, v: string) => { el.value = v; },
-      addInstallEnvRow: (k: string) => { added.push(k); },
-      semanticWrapper: () => null,
-      document: {
-        getElementById: (id: string) => id === 'install-name' ? { value: 'Alpha' }
-          : id === 'install-env-rows' ? container : id === 'install-reuse-detail' ? detail
-          : id === 'install-reuse-btn' ? { disabled: false, textContent: '' } : null,
-      },
-    });
-    vm.runInContext(pageFunction('loadPreviousEnvs'), ctx);
-    await ctx.loadPreviousEnvs();
-    expect(urls[0]).toContain('sourceId=s1');
-    expect(auto.valueEl.value).toBe('orig');
-    expect(plain.valueEl.value).toBe('t');
-    expect(added).toEqual(['NEW']);
-    expect(detail.textContent).toMatch(/^Loaded 2 env\(s\) into the form \(1 from vault, 1 from compose\)/);
-    expect(detail.textContent).toContain('FLEET_SECRET');
   });
 });

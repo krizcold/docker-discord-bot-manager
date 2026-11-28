@@ -15,7 +15,7 @@ import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
 import type { WebAuthScreen } from './webauth';
 import {
-  ActionKind, ActionResult, Bot, botName, buildFrameLine, buildLogPath, followStream, lifecycleAction, Outcome, readBotList, readOrphanBackups, readReplica,
+  ActionKind, ActionResult, Bot, botName, buildFrameLine, buildLogPath, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
   StreamLines, stopBot, VERSION_READ_MS,
 } from './api';
 
@@ -54,6 +54,8 @@ export class Session {
   runs = new Map<string, ActionRun>();
   /** The newest deployment mode a list read carried; kept when a later read has none, as the page's loadBots does (index.html:1469). */
   deploymentMode: string | null = null;
+  /** BOT_PORT_BIND from the last list read; replaced on each read, as the page's loadBots did. */
+  portBind: PortBind | null = null;
   notice: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
   held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen; settings?: BotSettingsScreen } = {};
@@ -192,9 +194,10 @@ export class Session {
     this.reading = true;
     const seq = ++this.listStarts;
     try {
-      const { bots, deploymentMode } = await readBotList(this.client);
+      const { bots, deploymentMode, portBind } = await readBotList(this.client);
       this.list = { bots, readAt: this.now(), error: null };
       if (deploymentMode) this.deploymentMode = deploymentMode;
+      this.portBind = portBind;
       this.listSeq = seq;
       void this.readOrphans();
     } catch (err) {

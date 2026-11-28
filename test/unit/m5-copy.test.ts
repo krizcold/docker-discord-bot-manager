@@ -3,7 +3,7 @@ import { createElement } from 'react';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
 import { createApp } from '../../src/cli/tui/app';
-import { actionRows, CHECKING_REFUSAL, CHECKING_TEXT, NO_SEED_TEXT, RESEED_QUESTION } from '../../src/cli/tui/actions';
+import { actionRows, CHECKING_REFUSAL, CHECKING_TEXT, NO_SEED_TEXT, removeQuestion, RESEED_QUESTION } from '../../src/cli/tui/actions';
 import type { Bot } from '../../src/cli/tui/api';
 import { LOST_CHECK, Session } from '../../src/cli/tui/session';
 import { botList, fake, Fake, noAnswer, ok, Reply } from './m2-fake';
@@ -470,6 +470,14 @@ describe('m5 the lost-answer check held by the Session', () => {
 });
 
 describe('m5 Remove replica', () => {
+  it('the question says a later live copy takes the kept volume and a data-deleting removal deletes it (NM56)', () => {
+    expect(removeQuestion('s1')).toEqual([
+      'Remove this copy?',
+      "The data volume is kept, but the MAIN keeps this copy's replication slot (s1), which retains WAL until it is dropped there: the main's Database window lists it with a Drop action once nothing streams on it. A later live copy here takes this volume again, unless it is Kept data, and asks before clearing it; removing the bot without keeping its data deletes it.",
+    ]);
+    expect(removeQuestion(null)[1]).toContain("this copy's replication slot, which retains WAL");
+  });
+
   it('the dialog names the slot of the row; a promoted copy asks once more and sends confirmPromoted; Y Y Y sends one', async () => {
     const answers: Array<() => Promise<Reply>> = [];
     const f = routes({ bot: recordedBot(), replica: replicaBody(copyRecorded()) }).on('DELETE', REPLICA, () => answers.shift()!());

@@ -131,7 +131,6 @@ vi.mock('child_process', async (importOriginal) => {
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vm from 'vm';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import { ArchiveCountReader, compareCounts, uploadedDumpMeta, validateDumpMeta } from '../../src/instance/backupFiles';
 import { restoreOutcome } from '../../src/cli/tui/dbtext';
@@ -347,17 +346,11 @@ describe('NM52 the restore of a placed file counts it and compares', () => {
     expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
   });
 
-  it('S4 the restore texts of the page and the console say where the counts came from', () => {
-    const page = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-    const start = page.indexOf('const c = s.counts;');
-    const body = page.slice(start, page.indexOf(';', page.indexOf("could not be counted (${c.text})`", start)) + 1);
-    const pageText = (c: unknown) => vm.runInNewContext(`(() => { const s = { counts: C }; ${body} return counts; })()`.replace('C }', `${JSON.stringify(c)} }`));
+  it('S4 the terminal\'s restore text says where the counts came from', () => {
     const steps = (counts: unknown) => ({ restored: true, preRestoreDump: 'pre.dump', guildsRaised: [], counts, botState: 'maintenance', stopped: [], restarted: [] });
     const tuiText = (c: unknown) => restoreOutcome('old.dump', { ok: true, value: { success: true, steps: steps(c) as any } }).text;
     const up = { result: 'matched', tables: 2, rows: 3, text: null, fromFile: true };
     const own = { result: 'matched', tables: 2, rows: 3, text: null };
-    expect(pageText(up)).toBe(', 2 tables and 3 rows matched the counts read from the uploaded file');
-    expect(pageText(own)).toBe(", 2 tables and 3 rows matched the dump's counts");
     expect(tuiText(up)).toContain(', 2 tables and 3 rows matched the counts read from the uploaded file,');
     expect(tuiText(own)).toContain(", 2 tables and 3 rows matched the dump's counts,");
   });

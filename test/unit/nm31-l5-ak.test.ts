@@ -55,7 +55,7 @@ import { docker, resetDocker } from './nm2-docker';
 import { holder } from './dump-fake';
 import { clearRegistry, dumpsDir, registryPath, seedBot } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
-import { app, COPY_VOLUME, dataDirOf, pageOpenLine, resetSeed, SMDB, treeOf } from './nm31-seed';
+import { app, COPY_VOLUME, dataDirOf, resetSeed, SMDB, treeOf } from './nm31-seed';
 import { fwd, keptAfterStart, LATER, resetBack, stored, Variant } from './nm31-back';
 
 const OLD = 'bota-fleet-postgres-data';

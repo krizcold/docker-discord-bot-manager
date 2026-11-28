@@ -1,4 +1,4 @@
-import { Bot } from './api';
+import { Bot, PortBind } from './api';
 import { sourceName, WEB_STARTING } from './dbtext';
 
 /** Data column: only what the list route says; "-" when it says nothing, and null from the route means its env store read failed. */
@@ -67,6 +67,20 @@ export function webPageText(bot: Bot): string {
   if (bot.publicUrl) return bot.publicUrl + path;
   if (bot.webOpenUrl) return bot.webOpenUrl;
   return `port ${bot.hostPort} on this machine, path ${path}`;
+}
+
+/** The page's Open title (openButtonTitle): which address the bot's web UI port is published on; null when there is nothing to say. */
+export function webPortText(bot: Bot, portBind: PortBind | null): string | null {
+  const page = webPageText(bot);
+  if (page === '-' || page === WEB_STARTING || (!bot.publicUrl && bot.webOpenUrl)) return null;
+  const kept = 'a bot deployed under another bind keeps it until it is rebuilt';
+  const exposed = portBind && !portBind.loopback && bot.hostPort
+    ? `Bots deployed while BOT_PORT_BIND is ${portBind.bind} publish their web UI port (this bot's port is ${bot.hostPort}) on ${portBind.bind}`
+    : '';
+  if (bot.publicUrl) return exposed ? `${exposed}, where the Authelia login does not cover it; ${kept}.` : null;
+  if (exposed) return `${exposed}, where other machines that reach that address can open it; ${kept}. Set BOT_DOMAIN_BASE to give bots public HTTPS URLs.`;
+  if (portBind) return `Bots deployed while BOT_PORT_BIND is ${portBind.bind} publish their web UI port only on the server itself; ${kept}. Set BOT_DOMAIN_BASE to give bots public HTTPS URLs.`;
+  return "can't confirm which address the web UI port is published on: the manager did not report BOT_PORT_BIND. Set BOT_DOMAIN_BASE to give bots public HTTPS URLs.";
 }
 
 // Each width is the longest text the column shows plus one space: Status "replica-remove" (the longest op name),

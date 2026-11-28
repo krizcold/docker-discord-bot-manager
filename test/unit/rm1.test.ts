@@ -1,6 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
-import * as vm from 'vm';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -166,24 +165,6 @@ describe('RM1 F1: a copy in recovery gets its scheduled dump', () => {
     expect(info?.lastError).toBeNull();
   });
 
-  const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fn = (name: string): string => {
-    const start = pageHtml.indexOf(`function ${name}(`);
-    return start < 0 ? '' : pageHtml.slice(start, pageHtml.indexOf('\n    }\n', start) + 6);
-  };
-  const body = ['backupTime', 'backupTestHtml', 'backupAlertHtml', 'backupStatusHtml', 'copyDumpHtml'].map(fn).join('\n');
-  const line = (info: unknown): string =>
-    vm.runInNewContext(`${body}\ncopyDumpHtml(info)`, { info, escapeHtml: (s: string) => s });
-  const info = (over: Record<string, unknown> = {}) => ({ family: 'copy', role: 'live copy', enabled: true, hour: 4, paused: false, lastFile: null, lastAt: null, dataAt: null, lastError: null, failingSince: null, listError: null, test: null, alerts: { dumps: null, test: null }, ...over });
-
-  it('the modal shows the copy dump line for a copy in recovery', () => {
-    expect(pageHtml).toContain('${copyDumpHtml(res.copyBackup)}');
-    expect(fn('copyDumpHtml')).not.toMatch(/inRecovery|mode/);
-    expect(line(info({ lastAt: Date.now() - 3600000, lastFile: 'copy-hourly-x.dump' }))).toContain('Last backup of this copy');
-    expect(line(info())).toMatch(/No backup yet/);
-    expect(line(info({ lastError: 'pg_dump exited with code 1' }))).toContain('pg_dump exited with code 1');
-  });
-
   it('a copy dump that conflicts with recovery on every attempt records the error and is retried the next hour', async () => {
     h.dumpFail = 'pg_dump: error: ERROR:  canceling statement due to conflict with recovery';
     seed({ fleetDbReplica: replica, fleetBackup: { enabled: true, hour: hour() } });
@@ -195,7 +176,6 @@ describe('RM1 F1: a copy in recovery gets its scheduled dump', () => {
     const failed = fb.fleetBackupStatus(regA()).copy!;
     expect(h.dumpedFrom).toEqual(['bot-a-replica', 'bot-a-replica', 'bot-a-replica']);
     expect(failed.lastError).toBe("the live copy's replay cancelled the dump 3 times in a row (conflict with recovery); the next hourly run tries again");
-    expect(line(failed)).toContain('conflict with recovery');
     h.dumpFail = null;
     const realNow = Date.now.bind(Date);
     const spy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 3600000);
@@ -209,7 +189,6 @@ describe('RM1 F1: a copy in recovery gets its scheduled dump', () => {
     const fb = await restartedManager();
     const got = fb.fleetBackupStatus(JSON.parse(fs.readFileSync(REGISTRY, 'utf-8')).instances.a).copy;
     expect(got).toBeNull();
-    expect(line(got)).toBe('');
   });
 });
 

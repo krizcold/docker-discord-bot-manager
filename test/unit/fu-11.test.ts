@@ -40,12 +40,6 @@ describe('FU-11 B22-1x the seed Dismiss texts say what Dismiss does', () => {
     expect(replica).not.toContain('partial copy is discarded');
     expect(replica).toContain('The partial copy stays in the replica volume, unused');
   });
-
-  it('the unused page helper seedAfterRetire and its comment are gone from index.html', () => {
-    const page = src('webui/public/index.html');
-    expect(page).not.toContain('seedAfterRetire');
-    expect(page).not.toContain("a plain provision here is the run's retry seed");
-  });
 });
 
 describe('FU-11 B16-1j and B23-1c doc comments sit on their own functions', () => {

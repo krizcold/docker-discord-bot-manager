@@ -18,7 +18,6 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vm from 'vm';
 import * as containerManager from '../../src/docker/containerManager';
 
 const registryPath = path.join(h.dir, 'instances.json');
@@ -41,27 +40,6 @@ beforeEach(() => {
 afterAll(() => {
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
-
-const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-const pageFunction = (name: string): string => {
-  const start = pageHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`no function ${name}`);
-  let i = pageHtml.indexOf('(', start);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '(') depth++;
-    else if (pageHtml[i] === ')' && --depth === 0) break;
-  }
-  i = pageHtml.indexOf('{', i);
-  for (let depth = 0; ; i++) {
-    if (pageHtml[i] === '{') depth++;
-    else if (pageHtml[i] === '}' && --depth === 0) return pageHtml.slice(start, i + 1);
-  }
-};
-const runPage = (names: string[], globals: Record<string, unknown>): vm.Context => {
-  const ctx = vm.createContext({ ...globals });
-  vm.runInContext(names.map(pageFunction).join('\n'), ctx);
-  return ctx;
-};
 
 const last = () => sent.filter((m) => m.payload?.id === 'b1').pop();
 
@@ -102,16 +80,5 @@ describe('B07-4: every tab is told when an op lock is released', () => {
     expect(result.success).toBe(false);
     expect(containerManager.isBotBusy('b1')).toBeNull();
     expect(last()).toEqual({ type: 'bot:status', payload: { id: 'b1', status: 'running', activeOp: null, cutOp: null } });
-  });
-
-  it('the UI keeps the card status when a push carries none', () => {
-    const bots = [{ id: 'b1', status: 'stopping', activeOp: 'stop' as string | null }];
-    const ctx = runPage(['setBotStatus'], {
-      bots, renderBots: () => {}, renderBotCards: () => {}, updateBotCard: () => {}, renderBotCard: () => {},
-      document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
-    });
-    ctx.setBotStatus('b1', undefined, null);
-    expect(bots[0].status).toBe('stopping');
-    expect(bots[0].activeOp).toBeNull();
   });
 });

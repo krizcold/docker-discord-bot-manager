@@ -1,6 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
-import * as vm from 'vm';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -224,22 +223,5 @@ describe('R28-J9: a restore notice the registry could not save', () => {
     pg.restoreCode = 0;
     expect((await fb.restoreFleetBackup('a', OTHER)).success).toBe(true);
     expect(fb.getFleetRestoreError('a')).toBeNull();
-  });
-});
-
-describe("R28-J9: the standby's 'caught up' only while streaming", () => {
-  const pageHtml = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const start = pageHtml.indexOf('const lagText = live.caughtUp');
-  const expr = pageHtml.slice(start, pageHtml.indexOf(';\n', start) + 1);
-  const lagText = (live: Record<string, unknown>): string => vm.runInNewContext(`${expr} lagText`, { live });
-
-  it('streaming and caught up says caught up', () => {
-    expect(lagText({ receiverStatus: 'streaming', caughtUp: true, replayLagSeconds: 0 })).toBe(', caught up');
-  });
-
-  it('a dropped link never says caught up', () => {
-    const text = lagText({ receiverStatus: null, caughtUp: true, replayLagSeconds: 3 });
-    expect(text).not.toContain('caught up');
-    expect(text).toContain('replayed everything received before the link dropped');
   });
 });

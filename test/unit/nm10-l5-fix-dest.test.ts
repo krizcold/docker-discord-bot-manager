@@ -1,6 +1,4 @@
-import * as fs from 'fs';
-import * as path from 'path';
-import * as vm from 'vm';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/docker/containerManager', async () => (await import('./migrate-fake')).cmMock());
@@ -108,24 +106,5 @@ describe('D142: the companion step at M-prepare', () => {
     expect(m.migrateWrites.some(w => w.rec && 'destination' in w.rec && w.rec.destination === null)).toBe(false);
     expect(m.migrateWrites.some(w => w.rec?.phase === 'finishing' && w.rec.destination === 'b1-fleet-postgres:5432/smdb')).toBe(true);
     expect(identityOf(m.bot.posts[0].url ?? COMPANION_URL)).toBe('b1-fleet-postgres:5432/smdb');
-  });
-});
-
-describe('the confirm text shows the destination as the manager prints it', () => {
-  const html = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-  const fn = (name: string) => {
-    const start = html.indexOf(`function ${name}(`);
-    let i = html.indexOf('{', html.indexOf(')', start));
-    for (let depth = 0; ; i++) {
-      if (html[i] === '{') depth++;
-      else if (html[i] === '}' && --depth === 0) return html.slice(start, i + 1);
-    }
-  };
-  const ctx = vm.createContext({ String });
-  vm.runInContext(fn('migrateConfirmText'), ctx);
-  const view = (destination: string) => ({ to: 'postgres', companion: false, destination, sharers: [] });
-  it('brackets an IPv6 host and leaves a named host as it is', () => {
-    expect(ctx.migrateConfirmText({ displayName: 'B' }, view('fd00::1:5432/app'))).toMatch(/^Migrate B's data to Postgres at \[fd00::1\]:5432\/app\? /);
-    expect(ctx.migrateConfirmText({ displayName: 'B' }, view('db.example:5432/app'))).toMatch(/^Migrate B's data to Postgres at db\.example:5432\/app\? /);
   });
 });

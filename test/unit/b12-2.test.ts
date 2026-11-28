@@ -207,31 +207,4 @@ describe('B12-2 review 2: the note and rows match the deployment', () => {
     expect(row.inactive).toMatch(/bots web-auth <id> public/);
     expect(row.inactive).toMatch(/BOT_PORT_BIND is off loopback/);
   });
-
-  it('the config editor shows a file note and still saves the file', () => {
-    const vm = require('vm') as typeof import('vm');
-    const html = fs.readFileSync(path.resolve(__dirname, '../../src/webui/public/index.html'), 'utf8');
-    const fn = (name: string): string => {
-      const start = html.indexOf(`function ${name}(`);
-      expect(start).toBeGreaterThanOrEqual(0);
-      let i = html.indexOf(')', start);
-      i = html.indexOf('{', i);
-      for (let depth = 0; ; i++) {
-        if (html[i] === '{') depth++;
-        else if (html[i] === '}' && --depth === 0) return html.slice(start, i + 1);
-      }
-    };
-    expect(html).toMatch(/f\.bodyUndecryptable, f\.inactive[,)]/);
-    const ctx: any = vm.createContext({ window: {} });
-    vm.runInContext([fn('escapeHtml'), fn('buildConfigFileBlockHtml')].join('\n'), ctx);
-    const out: string = ctx.buildConfigFileBlockHtml('/app/app.yml', 'a: 1\n', true, true, null, 'yaml', null, false, 'Not used: <gw> removed');
-    const tip = out.indexOf('class="env-tip cf-inactive"');
-    const collapse = out.indexOf('class="cf-collapse hidden"');
-    expect(tip).toBeGreaterThan(0);
-    expect(collapse).toBeGreaterThan(tip);
-    expect(out).toContain('Not used: &lt;gw&gt; removed');
-    expect(out).toMatch(/class="cf-path"[^>]*value="\/app\/app\.yml"/);
-    expect(out.slice(collapse)).toMatch(/<textarea class="cf-body"[\s\S]*a: 1/);
-    expect(out).toContain('class="cf-enabled" checked');
-  });
 });

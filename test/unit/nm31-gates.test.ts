@@ -55,7 +55,7 @@ import { COPY_PEM, FIXTURE_PEM, fakeJoinRecord } from './join-fake';
 import type { KeptOpRecord } from '../../src/types';
 
 const names = () => newStartNames({ sanitizedName: 'bota' }, dataDirOf('a'), NOW);
-const gate = (what: string) => `Start on a new database did not finish on this bot, so ${what} is refused until it does; open the Database window to run it again; nothing was changed`;
+const gate = (what: string) => `Start on a new database did not finish on this bot, so ${what} is refused until it does; open the Database screen to run it again; nothing was changed`;
 const sharerGate = (action: string) => `Bot a's Start on a new database did not finish, and this bot uses the same database, so ${action} is refused until it does; nothing was changed`;
 const envGate = (keys: string) => `Start on a new database did not finish on this bot, so ${keys} cannot change until it does; nothing was changed`;
 const KEPT_BY = "it is kept by Bot a's Kept data";
@@ -307,7 +307,7 @@ describe('nm31 gates: instance delete', () => {
   it.each([true, false])('delete with keepData %s is refused T-G-DELETE while a set is kept', async (keepData) => {
     await keptAfterStart('folder', { off: false });
     expect(await fleetReplica.instanceRemovalRefusal(bot(), keepData, true)).toEqual({
-      error: 'This bot keeps earlier data (1 under Kept data in its Database window); put back or delete each first; nothing was changed',
+      error: 'This bot keeps earlier data (1 under Kept data on its Database screen); put back or delete each first; nothing was changed',
     });
   });
 });
@@ -372,7 +372,7 @@ describe('nm31 gates: a delete record', () => {
 });
 
 const CERTS_TEXT = 'the certificate files were not written: Start on a new database or Put back is open on this bot, and the next refresh after it writes them';
-const filesGate = (p: string) => `${p} is kept data of this bot (Kept data in its Database window), and the Files panel does not change it; nothing was changed`;
+const filesGate = (p: string) => `${p} is kept data of this bot (Kept data on its Database screen), and the Files screen does not change it; nothing was changed`;
 const posix = (p: string) => p.replace(/\\/g, '/');
 const botDir = () => path.dirname(dataDirOf('a'));
 

@@ -213,7 +213,7 @@ describe('O7: the automatic rebuild', () => {
     docker.events = [];
     await runFleetCopyTick(clock + 3600_000);
     after = await settled();
-    expect(after.fleetDbReplicaSeed?.lastError).toBe('could not stop the copy: compose rewrite refused; starting the copy again also failed (daemon down), so press Build on the card, then Apply (or Start if the instance is stopped)');
+    expect(after.fleetDbReplicaSeed?.lastError).toBe('could not stop the copy: compose rewrite refused; starting the copy again also failed (daemon down), so press Build on the bot screen, then Apply (or Start if the instance is stopped)');
   });
 
   it('C68: a slot step that fails after the service went out applies it again, with the copy whole', async () => {

@@ -186,7 +186,7 @@ describe('health pushes carry maintenanceDrift', () => {
 
 describe('O11 Start on an Off bot', () => {
   it('startPreflightRefusal answers S-OFF', () => {
-    expect(startPreflightRefusal('off1')).toEqual({ success: false, error: 'This bot is Off. Choose Running in its State window to start it' });
+    expect(startPreflightRefusal('off1')).toEqual({ success: false, error: 'This bot is Off. Choose Running on its State screen to start it' });
   });
   it('a bot in Maintenance may start', () => {
     expect(startPreflightRefusal('b1')).toBeNull();
@@ -198,6 +198,6 @@ describe('O11 Start on an Off bot', () => {
     res.json = (b: unknown) => { res.body = b; return res; };
     await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id: 'off1' }, query: {}, body: {} }, res);
     expect(res.statusCode).toBe(409);
-    expect(res.body.error).toBe('This bot is Off. Choose Running in its State window to start it');
+    expect(res.body.error).toBe('This bot is Off. Choose Running on its State screen to start it');
   });
 });

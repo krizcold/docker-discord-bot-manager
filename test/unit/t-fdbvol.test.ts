@@ -154,7 +154,7 @@ describe('a data-deleting Remove of a bot whose standby replica volume another i
 
   it('refuses a replica volume no other instance declares too', async () => {
     writeRegistry(record('b1', { fleetDbReplica }));
-    await expect(containerManager.deleteBot('b1', false, false)).rejects.toThrow(/Remove the replica on the Database modal first/);
+    await expect(containerManager.deleteBot('b1', false, false)).rejects.toThrow(/Remove the replica on the Database screen first/);
     expect(h.removed).not.toContain(REPLICA);
   });
 });

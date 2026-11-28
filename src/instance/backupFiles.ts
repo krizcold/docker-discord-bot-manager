@@ -14,9 +14,8 @@ export type ScheduledKind = 'hourly' | 'daily';
 export interface ParsedDump { file: string; family: BackupFamily; kind: DumpKind; stamp: number | null }
 
 /**
- * The counts file written beside every dump as <dump>.json. readFromFile marks the counts file of an uploaded dump:
- * its counts were read from the dump itself at the upload, takenAt is the upload's time, and inRecovery, dataAt and
- * dbBytes were not measured (false, null, 0).
+ * The counts file written beside every dump as <dump>.json. readFromFile marks counts read from a moved- dump itself
+ * by its restore: takenAt is the time of that read, and inRecovery, dataAt and dbBytes were not measured (false, null, 0).
  */
 export interface DumpMeta {
   file: string;
@@ -245,7 +244,7 @@ export function parseDfFreeKb(text: string): number | null {
 }
 
 export const RECORDED_COUNTS = 'the counts recorded when the backup was taken';
-export const UPLOADED_COUNTS = 'the counts read from the uploaded file';
+export const UPLOADED_COUNTS = 'the counts read from the dump file itself';
 
 /** Same tables, same numbers, both ways; text is the X-MISMATCH reason when they differ, naming the counts as source says. */
 export function compareCounts(recorded: Record<string, number>, restored: Record<string, number>, source = RECORDED_COUNTS): { ok: boolean; text: string } {
@@ -317,7 +316,7 @@ export function validateDumpMeta(value: unknown): { ok: true; meta: DumpMeta } |
   return { ok: true, meta: m };
 }
 
-/** The counts file of an uploaded dump, from the counts ArchiveCountReader read out of it. */
+/** The counts of a moved- dump without a counts file, from the counts ArchiveCountReader read out of it. */
 export function uploadedDumpMeta(file: string, at: number, counts: Record<string, number>): DumpMeta {
   const parsed = parseDumpName(file);
   const values = Object.values(counts);

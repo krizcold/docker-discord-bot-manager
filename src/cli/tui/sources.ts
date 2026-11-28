@@ -27,7 +27,7 @@ interface ScreenView {
   notice?: string;
 }
 
-/** The page's success texts (index.html:1856, :4986, :4998, :5044) and showNoAnswer (:1405). */
+/** The page's success texts and showNoAnswer. */
 export const SOURCE_TEXT = {
   fetchUpdated: 'Source updated with new commits.',
   fetchCurrent: 'Source is up to date.',
@@ -43,7 +43,7 @@ export function noAnswerText(op: string, instant: boolean): string {
     : `No answer from the manager; the ${op} may still be running. Check its state before trying again.`;
 }
 
-/** The page's check intervals (index.html:1644 to :1650); the hour picker applies from 24 h up (:1658). */
+/** The page's check intervals; the hour picker applies from 24 h up. */
 export const INTERVALS: Array<{ ms: number; label: string }> = [
   { ms: 1_800_000, label: '30 min' },
   { ms: 3_600_000, label: '1 h' },
@@ -63,11 +63,11 @@ const displayUrl = (url: string | undefined): string => (url ?? '').replace(/\/\
 const short = (hash: string | null | undefined): string => (hash ? hash.slice(0, 7) : '-');
 const why = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-/** Fetch and Edit are offered as the page's card offers them (index.html:4882): a git source that is cloned or failed to clone. */
+/** Fetch and Edit are offered as the page's card offers them: a git source that is cloned or failed to clone. */
 export const canFetchSource = (s: Source): boolean => !isImageSource(s) && (!!s.isCloned || !!s.cloneError);
 const canToggleSource = (s: Source): boolean => !isImageSource(s) && !!s.isCloned;
 
-/** The state the page's card meta line gives (index.html:4875 to :4880), in one line. */
+/** The state the page's card meta line gives, in one line. */
 export function sourceState(s: Source): string {
   if (isImageSource(s)) return `image ${s.imageRef ?? ''}`;
   if (s.cloneError && !s.isCloned) return `clone failed: ${s.cloneError}; F Fetch tries again`;
@@ -84,7 +84,7 @@ function fetchText(name: string, r: Outcome<{ hasUpdates?: boolean; copyError?: 
 
 type ListStage = 'list' | 'add' | 'edit' | 'ask';
 
-/** The page's Sources panel (index.html:4790 to :4888) and its Add and Edit forms. */
+/** The page's Sources panel and its Add and Edit forms. */
 export class SourcesScreen {
   stage: ListStage = 'list';
   sources: Source[] | null = null;
@@ -393,7 +393,7 @@ interface Picker {
   at: number;
 }
 
-/** The page's source select, Fetch, auto-update toggle and its two selects on a bot card (index.html:1564, :1640 to :1671, :1717). */
+/** The page's source select, Fetch, auto-update toggle and its two selects on a bot card. */
 export class SourceUpdatesScreen {
   stage: UpdStage = 'rows';
   sources: Source[] | null = null;

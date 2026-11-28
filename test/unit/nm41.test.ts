@@ -49,7 +49,7 @@ const T4_TAIL = (error: string) => ` The database was started for Receive and di
 const T5 = " This machine's database is stopped again; the hand-over to slot_c is still recorded.";
 const T6 = (state: string, dbClause = 'and the database is stopped again') => `The manager can't confirm whether slot_c took over: slot_c registered no address, so this manager cannot read it, and its copy did not receive the cancel within 0 seconds (${state}). The hand-over stays recorded, the bot's login stays blocked, this database's generation was not changed, ${dbClause}. If slot_c's manager shows it as the main, move the main back: press Receive a main here, then Push the main there. If it shows its copy still following this database, start that copy and press Cancel the hand-over again. If slot_c is lost for good, press Run the main here again.`;
 const T6_WAITING = (state: string, dbClause = 'and the database is stopped again') => `The manager can't confirm whether slot_c took over: slot_c registered no address, so this manager cannot read it, and its copy did not receive the cancel within 0 seconds (${state}). The hand-over stays recorded, the bot's login stays blocked, this database's generation was not changed, ${dbClause}. If slot_c's manager shows it as the main, move the main back: press Receive a main here, which first stops this database and the bot when slot_c's copy is not connected; then Push the main there. If it shows its copy still following this database, start that copy and press Cancel the hand-over again; while this database runs and the copy streams, Hand over again finishes the hand-over instead. If slot_c is lost for good, press Run the main here again.`;
-const X_OK = "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running in the State window to start the bot here.";
+const X_OK = "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running on the State screen to start the bot here.";
 
 function trackSaves() {
   const real = containerManager.updateInstanceFleetDbSwitch;
@@ -158,7 +158,7 @@ describe('NM41: Receive takes the main back under the record', () => {
   });
 
   it.each([
-    [true, "the bot runs here, and taking the main back needs docker to show it stopped. Press Stop on the bot's card, then Receive a main again."],
+    [true, "the bot runs here, and taking the main back needs docker to show it stopped. Press Stop on the bot screen, then Receive a main again."],
     [null, "the manager can't confirm that the bot is stopped here (docker did not say whether it runs). Press Receive a main again."],
   ])('Receive needs the bot stopped: docker answers %s', async (app, why) => {
     const { record } = await handedOver();
@@ -577,7 +577,7 @@ describe('NM41 fix 1: a database this press tried to start is stopped again (R2)
   it('Cancel: the clear fails after the seen replay: cancelled, with the not-recorded tail', async () => {
     await handedOver();
     h.failSwitchWrite = 'disk full';
-    expect(await cancelHandOver('a')).toEqual({ success: true, text: `${X_OK} The manager could not record this (disk full); press the same button again to finish recording it.` });
+    expect(await cancelHandOver('a')).toEqual({ success: true, text: `${X_OK} The manager could not record this (disk full); choose the same action again to finish recording it.` });
     expect(fake.dbs['a-pg'].handover).toBeNull();
   });
 });
@@ -1158,7 +1158,7 @@ describe('NM41 fix 3', () => {
       ['the slot read fails', () => { fake.dbs['a-pg'].fail['slot-read'] = 'psql: error: connection refused'; }, `The manager could not read this database's copies (connection refused)${NOTHING}`],
       ['the address read fails', () => { fake.dbs['a-pg'].fail['address-read'] = 'psql: error: connection refused'; }, `The manager could not read this database's copies (connection refused)${NOTHING}`],
       ['the slot read answers nothing', () => { fake.dbs['a-pg'].fail['slot-read-empty'] = ''; }, `The manager could not read this database's copies (the slot read answered '')${NOTHING}`],
-      ['the slot is gone', () => { delete fake.dbs['a-pg'].slots.slot_c; }, `No copy uses the slot slot_c any more; reload the Database window and pick a copy that is streaming${NOTHING}`],
+      ['the slot is gone', () => { delete fake.dbs['a-pg'].slots.slot_c; }, `No copy uses the slot slot_c any more; open the Database screen again and pick a copy that is streaming${NOTHING}`],
       ['the generation does not read', () => { fake.dbs['a-pg'].fail['gen-read'] = 'psql: error: connection refused'; }, `The manager could not read this database's copies (connection refused)${NOTHING}`],
       ['a left-over receive mark cannot be read', () => { fake.dbs['a-pg'].fail['mark-read'] = 'psql: error: connection refused'; }, 'A receive mark that no receive or unfinished push on this machine stands for could not be removed (connection refused), and slot_c would refuse to take over while it stands, so the hand-over was refused; nothing was changed'],
       ['the record cannot be saved', () => { h.failSwitchWrite = 'disk full'; }, 'The hand-over could not be recorded (disk full), so nothing was changed'],

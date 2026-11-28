@@ -23,7 +23,7 @@ const companionDest = () => {
   return p.ok ? p.destination : 'no plan';
 };
 
-describe('migrateView: the State window control (L5 h)', () => {
+describe('migrateView: the State screen control (L5 h)', () => {
   it('VH1 an app without the companion setting: hidden, with no destination, companion or fence', () => {
     seedBot({ inst: { sourceUrl: 'https://github.com/x/some-other-app' } });
     expect(view()).toEqual({ hidden: true, to: null, refusal: null, record: null, last: null, destination: null, companion: false, sharers: [], fenced: false });

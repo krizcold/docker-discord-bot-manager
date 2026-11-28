@@ -218,7 +218,7 @@ describe('New Folder in a container', () => {
     await vi.advanceTimersByTimeAsync(15000);
     const res = await made;
     expect(res).toMatchObject({ success: false, unconfirmed: true });
-    expect(res.error).toBe('The container did not answer within 15 s, so whether the create happened could not be confirmed yet. Reload to see the result.');
+    expect(res.error).toBe('The container did not answer within 15 s, so whether the create happened could not be confirmed yet. Refresh (F) to see the result.');
   });
 });
 

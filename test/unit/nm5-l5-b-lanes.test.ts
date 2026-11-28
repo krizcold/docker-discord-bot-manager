@@ -33,7 +33,7 @@ import * as fleetJoin from '../../src/instance/fleetJoin';
 import { COPY_PEM, copyFixture, COPY, ENV, fake, freshDb, h, mainFixture, resetHarness, SETTLED, seedDbs, stored, writeRegistry } from './switch-harness';
 
 const NOTHING = '; nothing was changed';
-const S_HANDOVER = "The main database on this machine is stopped, and the live copy on copy.example holds every change it had. Open copy.example's manager and press Take over in the bot's Database window. This machine rejoins as a copy of copy.example by itself once copy.example is the main; until then its database stays stopped, unless you Cancel the hand-over.";
+const S_HANDOVER = "The main database on this machine is stopped, and the live copy on copy.example holds every change it had. Open copy.example's manager and press Take over on the bot's Database screen. This machine rejoins as a copy of copy.example by itself once copy.example is the main; until then its database stays stopped, unless you Cancel the hand-over.";
 const FAULT = 'The instance registry (instances.json) cannot be read, so the bot list is unknown and every change is refused. Repair or replace instances.json (x).';
 
 beforeEach(() => {
@@ -74,7 +74,7 @@ describe('mainAdmission and the hand-over entry', () => {
     expect(await handOverMain('zz', 'slot_c', false)).toEqual({ success: false, status: 404, text: 'Bot not found' });
   });
   it('a slot name that cannot be a slot refuses before any read', async () => {
-    expect(await go('Bad-Slot')).toEqual({ success: false, status: 409, text: 'No copy uses the slot Bad-Slot any more; reload the Database window and pick a copy that is streaming' });
+    expect(await go('Bad-Slot')).toEqual({ success: false, status: 409, text: 'No copy uses the slot Bad-Slot any more; open the Database screen again and pick a copy that is streaming' });
     expect(h.events).toEqual([]);
   });
   it('admit is called once the intent is recorded', async () => {
@@ -352,7 +352,7 @@ describe('O2 Cancel', () => {
   it.each(PART)('a mark with %s is not probed and asks nothing: the replayed delete cancels (NM41)', async (_n, over) => {
     withMark({ ...MARK, ...over });
     const r = await cancelMove('a', false);
-    expect(r).toEqual({ success: true, text: "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running in the State window to start the bot here." });
+    expect(r).toEqual({ success: true, text: "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running on the State screen to start the bot here." });
     expect(h.events).toEqual(['db-start:override', 'handover-delete']);
     expect(stored('a').fleetDb.handover).toBeUndefined();
     expect(fake.dbs['a-pg'].generation?.generation).toBe(3);

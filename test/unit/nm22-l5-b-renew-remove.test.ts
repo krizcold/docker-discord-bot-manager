@@ -229,11 +229,11 @@ describe('NM22 L5 b: Remove', () => {
 
   it('a long name off the pattern: the text shows its first 80 characters', async () => {
     const name = `smdb_copy_${'z'.repeat(100)}`;
-    expect(await removeCopyLogin(bot(), name, false)).toEqual({ success: false, error: `No machine login named ${name.slice(0, 80)} exists on this database; reload the Database window.` });
+    expect(await removeCopyLogin(bot(), name, false)).toEqual({ success: false, error: `No machine login named ${name.slice(0, 80)} exists on this database; open the Database screen again.` });
   });
 
   it('a name that is not a string, even one that prints as a login: unknown, no docker call', async () => {
-    expect(await removeCopyLogin(bot(), [A] as any, true)).toEqual({ success: false, error: `No machine login named ${A} exists on this database; reload the Database window.` });
+    expect(await removeCopyLogin(bot(), [A] as any, true)).toEqual({ success: false, error: `No machine login named ${A} exists on this database; open the Database screen again.` });
     expect(lane.dockerCalls).toBe(0);
   });
 

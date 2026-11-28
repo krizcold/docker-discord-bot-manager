@@ -112,7 +112,7 @@ describe('N: NM10 against NM5', () => {
     containerManager.updateInstanceMaintenance('a', { ...SETTLED } as any);
     const before = JSON.stringify(stored('a'));
     const a = await press('file');
-    expect(a).toEqual({ accepted: false, status: 409, error: 'A move of this database is recorded (a hand-over to copy.example); finish it or cancel it in the Database window before migrating; nothing was changed' });
+    expect(a).toEqual({ accepted: false, status: 409, error: 'A move of this database is recorded (a hand-over to copy.example); finish it or cancel it on the Database screen before migrating; nothing was changed' });
     expect(JSON.stringify(stored('a'))).toBe(before);
   });
   it('N2 a receive mark written by Receive: A17 refuses while Off, MG-SWITCH-V once in Maintenance', async () => {

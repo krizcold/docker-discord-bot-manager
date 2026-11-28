@@ -94,7 +94,7 @@ describe('O3: a join that succeeds', () => {
   it('writes the record, the certificate files and the list, and marks the running bot (T-25)', async () => {
     docker.addresses = [{ host: 'other.invalid', port: 15434, slot: 'fleet_standby_x', cert: COPY_PEM, machine: 'other' }];
     const r = await joinFleet(bot(), fakeJoinCode());
-    expect(r).toEqual({ success: true, message: 'Joined the main at main.invalid:15432. The bot uses the 2 database address(es) from its next start (Apply on the card, or Restart).', addressCount: 2 });
+    expect(r).toEqual({ success: true, message: 'Joined the main at main.invalid:15432. The bot uses the 2 database address(es) from its next start (Apply or Restart on the bot screen).', addressCount: 2 });
     expect(envUrl()).toBe(`${MAIN_URL},postgresql://smdb:app%2Cpa%25ss@other.invalid:15434/smdb?sslmode=verify-full&sslrootcert=/data/db-certs/${COPY_FP.slice(0, 16)}.crt`);
     expect(bot().fleetJoin).toMatchObject({ host: 'main.invalid', port: 15432, fp: FIXTURE_FP, systemId: '7001', addresses: [expect.objectContaining({ host: 'other.invalid' })] });
     expect(fs.readdirSync(certDir).sort()).toEqual([`${COPY_FP.slice(0, 16)}.crt`, `${FIXTURE_FP.slice(0, 16)}.crt`].sort());
@@ -231,7 +231,7 @@ describe('O4: a join code in the Database URL is joined by the build', () => {
 
   it('C38: every other lane refuses a stored code at mergedEnvVars (T-28)', () => {
     envManager.setEnvVars('b', { DATA_BACKEND_URL: fakeJoinCode() });
-    expect(() => containerManager.mergedEnvVars(bot())).toThrow('The Database URL of B holds a join code the manager has not checked yet. Build the instance, or paste the code into Join in its Database window.');
+    expect(() => containerManager.mergedEnvVars(bot())).toThrow('The Database URL of B holds a join code the manager has not checked yet. Build the instance, or paste the code into Join on its Database screen.');
   });
 
   it('ensureFleetDataBackend mints no database for a list or a code', () => {
@@ -282,7 +282,7 @@ describe('routes', () => {
 
   it('validate-db refuses a list (T-47)', async () => {
     const r = await call('post', '/:id/validate-db', { url: `${MAIN_URL},postgresql://x:y@z:1/smdb` });
-    expect(r.body).toEqual({ success: true, ok: false, notTested: true, error: 'This value is a list of database addresses the manager writes from a join code; check them in the Database window.' });
+    expect(r.body).toEqual({ success: true, ok: false, notTested: true, error: 'This value is a list of database addresses the manager writes from a join code; check them on the Database screen.' });
   });
 
   it('GET /fleet-replica carries the join and the rebuild data', async () => {

@@ -39,7 +39,7 @@ import { fakeJoinCode, FIXTURE_FP, FIXTURE_PEM, resetDocker } from './join-fake'
 
 const SMDB = 'https://example.invalid/fake/super-modular-discord-bot';
 const REGISTRY = path.join(h.dir, 'instances.json');
-const NEXT = 'Joined the main at main.invalid:15432. The bot uses the 1 database address(es) from its next start (Apply on the card, or Restart).';
+const NEXT = 'Joined the main at main.invalid:15432. The bot uses the 1 database address(es) from its next start (Apply or Restart on the bot screen).';
 const realFetch = certSource.fetch;
 const bot = () => containerManager.getBot('b')!;
 
@@ -83,7 +83,7 @@ describe('joinFleet', () => {
     h.hook = { ok: false, status: 409, error: 'e1' };
     expect(await joinFleet(bot(), fakeJoinCode())).toEqual({
       success: true, addressCount: 1,
-      message: NEXT + ' The running bot keeps its data in files, so it uses the new database list from its next start (Apply on the card, or Restart).',
+      message: NEXT + ' The running bot keeps its data in files, so it uses the new database list from its next start (Apply or Restart on the bot screen).',
     });
   });
   it('inside a lock the caller holds, the join runs', async () => {

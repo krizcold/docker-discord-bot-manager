@@ -81,7 +81,7 @@ describe('A1 to A8, A10: one offer and what it records', () => {
     const rec = stored('c').addressesPush;
     expect(rec).toMatchObject({ digest: digest(URL1), state: 'refused', error: 'the list has no writable entry' });
     expect(JSON.stringify(rec)).not.toContain('secretpw');
-    expect(switchView(stored('c')).lines).toContain('The bot refused its new database list (the list has no writable entry); it uses the list from its next start (Apply on the card, or Restart).');
+    expect(switchView(stored('c')).lines).toContain('The bot refused its new database list (the list has no writable entry); it uses the list from its next start (Apply or Restart on the bot screen).');
   });
   it.each([
     ['A4 502 unknown', { ok: false, status: 502, unknown: true, error: 'Discord login not ready' }],
@@ -121,7 +121,7 @@ describe('A1 to A8, A10: one offer and what it records', () => {
     expect(calls()).toHaveLength(2);
   });
   it.each([
-    [true, ` The running bot keeps its data in files, so it uses the new database list from its next start (Apply on the card, or Restart).`],
+    [true, ` The running bot keeps its data in files, so it uses the new database list from its next start (Apply or Restart on the bot screen).`],
     [false, ` The bot keeps its data in files, and its settings keep it on files, so it does not use the new database list.`],
     [null, ` The running bot keeps its data in files, and the manager can't read the bot's settings, so it can't confirm whether the bot's next start uses the new database list.`],
   ] as const)('A7: the files text with next %s', (next, want) => {

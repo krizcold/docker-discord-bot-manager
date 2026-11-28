@@ -52,7 +52,7 @@ const R9 = 'The bot is stopped, and it enters maintenance only through its own a
 const R10 = 'The bot did not confirm it saved maintenance before it was turned off, so starting it would run its modules until it answers. Choose Running, then Maintenance; nothing was changed';
 const R11 = 'Docker did not say whether the bot is running, so nothing was changed; retry in a moment';
 const R12 = (err: string) => `The state change was not recorded, so nothing was changed: ${err}`;
-const R13 = (file: string) => `A restore of ${file} has not finished cleanly (its notice is on the Database window), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway`;
+const R13 = (file: string) => `A restore of ${file} has not finished cleanly (its notice is on the Database screen), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway`;
 const R13_FENCE = (f: FenceFound): string => {
   const w = fenceWords(f);
   const state = w.owned ? `The bot's database is READ-ONLY under ${w.state}, so` : `The bot's database is READ-ONLY, and ${w.state}.`;
@@ -368,7 +368,7 @@ export function finalVerdict(rows: SaveRows, f: MaintenanceSaveOrder, to: 'maint
   return { kind: v.kind, text: v.text + stale };
 }
 
-/** The State window's line while `acks` waits, per bot. */
+/** The State screen's line while `acks` waits, per bot. */
 const waitingLines = new Map<string, string>();
 
 /** One read of the save order, its expected set and its answers, as dbm_work in the bot's database. */
@@ -1106,7 +1106,7 @@ function postgresBackendOf(inst: InstanceConfig): boolean {
   }
 }
 
-// ─── The Database window's state line ───
+// ─── The Database screen's state line ───
 
 type LiveLogin = { down: true } | { ok: false; error: string } | { ok: true; login: dbLogin.BotLogin };
 

@@ -370,10 +370,10 @@ const T = {
   off: 'The bot is Off, and Migrate needs it running in Maintenance; choose Maintenance in State first; nothing was changed',
   unsettled: (state: string, err: string) => `The bot's change to ${state} is not confirmed yet (${err}), and Migrate waits for a confirmed Maintenance; nothing was changed`,
   stopped: 'The bot is stopped, and Migrate needs it running in Maintenance; start it, then press Migrate again; nothing was changed',
-  notice: (file: string) => `A restore of ${file} has not finished cleanly (its notice is on the Database window), so the migration was refused; restore a dump again, or dismiss the notice first; nothing was changed`,
+  notice: (file: string) => `A restore of ${file} has not finished cleanly (its notice is on the Database screen), so the migration was refused; restore a dump again, or dismiss the notice first; nothing was changed`,
   fence: (state: string, remedy: string | null) => `The bot's database is READ-ONLY (${state}), so the migration was refused; nothing was changed${remedy ? `; ${remedy}` : ''}`,
   fenceRead: (err: string) => `The manager can't confirm whether the bot's database is READ-ONLY (${err}), so the migration was refused; nothing was changed`,
-  switchH: (mode: string) => `A move of this database is recorded (${mode}); finish it or cancel it in the Database window before migrating; nothing was changed`,
+  switchH: (mode: string) => `A move of this database is recorded (${mode}); finish it or cancel it on the Database screen before migrating; nothing was changed`,
   switchV: 'This database is waiting to receive a main from another machine; stop receiving before migrating; nothing was changed',
   switchR: (machine: string) => `${machine} replaced this database as the main; rejoin this machine as a copy before migrating; nothing was changed`,
   switchC: 'Two main databases with the same generation are recorded; settle which one stays the main before migrating; nothing was changed',
@@ -762,7 +762,7 @@ export function resumeMigrations(): void {
   }
 }
 
-/** The State window's control: the direction, the confirm's destination and sharers, and why it is hidden or refused. */
+/** The State screen's control: the direction, the confirm's destination and sharers, and why it is hidden or refused. */
 export function migrateView(inst: InstanceConfig): {
   hidden: boolean; to: MigrateTo | null; refusal: string | null; destination: string | null; companion: boolean; sharers: string[];
   record: MigrateRecord | null; last: MigrateLast | null; fenced: boolean;

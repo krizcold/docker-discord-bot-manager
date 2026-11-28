@@ -8,23 +8,23 @@ export type WebAuthExit = { quit: true } | { leave: true; notice?: string; share
 
 type WebAuthKey = DialogKey & { escape?: boolean; return?: boolean };
 
-/** The options of the page's web auth select (index.html:1671 to :1673). */
+/** The options of the page's web auth select. */
 export const WEB_AUTH_MODES: Array<{ mode: WebAuthMode; label: string }> = [
   { mode: 'auto', label: 'Auto' },
   { mode: 'managed', label: 'Managed' },
   { mode: 'public', label: 'Public' },
 ];
 
-/** The select's title text (index.html:1670). */
+/** The select's title text. */
 export const WEB_AUTH_TITLE = "Public URL access: Auto detects self-authenticating bots, Managed puts the bot behind the stack's Authelia SSO login (optional MFA), Public disables auth. Applies on the bot's next Update or Build.";
 
-/** setBotWebAuth's texts (index.html:1971, :1972) and showNoAnswer('web auth change', true) (:1400). */
+/** setBotWebAuth's texts and showNoAnswer('web auth change', true). */
 export const WEB_AUTH_SAVED = 'Web auth mode saved: applies on the next Update or Build';
 export const WEB_AUTH_NO_ANSWER = "No answer from the manager, so the web auth change can't be confirmed. Check whether it took effect before trying again.";
 
 const label = (mode: WebAuthMode): string => WEB_AUTH_MODES.find((m) => m.mode === mode)?.label ?? mode;
 
-/** The mode the page's select shows (index.html:1668): the bot's webAuth, Auto when it has none. */
+/** The mode the page's select shows: the bot's webAuth, Auto when it has none. */
 export function webAuthOf(bot: Bot | undefined): WebAuthMode {
   const m = bot?.webAuth;
   return m === 'managed' || m === 'public' ? m : 'auto';

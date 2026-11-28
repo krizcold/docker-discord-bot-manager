@@ -382,14 +382,14 @@ function boundedContainerOp(t: ContainerTarget, paths: string[], argv: string[])
 }
 
 function stillRunning(p: string): any {
-  return { success: false, error: `An earlier delete or rename of ${p} may still be running in the container. Reload to see its result before trying again.` };
+  return { success: false, error: `An earlier delete or rename of ${p} may still be running in the container. Refresh (F) to see its result before trying again.` };
 }
 
 function unconfirmed(what: string): any {
   return {
     success: false,
     unconfirmed: true,
-    error: `The container did not answer within ${EXEC_TIMEOUT_MS / 1000} s, so whether the ${what} happened could not be confirmed yet. Reload to see the result.`,
+    error: `The container did not answer within ${EXEC_TIMEOUT_MS / 1000} s, so whether the ${what} happened could not be confirmed yet. Refresh (F) to see the result.`,
   };
 }
 
@@ -544,7 +544,7 @@ function safeDir(abs: string, realBase: string | null): SafeDir {
 // A data folder that Start on a new database or Put back set aside or is building.
 const KEPT_SEGMENT_RE = /^data\.(kept|new)-/;
 
-const keptFilesText = (p: string) => `${p} is kept data of this bot (Kept data in its Database window), and the Files panel does not change it; nothing was changed`;
+const keptFilesText = (p: string) => `${p} is kept data of this bot (Kept data on its Database screen), and the Files screen does not change it; nothing was changed`;
 
 /** Whether a segment of p below the base, or of the whole of p when it is not inside the base, names a kept folder. */
 function inKeptFolder(p: string, base: string | null): boolean {
@@ -1298,7 +1298,7 @@ export async function fsDelete(botId: string, target: string, reqPath: string): 
   const { stdout, stderr, code, timedOut } = await boundedContainerOp(t, [abs], ['sh', '-c', CONTAINER_DELETE, 'sh', abs]);
   if (timedOut) return unconfirmed('delete');
   if (code === KILLED_CODE) {
-    return { success: false, error: `The delete of ${abs} was stopped after ${CONTAINER_OP_BOUND_S} s; part of it may already be gone. Reload to see what remains.` };
+    return { success: false, error: `The delete of ${abs} was stopped after ${CONTAINER_OP_BOUND_S} s; part of it may already be gone. Refresh (F) to see what remains.` };
   }
   if (code !== 0) return { success: false, error: stderr.trim() || 'Failed to delete' };
   return { success: true, path: abs, removed: stdout.trim().split(/\r?\n/).pop() === 'removed' };
@@ -1323,7 +1323,7 @@ export async function fsRename(botId: string, target: string, fromPath: string, 
   if (code === EXISTS_CODE) return { success: false, exists: true, error: `${absTo} already exists; nothing was renamed` };
   if (code === IS_DIR_CODE) return { success: false, error: `${absTo} is a folder; nothing was renamed` };
   if (code === KILLED_CODE) {
-    return { success: false, error: `The rename was stopped after ${CONTAINER_OP_BOUND_S} s, so whether it happened could not be confirmed. Reload to see the result.` };
+    return { success: false, error: `The rename was stopped after ${CONTAINER_OP_BOUND_S} s, so whether it happened could not be confirmed. Refresh (F) to see the result.` };
   }
   if (code !== 0) return { success: false, error: stderr.trim() || 'Failed to rename' };
   return { success: true, from: absFrom, to: absTo };

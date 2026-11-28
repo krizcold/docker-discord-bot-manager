@@ -33,7 +33,7 @@ async function simple(ctx: Ctx, method: string, path: string, body?: unknown, hu
   emit(res, ctx.flags, human);
 }
 
-// confirmDeleteBot's text (index.html:2089 to :2097) for a delete that succeeded; emit calls this for any answer, so
+// confirmDeleteBot's text for a delete that succeeded; emit calls this for any answer, so
 // anything else is printed as JSON and emit's error line follows.
 function deleteHuman(body: unknown, keepData: boolean, keepEnv: boolean): void {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;

@@ -299,7 +299,7 @@ describe('NM42 R3, R5: a doubtful lane restore clears pushBroken only after its 
     const text = fleetBackup.getFleetRestoreError('a') as string;
     expect(text).toMatch(CLEARED_NOTICE);
     expect(text).not.toContain('restore a dump again');
-    expect(r.error).toMatch(/^The dump old\.dump was restored, but .*\. The bot stays in maintenance, and Running and Run the main here again are refused while the notice on the Database window stands: dismiss it to keep the restored data \(.*\), then press Run the main here again, which ends the hand-over without restoring again\. To restore old\.dump again or another dump instead, do the same, then restore with the bot in Maintenance or Off\. The other instances stopped for the restore stay stopped \(w\); start them by hand once the data is settled$/);
+    expect(r.error).toMatch(/^The dump old\.dump was restored, but .*\. The bot stays in maintenance, and Running and Run the main here again are refused while the notice on the Database screen stands: dismiss it to keep the restored data \(.*\), then press Run the main here again, which ends the hand-over without restoring again\. To restore old\.dump again or another dump instead, do the same, then restore with the bot in Maintenance or Off\. The other instances stopped for the restore stay stopped \(w\); start them by hand once the data is settled$/);
   });
 
   it('R5: only the doubtful notice fails to save: pushBroken stays', async () => {
@@ -370,7 +370,7 @@ describe('NM42 R3, R5: a doubtful lane restore clears pushBroken only after its 
     const sqlCount = pg.sql.length;
     const r = await fleetSwitch.cancelMove('a', true);
     expect(r.success).toBe(false);
-    expect(r.text).toBe('A restore of old.dump has not finished cleanly (its notice is on the Database window), so the hand-over was not cancelled and nothing was changed: this database would run as the main in that state. Dismiss the notice to keep the restored data, then cancel the hand-over again.');
+    expect(r.text).toBe('A restore of old.dump has not finished cleanly (its notice is on the Database screen), so the hand-over was not cancelled and nothing was changed: this database would run as the main in that state. Dismiss the notice to keep the restored data, then cancel the hand-over again.');
     expect(claimDb.genEvents.length).toBe(events);
     expect(pg.sql.length).toBe(sqlCount);
     expect(registryA().fleetDb.handover).toEqual(before);

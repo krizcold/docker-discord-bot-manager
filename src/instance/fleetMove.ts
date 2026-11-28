@@ -309,7 +309,7 @@ export async function receiveMain(botId: string): Promise<LaneOutcome> {
     if (admission) return refusal(admission);
   }
   if (noticeRefusal(botId, 'receiving was refused')) {
-    return refusal(`Receiving was refused and nothing was changed: a restore of ${fleetBackup.shownRestoreNoticeFile(botId)} has not finished cleanly here (its notice is on the Database window), and a push would replace the database that notice is about. Dismiss the notice, or restore a dump again, then press Receive.`);
+    return refusal(`Receiving was refused and nothing was changed: a restore of ${fleetBackup.shownRestoreNoticeFile(botId)} has not finished cleanly here (its notice is on the Database screen), and a push would replace the database that notice is about. Dismiss the notice, or restore a dump again, then press Receive.`);
   }
   const finish = await finishWaitingHandover(botId);
   const to = db.handover?.machine || 'another machine';
@@ -334,7 +334,7 @@ async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOut
   const handedOver = handedOverNoAddress(db.handover) ? db.handover : null;
   if (!handedOver) {
     if (rec.state !== 'off' || !rec.settled) {
-      return refusal(`Receiving replaces this machine's database, so the bot must be Off first (its state is ${NAME[rec.state]}${rec.settled ? '' : ', not confirmed'}); choose Off in the State window${NOTHING}`);
+      return refusal(`Receiving replaces this machine's database, so the bot must be Off first (its state is ${NAME[rec.state]}${rec.settled ? '' : ', not confirmed'}); choose Off on the State screen${NOTHING}`);
     }
     return receiveAdmitted(botId, inst, {});
   }
@@ -343,7 +343,7 @@ async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOut
     return refusal(`Receiving was refused and nothing was changed: taking the main back needs the bot in a confirmed Maintenance or Off, and its state is ${NAME[rec.state]}${rec.settled ? '' : ', not confirmed'}`);
   }
   const app = await containerManager.appContainerRunning(botId);
-  if (app === true) return refusal("Receiving was refused and nothing was changed: the bot runs here, and taking the main back needs docker to show it stopped. Press Stop on the bot's card, then Receive a main again.");
+  if (app === true) return refusal("Receiving was refused and nothing was changed: the bot runs here, and taking the main back needs docker to show it stopped. Press Stop on the bot screen, then Receive a main again.");
   if (app !== false) return refusal("Receiving was refused and nothing was changed: the manager can't confirm that the bot is stopped here (docker did not say whether it runs). Press Receive a main again.");
   const container = db.containerName;
   // tried: this press called the start, so a database left up by it is stopped again when no receive stands at the end.
@@ -694,7 +694,7 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
     args: [recvDsn(code, 'postgres', 'meta'), recvDsn(code, code.db, 'meta'), GEN_READ_SQL, `SELECT count(*) FROM smdb_manager.received WHERE push_id = ${sqlLiteral(code.recv.id)}`] });
   if (!probe.ok) {
     const reason = (probe.stderr.trim() ? lastLine(probe.stderr) : '') || probe.error || 'no answer';
-    if (LOGIN_RE.test(probe.stderr)) return out(refusal(`${where} refused the move code's login (${reason}): the code expired, receiving was stopped, a newer code replaced it, or a lane on that machine holds a write fence on its database. Check that machine's Database window, then press Receive again there; nothing was changed.`));
+    if (LOGIN_RE.test(probe.stderr)) return out(refusal(`${where} refused the move code's login (${reason}): the code expired, receiving was stopped, a newer code replaced it, or a lane on that machine holds a write fence on its database. Check that machine's Database screen, then press Receive again there; nothing was changed.`));
     return out(refusal(`${where} did not answer the move code's login (${reason})${NOTHING}`));
   }
   const lines = probe.stdout.trim().split('\n').map(l => l.trim());
@@ -761,7 +761,7 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
   const compared = meta ? withoutAddresses(meta.counts) : null;
   const checked = compared ? `${Object.keys(compared).length} tables and ${Object.values(compared).reduce((a, b) => a + b, 0)} rows` : 'every table';
   let text = `The database was pushed to ${machine} and checked: ${checked}, with the same counts and checksums on both.`;
-  text += ` ${machine} is the main now (generation ${target}); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of ${machine}; a dump of its database from before the push is kept with the backups (${file || 'none'}).`;
+  text += ` ${machine} is the main now (generation ${target}); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of ${machine}; a dump of its database from before the push is kept with the backups (${file || 'none'}).`;
   if (doneError) text += ` The manager could not record this (${doneError}); if the rebuild does not start, press Rejoin as a copy.`;
   let stopped = true;
   if (await containerManager.appContainerRunning(botId) === true) {
@@ -913,7 +913,7 @@ export async function moveOut(botId: string, confirm: boolean): Promise<LaneOutc
   }
   const marked = saveSwitch(botId, { handover: { mode: 'file', file, phase: 'done', at: new Date().toISOString() } });
   if (marked) return refusal(`The move could not be recorded (${marked}); the dump ${file} was kept and nothing else was changed`, 500);
-  let text = `The backup ${file} is ready and is downloading. Upload it in the other machine's manager (Upload a backup in the bot's Database window), then restore it there with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
+  let text = `The backup ${file} is ready in this bot's backups folder. Copy only the dump to the other machine's backups folder for that bot, rename it there from pre-move-<time>.dump to moved-<time>.dump, and restore it with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
   if (await containerManager.appContainerRunning(botId) === true) {
     const stop = await stopBotForLane(botId, 'move-out');
     if (!stop.success && stop.error !== 'Bot is not running') text += ` The bot here did not stop (${stop.error}); stop it, then press Rejoin as a copy.`;

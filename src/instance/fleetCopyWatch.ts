@@ -414,7 +414,7 @@ export function stopFleetCopyWatch(): void {
   interval = null;
 }
 
-/** The Database window's data about the join. */
+/** The Database screen's data about the join. */
 export function joinView(instance: InstanceConfig): Record<string, unknown> | null {
   const j = instance.fleetJoin;
   const owed = joinOwedText(instance);
@@ -443,7 +443,7 @@ function rebuiltLine(instance: InstanceConfig): string | null {
   return `The copy was rebuilt automatically (the run started ${utcText(a.since)}). ${outcome}${retry}`;
 }
 
-/** The Database window's data about the rebuild: the last verdict's line, the hold, and each owner message's outcome. */
+/** The Database screen's data about the rebuild: the last verdict's line, the hold, and each owner message's outcome. */
 export function rebuildView(instance: InstanceConfig): Record<string, unknown> | null {
   const rec = instance.fleetDbReplica;
   if (!rec && !instance.fleetCopyAlerts) return null;

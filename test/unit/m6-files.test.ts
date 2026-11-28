@@ -52,7 +52,7 @@ const written = (p: string, bytes = 13) => ok({ success: true, path: p, bytes })
 // unconfirmed (terminal.ts:390) with EXEC_TIMEOUT_MS 15000 (:34).
 const unconfirmed = (what: string) => ok({
   success: false, unconfirmed: true,
-  error: `The container did not answer within 15 s, so whether the ${what} happened could not be confirmed yet. Reload to see the result.`,
+  error: `The container did not answer within 15 s, so whether the ${what} happened could not be confirmed yet. Refresh (F) to see the result.`,
 });
 // refusedWhileMigrating (bots.ts:113) with MIGRATE_GATE.files (containerManager.ts:799).
 const migrating = () => refused(409, { success: false, error: 'A data migration to Postgres is open on this bot, so its files cannot change until it ends; nothing was changed' });
@@ -610,7 +610,7 @@ describe('m6 files: new file, new folder, rename, delete', () => {
   });
 
   it('a rename stopped at its bound says it cannot be confirmed (terminal.ts:1276)', async () => {
-    const f = base().on('POST', RENAME, ok({ success: false, error: 'The rename was stopped after 12 s, so whether it happened could not be confirmed. Reload to see the result.' }));
+    const f = base().on('POST', RENAME, ok({ success: false, error: 'The rename was stopped after 12 s, so whether it happened could not be confirmed. Refresh (F) to see the result.' }));
     const v = await openFiles(f);
     await v.press(...toConfig, 'r', END);
     await v.type('2');
@@ -666,9 +666,9 @@ describe('m6 files: new file, new folder, rename, delete', () => {
       expect(v.sent('POST', DELETE)).toEqual([{ target: C, path: '/x.log' }]);
       v.unmount();
     };
-    await run(ok({ success: false, error: 'The delete of /x.log was stopped after 12 s; part of it may already be gone. Reload to see what remains.' }),
+    await run(ok({ success: false, error: 'The delete of /x.log was stopped after 12 s; part of it may already be gone. Refresh (F) to see what remains.' }),
       "Can't confirm the delete of /x.log: The delete of /x.log was stopped after 12 s; part of it may already be gone.");
-    await run(ok({ success: false, error: 'An earlier delete or rename of /x.log may still be running in the container. Reload to see its result before trying again.' }),
+    await run(ok({ success: false, error: 'An earlier delete or rename of /x.log may still be running in the container. Refresh (F) to see its result before trying again.' }),
       'An earlier delete or rename of /x.log may still be running in the container.');
     await run(unconfirmed('delete'), "Can't confirm the delete of /x.log: The container did not answer within 15 s");
     await run(ok({ success: false, error: 'Container does not belong to this bot' }), 'Container does not belong to this bot');

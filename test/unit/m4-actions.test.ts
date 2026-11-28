@@ -34,7 +34,7 @@ const configConflict = (fleetBackup: unknown) => refused(409, { success: false, 
 // GET restore-preview (bots.ts:1760 to 1771, previewFleetRestore fleetBackup.ts:1703 to 1719).
 const preview = (instances: unknown[]) => ok({ success: true, instances });
 // POST restore (bots.ts:1779 to 1811).
-const NOTE = 'The bot stays in its state until you choose Running in its State window. Then the bot loads the restored data: a process of it that ran before the restore, on this machine or another, restarts itself first. The State window says whether the bot here confirmed its restart.';
+const NOTE = 'The bot stays in its state until you choose Running on its State screen. Then the bot loads the restored data: a process of it that ran before the restore, on this machine or another, restarts itself first. The State screen says whether the bot here confirmed its restart.';
 const steps = (over: Record<string, unknown> = {}) => ({
   restored: true, preRestoreDump: 'pre-restore-2026-11-14.dump', guildsRaised: ['g1', 'g2'], claimRaisedTo: 9, claimFloor: 8, shardClaimsRaised: 3, shardClaimsExpired: 4,
   counts: { result: 'matched', tables: 12, rows: 3400 }, botState: 'maintenance', stopped: ['b2'], restarted: ['b2'], ...over,
@@ -249,9 +249,9 @@ describe('m4 restore', () => {
   it('the success texts of restoreFleetBackupFile', () => {
     const t = (s: Record<string, unknown>, file = FILE1) => restoreOutcome(file, { ok: true, value: { success: true, steps: steps(s), note: 'N' } }).text;
     expect(t({ preRestoreDump: null, counts: { result: 'skipped', tables: 3, rows: 9 }, shardClaimsRaised: undefined, shardClaimsExpired: 2, botState: 'off', generation: 5 }, FILE2)).toBe(
-      'Restore complete: no safety dump (the database was missing), 3 tables and 9 rows restored, not compared (this uploaded backup has no counts file), no claim number raised (none was used before), 2 restored shard claim(s) expired, the bot stays off, stopped 1, restarted 1. This machine is the main now (generation 5); the Database screen shows whether the owner was sent a switch notice. N');
+      'Restore complete: no safety dump (the database was missing), 3 tables and 9 rows restored, not compared (this moved- dump has no counts file, and the rows in it could not be counted), no claim number raised (none was used before), 2 restored shard claim(s) expired, the bot stays off, stopped 1, restarted 1. This machine is the main now (generation 5); the Database screen shows whether the owner was sent a switch notice. N');
     expect(t({ counts: { result: 'skipped', text: 'psql failed' }, shardClaimsRaised: undefined, shardClaimsExpired: undefined, generation: 6 })).toContain(
-      ', not compared (this uploaded backup has no counts file), and the restored tables could not be counted (psql failed), 2 guild(s) raised to claim 9');
+      ', not compared (this moved- dump has no counts file, and the rows in it could not be counted), and the restored tables could not be counted (psql failed), 2 guild(s) raised to claim 9');
     expect(t({ generation: 6 })).toContain(". The database's main generation is 6 now, above the dump's and the one it had before the restore");
     expect(restoreSharersText({ ok: true, value: { success: true, instances: [{ id: 'b1', displayName: 'mybot', running: true }] } }, 'b1')).toBe('No other instance on this manager shares it');
     expect(restoreSharersText({ ok: true, value: { success: true, instances: [{ id: 'b3', displayName: 'x', running: null }] } }, 'b1')).toContain('x (docker did not answer)');
@@ -260,7 +260,7 @@ describe('m4 restore', () => {
   it('the question allows a dump with no counts file only when its rows could not be counted (NM52)', () => {
     const [head, body] = restoreConfirmLines(FILE1, 'S');
     expect(head).toBe(`Restore "${FILE1}"?`);
-    expect(body).toContain(' A dump whose counts file is missing (an uploaded backup whose rows could not be counted has none and is allowed), unreadable or does not fit the dump is refused before anything changes.');
+    expect(body).toContain(' A dump whose counts file is missing (a moved- dump has none and is allowed: the restore counts the rows in the dump itself, and compares nothing when they cannot be counted), unreadable or does not fit the dump is refused before anything changes.');
   });
 });
 

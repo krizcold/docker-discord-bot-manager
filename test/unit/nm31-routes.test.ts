@@ -256,7 +256,7 @@ describe('nm31 routes: code review 1, fix 2', () => {
     await layer.route.stack[layer.route.stack.length - 1].handle({ params, query: {}, body }, res);
     return { status: res.statusCode, body: res.body };
   };
-  const gate = (what: string) => `Start on a new database did not finish on this bot, so ${what} is refused until it does; open the Database window to run it again; nothing was changed`;
+  const gate = (what: string) => `Start on a new database did not finish on this bot, so ${what} is refused until it does; open the Database screen to run it again; nothing was changed`;
 
   async function openNewStart(): Promise<void> {
     await seedExternal('a');

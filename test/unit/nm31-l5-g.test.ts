@@ -56,7 +56,7 @@ import { COPY_PEM, FIXTURE_PEM, fakeJoinRecord } from './join-fake';
 import type { KeptOpRecord } from '../../src/types';
 
 const names = () => newStartNames({ sanitizedName: 'bota' }, dataDirOf('a'), NOW);
-const gate = (what: string) => `Start on a new database did not finish on this bot, so ${what} is refused until it does; open the Database window to run it again; nothing was changed`;
+const gate = (what: string) => `Start on a new database did not finish on this bot, so ${what} is refused until it does; open the Database screen to run it again; nothing was changed`;
 const sharerGate = (action: string) => `Bot a's Start on a new database did not finish, and this bot uses the same database, so ${action} is refused until it does; nothing was changed`;
 const envGate = (keys: string) => `Start on a new database did not finish on this bot, so ${keys} cannot change until it does; nothing was changed`;
 const KEPT_BY = "it is kept by Bot a's Kept data";
@@ -220,7 +220,7 @@ describe('nm31 l5 g: a restore on a bot that shares an open record', () => {
       expect(fleetBackup.getFleetFenceStuck('b')).not.toBeNull();
     }, TEST_WAIT_MS);
     const head = 'The database is READ-ONLY (a write fence was not lifted); whether a restart clears it could not be confirmed (its saved configuration could not be read); it belongs to a restore (started 2023-11-14 22:13 UTC), and ';
-    expect(fleetBackup.getFleetFenceStuck('a')).toBe(`${head}finish Start on a new database in the Database window${RETRY}`);
-    expect(fleetBackup.getFleetFenceStuck('b')).toBe(`${head}finish the other bot's operation in its Database window${RETRY}`);
+    expect(fleetBackup.getFleetFenceStuck('a')).toBe(`${head}finish Start on a new database on the Database screen${RETRY}`);
+    expect(fleetBackup.getFleetFenceStuck('b')).toBe(`${head}finish the other bot's operation on its Database screen${RETRY}`);
   });
 });

@@ -153,14 +153,14 @@ describe('B12-2 review: the login rows and gateway files follow the gateway that
     for (const r of rows) expect(r.inactive).toBeUndefined();
   });
 
-  it('the note names the bot-card Auth control only when the bot has a public URL', async () => {
+  it("the note names the bot screen's Web login only when the bot has a public URL", async () => {
     const { buildWizardEnvList } = await import('../../src/env/envList');
     const noUrl = buildWizardEnvList(repo, { gateway: { dropped: true, webAuth: 'auto', publicUrl: false } as never }).vars.find(v => v.key === 'WEBUI_USER')!;
-    expect(noUrl.inactive).not.toMatch(/bot card/);
+    expect(noUrl.inactive).not.toMatch(/Web login/);
     expect(noUrl.inactive).toMatch(/bots web-auth <id> public/);
     expect(noUrl.inactive).toMatch(/BOT_PORT_BIND/);
     const withUrl = buildWizardEnvList(repo, { gateway: { dropped: true, webAuth: 'auto', publicUrl: true } as never }).vars.find(v => v.key === 'WEBUI_USER')!;
-    expect(withUrl.inactive).toMatch(/bot card/);
+    expect(withUrl.inactive).toMatch(/Web login \(W on the bot screen\) is set to Public/);
   });
 
   it('the config editor leaves out an unsaved gateway file and keeps a saved one, marked not used', async () => {

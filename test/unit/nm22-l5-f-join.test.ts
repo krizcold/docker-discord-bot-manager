@@ -73,7 +73,7 @@ const PROBE_REFUSED = `psql: error: connection to server at "main.invalid" (192.
 const JOIN_MINT = (reason: string) => `The main at main.invalid:15432 could not make a login for this machine (${reason}); nothing was changed.`;
 const NO_OWN_LOGIN = "this machine's own login to the main is not stored; press Re-seed (or Join, on a machine without a copy) to get a new one; if the main still has this machine's earlier login, the answer names it";
 const NO_LOGIN_TEXT = `${NO_OWN_LOGIN.charAt(0).toUpperCase()}${NO_OWN_LOGIN.slice(1)}.`;
-const ADDR_TAKEN = `its address copy.invalid:15433 is listed on the main for the machine login ${OTHER}. If no machine uses that address under that login any more, remove the login ${OTHER} in the main's Database window; this machine then adds its address at its next hourly check`;
+const ADDR_TAKEN = `its address copy.invalid:15433 is listed on the main for the machine login ${OTHER}. If no machine uses that address under that login any more, remove the login ${OTHER} on the main's Database screen; this machine then adds its address at its next hourly check`;
 
 const base = (over: Record<string, unknown> = {}) => ({
   id: ID, sanitizedName: 'b', displayName: 'B', titleName: 'B', status: 'running', sourceType: 'git', sourceUrl: SMDB,

@@ -298,7 +298,7 @@ describe('L5 c: Take over', () => {
   it('a restore notice in memory: the bot not started', async () => {
     h.memoryNotice = 'x.dump';
     const r = await takeOverMain('c');
-    expect(r.text).toContain(" The bot was not started: the old main's restore had not finished, and its notice is on the Database window.");
+    expect(r.text).toContain(" The bot was not started: the old main's restore had not finished, and its notice is on the Database screen.");
     expect(h.events).not.toContain('order:running');
   });
 

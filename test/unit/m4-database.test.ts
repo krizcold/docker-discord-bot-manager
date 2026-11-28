@@ -251,7 +251,7 @@ describe('m4 the three layouts', () => {
     await v.until('This copy follows the main and never takes over by itself.');
     await v.until('Receiver: streaming, replay lag 75.2s - a take-over now would lose that much');
     await v.until('Last backup of this copy: copy-hourly-2026-11-14T09-00-00-000Z.dump at 2026-11-14 09:00 UTC, holding changes up to 2026-11-14 08:59 UTC.');
-    await v.until('The bot on this instance learns its copy when its container is next recreated: Apply on the card (in place) or Restart.');
+    await v.until('The bot on this instance learns its copy when its container is next recreated: Apply (in place) or Restart on the bot screen.');
     await v.until('Move A move is recorded: a push to contabo, not finished.');
     await v.until('Earlier database backups Backups kept on this machine: dumps of the live copy (copy-) and dumps taken while this machine held the main database.');
     await v.until(`Folder on the host: ${ROOT}/backups/b1/fleet-postgres Dump: copy-hourly-2026-11-14T09-00-00-000Z.dump`);

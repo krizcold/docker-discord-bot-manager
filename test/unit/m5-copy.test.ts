@@ -473,7 +473,7 @@ describe('m5 Remove replica', () => {
   it('the question says a later live copy takes the kept volume and a data-deleting removal deletes it (NM56)', () => {
     expect(removeQuestion('s1')).toEqual([
       'Remove this copy?',
-      "The data volume is kept, but the MAIN keeps this copy's replication slot (s1), which retains WAL until it is dropped there: the main's Database window lists it with a Drop action once nothing streams on it. A later live copy here takes this volume again, unless it is Kept data, and asks before clearing it; removing the bot without keeping its data deletes it.",
+      "The data volume is kept, but the MAIN keeps this copy's replication slot (s1), which retains WAL until it is dropped there: the main's Database screen lists it with a Drop action once nothing streams on it. A later live copy here takes this volume again, unless it is Kept data, and asks before clearing it; removing the bot without keeping its data deletes it.",
     ]);
     expect(removeQuestion(null)[1]).toContain("this copy's replication slot, which retains WAL");
   });

@@ -30,7 +30,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import { copyFixture, fake, freshDb, h, mainFixture, resetHarness, scripts, seedDbs, stored, writeRegistry } from './switch-harness';
 
 const NOTHING = '; nothing was changed';
-const S_HANDOVER = "The main database on this machine is stopped, and the live copy on copy.example holds every change it had. Open copy.example's manager and press Take over in the bot's Database window. This machine rejoins as a copy of copy.example by itself once copy.example is the main; until then its database stays stopped, unless you Cancel the hand-over.";
+const S_HANDOVER = "The main database on this machine is stopped, and the live copy on copy.example holds every change it had. Open copy.example's manager and press Take over on the bot's Database screen. This machine rejoins as a copy of copy.example by itself once copy.example is the main; until then its database stays stopped, unless you Cancel the hand-over.";
 
 beforeEach(() => {
   resetHarness();
@@ -122,7 +122,7 @@ describe('O1 Hand over', () => {
   });
 
   it('H10: the slot is absent', async () => {
-    expect((await go('slot_x')).text).toBe(`No copy uses the slot slot_x any more; reload the Database window and pick a copy that is streaming${NOTHING}`);
+    expect((await go('slot_x')).text).toBe(`No copy uses the slot slot_x any more; open the Database screen again and pick a copy that is streaming${NOTHING}`);
   });
 
   it('H11: the slot inactive, or not streaming', async () => {
@@ -271,7 +271,7 @@ describe('O1 Hand over', () => {
     const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation((id, p) => { if (p.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, p); });
     const r = await go();
     spy.mockRestore();
-    expect(r.text).toBe(`${S_HANDOVER} The manager could not record this (disk full); press the same button again to finish recording it.`);
+    expect(r.text).toBe(`${S_HANDOVER} The manager could not record this (disk full); choose the same action again to finish recording it.`);
     expect(stored('a').fleetDb.handover).toMatchObject({ phase: 'waiting' });
   });
 
@@ -305,7 +305,7 @@ describe('O1 Hand over', () => {
       writeRegistry({ a: mainFixture(where === 'mem' ? {} : { fleetRestoreError: notice }) });
       h.memoryNotice = where === 'reg' ? null : 'mem.dump';
       const file = where === 'reg' ? 'reg.dump' : 'mem.dump';
-      expect((await go()).text).toBe(`A restore of ${file} has not finished cleanly (its notice is on the Database window), so the hand-over was refused and nothing was changed: the database would move in that state. Restore a dump again, or dismiss the notice, first.`);
+      expect((await go()).text).toBe(`A restore of ${file} has not finished cleanly (its notice is on the Database screen), so the hand-over was refused and nothing was changed: the database would move in that state. Restore a dump again, or dismiss the notice, first.`);
       expect(h.events).toEqual([]);
     }
   });

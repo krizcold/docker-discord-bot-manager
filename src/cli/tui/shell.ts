@@ -46,7 +46,7 @@ export function shellBanner(container: string, columns: number): string {
   return lines.join('\n') + '\n\n';
 }
 
-/** The running containers of a containers answer, by the page's rule (index.html:5366). */
+/** The running containers of a containers answer, by the page's rule. */
 export function runningContainers(list: Container[]): Container[] {
   return list.filter((c) => !!c && typeof c.name === 'string' && c.name !== '' && /run/i.test(String(c.state ?? '')));
 }

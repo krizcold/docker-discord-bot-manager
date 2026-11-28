@@ -265,7 +265,7 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
   it('Rejoin as a copy with a pasted code', async () => {
     expect(await pasted()).toEqual({ success: true, started: true });
     await settled();
-    expect(await note()).toContain('Joined the main at main.invalid:15432. The bot uses the 2 database address(es) from its next start; choose Running in the State window to start it.');
+    expect(await note()).toContain('Joined the main at main.invalid:15432. The bot uses the 2 database address(es) from its next start; choose Running on the State screen to start it.');
     expectJoined();
     expect(bot().fleetJoin?.code).toBe(fakeJoinCode());
   });
@@ -445,7 +445,7 @@ describe('R2: each failed step of the join', () => {
     expect(bot().fleetDbReplica).toMatchObject({ containerName: 'a-fleet-postgres-replica' });
     expect(bot().fleetJoin?.pending).toBeDefined();
     expect(bot().fleetDb).toBeUndefined();
-    expect(await note()).toMatch(/The copy runs, but joining main\.invalid did not finish \(.*\), so the bot's database list is not written and the bot does not start\. The manager tries again every 5 minutes; Join with the current main's join code in the Database window tries now\.$/);
+    expect(await note()).toMatch(/The copy runs, but joining main\.invalid did not finish \(.*\), so the bot's database list is not written and the bot does not start\. The manager tries again every 5 minutes; Join with the current main's join code on the Database screen tries now\.$/);
     expect(await note()).toMatch(why);
     if (!why.source.includes('join finished') && !why.source.includes('could not be saved')) expect(bot().fleetJoin?.pending?.error).toMatch(why);
     if (!why.source.includes('env store')) {
@@ -460,12 +460,12 @@ describe('R2: each failed step of the join', () => {
     expectJoined();
   });
 
-  it('the rejoin with the note ended keeps the reason in the Database window and in the refusal', async () => {
+  it('the rejoin with the note ended keeps the reason on the Database screen and in the refusal', async () => {
     h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
     await pasted();
     await settled();
     const text = joinOwedText(bot())!;
-    expect(text).toMatch(/is not written yet \(Can't reach the main at main\.invalid:15432 \(connection refused\); .*\), so the bot does not start; the manager tries again every 5 minutes, and Join with the current main's join code in the Database window tries now$/);
+    expect(text).toMatch(/is not written yet \(Can't reach the main at main\.invalid:15432 \(connection refused\); .*\), so the bot does not start; the manager tries again every 5 minutes, and Join with the current main's join code on the Database screen tries now$/);
     expect(joinView(bot())).toMatchObject({ owed: `${text}.`, host: 'main.invalid' });
   });
 
@@ -561,10 +561,10 @@ describe('R2: each failed step of the join', () => {
     await settled();
     docker.main.fail = '';
     const r = await fleetReplica.removeFleetReplica(bot());
-    expect(r).toMatchObject({ success: true, warning: expect.stringContaining("The bot does not start until this machine joins a main: paste the current main's join code into Join in the Database window.") });
+    expect(r).toMatchObject({ success: true, warning: expect.stringContaining("The bot does not start until this machine joins a main: paste the current main's join code into Join on the Database screen.") });
     expect(rawReg().fleetJoin.code).toBe('');
     expect(bot().fleetJoin?.pending).toBeDefined();
-    await expectHeld(/press Join with the current main's join code in the Database window/);
+    await expectHeld(/press Join with the current main's join code on the Database screen/);
     expect(joinOwedText(bot())).not.toContain('5 minutes');
     expect(joinView(bot())).toMatchObject({ codeUnreadable: false });
     await runFleetCopyTick();
@@ -738,7 +738,7 @@ describe('review 1: what the half state holds and says', () => {
       docker.events.length = 0;
       await runFleetCopyTick();
       expect(docker.events).not.toContain('main-probe');
-      expect(joinOwedText(bot())).toMatch(/so the bot does not start; press Join with the current main's join code in the Database window$/);
+      expect(joinOwedText(bot())).toMatch(/so the bot does not start; press Join with the current main's join code on the Database screen$/);
     }
     fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...reg, keptOp: { ...op, op: 'delete' } } } }, null, 2));
     expect(joinOwedText(bot())).toContain('every 5 minutes');
@@ -776,7 +776,7 @@ describe('review 1: what the half state holds and says', () => {
     docker.main.fail = '';
     docker.statusProbe = null;
     docker.running = 'false';
-    expect(await fleetReplica.reseedStandby(bot())).toEqual({ success: false, error: "The standby container is not running, so it cannot be verified as an unpromoted copy; press Join with the current main's join code in the Database window, which starts it" });
+    expect(await fleetReplica.reseedStandby(bot())).toEqual({ success: false, error: "The standby container is not running, so it cannot be verified as an unpromoted copy; press Join with the current main's join code on the Database screen, which starts it" });
   });
 
   it('Re-seed of a copy that does not answer names Join', async () => {
@@ -791,7 +791,7 @@ describe('review 1: what the half state holds and says', () => {
     await pasted();
     await settled();
     docker.running = 'false';
-    expect((await fleetReplica.cancelReplicaSeed(bot())).error).toContain("Dismissing this note keeps the copy, and pressing Join with the current main's join code in the Database window starts its container.");
+    expect((await fleetReplica.cancelReplicaSeed(bot())).error).toContain("Dismissing this note keeps the copy, and pressing Join with the current main's join code on the Database screen starts its container.");
   });
 
   it('a Re-seed that stopped and could not start the copy again names Join', async () => {
@@ -802,7 +802,7 @@ describe('review 1: what the half state holds and says', () => {
     h.upFail = 'compose up failed';
     expect(await fleetReplica.reseedStandby(bot())).toEqual({ success: true, started: true });
     await settled();
-    expect(bot().fleetDbReplicaSeed?.lastError).toMatch(/starting the copy again also failed \(.*\), so press Join with the current main's join code in the Database window, which starts it$/);
+    expect(bot().fleetDbReplicaSeed?.lastError).toMatch(/starting the copy again also failed \(.*\), so press Join with the current main's join code on the Database screen, which starts it$/);
   });
 
   it('Remove of a copy that does not answer does not send the operator to Start', async () => {
@@ -872,7 +872,7 @@ describe('R3: the mark that a lane stopped the running bot', () => {
     writeState(main({ laneStoppedAt: undefined }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
     await pasted();
     await settled();
-    expect(await note()).toContain('choose Running in the State window, then press Start if it is still stopped');
+    expect(await note()).toContain('choose Running on the State screen, then press Start on the bot screen if it is still stopped');
     await runMaintenanceOrder(ID, 'running', '');
     expect(h.starts).toEqual([]);
   });
@@ -883,7 +883,7 @@ describe('R4: the copy with no join code and no mode key, as the live fleet hold
     containerName: 'a-fleet-postgres-replica', volume: 'a-fleet-postgres-replica-data', slot: 'fleet_standby_a', primaryHost: 'main.invalid', primaryPort: 15432,
     publicHost: 'old.invalid', hostPort: 15433, certHost: 'old.invalid', user: 'smdb', db: 'smdb', seededAt: 1_700_000_000_000, seededBy: 1,
   };
-  const OWED = /^This machine holds a live copy of main\.invalid:15432's database and no join code, so the manager has no database list for the bot and does not start it; press Join with the current main's join code in the Database window/;
+  const OWED = /^This machine holds a live copy of main\.invalid:15432's database and no join code, so the manager has no database list for the bot and does not start it; press Join with the current main's join code on the Database screen/;
   const broken = (over: Record<string, unknown> = {}) => writeState(main({
     fleetDb: undefined, laneStoppedAt: undefined, envVars: { OTHER: 'kept' }, fleetDbReplica: REPLICA,
     maintenance: { state: 'running', message: '', orderedAt: 'x', settled: true, hook: 'none', login: 'not-managed', savedByBot: 'maintenance' }, ...over,
@@ -897,7 +897,7 @@ describe('R4: the copy with no join code and no mode key, as the live fleet hold
 
   it('a pasted Join repairs it, and then Start is open', async () => {
     const r = await joinFleet(bot(), fakeJoinCode());
-    expect(r).toMatchObject({ success: true, message: expect.stringContaining('from its next start; press Start to start it.') });
+    expect(r).toMatchObject({ success: true, message: expect.stringContaining('from its next start; press Start on the bot screen to start it.') });
     expectJoined();
   });
 

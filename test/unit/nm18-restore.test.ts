@@ -280,13 +280,13 @@ const RESET = 'ERROR:  connection reset by peer';
 const BACK = (p: string) => `the pre-restore dump ${p} holds the database as it was`;
 const STOPPED = '. The other instances stopped for the restore stay stopped (w); start them by hand once the data is settled';
 const N_COUNTS = (ct: string, p: string) => `Restore of old.dump ran, but ${ct}. The bot's login stays blocked, so the bot writes nothing, and the other instances stopped for the restore stay stopped (w). Running is refused until you restore a dump again (${BACK(p)}) or dismiss this notice to keep the restored data`;
-const E_COUNTS = (ct: string, p: string) => `The dump old.dump was restored, but ${ct}. The bot stays in maintenance, and Running is refused while the notice on the Database window stands: restore a dump again (${BACK(p)}), or dismiss the notice to keep the restored data${STOPPED}`;
+const E_COUNTS = (ct: string, p: string) => `The dump old.dump was restored, but ${ct}. The bot stays in maintenance, and Running is refused while the notice on the Database screen stands: restore a dump again (${BACK(p)}), or dismiss the notice to keep the restored data${STOPPED}`;
 const NOTHING = 'so the manager cannot check what it restores and the restore was refused (nothing was changed); restore another dump';
 const T11 = (f: string) => `The dump ${f} has no counts file (${f}.json), ${NOTHING}`;
 const T12 = (e: string) => `The counts file of the dump old.dump could not be read (${e}), ${NOTHING}`;
 const T14 = (detail: string) => `The counts file of the dump old.dump records tables the dump does not hold, so the restore was refused, and nothing was changed: ${detail}`;
 const PENDING = /^Restore of old\.dump has not finished: .*restore a dump again before choosing Running \(the pre-restore dump is pre-restore-[^)]+\.dump\)$/;
-const R13 = 'A restore of old.dump has not finished cleanly (its notice is on the Database window), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway';
+const R13 = 'A restore of old.dump has not finished cleanly (its notice is on the Database screen), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway';
 const RETRY = 'running a restore again with the bot in Maintenance or Off retries the lift';
 
 /** Refused at P0j: no lock, no TOC read, nothing run. */
@@ -351,7 +351,7 @@ const ROWS: Row[] = [
   { id: 'Q1 a valid counts file that names the dump', check: r => { expect(r.success).toBe(true); expect(claimDb.tocReads).toBe(1); } },
   { id: 'Q2 no counts file', setup: () => fs.rmSync(metaPath()), check: r => atAdmission(r, T11('old.dump')) },
   {
-    id: 'Q3 an uploaded dump with no counts file goes on', file: MOVED, setup: () => fs.writeFileSync(path.join(DIR, MOVED), 'dump'),
+    id: 'Q3 a moved- dump with no counts file goes on', file: MOVED, setup: () => fs.writeFileSync(path.join(DIR, MOVED), 'dump'),
     check: r => { expect(r.success).toBe(true); expect(dropped()).toBe(true); expect(r.steps.counts.result).toBe('unrecorded'); },
   },
   { id: 'Q4 the counts file cannot be read', setup: () => { fs.rmSync(metaPath()); fs.mkdirSync(metaPath()); }, check: r => atAdmission(r, /^The counts file of the dump old\.dump could not be read \(EISDIR: .*\), so the manager cannot check what it restores and the restore was refused \(nothing was changed\); restore another dump$/) },
@@ -362,7 +362,7 @@ const ROWS: Row[] = [
     check: r => atAdmission(r, 'The counts file old.dump.json names the dump other.dump, so it does not describe this dump and the restore was refused (nothing was changed); restore another dump'),
   },
   {
-    id: 'Q8 an uploaded dump with a counts file is compared', file: MOVED, setup: () => { fs.writeFileSync(path.join(DIR, MOVED), 'dump'); writeDumpMeta(DIR, MOVED); },
+    id: 'Q8 a moved- dump with a counts file is compared', file: MOVED, setup: () => { fs.writeFileSync(path.join(DIR, MOVED), 'dump'); writeDumpMeta(DIR, MOVED); },
     check: r => { expect(r.success).toBe(true); expect(r.steps.counts).toEqual(MATCHED); },
   },
   { id: 'Q9 every recorded table is listed with its data', check: r => { expect(r.success).toBe(true); expect(pg.events).toContain('fence'); } },
@@ -444,17 +444,17 @@ const ROWS: Row[] = [
     },
   },
   {
-    id: 'Q24 an uploaded dump without a counts file: totals, not compared', file: MOVED, setup: () => fs.writeFileSync(path.join(DIR, MOVED), 'dump'),
+    id: 'Q24 a moved- dump without a counts file: totals, not compared', file: MOVED, setup: () => fs.writeFileSync(path.join(DIR, MOVED), 'dump'),
     check: r => {
       succeeded(r, { result: 'unrecorded', tables: 2, rows: 3, text: null });
-      expect(logs.log).toContain(`[FleetBackup] Restore of ${MOVED} on bot-a-postgres: the uploaded backup has no counts file, so the restored 2 tables and 3 rows were not compared`);
+      expect(logs.log).toContain(`[FleetBackup] Restore of ${MOVED} on bot-a-postgres: the moved- dump has no counts file and the rows in it could not be counted, so the restored 2 tables and 3 rows were not compared`);
     },
   },
   {
-    id: 'Q25 an uploaded dump without a counts file whose count fails', file: MOVED, setup: () => { fs.writeFileSync(path.join(DIR, MOVED), 'dump'); claimDb.fail = 'counts'; },
+    id: 'Q25 a moved- dump without a counts file whose count fails', file: MOVED, setup: () => { fs.writeFileSync(path.join(DIR, MOVED), 'dump'); claimDb.fail = 'counts'; },
     check: r => {
       succeeded(r, { result: 'unrecorded', tables: null, rows: null, text: RESET });
-      expect([...logs.log, ...logs.warn]).toContain(`[FleetBackup] Restore of ${MOVED} on bot-a-postgres: the uploaded backup has no counts file, and the restored tables could not be counted (${RESET})`);
+      expect([...logs.log, ...logs.warn]).toContain(`[FleetBackup] Restore of ${MOVED} on bot-a-postgres: the moved- dump has no counts file, the rows in it could not be counted, and the restored tables could not be counted (${RESET})`);
     },
   },
   {
@@ -521,7 +521,7 @@ describe('NM18 the restore lane, one row per cell', () => {
 
 describe('NM18 Q28: a lift that does not end lifted after a difference', () => {
   const WAY = (p: string) => `restore a dump again (${BACK(p)}), or dismiss this notice to keep the restored data`;
-  const ANSWER_WAY = (p: string) => `restore a dump again (${BACK(p)}), or dismiss the notice on the Database window to keep the restored data`;
+  const ANSWER_WAY = (p: string) => `restore a dump again (${BACK(p)}), or dismiss the notice on the Database screen to keep the restored data`;
   const HELD = "the database refuses every connection but the manager's, so the bot cannot reach it: the pg_hba lines of the write fence belong to a re-seed (started 2023-11-14 22:13 UTC), so the restore left them on; rejoining as a copy again takes it over and deletes this database once its dump is taken; to keep its data as it is, lift it by hand from inside the database container (the fence's pg_hba lines, while they stand, refuse every TCP login except a copy's replication; its read-only layer refuses writes until a session sets READ WRITE): open psql as dbm_admin over the local socket (docker exec -it <database container> psql -U dbm_admin -d postgres) and run SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE, ALTER SYSTEM RESET default_transaction_read_only and SELECT pg_reload_conf(); then, as root in the container (docker exec -u root <database container> sh), remove the lines ending in # smdb-write-fence from /var/lib/postgresql/data/pg_hba.conf and the file /var/lib/postgresql/data/smdb-fence-owner, and run SELECT pg_reload_conf() in psql again; these commands need the database container running, so start the database first when it is stopped; a restore of a dump with the bot in Maintenance or Off also lifts the fence when it ends, but replaces the data with the dump's";
   const FAILED = `the write fence could not be lifted or stripped: the database stays READ-ONLY, a restart does not clear it, and ${RETRY}`;
   const rows: Array<{ lift: string; drive: () => void; clause: string; tail: (p: string) => string; way: (p: string) => string }> = [

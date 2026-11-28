@@ -1459,17 +1459,17 @@ describe.runIf(stryker)('the targets', () => {
   it('names every changed file it does not mutate, and why', () => {
     const plan = planOf(
       [
-        { status: 'M', file: 'src/webui/public/app.jsx' },
+        { status: 'M', file: 'src/bot/view.jsx' },
         { status: 'M', file: 'src/bot/types.d.ts' },
         { status: 'M', file: 'src/bot/modules/x/module.json' },
         { status: 'M', file: 'src/a.ts' },
         { status: 'D', file: 'src/gone.ts' },
       ],
-      ['src/webui/public/new.js', 'src/new.ts', 'src/mod/', 'tools/mod/', 'src/vend/node_modules/a.ts'],
+      ['src/notes.txt', 'src/new.ts', 'src/mod/', 'tools/mod/', 'src/vend/node_modules/a.ts'],
       { 'src/a.ts': SAMPLE, 'src/new.ts': 'export const n = 1;\n', 'src/vend/node_modules/a.ts': 'export const v = 1;\n' },
     );
     expect(plan.skipped.map(s => s.file)).toEqual([
-      'src/webui/public/app.jsx', 'src/bot/types.d.ts', 'src/bot/modules/x/module.json', 'src/a.ts', 'src/gone.ts', 'src/webui/public/new.js', 'src/mod/', 'tools/mod/',
+      'src/bot/view.jsx', 'src/bot/types.d.ts', 'src/bot/modules/x/module.json', 'src/a.ts', 'src/gone.ts', 'src/notes.txt', 'src/mod/', 'tools/mod/',
       'src/vend/node_modules/a.ts',
     ]);
     expect(plan.skipped.every(s => s.why.length > 0)).toBe(true);
@@ -1529,7 +1529,7 @@ describe.runIf(stryker)('the targets', () => {
     const plan = planOf(
       [
         { status: 'R', from: 'updaters/u.ts', file: 'src/u.ts' },
-        { status: 'R', from: 'src/webui/public/v.js', file: 'src/v.ts' },
+        { status: 'R', from: 'src/v.jsx', file: 'src/v.ts' },
         { status: 'A', file: 'src/added.ts' },
         { status: 'R', from: 'src/old.ts', file: 'src/new.ts' },
         { status: 'R', from: 'src/x.ts', file: 'tools/x.ts' },

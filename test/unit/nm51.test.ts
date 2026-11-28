@@ -458,7 +458,7 @@ describe('NM51 (d) the hand lift is true of a fence with only the read-only laye
     fleetBackup.stopFleetBackupScheduler();
     let text: string | null = null;
     await vi.waitFor(() => { text = fleetBackup.getFleetFenceStuck('a'); expect(text).not.toBeNull(); }, TEST_WAIT_MS);
-    expect(text).toBe(`The copy is READ-ONLY: a write fence is on (it belongs to no lane of this manager (a promote by the bot, or a fence set by hand)); this copy is promoted and the Database modal does not re-seed a promoted copy, so ${HAND_LIFT}`);
+    expect(text).toBe(`The copy is READ-ONLY: a write fence is on (it belongs to no lane of this manager (a promote by the bot, or a fence set by hand)); this copy is promoted and the Database screen does not re-seed a promoted copy, so ${HAND_LIFT}`);
   });
 });
 

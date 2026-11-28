@@ -59,7 +59,7 @@ const PUSH = " A push from slot_c is refused while this database's generation is
 const LEAD = "The manager can't confirm whether slot_c took over.";
 const LEAD_PB = 'The machine whose push did not finish ran as the main, so its database holds changes this one lacks.';
 const EQ = (g: number) => `${g}${g === 5 ? ' (what one restore on slot_c after its take-over writes)' : ''}`;
-const SUCCESS = (g: number, restored?: string | null) => `This machine runs the main again: the hand-over to slot_c is ended, and this database holds generation ${g}, above the 4 a take-over on slot_c writes.${restored === undefined ? '' : R(restored)} The bot's login stays blocked; choose Running in the State window to start the bot here. ${restored === undefined ? LEAD : LEAD_PB} ${OUT(`generation ${g}`, `generation ${EQ(g)}`)}`;
+const SUCCESS = (g: number, restored?: string | null) => `This machine runs the main again: the hand-over to slot_c is ended, and this database holds generation ${g}, above the 4 a take-over on slot_c writes.${restored === undefined ? '' : R(restored)} The bot's login stays blocked; choose Running on the State screen to start the bot here. ${restored === undefined ? LEAD : LEAD_PB} ${OUT(`generation ${g}`, `generation ${EQ(g)}`)}`;
 const STOPPED_AGAIN = ' This database is stopped again.';
 const RA9_HEAD = (err: string) => `Running the main here again stopped at the restore of ${DUMP}: ${err}.`;
 const WAY_OUT = `a readable copy of ${DUMP} and ${DUMP}.json put back in this bot's backups under the same names, or a push from another machine that finishes here (press Receive a main again), is the way out.`;
@@ -331,7 +331,7 @@ describe('NM42 rows 5, 6, 11, 22: refused on stored facts, before any docker cal
     expect((await runAgain('a', true)).text).toBe(`No hand-over to a machine without an address is recorded here, so there is nothing to run again${NOTHING}`);
     const { record } = await handedOver({ addresses: true });
     expect(record).toMatchObject({ host: 'copy.example', port: 5434 });
-    expect((await runAgain('a', true)).text).toBe(`This machine handed its main database to copy.example, which registered an address, so this manager reads copy.example itself, and the Database window's lines say what ends the hand-over${NOTHING}`);
+    expect((await runAgain('a', true)).text).toBe(`This machine handed its main database to copy.example, which registered an address, so this manager reads copy.example itself, and the Database screen's lines say what ends the hand-over${NOTHING}`);
     expect(h.events).toEqual([]);
   });
 
@@ -339,7 +339,7 @@ describe('NM42 rows 5, 6, 11, 22: refused on stored facts, before any docker cal
     await handedOver();
     h.memoryNotice = 'old.dump';
     const r = await runAgain('a', true);
-    expect(r.text).toBe('Running the main here again was refused and nothing was changed: the restore of old.dump left a notice on the Database window. Dismiss it to keep the restored data, then press Run the main here again, which ends the hand-over without restoring again; to restore old.dump again or another dump instead, do the same, then restore with the bot in Maintenance or Off.');
+    expect(r.text).toBe('Running the main here again was refused and nothing was changed: the restore of old.dump left a notice on the Database screen. Dismiss it to keep the restored data, then press Run the main here again, which ends the hand-over without restoring again; to restore old.dump again or another dump instead, do the same, then restore with the bot in Maintenance or Off.');
     expect(h.events).toEqual([]);
   });
 
@@ -349,7 +349,7 @@ describe('NM42 rows 5, 6, 11, 22: refused on stored facts, before any docker cal
     expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'file' });
     h.events.length = 0;
     const r = await runAgain('a', true);
-    expect(r.text).toBe(`This button is for a hand-over to a machine without an address, and the move recorded here (a backup made for a move) is not one${NOTHING}`);
+    expect(r.text).toBe(`This action is for a hand-over to a machine without an address, and the move recorded here (a backup made for a move) is not one${NOTHING}`);
     expect(h.events).toEqual([]);
   });
 });
@@ -450,7 +450,7 @@ describe('NM42 rows 7, 7b, 8, 8b, 20, 25: the broken push: the restore first, th
     await handedOver();
     await brokenPush();
     writeDump();
-    const doubt = `The dump ${DUMP} was restored, but 1 table(s) differ. The bot stays in maintenance, and Running and Run the main here again are refused while the notice on the Database window stands`;
+    const doubt = `The dump ${DUMP} was restored, but 1 table(s) differ. The bot stays in maintenance, and Running and Run the main here again are refused while the notice on the Database screen stands`;
     const calls = spyRestore(async () => {
       fake.dbs['a-pg'].generation = { generation: 4, machine: 'main.example', since: null };
       await fleetBackup.clearPushBrokenMark('a');
@@ -461,7 +461,7 @@ describe('NM42 rows 7, 7b, 8, 8b, 20, 25: the broken push: the restore first, th
     expect(r.text).toBe(`${RA9_HEAD(doubt)} The hand-over to slot_c stays recorded and the bot does not start here.${PUSH}${STOPPED_AGAIN}`);
     h.events.length = 0;
     const gated = await runAgain('a', true);
-    expect(gated.text).toMatch(new RegExp(`^Running the main here again was refused and nothing was changed: the restore of ${DUMP.replace(/\./g, '\\.')} left a notice on the Database window\\.`));
+    expect(gated.text).toMatch(new RegExp(`^Running the main here again was refused and nothing was changed: the restore of ${DUMP.replace(/\./g, '\\.')} left a notice on the Database screen\\.`));
     expect(h.events).toEqual([]);
     h.memoryNotice = null;
     const done = await runAgain('a', true);
@@ -491,8 +491,8 @@ describe('NM42 rows 7, 7b, 8, 8b, 20, 25: the broken push: the restore first, th
     pg_restore: `Restore failed: pg_restore exited with code 1: pg_restore: error: out of disk. The write fence stays on and the bot stays in maintenance, so nothing writes to a database that may be missing or partial; the database is READ-ONLY and no longer refuses connections; ${AGAIN_BACK}: the pre-restore dump ${PRE} holds the database as it was`,
   };
   it.each([
-    ['read', { refusedAs: 'read' }, `The dump ${DUMP} or its counts file ${DUMP}.json could not be read, so this button cannot restore this machine's data until a readable copy of both is put back in this bot's backups under the same names; a push from another machine that finishes here (press Receive a main again) also ends the hand-over. The hand-over to slot_c stays recorded, and nothing else was changed.`],
-    ['shape', { refusedAs: 'shape' }, "This button cannot restore that dump, so it cannot run the main here; a push from another machine that finishes here (press Receive a main again) ends the hand-over. The hand-over to slot_c stays recorded, and nothing else was changed."],
+    ['read', { refusedAs: 'read' }, `The dump ${DUMP} or its counts file ${DUMP}.json could not be read, so this action cannot restore this machine's data until a readable copy of both is put back in this bot's backups under the same names; a push from another machine that finishes here (press Receive a main again) also ends the hand-over. The hand-over to slot_c stays recorded, and nothing else was changed.`],
+    ['shape', { refusedAs: 'shape' }, "This action cannot restore that dump, so it cannot run the main here; a push from another machine that finishes here (press Receive a main again) ends the hand-over. The hand-over to slot_c stays recorded, and nothing else was changed."],
     ['neither', {}, `The hand-over to slot_c stays recorded and the bot does not start here.${REPEAT}`],
     ['dumpRead', { failedAt: 'dumpRead' }, `The hand-over to slot_c stays recorded and the bot does not start here.${REPEAT} If the same error repeats, ${WAY_OUT}`],
     ['pg_restore', { failedAt: 'pg_restore', saysAgain: true, steps: STEPS({ preRestoreDump: PRE }) }, `The hand-over to slot_c stays recorded and the bot does not start here.${GEN_ONLY} If the data fail to restore the same way again, ${WAY_OUT}`],
@@ -543,7 +543,7 @@ describe('NM42 rows 7, 7b, 8, 8b, 20, 25: the broken push: the restore first, th
     writeDump();
     writeDumpMeta(backupDir('a'), DUMP, undefined, { file: 'other.dump' });
     const r = await runAgain('a', true, DUMP);
-    expect(r.text).toBe(`${RA9_HEAD(`The counts file ${DUMP}.json names the dump other.dump, so it does not describe this dump and the restore was refused (nothing was changed); Run the main here again restores only this dump`)} The dump ${DUMP} or its counts file ${DUMP}.json could not be read, so this button cannot restore this machine's data until a readable copy of both is put back in this bot's backups under the same names; a push from another machine that finishes here (press Receive a main again) also ends the hand-over. The hand-over to slot_c stays recorded, and nothing else was changed.${STOPPED_AGAIN}`);
+    expect(r.text).toBe(`${RA9_HEAD(`The counts file ${DUMP}.json names the dump other.dump, so it does not describe this dump and the restore was refused (nothing was changed); Run the main here again restores only this dump`)} The dump ${DUMP} or its counts file ${DUMP}.json could not be read, so this action cannot restore this machine's data until a readable copy of both is put back in this bot's backups under the same names; a push from another machine that finishes here (press Receive a main again) also ends the hand-over. The hand-over to slot_c stays recorded, and nothing else was changed.${STOPPED_AGAIN}`);
     expect(stored('a').fleetDb.pushBroken).toMatchObject({ safetyDump: DUMP });
     expect(stored('a').fleetDb.handover).toEqual(record);
   });

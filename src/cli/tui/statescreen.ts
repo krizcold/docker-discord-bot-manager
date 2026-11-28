@@ -104,7 +104,7 @@ export class StateScreen {
         if (!d || d.id !== this.botId) return;
         const text = typeof d.text === 'string' ? d.text : '';
         if (d.final) {
-          // onBotMigrate (:3753): done only with no open record and a last outcome of done.
+          // onBotMigrate: done only with no open record and a last outcome of done.
           const done = !d.migrate && d.migrateLast?.outcome === 'done';
           this.progress = [];
           this.report({ ok: done, text });
@@ -124,7 +124,7 @@ export class StateScreen {
     );
   }
 
-  // showStateWindow (:3847): the state, then the migrate view; a failed migrate read shows no Migrate control.
+  // showStateWindow: the state, then the migrate view; a failed migrate read shows no Migrate control.
   async load(): Promise<void> {
     const n = ++this.loads;
     const r = await readMaintenance(this.client, this.botId, this.limitMs);
@@ -212,7 +212,7 @@ export class StateScreen {
     return undefined;
   }
 
-  // applyState (:3874): Off asks first when the bot holds changes it could not save.
+  // applyState: Off asks first when the bot holds changes it could not save.
   private apply(): void {
     const bot = this.bot();
     if (this.pending) {
@@ -253,7 +253,6 @@ export class StateScreen {
     });
   }
 
-  // startMigrate (:3798).
   private async migrate(): Promise<void> {
     const bot = this.bot();
     this.busy = 'Reading the migration.';

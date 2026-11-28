@@ -8,23 +8,22 @@ export type DeleteExit = { quit: true } | { leave: true; notice?: string; shared
 
 type DeleteKey = DialogKey & { escape?: boolean; tab?: boolean; leftArrow?: boolean; rightArrow?: boolean };
 
-/** showNoAnswer('delete') (index.html:1401). */
 export const DELETE_NO_ANSWER = 'No answer from the manager; the delete may still be running. Check its state before trying again.';
 
 const TRANSIENT = ['building', 'starting', 'stopping'];
 
-/** The mode line and the uninstall step of the delete modal, by deployment mode (index.html:2032 to :2040). */
+/** The mode line and the uninstall step of the delete modal, by deployment mode. */
 export function modeTexts(mode: string | null | undefined): { desc: string; step: string } {
   if (mode === 'casaos') return { desc: 'This will uninstall the app from CasaOS and remove the bot.', step: 'Application will be uninstalled from CasaOS' };
   if (mode === 'docker') return { desc: "This will remove the bot's containers and the bot.", step: "The bot's containers will be removed" };
   return { desc: 'This will uninstall the app and remove the bot.', step: 'Application will be uninstalled' };
 }
 
-/** updateDataWarning (index.html:2047 to :2062): three texts with the data toggle on, two with it off. */
+/** updateDataWarning: three texts with the data toggle on, two with it off. */
 export function dataWarning(bot: Bot | undefined, mode: string | null | undefined, deleteData: boolean): string {
   if (deleteData) {
-    if (bot?.fleetDb) return 'This instance hosts the fleet database. While its volume exists the manager refuses to delete the data: decommission it on the Database modal first, which takes a safety dump';
-    if (bot?.fleetDbReplica) return 'This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first. A later data deletion deletes the volume it leaves, and asks first when the copy had been promoted';
+    if (bot?.fleetDb) return 'This instance hosts the fleet database. While its volume exists the manager refuses to delete the data: decommission it on the Database screen first, which takes a safety dump';
+    if (bot?.fleetDbReplica) return 'This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database screen first. A later data deletion deletes the volume it leaves, and asks first when the copy had been promoted';
     return 'All settings and user data will be permanently deleted';
   }
   return mode === 'docker'
@@ -39,7 +38,7 @@ export interface DeleteChoice {
   focus: 0 | 1;
 }
 
-/** The delete modal (index.html:767 to :806) as lines of a width. */
+/** The delete modal as lines of a width. */
 export function deleteLines(name: string, bot: Bot | undefined, mode: string | null | undefined, choice: DeleteChoice, width: number): string[] {
   const { desc, step } = modeTexts(mode);
   const toggle = (on: boolean, focused: boolean, label: string, help: string): string[] => [
@@ -58,7 +57,7 @@ export function deleteLines(name: string, bot: Bot | undefined, mode: string | n
   ];
 }
 
-/** The success text of confirmDeleteBot (index.html:2089 to :2096). */
+/** The success text of confirmDeleteBot. */
 export function deleteDoneText(done: DeleteDone, keepData: boolean, keepEnv: boolean): string {
   let msg = !keepData ? 'Bot removed'
     : done.keptDataDir ? `Bot removed; its data stays in ${done.keptDataDir}, and a new install does not reuse that folder`
@@ -70,7 +69,7 @@ export function deleteDoneText(done: DeleteDone, keepData: boolean, keepEnv: boo
   return msg;
 }
 
-/** Why the page's confirmDeleteBot would send nothing now (index.html:2072), or null. */
+/** Why the page's confirmDeleteBot would send nothing now, or null. */
 export function deleteBlocked(bot: Bot | undefined, frameBusy: boolean): string | null {
   if (!bot) return null;
   if (bot.activeOp) return `the operation '${bot.activeOp}' is running`;
@@ -138,7 +137,7 @@ export class DeleteScreen {
     this.session.endDelete(this.botId, this.name, text);
   }
 
-  // confirmDeleteBot (index.html:2070): the toggles as they stand at this Y.
+  // confirmDeleteBot: the toggles as they stand at this Y.
   private confirm(): void {
     const why = deleteBlocked(this.session.bot(this.botId), this.session.busy(this.botId));
     if (why) {
@@ -165,7 +164,7 @@ export class DeleteScreen {
     } finally {
       s.deleting.delete(this.botId);
     }
-    // Each question is answered by its own flag, at most two rounds (index.html:2083).
+    // Each question is answered by its own flag, at most two rounds.
     if (r.ok === 'question' && this.flags.length < 2) {
       if (this.left) {
         this.end(`${/[.!?]$/.test(r.text) ? r.text : `${r.text}.`} Nothing was removed: the manager asked this after the delete screen closed; press X to delete again and answer it.`);

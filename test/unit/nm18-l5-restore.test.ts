@@ -280,13 +280,13 @@ const RESET = 'ERROR:  connection reset by peer';
 const BACK = (p: string) => `the pre-restore dump ${p} holds the database as it was`;
 const STOPPED = '. The other instances stopped for the restore stay stopped (w); start them by hand once the data is settled';
 const N_COUNTS = (ct: string, p: string) => `Restore of old.dump ran, but ${ct}. The bot's login stays blocked, so the bot writes nothing, and the other instances stopped for the restore stay stopped (w). Running is refused until you restore a dump again (${BACK(p)}) or dismiss this notice to keep the restored data`;
-const E_COUNTS = (ct: string, p: string) => `The dump old.dump was restored, but ${ct}. The bot stays in maintenance, and Running is refused while the notice on the Database window stands: restore a dump again (${BACK(p)}), or dismiss the notice to keep the restored data${STOPPED}`;
+const E_COUNTS = (ct: string, p: string) => `The dump old.dump was restored, but ${ct}. The bot stays in maintenance, and Running is refused while the notice on the Database screen stands: restore a dump again (${BACK(p)}), or dismiss the notice to keep the restored data${STOPPED}`;
 const NOTHING = 'so the manager cannot check what it restores and the restore was refused (nothing was changed); restore another dump';
 const T11 = (f: string) => `The dump ${f} has no counts file (${f}.json), ${NOTHING}`;
 const T12 = (e: string) => `The counts file of the dump old.dump could not be read (${e}), ${NOTHING}`;
 const T14 = (detail: string) => `The counts file of the dump old.dump records tables the dump does not hold, so the restore was refused, and nothing was changed: ${detail}`;
 const PENDING = /^Restore of old\.dump has not finished: .*restore a dump again before choosing Running \(the pre-restore dump is pre-restore-[^)]+\.dump\)$/;
-const R13 = 'A restore of old.dump has not finished cleanly (its notice is on the Database window), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway';
+const R13 = 'A restore of old.dump has not finished cleanly (its notice is on the Database screen), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway';
 const RETRY = 'running a restore again with the bot in Maintenance or Off retries the lift';
 
 /** Refused at P0j: no lock, no TOC read, nothing run. */

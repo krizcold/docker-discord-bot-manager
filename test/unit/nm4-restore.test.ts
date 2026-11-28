@@ -595,7 +595,7 @@ describe('the named rows', () => {
     await restore();
     const before = JSON.stringify(registryA().maintenance);
     const admission = await maintenance.orderMaintenance('a', 'running', '', () => {});
-    expect(admission).toEqual({ accepted: false, status: 409, error: 'A restore of old.dump has not finished cleanly (its notice is on the Database window), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway' });
+    expect(admission).toEqual({ accepted: false, status: 409, error: 'A restore of old.dump has not finished cleanly (its notice is on the Database screen), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway' });
     expect(JSON.stringify(registryA().maintenance)).toBe(before);
   });
 
@@ -954,7 +954,7 @@ describe('NM4 round 6 fixes', () => {
     pg.at = {};
     pg.saveFails = false;
     const admission = await maintenance.orderMaintenance('a', 'running', '', () => {});
-    expect(admission).toEqual({ accepted: false, status: 409, error: 'A restore of older.dump has not finished cleanly (its notice is on the Database window), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway' });
+    expect(admission).toEqual({ accepted: false, status: 409, error: 'A restore of older.dump has not finished cleanly (its notice is on the Database screen), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway' });
   });
 
   it('W2: after a failed put-back the reply names the notice a manager restart brings back', async () => {
@@ -974,7 +974,7 @@ describe('NM4 round 6 fixes', () => {
     const r = await restore();
     pg.clearFails = false;
     expect(r.success).toBe(false);
-    expect(r.error).toMatch(/; the notice that this restore had not finished could not be removed \(dismiss it on the Database window\)$/);
+    expect(r.error).toMatch(/; the notice that this restore had not finished could not be removed \(dismiss it on the Database screen\)$/);
   });
 });
 

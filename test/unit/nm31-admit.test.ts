@@ -279,14 +279,14 @@ describe('nm31 admit: refusals change nothing', () => {
     const del: KeptOpRecord = { op: 'delete', set: 'older', stamp: '2026-11-17T11-00-00-000Z', startedAt: '2026-11-17T11:00:00.000Z', parts: ['folder'], dataDir: dataDirOf('a'), outDir: '', inDir: '', offMessage: '', sharers: [], step: 'recorded' };
     expect(containerManager.createKeptOpIf('a', del)).toBeNull();
     const { answer, before } = await press();
-    expectRefused(answer, 409, 'Delete did not finish on this bot; finish it in the Database window first; nothing was changed');
+    expectRefused(answer, 409, 'Delete did not finish on this bot; finish it on the Database screen first; nothing was changed');
     unchanged(before);
   });
 
   it('A6: State Running refuses T-A-OFF', async () => {
     await seedMain('a', { off: false });
     const { answer, before } = await press();
-    expectRefused(answer, 409, 'Start on a new database needs the bot Off: choose Off in its State window first; nothing was changed');
+    expectRefused(answer, 409, 'Start on a new database needs the bot Off: choose Off on its State screen first; nothing was changed');
     unchanged(before);
   });
 
@@ -571,7 +571,7 @@ describe('nm31 admit: passes, resumes and the record race', () => {
     };
     const a = await admitNewStart('a');
     expect(raced).toEqual([null]);
-    expect(a).toEqual({ ok: false, answer: { success: false, status: 409, error: 'Put back did not finish on this bot; finish it in the Database window first; nothing was changed' } });
+    expect(a).toEqual({ ok: false, answer: { success: false, status: 409, error: 'Put back did not finish on this bot; finish it on the Database screen first; nothing was changed' } });
     expect(stored().keptOp).toEqual(other);
   });
 });

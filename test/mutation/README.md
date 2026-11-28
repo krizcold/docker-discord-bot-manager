@@ -122,9 +122,7 @@ checks every tracked file git does not name by its content.
   never held it.
 - Not mutated, and named in the report with the reason: files outside src (the root scripts, authelia/, tests, docs,
   images), files that are not code (code is `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.cjs` and `.mjs`), declaration
-  files, the browser views under src/webui/public (copied into dist by the build and never compiled; the tests that
-  run them read them as text or run them in a vm, which `vitest related` never selects, so L5 does not cover the
-  views), a file under a node_modules dir in src, a file whose path only holds the text node_modules (rename it), a file
+  files, a file under a node_modules dir in src, a file whose path only holds the text node_modules (rename it), a file
   deleted or moved out of src, an untracked git repository or a submodule under src, a file whose name Stryker would
   read as a glob (rename it), a name that leads through a link, a change that leaves no code changed (a rename git
   sees, a mode change, line endings only, only blank lines or comments, a file only taken out of the index), and a

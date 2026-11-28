@@ -76,7 +76,7 @@ const REPLICA = {
   primaryHost: 'main.invalid', primaryPort: 15432, publicHost: 'copy.example', hostPort: 5434, certHost: 'copy.example', user: 'app', db: 'app', seededAt: 1,
 };
 const MAIN_DB = { containerName: 'bot1-fleet-postgres', user: 'app', db: 'app', volume: 'bot1-fleet-postgres-data' };
-const DEL_LOGIN = (host: string, port: number) => `This machine's login ${LOGIN} stays on the database at ${host}:${port} until that database's operator removes it in its Database window, which also drops its slot and any row left.`;
+const DEL_LOGIN = (host: string, port: number) => `This machine's login ${LOGIN} stays on the database at ${host}:${port} until that database's operator removes it on its Database screen, which also drops its slot and any row left.`;
 const DEL_ROW = (reason: string) => `This machine's address could not be taken off the main's list (${reason}).`;
 
 const seed = (extra: Record<string, unknown>): void => {

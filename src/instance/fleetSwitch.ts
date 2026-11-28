@@ -598,7 +598,7 @@ const ucFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
  */
 export function noticeRefusal(botId: string, refused: string): string | null {
   const file = fleetBackup.shownRestoreNoticeFile(botId);
-  return file ? `A restore of ${file} has not finished cleanly (its notice is on the Database window), so ${refused} and nothing was changed: the database would move in that state. Restore a dump again, or dismiss the notice, first.` : null;
+  return file ? `A restore of ${file} has not finished cleanly (its notice is on the Database screen), so ${refused} and nothing was changed: the database would move in that state. Restore a dump again, or dismiss the notice, first.` : null;
 }
 
 export async function switchAdmissionNotice(botId: string, refused: string, opts: { skipNotice?: boolean } = {}): Promise<string | null> {
@@ -726,7 +726,7 @@ function saveSwitch(botId: string, patch: Parameters<typeof containerManager.upd
   }
 }
 
-const NOTREC_TAIL = (e: string) => ` The manager could not record this (${e}); press the same button again to finish recording it.`;
+const NOTREC_TAIL = (e: string) => ` The manager could not record this (${e}); choose the same action again to finish recording it.`;
 
 /**
  * Stops the bot for a lane whose end tells the operator that Running starts it: the mark is saved before the stop, and
@@ -751,7 +751,7 @@ async function startHere(botId: string): Promise<string> {
   const inst = containerManager.getBot(botId);
   const starts = !!inst && (maintenance.maintenanceOf(inst).state === 'off' || inst.laneStoppedAt !== undefined
     || await containerManager.appContainerRunning(botId) === true);
-  return starts ? 'choose Running in the State window to start the bot here' : 'choose Running in the State window, then press Start if the bot is still stopped';
+  return starts ? 'choose Running on the State screen to start the bot here' : 'choose Running on the State screen, then press Start on the bot screen if the bot is still stopped';
 }
 
 // ─── O1 Hand over ───
@@ -817,7 +817,7 @@ function parseAddress(line: string): { host: string; port: number; machine: stri
 export async function handOverMain(botId: string, slot: string, confirm: boolean, admit: () => void = () => undefined): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
   if (!inst) return refusal('Bot not found', 404);
-  if (!SLOT_RE.test(slot)) return refusal(`No copy uses the slot ${slot} any more; reload the Database window and pick a copy that is streaming`);
+  if (!SLOT_RE.test(slot)) return refusal(`No copy uses the slot ${slot} any more; open the Database screen again and pick a copy that is streaming`);
   const resumeOf = (h: FleetDbHandover) => h.mode === 'stream' && h.phase === 'waiting' && h.slot === slot;
   const admission = mainAdmission(inst, { replication: true, noun: 'hand over', resume: resumeOf });
   if (admission) return refusal(admission);
@@ -942,7 +942,7 @@ async function handOverLocked(botId: string, slot: string, confirm: boolean, adm
     slotFacts = parseSlot(slotLine);
   }
   if (slotFacts === null) return back(refusal(`The manager could not read this database's copies (the slot read answered '${slotLine}')${NOTHING}`));
-  if (slotFacts === 'absent') return back(refusal(`No copy uses the slot ${slot} any more; reload the Database window and pick a copy that is streaming${NOTHING}`));
+  if (slotFacts === 'absent') return back(refusal(`No copy uses the slot ${slot} any more; open the Database screen again and pick a copy that is streaming${NOTHING}`));
   const address = addressRead.ok ? parseAddress(firstLine(addressRead.stdout)) : null;
   const machine = address ? machineText(address.machine) : slot;
   if (!slotFacts.active || slotFacts.state !== 'streaming') {
@@ -1042,7 +1042,7 @@ SELECT pg_current_wal_lsn();`);
     return refusal(`The copy holds every change, but this database did not stop (${stopError}), so the hand-over is not finished. Press Hand over again to retry the stop, or Cancel the hand-over.`);
   }
   const phaseError = saveSwitch(botId, { handover: { ...mark, phase: 'stopped' } });
-  let text = `The main database on this machine is stopped, and the live copy on ${machine} holds every change it had. Open ${machine}'s manager and press Take over in the bot's Database window. This machine rejoins as a copy of ${machine} by itself once ${machine} is the main; until then its database stays stopped, unless you Cancel the hand-over.`;
+  let text = `The main database on this machine is stopped, and the live copy on ${machine} holds every change it had. Open ${machine}'s manager and press Take over on the bot's Database screen. This machine rejoins as a copy of ${machine} by itself once ${machine} is the main; until then its database stays stopped, unless you Cancel the hand-over.`;
   if (!address) text += ` The copy on ${machine} has no address for other machines, so after it takes over it is the main only while it runs alone, and this machine does not rejoin it as a copy by itself. To move the main back later, press Receive a main here, then Push the main in ${machine}'s manager.`;
   if (phaseError) text += NOTREC_TAIL(phaseError);
   console.log(`[Switch] ${inst.displayName}: handed the main over to ${machine} (generation ${target} on take-over)${resuming ? ', resumed' : ''}`);
@@ -1111,7 +1111,7 @@ export async function cancelMove(botId: string, confirm: boolean, confirmRead = 
 async function cancelNoAddress(botId: string): Promise<LaneOutcome> {
   const db = containerManager.getBot(botId)!.fleetDb!;
   const file = db.pushBroken ? null : fleetBackup.shownRestoreNoticeFile(botId);
-  if (file) return refusal(`A restore of ${file} has not finished cleanly (its notice is on the Database window), so the hand-over was not cancelled and nothing was changed: this database would run as the main in that state. Dismiss the notice to keep the restored data, then cancel the hand-over again.`);
+  if (file) return refusal(`A restore of ${file} has not finished cleanly (its notice is on the Database screen), so the hand-over was not cancelled and nothing was changed: this database would run as the main in that state. Dismiss the notice to keep the restored data, then cancel the hand-over again.`);
   const finish = await finishWaitingHandover(botId);
   const machine = containerManager.getBot(botId)!.fleetDb!.handover!.machine || 'another machine';
   if (finish.state === 'failed') return refusal(`The hand-over was not cancelled and nothing was changed: docker shows this database and the bot stopped, but the manager could not save the hand-over to ${machine} as finished (${finish.error}); try again.`);
@@ -1235,7 +1235,7 @@ async function readPushReceiver(inst: InstanceConfig, h: FleetDbHandover): Promi
 }
 
 const loginTail = (inst: InstanceConfig, h: FleetDbHandover, r: PushRead): string =>
-  (r.login ? ` This machine's login ${copyLogin(inst.id)} stands on ${h.machine || 'another machine'}'s database until it is removed in the Database window there.` : '');
+  (r.login ? ` This machine's login ${copyLogin(inst.id)} stands on ${h.machine || 'another machine'}'s database until it is removed on the Database screen there.` : '');
 
 const FOLLOW_INSTEAD = "decommission this database and add a live copy with that main's join code.";
 
@@ -1344,14 +1344,14 @@ export function runAgainAdmission(inst: InstanceConfig): string | null {
   if (!handoverNoAddress(h)) {
     const m = h.machine || 'another machine';
     return h.mode === 'stream'
-      ? `This machine handed its main database to ${m}, which registered an address, so this manager reads ${m} itself, and the Database window's lines say what ends the hand-over${NOTHING}`
-      : `This button is for a hand-over to a machine without an address, and the move recorded here (${moveModeText(h)}) is not one${NOTHING}`;
+      ? `This machine handed its main database to ${m}, which registered an address, so this manager reads ${m} itself, and the Database screen's lines say what ends the hand-over${NOTHING}`
+      : `This action is for a hand-over to a machine without an address, and the move recorded here (${moveModeText(h)}) is not one${NOTHING}`;
   }
   const admission = mainAdmission(inst, { replication: false, noun: 'run the main here again', resume: handoverNoAddress, allowPushBroken: true });
   if (admission) return admission;
   if (!db.pushBroken) {
     const file = fleetBackup.shownRestoreNoticeFile(inst.id);
-    if (file) return `Running the main here again was refused and nothing was changed: the restore of ${file} left a notice on the Database window. Dismiss it to keep the restored data, then press Run the main here again, which ends the hand-over without restoring again; to restore ${file} again or another dump instead, do the same, then restore with the bot in Maintenance or Off.`;
+    if (file) return `Running the main here again was refused and nothing was changed: the restore of ${file} left a notice on the Database screen. Dismiss it to keep the restored data, then press Run the main here again, which ends the hand-over without restoring again; to restore ${file} again or another dump instead, do the same, then restore with the bot in Maintenance or Off.`;
   }
   return null;
 }
@@ -1447,9 +1447,9 @@ export async function runAgainMain(botId: string, confirm: boolean, admit: () =>
         const wayOut = `a readable copy of ${F} and ${F}.json put back in this bot's backups under the same names, or a push from another machine that finishes here (press Receive a main again), is the way out.`;
         let text: string;
         if (r.refusedAs === 'read') {
-          text = `${head} The dump ${F} or its counts file ${F}.json could not be read, so this button cannot restore this machine's data until a readable copy of both is put back in this bot's backups under the same names; a push from another machine that finishes here (press Receive a main again) also ends the hand-over. The hand-over to ${c} stays recorded, and nothing else was changed.`;
+          text = `${head} The dump ${F} or its counts file ${F}.json could not be read, so this action cannot restore this machine's data until a readable copy of both is put back in this bot's backups under the same names; a push from another machine that finishes here (press Receive a main again) also ends the hand-over. The hand-over to ${c} stays recorded, and nothing else was changed.`;
         } else if (r.refusedAs === 'shape') {
-          text = `${head} This button cannot restore that dump, so it cannot run the main here; a push from another machine that finishes here (press Receive a main again) ends the hand-over. The hand-over to ${c} stays recorded, and nothing else was changed.`;
+          text = `${head} This action cannot restore that dump, so it cannot run the main here; a push from another machine that finishes here (press Receive a main again) ends the hand-over. The hand-over to ${c} stays recorded, and nothing else was changed.`;
         } else {
           text = `${head} The hand-over to ${c} stays recorded and the bot does not start here.`;
           if (still) {
@@ -1575,13 +1575,13 @@ export const takeOverMain = (botId: string, opts: { confirm?: boolean; confirmUn
 export const keepThisMain = (botId: string) => runLane(botId, 'keep-main', () => keepMain(botId));
 export const runAgain = (botId: string, confirm = false, confirmDump = '') => runLane(botId, RUN_AGAIN_OP, admit => runAgainMain(botId, confirm, admit, confirmDump));
 
-const TK_PUSHED = "When this copy last received a change, the main still held the mark of a Receive, and its database had been replaced since that Receive (by a push or a restore) with no record that a push finished, so a take-over could run the bot on data no one checked; nothing was changed. If the main's machine still runs, its Database window says what stands there: let the push finish, or restore the dump it names with the bot in Maintenance or Off. If that window names no unfinished push and no receive, the mark was left over: start that database if it is stopped, and its manager removes the mark within a minute; then hand over from there. If that machine is gone, the machine that pushed keeps its own database until its push finishes or is cancelled: Cancel the push in its manager to keep that database as the main, then remove this copy and join that main. If no machine pushed, keep this copy, which may hold the bot's only database: when the manager cannot check the old main, Take over asks whether to take over anyway.";
+const TK_PUSHED = "When this copy last received a change, the main still held the mark of a Receive, and its database had been replaced since that Receive (by a push or a restore) with no record that a push finished, so a take-over could run the bot on data no one checked; nothing was changed. If the main's machine still runs, its Database screen says what stands there: let the push finish, or restore the dump it names with the bot in Maintenance or Off. If that screen names no unfinished push and no receive, the mark was left over: start that database if it is stopped, and its manager removes the mark within a minute; then hand over from there. If that machine is gone, the machine that pushed keeps its own database until its push finishes or is cancelled: Cancel the push in its manager to keep that database as the main, then remove this copy and join that main. If no machine pushed, keep this copy, which may hold the bot's only database: when the manager cannot check the old main, Take over asks whether to take over anyway.";
 const W_UNCHECKED_Q = " The manager could not check the old main (the warning above says why), so it cannot tell whether a push into it finished; you can take over anyway. Do so only if you know that no machine was pushing into the old main, or that the machine that pushed holds no newer database than this copy. If that is wrong, this copy becomes the main with a database a push may have emptied or only partly filled; the machine that pushed keeps its own database and the pre-push- dump it made, and the data is recovered from there by a restore. Take over anyway?";
 const W_RECEIVING = " The main was waiting to receive a push from another machine when this copy last received a change, and no push had replaced its database yet, so this copy holds the main's database as it was when Receive was pressed. Receive needs the bot Off, so the bot's later changes, if it made any, are on the machine that was to push: if that machine still runs, keep it as the main (Cancel the push in its manager) instead of taking over here.";
 
 /** W-PROMOTED's or W-UNPLANNED's text without its closing question, W-RESTORE included where a restore had not finished. */
 function switchWarning(ask: 'W-PROMOTED' | 'W-UNPLANNED', where: string, reason: string, lastAt: string | null, inherit?: { file: string; at: string }): string {
-  const restoreWarn = inherit ? ` The main was restoring the dump ${inherit.file} (started ${whenText(inherit.at)}) and had not finished it when this copy last received a change, so this copy may hold a missing or partial database. If you take over, the Database window here shows a restore notice and the bot is not started.` : '';
+  const restoreWarn = inherit ? ` The main was restoring the dump ${inherit.file} (started ${whenText(inherit.at)}) and had not finished it when this copy last received a change, so this copy may hold a missing or partial database. If you take over, the Database screen here shows a restore notice and the bot is not started.` : '';
   return ask === 'W-PROMOTED'
     ? `This copy no longer follows a main: it was promoted outside the manager. The main at ${where} did not answer (${reason}). Taking over raises this copy's generation so bots use it as the main, and files it as this machine's database; changes the old main took after this copy stopped following it are not here. If you take over, power the old main's machine off in its provider's panel if you can, so it cannot run as a second main.${restoreWarn}`
     : `The main at ${where} did not answer (${reason}). Taking over now makes this copy the main without the main's last changes: the last change this copy received is from ${whenText(lastAt)}. If the main can come back, waiting for it loses nothing; then hand over from its manager. If you take over, power the old main's machine off in its provider's panel if you can, so it cannot run as a second main.${restoreWarn}`;
@@ -1885,7 +1885,7 @@ END $$;
   const inherit = intentNow?.inherit ?? verdict.inherit;
   const restoreNotice = inherit ? {
     file: inherit.file,
-    text: `The main this copy took over from was restoring the dump ${inherit.file} (started ${whenText(inherit.at)}) and had not finished it when this copy last received a change, so this database may be missing data or hold a partial restore. Restore a dump before choosing Running (upload one from the old main if this machine has none), or dismiss this notice if the old main's manager showed that restore finished.`,
+    text: `The main this copy took over from was restoring the dump ${inherit.file} (started ${whenText(inherit.at)}) and had not finished it when this copy last received a change, so this database may be missing data or hold a partial restore. Restore a dump before choosing Running (if this machine has none, copy one from the old main into this bot's backups folder: the Database screen says where), or dismiss this notice if the old main's manager showed that restore finished.`,
     at: new Date().toISOString(),
     doubt: true,
   } : undefined;
@@ -1942,11 +1942,11 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
   const inst = containerManager.getBot(botId);
   if (!inst) return { success: true, text };
   if (r.noticeHere || fleetBackup.shownRestoreNoticeFile(botId)) {
-    text += " The bot was not started: the old main's restore had not finished, and its notice is on the Database window.";
+    text += " The bot was not started: the old main's restore had not finished, and its notice is on the Database screen.";
   } else if (!start) {
-    text += ' The bot was not started; choose Running in the State window when ready.';
+    text += ' The bot was not started; choose Running on the State screen when ready.';
   } else if (maintenance.maintenanceOf(inst).state === 'off') {
-    text += " The bot's state is Off; choose Running in the State window to start it here.";
+    text += " The bot's state is Off; choose Running on the State screen to start it here.";
   } else {
     const order = await maintenance.runMaintenanceOrder(botId, 'running', maintenance.maintenanceOf(inst).message);
     text += ` ${order.text}`;
@@ -2021,7 +2021,7 @@ export async function keepMain(botId: string): Promise<LaneOutcome> {
   const c = db?.mainConflict;
   if (!db || !c) return refusal('No second main is recorded');
   const notice = fleetBackup.shownRestoreNoticeFile(botId);
-  if (notice) return refusal(`A restore of ${notice} has not finished cleanly here (its notice is on the Database window), so this machine was not kept as the main and nothing was changed. Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of ${c.machine}.`);
+  if (notice) return refusal(`A restore of ${notice} has not finished cleanly here (its notice is on the Database screen), so this machine was not kept as the main and nothing was changed. Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of ${c.machine}.`);
   const fence = await switchAdmissionNotice(botId, 'this machine was not kept as the main', { skipNotice: true });
   if (fence) return refusal(fence);
   const t = { container: db.containerName, user: db.user };
@@ -2202,7 +2202,7 @@ async function foreignStream(inst: InstanceConfig, t: Target, s: ForeignStream):
   }
   stepError(inst, `tainted:${s.slot}`, slotWhat, '');
   if (machine) {
-    console.warn(`[Switch] ${bot}: the login ${s.user} streamed on the slot ${s.slot}, which belongs to another machine. The login is now blocked (it cannot log in, and other machines stop listing its machine within an hour); its stream ${f.stream}; the slot ${f.slot}. Remove the login in the Database window.`);
+    console.warn(`[Switch] ${bot}: the login ${s.user} streamed on the slot ${s.slot}, which belongs to another machine. The login is now blocked (it cannot log in, and other machines stop listing its machine within an hour); its stream ${f.stream}; the slot ${f.slot}. Remove the login on the Database screen.`);
   } else if (s.user === own) {
     const holder = ownPasswordHolder(inst);
     const tail = holder
@@ -2279,8 +2279,8 @@ const replacedDm = (inst: InstanceConfig, r: FleetDbReplaced) => ({
 const conflictDm = (inst: InstanceConfig, c: FleetDbConflict) => ({
   key: `${inst.id}:two-mains:${c.generation}`,
   text: c.blockError
-    ? `Two databases of ${inst.displayName} are mains with the same generation: ${machineNameOf(inst)} and ${c.machine}. The manager on ${machineNameOf(inst)} could not block the bot's database login there (${c.blockError}) and tries again every 5 minutes; choose which one stays the main in either machine's manager (the bot's Database window).`
-    : `Two databases of ${inst.displayName} are mains with the same generation: ${machineNameOf(inst)} and ${c.machine}. The manager on ${machineNameOf(inst)} blocked the bot's database login there; choose which one stays the main in either machine's manager (the bot's Database window).`,
+    ? `Two databases of ${inst.displayName} are mains with the same generation: ${machineNameOf(inst)} and ${c.machine}. The manager on ${machineNameOf(inst)} could not block the bot's database login there (${c.blockError}) and tries again every 5 minutes; choose which one stays the main in either machine's manager (the bot's Database screen).`
+    : `Two databases of ${inst.displayName} are mains with the same generation: ${machineNameOf(inst)} and ${c.machine}. The manager on ${machineNameOf(inst)} blocked the bot's database login there; choose which one stays the main in either machine's manager (the bot's Database screen).`,
 });
 
 /** Sends the owner message of a standing replacedBy or mainConflict when dmDue says so, and keeps its outcome there. */
@@ -2939,7 +2939,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
   if (noticeText) lines.push(noticeText);
   const offer = inst.addressesPush;
   if (offer?.state === 'pending') lines.push(`The manager can't confirm that the running bot took its new database list (${offer.error || 'no reason given'}); it sends the list again every minute until the bot answers.`);
-  if (offer?.state === 'refused') lines.push(`The bot refused its new database list (${offer.error || 'no reason given'}); it uses the list from its next start (Apply on the card, or Restart).`);
+  if (offer?.state === 'refused') lines.push(`The bot refused its new database list (${offer.error || 'no reason given'}); it uses the list from its next start (Apply or Restart on the bot screen).`);
   const tk = inst.fleetDbReplica?.takeover ?? null;
   if (tk) {
     lines.push('A take-over did not finish. Press Take over again.');
@@ -2959,7 +2959,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
   };
 }
 
-/** The main's own generation for the Database window: undefined when this bot holds no main or its database is not running. */
+/** The main's own generation for the Database screen: undefined when this bot holds no main or its database is not running. */
 export async function generationView(inst: InstanceConfig): Promise<{ machine: string; generation: number; since: string | null } | null | { error: string } | undefined> {
   const db = inst.fleetDb;
   if (!db) return undefined;

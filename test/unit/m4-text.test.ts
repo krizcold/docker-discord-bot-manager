@@ -25,8 +25,8 @@ describe('m4 dbtext: times, sizes and the layout rule', () => {
     expect(texts(joinStateLines({ host: 'main.invalid', port: 15432, machine: 'm', owed: 'No list yet.', addressesError: 'boom' }))).toEqual(['No list yet.', 'boom']);
     expect(texts(joinStateLines({ owed: 'No list yet.' }))).toEqual(['No list yet.']);
     const answer = (join: Record<string, unknown>) => texts(replicaLines(good({ replica: { present: true, record: { primaryHost: 'm', primaryPort: 1 }, live: { running: true, inRecovery: true, receiverStatus: 'streaming' } }, join } as any), when)).join('\n');
-    expect(answer({ host: 'm', port: 1, machine: 'm' })).toContain('Apply on the card (in place) or Restart');
-    expect(answer({ host: 'm', port: 1, machine: 'm', owed: 'No list yet.' })).not.toContain('Apply on the card');
+    expect(answer({ host: 'm', port: 1, machine: 'm' })).toContain('Apply (in place) or Restart on the bot screen');
+    expect(answer({ host: 'm', port: 1, machine: 'm', owed: 'No list yet.' })).not.toContain('Apply (in place)');
   });
 
   it('formatBackupSize and seedPurposeText use the page\'s words', () => {

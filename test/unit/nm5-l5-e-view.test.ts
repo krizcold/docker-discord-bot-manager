@@ -82,7 +82,7 @@ describe('L5 e: the switch view texts', () => {
   });
   it('a list offer pending or refused with no error reads no reason given', () => {
     expect(switchView(base({}, { addressesPush: { state: 'pending' } })).lines).toEqual(["The manager can't confirm that the running bot took its new database list (no reason given); it sends the list again every minute until the bot answers."]);
-    expect(switchView(base({}, { addressesPush: { state: 'refused' } })).lines).toEqual(['The bot refused its new database list (no reason given); it uses the list from its next start (Apply on the card, or Restart).']);
+    expect(switchView(base({}, { addressesPush: { state: 'refused' } })).lines).toEqual(['The bot refused its new database list (no reason given); it uses the list from its next start (Apply or Restart on the bot screen).']);
   });
   it('a take-over not finished: the line and badge', () => {
     const v = switchView(base(undefined, { fleetDbReplica: { takeover: { planned: true, generation: 4 } } }));

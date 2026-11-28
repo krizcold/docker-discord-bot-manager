@@ -975,7 +975,7 @@ export function keptOpName(op: KeptOpKind): string {
 
 /** A5: the refusal of a kept operation while another record is open. */
 export function keptOpOpenText(open: KeptOpRecord): string {
-  return `${keptOpName(open.op)} did not finish on this bot; finish it in the Database window first; nothing was changed`;
+  return `${keptOpName(open.op)} did not finish on this bot; finish it on the Database screen first; nothing was changed`;
 }
 
 export const KEPT_RECORD_CLOSED = 'the record was closed while this ran';
@@ -1085,7 +1085,7 @@ const KEPT_GATE_WHAT: Record<MigrateGateKey, string> = {
 
 /** T-G-<key> without its "; nothing was changed" ending. */
 export function keptGateText(rec: KeptOpRecord, key: MigrateGateKey): string {
-  return `${keptOpName(rec.op)} did not finish on this bot, so ${KEPT_GATE_WHAT[key]} is refused until it does; open the Database window to run it again`;
+  return `${keptOpName(rec.op)} did not finish on this bot, so ${KEPT_GATE_WHAT[key]} is refused until it does; open the Database screen to run it again`;
 }
 
 /** T-G-<key>: the refusal an open new-start or put-back record gives; null with no record or a delete record. */
@@ -1114,7 +1114,7 @@ export function keptSharerRefusal(botId: string, action: string): { success: fal
 export function keptDeleteRefusal(botId: string): string | null {
   const inst = getBot(botId);
   const sets = inst?.keptSets?.length ?? 0;
-  if (sets > 0) return `This bot keeps earlier data (${sets} under Kept data in its Database window); put back or delete each first; nothing was changed`;
+  if (sets > 0) return `This bot keeps earlier data (${sets} under Kept data on its Database screen); put back or delete each first; nothing was changed`;
   return inst?.keptOp ? keptOpOpenText(inst.keptOp) : null;
 }
 
@@ -3296,7 +3296,7 @@ async function joinedLoginNotes(instance: InstanceConfig): Promise<string[]> {
   for (const { host, port } of holders) {
     if (named.has(`${host}:${port}`)) continue;
     named.add(`${host}:${port}`);
-    notes.push(`This machine's login ${login} stays on the database at ${host}:${port} until that database's operator removes it in its Database window, which also drops its slot and any row left.`);
+    notes.push(`This machine's login ${login} stays on the database at ${host}:${port} until that database's operator removes it on its Database screen, which also drops its slot and any row left.`);
   }
   return notes;
 }
@@ -3435,7 +3435,7 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
       if (shared) failures.push(`replica volume ${instance.fleetDbReplica.volume} kept: ${shared}`);
       else if (!dockerClient.removeVolume(instance.fleetDbReplica.volume)) failures.push(`replica volume ${instance.fleetDbReplica.volume}: docker volume rm reported failure`);
     }
-    console.warn(`[ContainerManager] Instance ${botId} hosted a database standby: the PRIMARY at ${instance.fleetDbReplica.primaryHost}:${instance.fleetDbReplica.primaryPort} keeps replication slot ${instance.fleetDbReplica.slot}, which retains WAL until it is dropped there (its Database modal lists the slot with a Drop action once nothing streams on it). Its login ${copyLogin(instance.id)} stays on the main until the main's operator removes it there.`);
+    console.warn(`[ContainerManager] Instance ${botId} hosted a database standby: the PRIMARY at ${instance.fleetDbReplica.primaryHost}:${instance.fleetDbReplica.primaryPort} keeps replication slot ${instance.fleetDbReplica.slot}, which retains WAL until it is dropped there (its Database screen lists the slot with a Drop action once nothing streams on it). Its login ${copyLogin(instance.id)} stays on the main until the main's operator removes it there.`);
   }
 
   // The volumes Remove replica left are custom-named as well; one that is kept data or another bot's stays.
@@ -4278,7 +4278,7 @@ export function mergedEnvVars(instance: InstanceConfig): Record<string, string> 
   const merged = { ...instance.envVars, ...sensitive };
   const urlKey = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url;
   if (urlKey && isJoinCode(merged[urlKey] || vars[urlKey])) {
-    throw new Error(`The Database URL of ${instance.displayName} holds a join code the manager has not checked yet. Build the instance, or paste the code into Join in its Database window.`);
+    throw new Error(`The Database URL of ${instance.displayName} holds a join code the manager has not checked yet. Build the instance, or paste the code into Join on its Database screen.`);
   }
   return merged;
 }
@@ -4726,7 +4726,7 @@ export async function startBot(botId: string): Promise<LaneResult> {
 }
 
 /** The synchronous refusal a start or restart answers before touching anything; null when it may proceed. */
-export const OFF_START_REFUSAL = 'This bot is Off. Choose Running in its State window to start it';
+export const OFF_START_REFUSAL = 'This bot is Off. Choose Running on its State screen to start it';
 
 export function startPreflightRefusal(botId: string): { success: false; error: string } | null {
   return startRefusal(botId, false);

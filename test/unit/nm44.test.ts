@@ -66,8 +66,8 @@ import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { MAINTENANCE_TIMING, orderPlan, reconcileMaintenance, resetMaintenanceState, runMaintenanceOrder, runOrderInOp } from '../../src/instance/maintenance';
 import { fake, fakeJoin, h, MAIN, mainFixture, registryFile, resetHarness, seedDbs, SETTLED, stored, writeRegistry } from './switch-harness';
 
-const HERE = 'hoose Running in the State window to start the bot here';
-const OR_START = 'hoose Running in the State window, then press Start if the bot is still stopped';
+const HERE = 'hoose Running on the State screen to start the bot here';
+const OR_START = 'hoose Running on the State screen, then press Start on the bot screen if the bot is still stopped';
 const DB_OPEN = { inRecovery: false, canLogin: true, sessions: 0 };
 const mark = () => stored('a').laneStoppedAt;
 const running = () => runMaintenanceOrder('a', 'running', '');

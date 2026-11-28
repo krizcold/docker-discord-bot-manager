@@ -61,7 +61,7 @@ export interface GatewayDeploy {
 function gatewayDroppedNote(gateway: GatewayDeploy): string {
   const mode = gateway.webAuth || 'auto';
   const keep = gateway.publicUrl
-    ? 'The gateway and this login stay with Auth set to Public on the bot card, or when BOT_PORT_BIND is off loopback.'
+    ? "The gateway and this login stay while the bot's Web login (W on the bot screen) is set to Public, or when BOT_PORT_BIND is off loopback."
     : 'The gateway and this login stay when Auth is Public (`bots web-auth <id> public`) or when BOT_PORT_BIND is off loopback.';
   return `Not used: this deployment removes the bot's own login gateway (Auth: ${mode.charAt(0).toUpperCase()}${mode.slice(1)}). ${keep}`;
 }

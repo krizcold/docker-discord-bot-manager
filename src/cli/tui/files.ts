@@ -46,12 +46,10 @@ const CONTAINERS_LIMIT_MS = 20_000;
 export const HOST = 'host';
 export const LIST_CHANGED = 'The list changed; pick the row again with Up or Down.';
 
-/** filesScopeLabel (index.html:5434). */
 export function placeLabel(scope: string): string {
   return scope === HOST ? 'persistent data (host)' : `container ${scope}`;
 }
 
-/** joinPath (index.html:5426). */
 export function joinPath(base: string, name: string): string {
   const out: string[] = [];
   for (const p of `${base}/${name}`.split('/')) {
@@ -62,7 +60,6 @@ export function joinPath(base: string, name: string): string {
   return '/' + out.join('/');
 }
 
-/** parentPath (index.html:5432). */
 export function parentPath(p: string): string {
   const t = p.replace(/\/+$/, '');
   const i = t.lastIndexOf('/');
@@ -119,7 +116,7 @@ interface FormState {
   f: Field;
 }
 
-/** The page's Files window (showFiles to hideFiles, index.html:5414 to :5618); the frame passes it every key. */
+/** The page's Files window (showFiles to hideFiles); the frame passes it every key. */
 export class FilesScreen {
   places: string[] = [HOST];
   placesNote: string | null = null;
@@ -186,7 +183,7 @@ export class FilesScreen {
     void this.readPlaces();
   }
 
-  /** hideFiles (index.html:5613): nothing read later lands, and the held edit is dropped. */
+  /** hideFiles: nothing read later lands, and the held edit is dropped. */
   close(): void {
     this.closed = true;
     this.listSeq++;
@@ -197,7 +194,7 @@ export class FilesScreen {
     this.confirm = null;
   }
 
-  // showFiles (:5445): persistent data first, then each running container.
+  // showFiles: persistent data first, then each running container.
   private async readPlaces(): Promise<void> {
     const r = await readContainers(this.client, this.botId, this.containersLimitMs);
     if (this.closed) return;
@@ -211,7 +208,7 @@ export class FilesScreen {
     this.changed();
   }
 
-  // filesList (:5484): a newer read always wins over an older one.
+  // filesList: a newer read always wins over an older one.
   private async list(): Promise<void> {
     const seq = ++this.listSeq;
     const asked = { scope: this.scope, path: this.cwd };
@@ -243,7 +240,7 @@ export class FilesScreen {
     this.changed();
   }
 
-  /** filesRelist (:5531): read the listing again only while the screen still shows the folder the action ran in. */
+  /** filesRelist: read the listing again only while the screen still shows the folder the action ran in. */
   private relist(where: Where): void {
     if (this.closed) return;
     const l = this.listing;
@@ -273,7 +270,7 @@ export class FilesScreen {
     return r && this.picked !== null && rowKey(r) === this.picked ? r : null;
   }
 
-  // filesUp (:5522): the host place stops at its base.
+  // filesUp: the host place stops at its base.
   private up(): void {
     const from = this.cwd;
     if (this.scope === HOST) {
@@ -490,7 +487,7 @@ export class FilesScreen {
     if (k === 's' && !key.ctrl) this.askSave(h);
   }
 
-  // filesOpenFile (:5535): the read for the listing the row came from; the newest read wins.
+  // filesOpenFile: the read for the listing the row came from; the newest read wins.
   private async openFile(where: Where, name: string): Promise<void> {
     const full = joinPath(where.path, name);
     const seq = ++this.openSeq;
@@ -563,7 +560,7 @@ export class FilesScreen {
     }
   }
 
-  // filesSave (:5553), with eol from the read.
+  // filesSave, with eol from the read.
   private async save(h: HeldEdit): Promise<void> {
     const place = placeLabel(h.where.scope);
     const r = await this.guarded(`Saving ${h.path} in ${place}.`, false, () =>
@@ -585,7 +582,7 @@ export class FilesScreen {
       : `No answer from the manager (${r.text}), so the save of ${h.path} can't be confirmed. Refresh before trying again.`);
   }
 
-  // filesNewFile (:5568) and filesNewFolder (:5579).
+  // filesNewFile and filesNewFolder.
   private async create(where: Where, full: string, folder: boolean): Promise<void> {
     const place = placeLabel(where.scope);
     const what = folder ? 'folder' : 'file';
@@ -601,7 +598,7 @@ export class FilesScreen {
     this.relist(where);
   }
 
-  // filesRename (:5596): `overwrite` only after its own Y on the route's `exists`.
+  // filesRename: `overwrite` only after its own Y on the route's `exists`.
   private async rename(where: Where, name: string, to: string, overwrite: boolean): Promise<void> {
     const from = joinPath(where.path, name);
     const dest = joinPath(where.path, to);
@@ -633,7 +630,6 @@ export class FilesScreen {
     this.relist(where);
   }
 
-  // filesDelete (:5588).
   private async remove(where: Where, full: string): Promise<void> {
     const r = await this.guarded(`Deleting ${full} in ${placeLabel(where.scope)}.`, true, () => fsDelete(this.client, this.botId, where.scope, full));
     if (!r) return;

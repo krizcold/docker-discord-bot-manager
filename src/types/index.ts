@@ -280,7 +280,7 @@ export interface JoinAddress {
   machine: string;
 }
 
-/** One machine login on a main, as the Database window lists it (3.11, R4). */
+/** One machine login on a main, as the Database screen lists it (3.11, R4). */
 export interface MachineLoginStatus {
   login: string;
   own: boolean;                        // this machine's own login

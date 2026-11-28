@@ -116,7 +116,7 @@ export const NOT_JOINED = "This instance has not joined a main yet: paste the ma
 export const PROVISION_RUNNING = 'Provisioning is already running';
 
 // DELETE /api/bots/:id/fleet-replica (bots.ts:2198 to 2216): success always carries the slot warning (:2210).
-export const REMOVED_WARNING = 'The primary keeps replication slot smdb_copy_b1, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it.';
+export const REMOVED_WARNING = 'The primary keeps replication slot smdb_copy_b1, which retains WAL until it is dropped there: its Database screen lists the slot with a Drop action once nothing streams on it.';
 export const removedBody = () => ok({ success: true, warning: REMOVED_WARNING });
 // fleetReplica.ts:1230, a promoted copy; :1218, a seed running.
 export const PROMOTED = "This copy no longer follows a primary: it was promoted, so the fleet may be serving from it now, and it may hold writes no other database has. Adopt it below to keep it as this machine's database. Removing it takes its container down at once; the volume is kept, and a later Provision here asks before clearing it";
@@ -158,7 +158,7 @@ export const HELD_QUESTION = 'The bot was stopped without confirming that it sav
 // :597, before admit.
 export const NOT_STREAMING = 'The copy yundera is not streaming from this database now (not connected), so it cannot prove it holds every change; start it on its machine and try again; nothing was changed';
 // :701, the frame's success text.
-export const HANDED_OVER = "The main database on this machine is stopped, and the live copy on yundera holds every change it had. Open yundera's manager and press Take over in the bot's Database window. This machine rejoins as a copy of yundera by itself once yundera is the main; until then its database stays stopped, unless you Cancel the hand-over.";
+export const HANDED_OVER = "The main database on this machine is stopped, and the live copy on yundera holds every change it had. Open yundera's manager and press Take over on the bot's Database screen. This machine rejoins as a copy of yundera by itself once yundera is the main; until then its database stays stopped, unless you Cancel the hand-over.";
 // :683 with SWITCH_TIMING.catchUpMs (:33), a frame's failure after admit.
 export const CATCH_UP_FAILED = "The copy yundera did not reach this database's position within 60 seconds (12345 bytes behind, streaming); the hand-over was undone, and the database and the bot are as they were. Check the copy's link and try again.";
 
@@ -169,21 +169,21 @@ export const CANCEL_FILE_Q = 'Cancel the move only if the backup pre-move-2026-1
 export const CANCEL_STREAM_Q = "The manager can't confirm whether yundera took over (connect ETIMEDOUT). Cancel only if yundera's manager shows its copy still following this database. If yundera does not receive the cancel, this database gets generation 4, the one a take-over there writes; if yundera took over or takes over later, both databases then hold that generation, and each manager blocks the bot's login on its side once it finds the other, until you choose one. Cancel the hand-over?";
 export const CANCEL_PROOF_Q = "This database runs again and the hand-over row is deleted here, but the copy yundera has not received that within 60 seconds (2048 bytes behind, catchup), so the hand-over is still recorded and the bot's login stays blocked. If yundera's manager presses Take over before its copy receives the cancel, it takes over as if it held every change. If you cancel anyway, this database gets generation 4, the one that take-over would write, so both databases would hold it, and each manager blocks the bot's login on its side once it finds the other, until you choose one. Cancel the hand-over?";
 // :769 and :732, done in the request; :738, a refusal.
-export const CANCELLED_HANDOVER = "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running in the State window to start the bot here.";
-export const CANCELLED_MOVE = 'The move is cancelled; choose Running in the State window to start the bot here.';
+export const CANCELLED_HANDOVER = "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running on the State screen to start the bot here.";
+export const CANCELLED_MOVE = 'The move is cancelled; choose Running on the State screen to start the bot here.';
 export const TOOK_OVER_ALREADY = 'yundera took over as the main on 2026-11-14 09:00 UTC, so the hand-over can no longer be cancelled; this machine rejoins it as a copy.';
 
 // Take over (takeOver, fleetSwitch.ts:807). W-UNPLANNED (switchWarning :838 to :840) with " Take over now?" (:957).
 export const W_UNPLANNED = "The main at db.example.net:15432 did not answer (connect ECONNREFUSED 10.0.0.4:15432). Taking over now makes this copy the main without the main's last changes: the last change this copy received is from 2026-11-14 09:58 UTC. If the main can come back, waiting for it loses nothing; then hand over from its manager. If you take over, power the old main's machine off in its provider's panel if you can, so it cannot run as a second main.";
 export const UNPLANNED_Q = `${W_UNPLANNED} Take over now?`;
 // TK_PUSHED (:830) + the warning + W_UNCHECKED_Q (:831) with confirmFlag 'confirmUnchecked' (:956), about 2400 characters.
-const TK_PUSHED = "When this copy last received a change, the main still held the mark of a Receive, and its database had been replaced since that Receive (by a push or a restore) with no record that a push finished, so a take-over could run the bot on data no one checked; nothing was changed. If the main's machine still runs, its Database window says what stands there: let the push finish, or restore the dump it names with the bot in Maintenance or Off. If that window names no unfinished push and no receive, the mark was left over: start that database if it is stopped, and its manager removes the mark within a minute; then hand over from there. If that machine is gone, the machine that pushed keeps its own database until its push finishes or is cancelled: Cancel the push in its manager to keep that database as the main, then remove this copy and join that main. If no machine pushed, keep this copy, which may hold the bot's only database: when the manager cannot check the old main, Take over asks whether to take over anyway.";
+const TK_PUSHED = "When this copy last received a change, the main still held the mark of a Receive, and its database had been replaced since that Receive (by a push or a restore) with no record that a push finished, so a take-over could run the bot on data no one checked; nothing was changed. If the main's machine still runs, its Database screen says what stands there: let the push finish, or restore the dump it names with the bot in Maintenance or Off. If that screen names no unfinished push and no receive, the mark was left over: start that database if it is stopped, and its manager removes the mark within a minute; then hand over from there. If that machine is gone, the machine that pushed keeps its own database until its push finishes or is cancelled: Cancel the push in its manager to keep that database as the main, then remove this copy and join that main. If no machine pushed, keep this copy, which may hold the bot's only database: when the manager cannot check the old main, Take over asks whether to take over anyway.";
 const W_UNCHECKED_Q = " The manager could not check the old main (the warning above says why), so it cannot tell whether a push into it finished; you can take over anyway. Do so only if you know that no machine was pushing into the old main, or that the machine that pushed holds no newer database than this copy. If that is wrong, this copy becomes the main with a database a push may have emptied or only partly filled; the machine that pushed keeps its own database and the pre-push- dump it made, and the data is recovered from there by a restore. Take over anyway?";
 export const UNCHECKED_Q = `${TK_PUSHED} ${W_UNPLANNED}${W_UNCHECKED_Q}`;
 // :946, before admit.
 export const MAIN_UP = 'The main at db.example.net:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop it first; nothing was changed';
 // finishTakeover (:1054 to :1085), the frame's success text with the bot not started.
-export const TAKEN_OVER = "This machine is the main now (generation 5, 2026-11-14 10:00 UTC). The old main's changes after 2026-11-14 09:58 UTC are not here. The bot was not started; choose Running in the State window when ready.";
+export const TAKEN_OVER = "This machine is the main now (generation 5, 2026-11-14 10:00 UTC). The old main's changes after 2026-11-14 09:58 UTC are not here. The bot was not started; choose Running on the State screen when ready.";
 // The shard cap refusal after admit: rowSecurityRefusal (NM20 fleetSwitch.ts:133 to :137) through :1032; this tree's
 // :1002 raises the cap with the generation and has no such text.
 export const SHARD_CAP = "The copy is promoted, but its shard claims could not be capped: row-level security is forced on smdb_data.guild_shards, so Take over fails the same way until it is lifted. The generation was not raised, so bots may not choose this copy over the old main, and the bot's login to it stays blocked. The manager has no SQL console; on this machine, run docker exec -it smdb-replica-b1 psql -U dbm_work -d bot_b1 -c 'SET ROLE \"bot_b1\"; ALTER TABLE smdb_data.guild_shards NO FORCE ROW LEVEL SECURITY'. Then press Take over again.";
@@ -224,7 +224,7 @@ export const receivedBody = (code = MOVE_CODE, text = RECEIVE_TEXT) => ok({ succ
 // fleetMove.ts:193: a push that already finished; no new move code.
 export const ALREADY_PUSHED = 'The push from contabo had already finished (generation 4), so this database is the main now; receiving ended and no new move code was made.';
 // fleetMove.ts:177 (NM20 the same).
-export const RECEIVE_NOT_OFF = "Receiving replaces this machine's database, so the bot must be Off first (its state is Maintenance); choose Off in the State window; nothing was changed";
+export const RECEIVE_NOT_OFF = "Receiving replaces this machine's database, so the bot must be Off first (its state is Maintenance); choose Off on the State screen; nothing was changed";
 // fleetMove.ts:209 (NM20:317).
 export const RECEIVE_DUMP_FAILED = 'The dump of this database failed (pg_dump: error: connection to server failed), so nothing was changed';
 
@@ -233,7 +233,7 @@ export const STOPPED_RECEIVING = 'Receiving stopped; the move code no longer wor
 export const NOT_RECEIVING = 'This database is not waiting to receive a main';
 
 // pushMain's success (fleetMove.ts:496 to :498; NM20 the same sentences), sent in the bot:switch frame.
-export const PUSHED = "The database was pushed to yundera and checked: 12 tables and 3400 rows, with the same counts and checksums on both. yundera is the main now (generation 5); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of yundera; a dump of its database from before the push is kept with the backups (pre-push-2026-11-14T10-00-00-000Z.dump).";
+export const PUSHED = "The database was pushed to yundera and checked: 12 tables and 3400 rows, with the same counts and checksums on both. yundera is the main now (generation 5); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of yundera; a dump of its database from before the push is kept with the backups (pre-push-2026-11-14T10-00-00-000Z.dump).";
 // pushLocked's failure that names the next step (fleetMove.ts:454; NM20:661).
 export const PUSH_FAILED = "The push to yundera failed (connection reset by peer). The bot's data in this machine's database is unchanged; yundera's database is incomplete, and its bot stays Off. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on yundera, before you choose Running here.";
 // NM20:663, sent at NM20:689, :696, :706 and :713.
@@ -248,7 +248,7 @@ export const HELD_MOVE_Q = 'The bot was stopped without confirming that it saved
 
 // moveOut's done answer (fleetMove.ts:551 to :556; NM20 the same) with its file.
 export const MOVE_FILE = 'pre-move-2026-11-14T10-00-00-000Z.dump';
-export const MOVE_TEXT = `The backup ${MOVE_FILE} is ready and is downloading. Upload it in the other machine's manager (Upload a backup in the bot's Database window), then restore it there with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
+export const MOVE_TEXT = `The backup ${MOVE_FILE} is ready in this bot's backups folder. Copy only the dump to the other machine's backups folder for that bot, rename it there from pre-move-<time>.dump to moved-<time>.dump, and restore it with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
 export const movedBody = (text = MOVE_TEXT, file: string | null = MOVE_FILE) => ok({ success: true, text, ...(file ? { file } : {}) });
 // fleetMove.ts:544 (NM20:770).
 export const MOVE_DUMP_FAILED = 'The dump failed (pg_dump: error: out of disk space), so nothing was changed';

@@ -34,7 +34,7 @@ describe('PUT /api/system/deployment after the mode was saved', () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.mode).toBe('casaos');
-    expect(res.body.warning).toBe('The deployment mode was saved as casaos, but reading the deployment details failed: docker did not answer. Reload to see them.');
+    expect(res.body.warning).toBe('The deployment mode was saved as casaos, but reading the deployment details failed: docker did not answer. The Manager screen shows the details once a read of them succeeds.');
   });
 
   it('answers the details with no warning when they can be read', async () => {

@@ -5,7 +5,7 @@ import {
   SwitchAnswer,
 } from './api';
 
-// The text functions of the page's Database window and bot card (src/webui/public/index.html), with the page's words.
+// The text functions of the page's Database window and bot card, with the page's words.
 
 /** A line of the Database screen; error marks the page's error-message boxes. */
 export interface DbLine {
@@ -37,12 +37,10 @@ export function timeIn(zone?: string): When {
 const tip = (text: string): DbLine => ({ text });
 const err = (text: string): DbLine => ({ text, error: true });
 
-// stateName (:950).
 export function stateName(state: string | undefined): string {
   return ({ running: 'Running', maintenance: 'Maintenance', off: 'Off' } as Record<string, string>)[state ?? ''] || 'Running';
 }
 
-// maintenanceBadges (:959).
 export function maintenanceBadges(bot: Bot, when: When): Badge[] {
   if (bot.activeOp === 'maintenance') return [];
   const m = bot.maintenance;
@@ -59,12 +57,10 @@ export function maintenanceBadges(bot: Bot, when: When): Badge[] {
   return out;
 }
 
-// migrateName (:978).
 export function migrateName(to: string | undefined): string {
   return to === 'postgres' ? 'Postgres' : 'JSON files';
 }
 
-// migrateBadges (:981).
 export function migrateBadges(bot: Bot): Badge[] {
   const rec = bot.migrate;
   if (!rec) return [];
@@ -76,7 +72,6 @@ export function migrateBadges(bot: Bot): Badge[] {
   return [];
 }
 
-// fleetBackupBadges (:2809).
 export function fleetBackupBadges(fb: FleetBackupStatus | null | undefined): Badge[] {
   if (!fb) return [];
   const families = [fb.main, fb.copy].filter((f): f is BackupFamilyStatus => !!f);
@@ -88,13 +83,12 @@ export function fleetBackupBadges(fb: FleetBackupStatus | null | undefined): Bad
   ];
 }
 
-// switchDate (:3529): UTC, as the page writes it.
+// switchDate: UTC, as the page writes it.
 export function switchDate(iso: string | undefined): string {
   const t = Date.parse(iso || '');
   return Number.isFinite(t) ? `${new Date(t).toISOString().slice(0, 16).replace('T', ' ')} UTC` : 'an unknown time';
 }
 
-// switchBadges (:3504).
 export function switchBadges(bot: Bot): Badge[] {
   const db = bot.fleetDb || {};
   const out: Badge[] = [];
@@ -119,8 +113,8 @@ export function switchBadges(bot: Bot): Badge[] {
   if (db.replacedBy) b(`Replaced by ${db.replacedBy.machine}`, `${db.replacedBy.machine} replaced this database as the main (generation ${db.replacedBy.generation}). Rejoin this machine as a copy.`, true);
   if (db.mainConflict) {
     b('Two mains', db.mainConflict.blockError
-      ? `This database and ${db.mainConflict.machine} are both mains with the same generation; the bot's login here could not be blocked (${db.mainConflict.blockError}), so bots may still write to this database. Choose one in the Database window.`
-      : `This database and ${db.mainConflict.machine} are both mains with the same generation; the bot's login here is blocked. Choose one in the Database window.`, true);
+      ? `This database and ${db.mainConflict.machine} are both mains with the same generation; the bot's login here could not be blocked (${db.mainConflict.blockError}), so bots may still write to this database. Choose one on the Database screen.`
+      : `This database and ${db.mainConflict.machine} are both mains with the same generation; the bot's login here is blocked. Choose one on the Database screen.`, true);
   }
   if (db.pushBroken) b('Push not finished', noAddress
     ? `A push replaced this database on or before ${switchDate(db.pushBroken.at)} and did not finish, so the bot cannot run on it. Press Receive a main again so ${h?.machine || 'another machine'} can push again. The dump ${db.pushBroken.safetyDump} (taken before receiving) stays with the backups; a restore is refused while the hand-over is recorded. If ${h?.machine || 'another machine'} is lost for good, press Run the main here again, which restores that dump first.`
@@ -129,7 +123,7 @@ export function switchBadges(bot: Bot): Badge[] {
   return out;
 }
 
-/** The card's database badges in the page's order (:1682): backup alerts, restore, fence, switch, state, migrate. */
+/** The card's database badges in the page's order: backup alerts, restore, fence, switch, state, migrate. */
 export function databaseBadges(bot: Bot, when: When): Badge[] {
   const fb = bot.fleetBackup;
   return [
@@ -144,7 +138,7 @@ export function databaseBadges(bot: Bot, when: When): Badge[] {
 
 const LANE_VERB: Record<string, string> = { update: 'Update', restart: 'Restart', build: 'Build', delete: 'Delete' };
 
-// The lane badge (:1591).
+// The lane badge.
 export function laneBadges(bot: Bot, when: When): Badge[] {
   const lane = bot.lane;
   if (!lane) return [];
@@ -158,13 +152,12 @@ export function laneBadges(bot: Bot, when: When): Badge[] {
   return [{ text: `${verb} unfinished`, title: `The last ${verb} (started ${started}) did not finish before the manager last restarted.${back}`, danger: true }];
 }
 
-// cutOpText (:4492).
 export function cutOpText(cut: NonNullable<Bot['cutOp']>, when: When): string {
   if (cut.unknown) return "The manager could not read its record of running operations, so whether a manager restart cut an operation on this bot can't be confirmed. Check the bot's state and its logs.";
   return `A ${cut.op} started ${when(Date.parse(cut.startedAt ?? ''))} was running when the manager restarted, so its outcome can't be confirmed. Check the bot's state and its logs.`;
 }
 
-// The cut badge (:1600): an interrupted lane's badge already names a cut update, restart or build.
+// The cut badge: an interrupted lane's badge already names a cut update, restart or build.
 export function cutOpBadges(bot: Bot, when: When): Badge[] {
   const cut = bot.cutOp;
   if (!cut || bot.activeOp || (bot.lane?.interrupted && !cut.unknown && bot.lane.op === cut.op)) return [];
@@ -176,18 +169,18 @@ export function cutOpBadges(bot: Bot, when: When): Badge[] {
   }];
 }
 
-// The pending badge (:1587).
+// The pending badge.
 export function pendingBadges(bot: Bot): Badge[] {
   if (!bot.pendingApply) return [];
   return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates only the containers whose definition changed; Restart recreates everything.', danger: false }];
 }
 
-/** The card's badges before the database ones, in the page's order (:1688): lane, cut, pending. */
+/** The card's badges before the database ones, in the page's order: lane, cut, pending. */
 export function botNoteBadges(bot: Bot, when: When): Badge[] {
   return [...laneBadges(bot, when), ...cutOpBadges(bot, when), ...pendingBadges(bot)];
 }
 
-/** The bot's dismiss outcome (dismissCutOp, :4510). */
+/** The bot's dismiss outcome (dismissCutOp). */
 export function cutDismissOutcome(r: Outcome<CutDismissAnswer>): { ok: boolean | null; text: string } {
   if (r.ok === null) return { ok: null, text: "No answer from the manager, so the dismiss can't be confirmed. Read the bot again before trying again." };
   const res = r.ok === true ? r.value : { success: false, error: r.text };
@@ -196,7 +189,7 @@ export function cutDismissOutcome(r: Outcome<CutDismissAnswer>): { ok: boolean |
   return { ok: true, text: res.warning ? `Note dismissed, but ${res.warning}.` : 'Note dismissed.' };
 }
 
-// The source dropdown's name (:1568, getRepoName :1749).
+// The source dropdown's name (getRepoName).
 export function sourceName(source: NonNullable<Bot['source']>): string {
   const repo = source.url ? (source.url.replace(/\/\/([^@]+)@/, '//').match(/\/([^/]+?)(?:\.git)?$/)?.[1] ?? source.url) : '';
   return source.composeName || repo || source.id || 'unnamed source';
@@ -204,29 +197,26 @@ export function sourceName(source: NonNullable<Bot['source']>): string {
 
 export const WEB_STARTING = "starting (the bot's web UI has not reported reachable yet)";
 
-// databaseButtonHtml (:2541).
 export function hasDatabaseScreen(bot: Bot): boolean {
   const own = bot.fleetBackup || bot.fleetDbReplica || bot.fleetDbReplicaSeed || bot.fleetWorker || bot.hasDbBackups || hasKeptData(bot);
   return !!own || !!bot.appHooks;
 }
 
-// databaseButtonHtml's kept (:2549).
+// databaseButtonHtml's kept.
 export function hasKeptData(bot: Bot): boolean {
   return (!!bot.keptSets && bot.keptSets.length > 0) || !!bot.keptOp;
 }
 
-// keptOpName (:2660).
 export function keptOpName(op: string | undefined): string {
   return op === 'new-start' ? 'Start on a new database' : op === 'put-back' ? 'Put back' : op === 'delete' ? 'Delete' : 'Keep it';
 }
 
-// keptSetDate (:2665): a set's id is the time it was set aside, as keptData.ts's keptDate writes it.
+// keptSetDate: a set's id is the time it was set aside, as keptData.ts's keptDate writes it.
 export function keptSetDate(id: string | undefined): string {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})[-:](\d{2})/.exec(String(id || ''));
   return m ? `${m[1]} ${m[2]}:${m[3]} UTC` : String(id || '');
 }
 
-// keptSetLine (:2670).
 export function keptSetLine(set: KeptSetView): string {
   const parts = [
     set.db ? `database volume ${set.db.volume}` : set.copy ? `live copy volume ${set.copy.volume}` : '',
@@ -235,7 +225,7 @@ export function keptSetLine(set: KeptSetView): string {
   return `${keptSetDate(set.id)}, set aside by ${keptOpName(set.by)}: ${parts.length ? parts.join(', ') : 'no volume or folder, only its join record'}`;
 }
 
-// keptStartShown (:2684): the bot is Off and settled (or unsettled only by a missing dbm_admin role), no record is open,
+// keptStartShown: the bot is Off and settled (or unsettled only by a missing dbm_admin role), no record is open,
 // and it keeps its data in a database.
 export function keptStartShown(bot: Bot): boolean {
   const m = bot.maintenance;
@@ -243,7 +233,6 @@ export function keptStartShown(bot: Bot): boolean {
   return !!(bot.fleetDb || bot.fleetDbReplica || bot.fleetWorker || bot.dataPlace === 'outside');
 }
 
-// keptStartConfirmText (:2690).
 export function keptStartQuestion(bot: Bot): string[] {
   const variant = bot.keptStartVariant || null;
   const first = variant === 'main'
@@ -260,13 +249,11 @@ export function keptStartQuestion(bot: Bot): string[] {
   ];
 }
 
-// keptPutBackConfirmText (:2702).
 export const keptPutBackQuestion = (date: string) => [
   `Put back the kept data of ${date}?`,
   'What is in use now is kept the same way, and the kept database and folder are used again. The bot stays Off.',
 ];
 
-// keptDeleteConfirmText (:2706).
 export const keptDeleteQuestion = (date: string) => [
   `Delete the kept data of ${date}?`,
   "The kept database is copied to a scratch volume, the copy is dumped and the dump is restored in a throwaway database to check it; the kept folder is archived and the archive checked. Only then are the volume and the folder removed. The dump and the archive stay in this manager's backups folder.",
@@ -283,14 +270,14 @@ export const keptKeepQuestion = (date: string) => [
   'Nothing more is deleted: the kept data stays under Kept data. A dump or archive the Delete made so far stays in the backups folder. Refused once the removal began.',
 ];
 
-/** What the busy line and a no-answer name (keptStart, keptPutBack, keptDelete and keptKeep's doing, :2830 to :2853). */
+/** What the busy line and a no-answer name (keptStart, keptPutBack, keptDelete and keptKeep's doing). */
 export function keptDoing(op: 'new-start' | 'put-back' | 'delete' | 'keep', date = ''): string {
   return op === 'new-start' ? 'Start on a new database'
     : op === 'put-back' ? `Put back of the kept data of ${date}`
       : op === 'delete' ? `Delete of the kept data of ${date}` : 'stopping that Delete (Keep it)';
 }
 
-// keptAnswer (:2812): the route's text and its warning, or its error.
+// keptAnswer: the route's text and its warning, or its error.
 export function keptOutcome(what: string, doing: string, r: Outcome<KeptAnswer>): { ok: boolean | null; text: string } {
   if (r.ok === null) return { ok: null, text: `No answer from the manager (${r.text}); the ${doing} may still be running. Read the Kept data lines again before trying again.` };
   const res: KeptAnswer = r.ok === true ? r.value : { success: false, error: r.text };
@@ -299,7 +286,7 @@ export function keptOutcome(what: string, doing: string, r: Outcome<KeptAnswer>)
   return { ok: true, text: res.warning ? `${text} ${res.warning}` : text };
 }
 
-// keptStepWords (:2711): the steps an open record reached, in the words of keptData.ts.
+// keptStepWords: the steps an open record reached, in the words of keptData.ts.
 export function keptStepWords(rec: KeptOpView): string[] {
   const parts = rec.parts || [];
   const store = parts.includes('db') ? 'db' : parts.includes('copy') ? 'copy' : null;
@@ -346,7 +333,7 @@ export function keptStepWords(rec: KeptOpView): string[] {
   return words.filter(([step, w]) => w && at >= order.indexOf(step)).map(([, w]) => w as string);
 }
 
-// keptOpenLineText (:2758): a Delete that stopped on one of its whole sentences shows that sentence alone.
+// keptOpenLineText: a Delete that stopped on one of its whole sentences shows that sentence alone.
 export function keptOpenLineText(rec: KeptOpView): string {
   if (rec.op === 'delete' && rec.lastError && /^[A-Z]/.test(rec.lastError)) return rec.lastError;
   const done = keptStepWords(rec);
@@ -365,7 +352,7 @@ export function keptOpenLineText(rec: KeptOpView): string {
   return `${head} Done so far: ${done.length ? done.join(', ') : 'nothing'}. ${next}`;
 }
 
-// keptDataHtml (:2776): the Kept data section; its buttons are rows of A Actions. Empty when the page shows none.
+// keptDataHtml: the Kept data section; its buttons are rows of A Actions. Empty when the page shows none.
 export function keptDataLines(bot: Bot): DbLine[] {
   const sets = bot.keptSets || [];
   const rec = bot.keptOp || null;
@@ -382,27 +369,25 @@ export function keptDataLines(bot: Bot): DbLine[] {
 
 export type DbLayout = 'none' | 'copy' | 'main';
 
-// showFleetBackups (:2551): the three layouts.
+// showFleetBackups: the three layouts.
 export function layoutOf(bot: Bot): DbLayout {
   if (!bot.fleetDb && !bot.fleetDbReplica && !bot.fleetDbReplicaSeed && !bot.fleetWorker && !bot.hasDbBackups) return 'none';
   return bot.fleetDb ? 'main' : 'copy';
 }
 
-// The no-database layout's line (:2559).
+// The no-database layout's line.
 export function placeText(bot: Bot): string {
   return bot.dataPlace === 'json' ? 'This bot keeps its data in JSON files.'
     : bot.dataPlace === 'outside' ? 'This bot keeps its data in a database this manager does not run.'
       : "Can't confirm where this bot keeps its data: its env store cannot be read.";
 }
 
-// formatBackupSize (:2520).
 export function formatBackupSize(bytes: number): string {
   if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
   if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
   return bytes + ' B';
 }
 
-// seedPurposeText (:2526).
 export function seedPurposeText(purpose: string | undefined, auto: boolean | undefined, cause: string | undefined): string {
   if (purpose === 'reseed-standby' && auto) {
     if (cause === 'cleared') return 'Rebuilding the copy (it had been emptied by a Re-seed or rebuild that stopped)';
@@ -413,19 +398,16 @@ export function seedPurposeText(purpose: string | undefined, auto: boolean | und
   return 'Provisioning the standby';
 }
 
-// seedDumpHtml (:2747).
 export function seedDumpLines(seed: SeedView | null | undefined): DbLine[] {
   return seed && seed.safetyDump ? [tip(`A safety dump of this database, taken under a write fence, is kept with the backups as ${seed.safetyDump}.`)] : [];
 }
 
-// seedWarningHtml (:2824).
 export function seedWarningLines(warning: string | null | undefined): DbLine[] {
   return warning ? [err(warning)] : [];
 }
 
 const hourText = (hour: number | undefined) => `${String(hour ?? 0).padStart(2, '0')}:00`;
 
-// backupTestHtml (:2756).
 export function backupTestLine(f: BackupFamilyStatus, when: When): DbLine {
   const t = f.test;
   if (!t) return tip(`No test restore yet; the first runs after the daily backup at ${hourText(f.hour)}.`);
@@ -436,7 +418,6 @@ export function backupTestLine(f: BackupFamilyStatus, when: When): DbLine {
   return err(`Test restore of ${file} failed at ${when(t.finishedAt ?? NaN)}: ${t.text || ''}.`);
 }
 
-// backupAlertHtml (:2767).
 export function backupAlertLines(a: BackupAlert | null | undefined, when: When): DbLine[] {
   if (!a) return [];
   const at = when(a.dmAt ?? NaN);
@@ -454,7 +435,7 @@ export function backupAlertLines(a: BackupAlert | null | undefined, when: When):
 
 const KEPT_WAIT = "Backups wait until this bot's Start on a new database or Put back finishes.";
 
-// backupStatusHtml (:2782): the backup lines of one family.
+// backupStatusHtml: the backup lines of one family.
 export function backupStatusLines(f: BackupFamilyStatus | null | undefined, when: When): DbLine[] {
   if (!f) return [];
   const testAlert = f.alerts && f.alerts.test ? [backupTestLine(f, when), ...backupAlertLines(f.alerts.test, when)] : [];
@@ -480,17 +461,16 @@ export function backupStatusLines(f: BackupFamilyStatus | null | undefined, when
   return lines;
 }
 
-// fleetBackupErrorHtml (:2644); its Dismiss button is part 3's.
+// fleetBackupErrorHtml; its Dismiss button is part 3's.
 export function fleetBackupErrorLines(fb: FleetBackupStatus | null | undefined, when: When): DbLine[] {
   return [...(fb?.restoreError ? [err(`${fb.restoreError}.`)] : []), ...backupStatusLines(fb?.main, when)];
 }
 
-// copyDumpHtml (:2819).
 export function copyDumpLines(info: BackupFamilyStatus | null | undefined, when: When): DbLine[] {
   return info ? backupStatusLines(info, when) : [];
 }
 
-// fleetBackupListHtml's empty text (:2666).
+// fleetBackupListHtml's empty text.
 export function emptyBackupsText(fb: FleetBackupStatus): string {
   return !fb.enabled
     ? 'Backups are off for this bot: no backup is taken and none is deleted.'
@@ -505,7 +485,6 @@ export function emptyBackupsText(fb: FleetBackupStatus): string {
 
 const because = (r: { text: string }) => (r.text ? ` (${r.text})` : '');
 
-// refreshStateLine (:3451).
 export function stateLineText(r: Outcome<{ summary?: string }> | null): string {
   if (!r) return 'Reading the state.';
   if (r.ok === true) return r.value.summary || '';
@@ -513,7 +492,6 @@ export function stateLineText(r: Outcome<{ summary?: string }> | null): string {
   return `No answer from the manager, so the bot's state can't be shown${because(r)}.`;
 }
 
-// memoryLineText (:3460).
 export function memoryLineText(r: Outcome<MemoryAnswer> | null): string {
   const lead = 'Room to reshard beside the running shards: ';
   if (!r) return `${lead}reading.`;
@@ -528,7 +506,7 @@ export function memoryLineText(r: Outcome<MemoryAnswer> | null): string {
   return `${lead}can't confirm: ${m.error || 'no reading'}${sent}`;
 }
 
-// connectionLineText (:3480); '' when nothing needs saying.
+// connectionLineText; '' when nothing needs saying.
 export function connectionLineText(r: Outcome<ConnectionsAnswer> | null): string {
   const lead = "Connections: can't confirm that this database accepts every connection the bot can open: ";
   if (!r) return '';
@@ -547,7 +525,7 @@ export function retryingText(page: string, r: { ok: false | null; text: string }
   return r.ok === null ? `${page} (no answer: ${r.text}); retrying.` : `${page}${r.text ? ` (${r.text})` : ''}; retrying.`;
 }
 
-// renderSeedBanner (:2711): the seed lines of the main layout; Cancel and Dismiss are M5's.
+// renderSeedBanner: the seed lines of the main layout; Cancel and Dismiss are M5's.
 export function seedBannerLines(r: Outcome<ReplicaAnswer> | null): DbLine[] {
   if (!r) return [];
   if (r.ok !== true) return [tip(retryingText('Could not read the seed state', r))];
@@ -568,7 +546,6 @@ export function seedBannerLines(r: Outcome<ReplicaAnswer> | null): DbLine[] {
   return seedWarningLines(rep && rep.pinsWarning);
 }
 
-// joinStateHtml (:3294).
 export function joinStateLines(join: ReplicaAnswer['join']): DbLine[] {
   if (!join) return [];
   if (join.owed) return [err(join.owed), ...(join.addressesError ? [err(join.addressesError)] : [])];
@@ -580,28 +557,24 @@ export function joinStateLines(join: ReplicaAnswer['join']): DbLine[] {
   ];
 }
 
-// alertOutcomeHtml (:3302).
 export function alertOutcomeLines(rebuild: ReplicaAnswer['rebuild'], key: string): DbLine[] {
   const a = rebuild && rebuild.alerts ? rebuild.alerts[key] : null;
   return a && a.outcome ? [tip(a.outcome)] : [];
 }
 
-// rebuiltLineHtml (:3308).
 export function rebuiltLines(rebuild: ReplicaAnswer['rebuild'], replica: ReplicaAnswer['replica']): DbLine[] {
   if (!rebuild || !rebuild.rebuilt || (replica && replica.rebuiltShown)) return [];
   return [tip(rebuild.rebuilt)];
 }
 
-// rebuildLineHtml (:3314).
 export function rebuildLines(rebuild: ReplicaAnswer['rebuild']): DbLine[] {
   if (!rebuild || !rebuild.text) return [];
   return [err(rebuild.text), ...(rebuild.kind === 'held' ? alertOutcomeLines(rebuild, 'held') : [])];
 }
 
-// replicaConsentHtml (:3115).
 export const REPLICA_CONSENT = 'This copy follows the main and never takes over by itself.';
 
-// renderFleetReplica (:3125): the copy layout's lines; every button and form in it is M5's.
+// renderFleetReplica: the copy layout's lines; every button and form in it is M5's.
 export function replicaLines(r: Outcome<ReplicaAnswer> | null, when: When): DbLine[] {
   if (!r) return [tip('Loading...')];
   if (r.ok !== true) return [err(retryingText("Failed to load the copy's status", r))];
@@ -648,7 +621,7 @@ export function replicaLines(r: Outcome<ReplicaAnswer> | null, when: When): DbLi
     ...state,
     ...rebuildLines(res.rebuild),
     ...copyDumpLines(res.copyBackup, when),
-    ...(res.join && res.join.owed ? [] : [tip('The bot on this instance learns its copy when its container is next recreated: Apply on the card (in place) or Restart.')]),
+    ...(res.join && res.join.owed ? [] : [tip('The bot on this instance learns its copy when its container is next recreated: Apply (in place) or Restart on the bot screen.')]),
   ];
 }
 
@@ -666,7 +639,7 @@ export function loginWho(l: MachineLogin): string {
   return l.read ? (l.read.bot === l.read.machine ? l.read.bot : `${l.read.bot} on ${l.read.machine}`) : (l.machine || 'no address listed');
 }
 
-// renderFleetReplication (:2829): the main's Replication lines; the Enable form, Apply bound, Drop slot, join code and
+// renderFleetReplication: the main's Replication lines; the Enable form, Apply bound, Drop slot, join code and
 // Disable are M5's.
 export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }> | null, when: When): DbLine[] {
   if (!r) return [tip('Loading...')];
@@ -737,7 +710,7 @@ export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }>
   ];
 }
 
-// renderFleetSwitch (:3577) and switchPanelHtml (:3592): the Move lines; every button is M5's.
+// renderFleetSwitch and switchPanelHtml: the Move lines; every button is M5's.
 export function switchLines(bot: Bot, r: Outcome<SwitchAnswer> | null): DbLine[] {
   if (!r) return [];
   if (r.ok === null) return [err(`No answer from the manager (${r.text}); the move controls are not shown. Retrying.`)];
@@ -776,12 +749,12 @@ export function hostPathLines(root: string | null, botId: string, file: string, 
   ];
 }
 
-const MOVE_OUT_HEAD = (file: string) => `The backup ${file} is ready and is downloading.`;
+const MOVE_OUT_HEAD = (file: string) => `The backup ${file} is ready in this bot's backups folder.`;
 const MOVE_OUT_HEAD_END = 'with the bot in Maintenance or Off.';
 
 /**
- * moveOutFleet's text (fleetMove.ts:551) with where the backup is on this host instead of the page's download (plan
- * section 5, owner question M4 Q1 option (a)): its sentence up to "with the bot in Maintenance or Off." becomes the
+ * moveOut's text (fleetMove.ts:912) with where the backup is on this host (plan section 5, owner question M4 Q1
+ * option (a)): its sentence up to "with the bot in Maintenance or Off." becomes the
  * file and the moved- name; the rest of the route's text is kept. A text that starts otherwise is kept whole after the
  * host path lines. The counts file is not copied: it names its own dump (fleetBackup.ts:1231), readRestoreMeta reads only
  * <dump>.json (:2075), refuses one that names another dump (:2089) and restores a moved- dump without one (:2078).
@@ -798,7 +771,7 @@ export function moveOutText(root: string | null, botId: string, file: string, te
     + `refused, and a moved- dump restores without one.${rest ? ` ${rest}` : ''}`;
 }
 
-// loadOrphanBackups (:1491), with the host folder.
+// loadOrphanBackups, with the host folder.
 export function orphanLines(r: Outcome<{ folders?: Array<{ id: string; dumps: number | null; folder: string }> }> | null, root: string | null): string[] {
   if (!r) return [];
   if (r.ok === null) return [`The manager could not list database dumps of removed instances: no answer (${r.text})`];
@@ -812,14 +785,12 @@ export function orphanLines(r: Outcome<{ folders?: Array<{ id: string; dumps: nu
 }
 
 // OFF_START_REFUSAL (src/docker/containerManager.ts:3837), the start route's answer for an Off bot (:3846).
-export const OFF_START_REFUSAL = 'This bot is Off. Choose Running in its State window to start it';
+export const OFF_START_REFUSAL = 'This bot is Off. Choose Running on its State screen to start it';
 
-// startOffRefusal (:956).
 export function startOffRefusal(bot: Bot): string {
   return bot.maintenance?.state === 'off' ? OFF_START_REFUSAL : '';
 }
 
-// heldLineText (:3729).
 export function heldLineText(held: Held | null | undefined): string {
   if (!held) return '';
   const line = held.state === 'yes' ? "The bot's last answer: it saved every change it held."
@@ -832,7 +803,7 @@ export function heldLineText(held: Held | null | undefined): string {
 
 export type HeldAction = 'restart' | 'update' | 'apply' | 'off' | 'stop';
 
-// heldWarningText (:3740): what a stop or recreate drops; '' when there is nothing to warn about.
+// heldWarningText: what a stop or recreate drops; '' when there is nothing to warn about.
 export function heldWarningText(bot: Bot | undefined, action: HeldAction): string {
   const m = bot && bot.maintenance;
   const held = m && m.state !== 'running' ? m.held : null;
@@ -846,7 +817,7 @@ export function heldWarningText(bot: Bot | undefined, action: HeldAction): strin
   return `${lead}${note} ${does} ${held.state === 'no' ? 'those changes' : 'any it still holds'}. ${ask}`;
 }
 
-// stateWindowHtml's notes (:3812).
+// stateWindowHtml's notes.
 export const KIND_NOTES: Record<string, string> = {
   database: "The manager blocks the bot's database login and closes its open connections, so no process of this bot, on any machine, can write until Running.",
   copy: 'This machine holds a live copy of the database. Only the manager of the machine with the main database can block the login; here the bot is put into maintenance through its own answer.',
@@ -855,14 +826,14 @@ export const KIND_NOTES: Record<string, string> = {
   none: 'This app declares no lifecycle hooks, so Maintenance is not available; Off stops the bot.',
 };
 
-// stateWindowHtml's line under each state (:3819).
+// stateWindowHtml's line under each state.
 export function stateLineFor(state: string, kind: string | null | undefined): string {
   if (state === 'running') return 'The bot runs normally.';
   if (state === 'maintenance') return 'The bot stays online and answers every command with the message below; no module code runs. Members who join get no welcome or auto-role, messages earn no XP, and reminders that fall due fire when maintenance ends.';
   return `The bot is stopped.${kind === 'database' ? " Its database keeps running for backups and copies, with the bot's login blocked." : ''}`;
 }
 
-// migrateHtml (:3763): the record and last lines; the button is the screen's M key.
+// migrateHtml: the record and last lines; the button is the screen's M key.
 export function migrateRecordLines(view: MigrateView, when: When): string[] {
   const at = (v: string | number | undefined) => when(typeof v === 'number' ? v : Date.parse(v ?? ''));
   return [
@@ -871,7 +842,6 @@ export function migrateRecordLines(view: MigrateView, when: When): string[] {
   ];
 }
 
-// migrateConfirmText (:3778).
 export function migrateConfirmText(bot: Bot, view: MigrateView): string {
   const name = bot.displayName || bot.id;
   const steps = 'The bot restarts once into maintenance, then copies its data while it stays in Maintenance.';
@@ -892,7 +862,7 @@ export function migrateConfirmText(bot: Bot, view: MigrateView): string {
   ])}`;
 }
 
-// startMigrate's acceptance (:3807), with the terminal's screen name.
+// startMigrate's acceptance, with the terminal's screen name.
 export function migrateAcceptedText(view: MigrateView, channelClosed = false): string {
   const lead = view.record
     ? `The manager goes on with the open migration to ${migrateName(view.to ?? undefined)}`
@@ -902,7 +872,7 @@ export function migrateAcceptedText(view: MigrateView, channelClosed = false): s
     : `${lead}; the State screen shows its progress and its outcome`;
 }
 
-// The page's line under the backup list (:2617).
+// The page's line under the backup list.
 export const RESTORE_TIP = 'Restoring a backup rewinds every guild\'s data on this database at once. The database is fenced (it refuses every connection but the manager\'s and is read-only) and a fresh safety dump is taken under that fence before anything changes (skipped only when the database itself is missing).';
 
 /** How a dump from elsewhere is brought in (owner question M4 Q1, option (a)): copied into the backups folder. */
@@ -911,7 +881,7 @@ export function copyInText(root: string | null, botId: string): string {
   return `A dump from elsewhere: copy it into ${where}. It restores when its counts file <name>.dump.json is copied beside it under the name it was written with: the counts file names its dump, and one renamed to fit another dump is refused. A dump named moved-<anything>.dump restores without a counts file, as a move: this machine becomes the bot's main. Copy it under a name that does not end in .dump (for example <name>.part) and rename it once the copy is complete: this screen lists every .dump file, and a restore of a file still being copied fails after the database was dropped (the safety dump is kept). A copied dump named hourly-<time>.dump or daily-<time>.dump whose time is older than 48 hours (hourly) or 30 days (daily) is deleted at the next trim.`;
 }
 
-// saveFleetBackupConfig's outcomes (:3910).
+// saveFleetBackupConfig's outcomes.
 export function scheduleOutcome(r: Outcome<BackupConfigAnswer>): { ok: boolean | null; text: string; stored: { enabled: boolean; hour: number } | null } {
   if (r.ok !== true) {
     return r.ok === null
@@ -928,7 +898,6 @@ export function scheduleOutcome(r: Outcome<BackupConfigAnswer>): { ok: boolean |
   return { ok: false, text: res.error || 'Failed to save backup settings', stored: null };
 }
 
-// restoreSharersText (:3946).
 export function restoreSharersText(r: Outcome<RestorePreview>, botId: string): string {
   if (r.ok === null) return 'The manager did not answer the list of other instances that share it; the ones docker shows running when the restore starts are stopped';
   const res = r.ok === true ? r.value : { success: false, error: r.text };
@@ -939,16 +908,16 @@ export function restoreSharersText(r: Outcome<RestorePreview>, botId: string): s
   return `Other instances on this manager share it: ${names.join(', ')}. Each one docker shows running when the restore starts is stopped`;
 }
 
-// restoreFleetBackupFile's question (:3961 to :3962), with the terminal's screen names.
+// restoreFleetBackupFile's question, with the terminal's screen names.
 export function restoreConfirmLines(file: string, sharers: string): string[] {
   const moved = file.startsWith('moved-') ? " This backup was made for a move: restoring it makes this machine's database the main, with a generation above the file's and this database's." : '';
   return [
     `Restore "${file}"?${moved}`,
-    `The bot must be in Maintenance or Off (its State screen); otherwise the restore is refused and nothing changes. A dump whose counts file is missing (an uploaded backup whose rows could not be counted has none and is allowed), unreadable or does not fit the dump is refused before anything changes. Restoring rewinds EVERY guild's data on this database at once. ${sharers}, and a fresh safety dump is taken under a write fence: from then until the restore ends, the database refuses every connection but the manager's, is read-only and has its sessions closed. The dump is skipped only when the database itself is missing; if it fails, nothing is restored. The database is then dropped and rebuilt from the chosen dump, and the restored claim numbers of guilds and shards are raised above the highest one the bot used before, with every restored shard claim expired, so a process that ran before the restore can no longer save over the restored data, and every shard can be taken. Right after the rebuild, every restored table is counted and compared with the dump's counts file; if they differ, the bot writes nothing (its login stays blocked), the other instances stay stopped, and Running is refused until you restore a dump again (the safety dump, when one was taken, holds the database as it was) or dismiss the notice to keep the restored data. A bot in Maintenance stays online answering with its message during and after the restore; an Off bot stays stopped. When you choose Running, the bot is asked to restart and load the restored data; the State screen says whether it confirmed that, and when it did not, restart the bot by hand. If the rebuild fails, the database stays read-only and Running is refused until a restore succeeds or you dismiss the notice. Do not start the other instances from CasaOS until the restore ends: one started before the drop refuses the restore, and one started after it keeps the database read-only until a restore runs with it stopped.`,
+    `The bot must be in Maintenance or Off (its State screen); otherwise the restore is refused and nothing changes. A dump whose counts file is missing (a moved- dump has none and is allowed: the restore counts the rows in the dump itself, and compares nothing when they cannot be counted), unreadable or does not fit the dump is refused before anything changes. Restoring rewinds EVERY guild's data on this database at once. ${sharers}, and a fresh safety dump is taken under a write fence: from then until the restore ends, the database refuses every connection but the manager's, is read-only and has its sessions closed. The dump is skipped only when the database itself is missing; if it fails, nothing is restored. The database is then dropped and rebuilt from the chosen dump, and the restored claim numbers of guilds and shards are raised above the highest one the bot used before, with every restored shard claim expired, so a process that ran before the restore can no longer save over the restored data, and every shard can be taken. Right after the rebuild, every restored table is counted and compared with the dump's counts; if they differ, the bot writes nothing (its login stays blocked), the other instances stay stopped, and Running is refused until you restore a dump again (the safety dump, when one was taken, holds the database as it was) or dismiss the notice to keep the restored data. A bot in Maintenance stays online answering with its message during and after the restore; an Off bot stays stopped. When you choose Running, the bot is asked to restart and load the restored data; the State screen says whether it confirmed that, and when it did not, restart the bot by hand. If the rebuild fails, the database stays read-only and Running is refused until a restore succeeds or you dismiss the notice. Do not start the other instances from CasaOS until the restore ends: one started before the drop refuses the restore, and one started after it keeps the database read-only until a restore runs with it stopped.`,
   ];
 }
 
-// restoreFleetBackupFile's outcomes (:3967 to :3990); the page's alerts become sentences of the same text.
+// restoreFleetBackupFile's outcomes; the page's alerts become sentences of the same text.
 export function restoreOutcome(file: string, r: Outcome<RestoreAnswer>): { ok: boolean | null; text: string } {
   if (r.ok === null) return { ok: null, text: 'No answer from the manager; the restore may still be running. Check its state before trying again.' };
   const res: RestoreAnswer = r.ok === true ? r.value : { success: false, error: r.text };
@@ -962,9 +931,9 @@ export function restoreOutcome(file: string, r: Outcome<RestoreAnswer>): { ok: b
       : Array.isArray(s.guildsRaised) ? `${s.guildsRaised.length} guild(s) raised to claim ${s.claimRaisedTo}` : 'no claim number raised (none was used before)';
   const c = s.counts;
   const counts = !c || typeof c !== 'object' ? ''
-    : c.result === 'matched' ? `, ${c.tables} tables and ${c.rows} rows matched ${c.fromFile ? 'the counts read from the uploaded file' : "the dump's counts"}`
-      : typeof c.tables === 'number' ? `, ${c.tables} tables and ${c.rows} rows restored, not compared (this uploaded backup has no counts file)`
-        : `, not compared (this uploaded backup has no counts file), and the restored tables could not be counted (${c.text})`;
+    : c.result === 'matched' ? `, ${c.tables} tables and ${c.rows} rows matched ${c.fromFile ? 'the counts read from the dump file itself' : "the dump's counts"}`
+      : typeof c.tables === 'number' ? `, ${c.tables} tables and ${c.rows} rows restored, not compared (this moved- dump has no counts file, and the rows in it could not be counted)`
+        : `, not compared (this moved- dump has no counts file, and the rows in it could not be counted), and the restored tables could not be counted (${c.text})`;
   const bot = s.botState === 'off' ? 'the bot stays off' : 'the bot stays in maintenance';
   const movedLine = typeof s.generation !== 'number' ? '' : file.startsWith('moved-')
     ? `. This machine is the main now (generation ${s.generation}); the Database screen shows whether the owner was sent a switch notice`
@@ -979,7 +948,7 @@ export const DISMISS_LINES = [
   'Running is refused until a restore succeeds or this notice is dismissed. Dismissing keeps the data the restore left in the database as the bot\'s data.',
 ];
 
-// dismissFleetRestoreError's outcomes (:2651), with the route's dismissed false said.
+// dismissFleetRestoreError's outcomes, with the route's dismissed false said.
 export function dismissOutcome(r: Outcome<{ success?: boolean; error?: string; dismissed?: boolean }>): { ok: boolean | null; text: string } {
   if (r.ok === null) return { ok: null, text: "No answer from the manager, so the dismiss can't be confirmed. Check whether it took effect before trying again." };
   const res = r.ok === true ? r.value : { success: false, error: r.text };
@@ -987,14 +956,14 @@ export function dismissOutcome(r: Outcome<{ success?: boolean; error?: string; d
   return res.dismissed ? { ok: true, text: 'Restore notice dismissed.' } : { ok: true, text: 'No restore notice stood, so nothing was dismissed.' };
 }
 
-// decommissionFleetDb's question (:2935).
+// decommissionFleetDb's question.
 export const DECOMMISSION_LINES = [
   'Decommission this database?',
   "The database container and its volume on this machine are DESTROYED. A fresh safety dump is taken first under a write fence (while it runs, the database refuses every connection but the manager's, is read-only and has its sessions closed) and kept with the backups; if the fence or the dump fails, nothing is destroyed. If anything still uses this database, it goes down until you restore that dump into a re-provisioned database, and a copy streaming from it on another machine loses its source.",
   'The instance must be stopped first.',
 ];
 
-// decommissionFleetDb's outcomes (:2937 to :2946).
+// decommissionFleetDb's outcomes.
 export function decommissionOutcome(r: Outcome<{ success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string }>): { ok: boolean | null; text: string } {
   if (r.ok === null) return { ok: null, text: 'No answer from the manager; the decommission may still be running. Check its state before trying again.' };
   const res: { success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string } = r.ok === true ? r.value : { success: false, error: r.text };

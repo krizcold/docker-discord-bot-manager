@@ -131,8 +131,8 @@ describe('m6 delete: the dialog', () => {
 
   it('the data texts for a bot that hosts the fleet database or holds a copy (updateDataWarning, index.html:2050)', () => {
     const choice = { deleteData: true, deleteEnv: false, focus: 0 as const };
-    expect(deleteLines('mybot', { id: 'b1', fleetDb: {} }, 'docker', choice, 200).join(' ')).toContain('This instance hosts the fleet database. While its volume exists the manager refuses to delete the data: decommission it on the Database modal first, which takes a safety dump');
-    expect(deleteLines('mybot', { id: 'b1', fleetDbReplica: {} }, 'docker', choice, 200).join(' ').replace(/\s+/g, ' ')).toContain('This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first. A later data deletion deletes the volume it leaves, and asks first when the copy had been promoted');
+    expect(deleteLines('mybot', { id: 'b1', fleetDb: {} }, 'docker', choice, 200).join(' ')).toContain('This instance hosts the fleet database. While its volume exists the manager refuses to delete the data: decommission it on the Database screen first, which takes a safety dump');
+    expect(deleteLines('mybot', { id: 'b1', fleetDbReplica: {} }, 'docker', choice, 200).join(' ').replace(/\s+/g, ' ')).toContain('This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database screen first. A later data deletion deletes the volume it leaves, and asks first when the copy had been promoted');
   });
 
   it('both toggles are off at each open, Space toggles the focused one, and Tab moves the focus', async () => {

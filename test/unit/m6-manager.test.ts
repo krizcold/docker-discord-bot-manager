@@ -613,7 +613,7 @@ describe('m6 manager: D deployment mode', () => {
 
   it('a saved mode whose details could not be read shows the warning and reads the mode again', async () => {
     const state = { deploy: deployBody() };
-    const warning = 'The deployment mode was saved as casaos, but reading the deployment details failed: docker did not answer. Reload to see them.';
+    const warning = 'The deployment mode was saved as casaos, but reading the deployment details failed: docker did not answer. The Manager screen shows the details once a read of them succeeds.';
     const f = routes({ deploy: () => state.deploy }).on('PUT', DEPLOY, () => {
       state.deploy = deployBody({ mode: 'casaos', autoDetected: false });
       return ok({ success: true, mode: 'casaos', warning });

@@ -54,7 +54,7 @@ describe('NM31 L5 j: Put back texts', () => {
 
   it('gives the refusals and the reverse text', () => {
     expect(KEPT_TEXT.uNothing('Order.')).toBe('Put back before the earlier data was set aside: the earlier database and data folder stay in use. Order.');
-    expect(KEPT_TEXT.pOff).toBe('Put back needs the bot Off: choose Off in its State window first; nothing was changed');
+    expect(KEPT_TEXT.pOff).toBe('Put back needs the bot Off: choose Off on its State screen first; nothing was changed');
     expect(KEPT_TEXT.pEmpty('s1')).toBe('The kept data s1 holds no database, live copy or data folder, so there is nothing to put back; nothing was changed');
     expect(KEPT_TEXT.pNamesSet('s1')).toBe('The kept data s1 already exists, so that name is taken; nothing was changed; try again');
     expect(KEPT_TEXT.pOrderRefused('busy')).toBe('The Off order was refused: busy');

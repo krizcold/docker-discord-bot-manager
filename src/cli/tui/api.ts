@@ -497,7 +497,7 @@ async function send(client: Client, method: string, path: string, body?: unknown
     return { status: null, outcome: { ok: null, text: why(err) } };
   }
   const b = res.body as Body | null;
-  // The page reads a reply it cannot parse as no answer (index.html:1388): what the manager did is unknown.
+  // The page reads a reply it cannot parse as no answer: what the manager did is unknown.
   if (!b || typeof b !== 'object') return { status: res.status, outcome: { ok: null, text: `the reply was not JSON, HTTP ${res.status}` } };
   return { status: res.status, outcome: { ok: true, value: b } };
 }
@@ -524,7 +524,7 @@ const bare = (text: string): string => text.replace(/[.\s]+$/, '');
 const failed = (b: Body): boolean => b.success !== true;
 const bodyError = (b: Body, fallback: string): string => (typeof b.error === 'string' && b.error ? b.error : fallback);
 
-// The same route as `dbm bots containers` (bots.ts:928); the fallback is the page's (index.html:5364).
+// The same route as `dbm bots containers` (bots.ts:928); the fallback is the page's.
 export async function readContainers(client: Client, botId: string, limitMs: number): Promise<Outcome<Container[]>> {
   const r = await call(client, 'GET', `/api/bots/${botId}/containers`, undefined, limitMs);
   if (r.ok !== true) return r;
@@ -572,7 +572,7 @@ function fsAnswer(r: Outcome<Body>, fallback: string): FsAnswer<Body> {
   return { ok: false, text: text || fallback, ...(b.exists === true ? { exists: true } : {}) };
 }
 
-/** GET /api/bots/:id/fs/list (bots.ts:1464, terminal.ts:1145); the fallback is the page's (index.html:5493). */
+/** GET /api/bots/:id/fs/list (bots.ts:1464, terminal.ts:1145); the fallback is the page's. */
 export async function fsList(client: Client, botId: string, target: string, path: string, limitMs: number): Promise<FsAnswer<FsListing>> {
   const r = fsAnswer(await call(client, 'GET', `/api/bots/${botId}/fs/list?${fsQuery(target, path)}`, undefined, limitMs), 'Failed to list');
   if (r.ok !== true) return r;
@@ -584,7 +584,7 @@ export async function fsList(client: Client, botId: string, target: string, path
   return { ok: true, value: { path: at, entries: rows } };
 }
 
-/** GET /api/bots/:id/fs/read (bots.ts:1473, terminal.ts:1164); the fallback is the page's (index.html:5541). */
+/** GET /api/bots/:id/fs/read (bots.ts:1473, terminal.ts:1164); the fallback is the page's. */
 export async function fsRead(client: Client, botId: string, target: string, path: string, limitMs: number): Promise<FsAnswer<FsFile>> {
   const r = fsAnswer(await call(client, 'GET', `/api/bots/${botId}/fs/read?${fsQuery(target, path)}`, undefined, limitMs), 'Cannot open file');
   if (r.ok !== true) return r;
@@ -639,7 +639,7 @@ export type DeleteAnswer =
   | { ok: null; text: string };
 
 /**
- * DELETE /api/bots/:id (bots.ts:390), as `dbm bots delete` and the page's confirmDeleteBot (index.html:2077) send it;
+ * DELETE /api/bots/:id (bots.ts:390), as `dbm bots delete` and the page's confirmDeleteBot send it;
  * no time limit. A question (instanceRemovalRefusal, fleetReplica.ts:1283) names the one flag that answers it.
  */
 export async function deleteBot(client: Client, botId: string, keepData: boolean, keepEnv: boolean, flags: DeleteFlag[]): Promise<DeleteAnswer> {
@@ -665,7 +665,7 @@ export async function deleteBot(client: Client, botId: string, keepData: boolean
   };
 }
 
-/** PUT /api/bots/:id/web-auth (bots.ts:2298); no time limit. The fallback is the page's (index.html:1971). */
+/** PUT /api/bots/:id/web-auth (bots.ts:2298); no time limit. The fallback is the page's. */
 export async function setWebAuth(client: Client, botId: string, mode: WebAuthMode): Promise<Outcome<Body>> {
   const r = await call(client, 'PUT', `/api/bots/${encodeURIComponent(botId)}/web-auth`, { mode });
   if (r.ok !== true) return r;

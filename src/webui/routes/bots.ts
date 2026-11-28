@@ -238,7 +238,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           appHooks: hasAppHooks(bot),
           // Bot settings run through the app's own console, so they are offered only for an app that declares one.
           botSettings: !!findAppCapabilities(bot.sourceUrl)?.console,
-          // The Database window's data line for a hooks bot with no managed database.
+          // The Database screen's data line for a hooks bot with no managed database.
           ...(hasAppHooks(bot) && !bot.fleetDb && !bot.fleetDbReplica ? { dataPlace: dataPlace(bot) } : {}),
           // The variant Start on a new database would run, and whether its Off is unsettled only by a missing dbm_admin.
           ...keptStartFields(bot),
@@ -540,7 +540,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** GET /api/bots/:id/maintenance - The bot's state, its message and the Database window's state line. */
+  /** GET /api/bots/:id/maintenance - The bot's state, its message and the Database screen's state line. */
   router.get('/:id/maintenance', async (req: Request, res: Response) => {
     try {
       const bot = containerManager.getBot(req.params.id);
@@ -554,7 +554,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** GET /api/bots/:id/migrate - The State window's Migrate control: direction, destination, sharers, the open record and the last outcome. */
+  /** GET /api/bots/:id/migrate - The State screen's Migrate control: direction, destination, sharers, the open record and the last outcome. */
   router.get('/:id/migrate', (req: Request, res: Response) => {
     try {
       const bot = containerManager.getBot(req.params.id);
@@ -1327,11 +1327,11 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }
       const target = url.trim();
       if (isBackendUrlList(target)) {
-        res.json({ success: true, ok: false, notTested: true, error: 'This value is a list of database addresses the manager writes from a join code; check them in the Database window.' });
+        res.json({ success: true, ok: false, notTested: true, error: 'This value is a list of database addresses the manager writes from a join code; check them on the Database screen.' });
         return;
       }
       if (isMoveCode(target)) {
-        res.json({ success: true, ok: false, notTested: true, error: "This is a move code, not a database address; paste it into Push the main in the Database window of the machine that holds the main." });
+        res.json({ success: true, ok: false, notTested: true, error: "This is a move code, not a database address; paste it into Push the main on the Database screen of the machine that holds the main." });
         return;
       }
 
@@ -1691,7 +1691,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           success: true,
           steps: result.steps,
           ...(result.warning ? { warning: result.warning } : {}),
-          note: 'The bot stays in its state until you choose Running in its State window. Then the bot loads the restored data: a process of it that ran before the restore, on this machine or another, restarts itself first. The State window says whether the bot here confirmed its restart.',
+          note: 'The bot stays in its state until you choose Running on its State screen. Then the bot loads the restored data: a process of it that ran before the restore, on this machine or another, restarts itself first. The State screen says whether the bot here confirmed its restart.',
         }
         : { success: false, error: result.error, steps: result.steps });
     } catch (error) {
@@ -2032,7 +2032,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     res.status(answer.status ?? 409).json({ success: false, error: answer.text, ...(answer.needsConfirm ? { needsConfirm: true } : {}), ...(answer.confirmFlag ? { confirmFlag: answer.confirmFlag } : {}), ...(answer.confirmDump !== undefined ? { confirmDump: answer.confirmDump } : {}), ...(answer.confirmRead ? { confirmRead: answer.confirmRead } : {}) });
   };
 
-  /** GET /api/bots/:id/fleet-switch - The switch records as the Database window reads them, and the streaming copies. */
+  /** GET /api/bots/:id/fleet-switch - The switch records as the Database screen reads them, and the streaming copies. */
   router.get('/:id/fleet-switch', async (req: Request, res: Response) => {
     try {
       const bot = containerManager.getBot(req.params.id);
@@ -2159,7 +2159,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const result = await fleetReplica.removeFleetReplica(bot, { confirmPromoted: (req.body as { confirmPromoted?: boolean } | undefined)?.confirmPromoted === true });
       if (result.success) {
         broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
-        res.json({ success: true, warning: `The primary keeps replication slot ${slot}, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it.${result.warning ? ` ${result.warning}` : ''}` });
+        res.json({ success: true, warning: `The primary keeps replication slot ${slot}, which retains WAL until it is dropped there: its Database screen lists the slot with a Drop action once nothing streams on it.${result.warning ? ` ${result.warning}` : ''}` });
         return;
       }
       res.json(result);
@@ -2451,7 +2451,7 @@ export function createSystemRoutes(): Router {
         res.json({
           success: true,
           mode,
-          warning: `The deployment mode was saved as ${mode}, but reading the deployment details failed: ${(error as Error)?.message || error}. Reload to see them.`,
+          warning: `The deployment mode was saved as ${mode}, but reading the deployment details failed: ${(error as Error)?.message || error}. The Manager screen shows the details once a read of them succeeds.`,
         });
         return;
       }

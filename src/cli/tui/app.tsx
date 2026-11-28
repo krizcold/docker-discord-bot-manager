@@ -154,7 +154,7 @@ const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text
 
 const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', restart: 'Restart', build: 'Build', update: 'Update', apply: 'Apply' };
 
-// The held warning (index.html:3740) joins the question when the bot holds changes it could not save.
+// The held warning joins the question when the bot holds changes it could not save.
 function confirmText(kind: ActionKind, bot: Bot): string[] {
   const name = botName(bot);
   const action = kind === 'stop' ? 'stop' : kind === 'update' ? 'update' : kind === 'apply' ? 'apply' : 'restart';
@@ -173,12 +173,12 @@ const CANCELLED: Partial<Record<ActionKind, (name: string) => string>> = {
   apply: (name) => `Cancelled: the pending change was not applied to ${name}.`,
 };
 
-// The page's build log window offers Dismiss note when its idle frame names a cut operation (index.html:4434).
+// The page's build log window offers Dismiss note when its idle frame names a cut operation.
 export function canDismissCut(bot: Bot): boolean {
   return !!bot.cutOp && !bot.activeOp;
 }
 
-// Apply is the page's button on a running bot that holds a pending change (index.html:1707).
+// Apply is the page's button on a running bot that holds a pending change.
 export function canApply(bot: Bot, busy: boolean): boolean {
   return !busy && !bot.activeOp && bot.status === 'running' && bot.pendingApply === true;
 }
@@ -199,12 +199,12 @@ export function canEditEnv(bot: Bot, busy: boolean): boolean {
   return !busy && !bot.activeOp && !['running', 'building', 'starting', 'stopping'].includes(bot.status ?? '');
 }
 
-// The page offers Files on a running bot and on one started before (index.html:1709, :1726).
+// The page offers Files on a running bot and on one started before.
 export function canBrowseFiles(bot: Bot): boolean {
   return bot.status === 'running' || !!bot.hasBeenStarted || !!bot.lastStartAt;
 }
 
-// The page offers Delete on a bot that is not running and not busy (index.html:1551, :1727, :1734).
+// The page offers Delete on a bot that is not running and not busy.
 export function canDelete(bot: Bot, busy: boolean): boolean {
   return canEditEnv(bot, busy);
 }

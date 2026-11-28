@@ -194,7 +194,7 @@ describe.skipIf(!dockerRuns)('NM18 the whole-bot restore compares counts against
     expect(fenceLines()).toBe('0');
   }, 300000);
 
-  it('PG5 an uploaded backup without a counts file is counted from the file, restored and compared', async () => {
+  it('PG5 a moved- dump without a counts file is counted from the file, restored and compared', async () => {
     const { id, file } = await arrange('nm18pg5');
     const meta = metaOf(id, file);
     fs.copyFileSync(path.join(backupDir(id), file), path.join(backupDir(id), MOVED));

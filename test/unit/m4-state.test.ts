@@ -27,7 +27,7 @@ const bars = (frame: string) => frame.split('\n').slice(-4, -1).join(' ');
 const never = () => new Promise<Reply>(() => undefined);
 
 const B = '/api/bots/b1';
-const OFF_REFUSAL = 'This bot is Off. Choose Running in its State window to start it';
+const OFF_REFUSAL = 'This bot is Off. Choose Running on its State screen to start it';
 
 // The /ws channel as client.openWs gives it: frames reach every open listener; the test sends them.
 interface WsFake extends Omit<Fake, 'on'> {

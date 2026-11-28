@@ -77,7 +77,7 @@ const certDir = path.join(h.dir, 'bots', 'b', 'data', 'db-certs');
 const envUrl = () => envManager.getEnvVars('b').DATA_BACKEND_URL;
 const realFetch = certSource.fetch;
 const MAIN_URL = `postgresql://smdb:app%2Cpa%25ss@main.invalid:15432/smdb?sslmode=verify-full&sslrootcert=/data/db-certs/${FIXTURE_FP.slice(0, 16)}.crt`;
-const JOINED = 'Joined the main at main.invalid:15432. The bot uses the 1 database address(es) from its next start (Apply on the card, or Restart).';
+const JOINED = 'Joined the main at main.invalid:15432. The bot uses the 1 database address(es) from its next start (Apply or Restart on the bot screen).';
 const FOLLOWS = (h2: string, p: number) => ` The copy on this machine still follows ${h2}:${p}; press Re-seed to rebuild it from main.invalid:15432.`;
 let warn: ReturnType<typeof vi.spyOn>;
 const fleetWarns = () => warn.mock.calls.map((c: unknown[]) => String(c[0])).filter((s: string) => s.startsWith('[FleetCopy]'));

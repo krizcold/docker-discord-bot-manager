@@ -13,6 +13,6 @@ describe('remedies name the Build control', () => {
     }
   });
   it('the stopped re-seed remedy names Build', () => {
-    expect(src('instance/fleetReplica.ts')).toContain('press Build on its card');
+    expect(src('instance/fleetReplica.ts')).toContain('press Build on its bot screen');
   });
 });

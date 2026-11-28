@@ -496,7 +496,7 @@ describe('NM2 A: the scheduled dump of one family', () => {
       await run();
     }
     const alert = stored().fleetBackupAlerts?.['main:dumps'];
-    expect(alert?.text).toMatch(/^No backup of Bot a's main database has succeeded since .+ UTC\. Last error: the dump's snapshot and table counts could not be taken \(psql: error: connection refused\)\. The manager tries again every hour; its Database window has the details\.$/);
+    expect(alert?.text).toMatch(/^No backup of Bot a's main database has succeeded since .+ UTC\. Last error: the dump's snapshot and table counts could not be taken \(psql: error: connection refused\)\. The manager tries again every hour; its Database screen has the details\.$/);
     expect(alert?.dm).toBe('unsupported');
     expect(fb.fleetBackupStatus(stored()).main?.failingSince).not.toBeNull();
   });

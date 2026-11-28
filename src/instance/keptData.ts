@@ -50,7 +50,7 @@ const UP_REMOVE = (c: string) => `; remove it in a shell with docker rm ${c}, th
 
 export const KEPT_TEXT = {
   // Admission
-  aOff: `${NEW_START} needs the bot Off: choose Off in its State window first${NOTHING}`,
+  aOff: `${NEW_START} needs the bot Off: choose Off on its State screen first${NOTHING}`,
   aUnsettled: (lastError: string) => `The bot's change to Off is not confirmed yet (${lastError}), so its database may still be in use${NOTHING}`,
   aRuns: `The bot's container runs although its State is Off; choose Off again to stop it${NOTHING}`,
   aJson: `This bot keeps its data in files and uses no database, so there is no database to start again${NOTHING}`,
@@ -150,7 +150,7 @@ export const KEPT_TEXT = {
     ? 'Run it again to finish going back to the earlier data; until it finishes, the bot stays stopped and Start is refused.'
     : 'Run it again to go on, or Put back again to reverse it; until one of them finishes, the bot stays stopped and Start is refused.'),
   uNothing: (orderText: string) => `Put back before the earlier data was set aside: the earlier database and data folder stay in use. ${orderText}`,
-  pOff: `Put back needs the bot Off: choose Off in its State window first${NOTHING}`,
+  pOff: `Put back needs the bot Off: choose Off on its State screen first${NOTHING}`,
   pEmpty: (set: string) => `The kept data ${set} holds no database, live copy or data folder, so there is nothing to put back${NOTHING}`,
   pNamesSet: (set: string) => `The kept data ${set} already exists, so that name is taken${NOTHING}; try again`,
   pOrderRefused: (err: string) => `The Off order was refused: ${err}`,

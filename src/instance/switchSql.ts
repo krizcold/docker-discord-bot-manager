@@ -487,7 +487,7 @@ BEGIN
     RETURN 'blocked';
   END IF;
   IF (SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname ~ '^smdb_copy_') >= 100 THEN
-    RAISE EXCEPTION 'smdb-join: this database already has 100 machine logins; remove the ones no longer used in the main''s Database window';
+    RAISE EXCEPTION 'smdb-join: this database already has 100 machine logins; remove the ones no longer used on the main''s Database screen';
   END IF;
   EXECUTE pg_catalog.format('CREATE ROLE %I LOGIN REPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT PASSWORD %L IN ROLE smdb_copies', p_name, p_verifier);
   RETURN 'created';
@@ -666,7 +666,7 @@ export function parseListReads(text: string): ListReads | undefined {
 /** NM68: a read within this many seconds makes Remove ask first. */
 export const RECENT_READ_SECONDS = 86400;
 
-/** How long ago a read was, in the words the page, the terminal and Remove's question share. */
+/** How long ago a read was, in the words the terminal and Remove's question share. */
 export function agoText(seconds: number): string {
   if (seconds < 60) return 'less than a minute ago';
   const minutes = Math.floor(seconds / 60);
@@ -1112,14 +1112,14 @@ export function joinOwedText(instance: InstanceConfig): string | null {
   const owed = joinOwed(instance);
   if (owed === 'none') {
     const rec = instance.fleetDbReplica!;
-    return `This machine holds a live copy of ${rec.primaryHost}:${rec.primaryPort}'s database and no join code, so the manager has no database list for the bot and does not start it; press Join with the current main's join code in the Database window`;
+    return `This machine holds a live copy of ${rec.primaryHost}:${rec.primaryPort}'s database and no join code, so the manager has no database list for the bot and does not start it; press Join with the current main's join code on the Database screen`;
   }
   if (owed !== 'pending') return null;
   const join = instance.fleetJoin!;
   const why = (join.pending?.error ?? '').replace(/\.$/, '');
   return `This machine's own database was replaced by the one on ${join.machine} (${join.host}:${join.port}), and the bot's database list is not written yet${why ? ` (${why})` : ''}, so the bot does not start; `
-    + (join.code && joinWatched(instance) ? "the manager tries again every 5 minutes, and Join with the current main's join code in the Database window tries now"
-      : "press Join with the current main's join code in the Database window");
+    + (join.code && joinWatched(instance) ? "the manager tries again every 5 minutes, and Join with the current main's join code on the Database screen tries now"
+      : "press Join with the current main's join code on the Database screen");
 }
 
 /** R15: the state order a switch mark or an owed database list refuses; null when none does. */

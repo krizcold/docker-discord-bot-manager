@@ -524,7 +524,7 @@ describe('nm34 admit: S2', () => {
     };
     const { answer } = await press();
     expect(raced).toEqual([null]);
-    expect(answer).toEqual(refused('Put back did not finish on this bot; finish it in the Database window first; nothing was changed'));
+    expect(answer).toEqual(refused('Put back did not finish on this bot; finish it on the Database screen first; nothing was changed'));
     expect(stored().keptOp).toEqual(other);
     expect(docker.calls.filter(a => !READS(a))).toEqual([]);
   });

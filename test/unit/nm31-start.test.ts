@@ -689,7 +689,7 @@ describe('nm31 start: the other exits', () => {
     db.open = { ok: false, cls: 'other', error: 'the server closed the connection' };
     expect(await press()).toMatchObject({ success: false, open: true });
     const before = stored().maintenance;
-    const refused = 'Start on a new database did not finish on this bot, so a state change is refused until it does; open the Database window to run it again; nothing was changed';
+    const refused = 'Start on a new database did not finish on this bot, so a state change is refused until it does; open the Database screen to run it again; nothing was changed';
     for (const to of ['running', 'maintenance', 'off'] as const) {
       expect(await maintenance.runMaintenanceOrder('a', to, 'Back soon')).toEqual({ settled: false, text: refused });
     }

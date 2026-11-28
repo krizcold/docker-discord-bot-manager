@@ -313,7 +313,7 @@ describe('NM2 L5 b: the alert texts', () => {
       setNow(NOW + 3 * H);
       await run();
     } finally { guards.releaseFleetBackupBusy('a'); }
-    expect(stored().fleetBackupAlerts?.['main:dumps']?.text).toBe(`No backup of ${bc.familyText(stored(), 'main')}${bc.whereText(stored(), 'main')} has succeeded since ${utc(NOW - 10 * H)}. The manager tries again every hour; its Database window has the details.`);
+    expect(stored().fleetBackupAlerts?.['main:dumps']?.text).toBe(`No backup of ${bc.familyText(stored(), 'main')}${bc.whereText(stored(), 'main')} has succeeded since ${utc(NOW - 10 * H)}. The manager tries again every hour; its Database screen has the details.`);
   });
 
   it('a standing dumps alert stays after a restart that has not tried yet', async () => {

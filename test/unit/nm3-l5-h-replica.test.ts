@@ -403,7 +403,7 @@ describe('the seed run', () => {
     fleetReplica.startAutoRebuild(bot(), 'absent', async () => true);
     await idle();
     const note = (await fleetReplica.getFleetReplicaStatus(bot())).seedNote;
-    expect(note).toContain("The copy runs, but its address was not added to the main's list: the stored join code cannot be read. Paste the main's join code into Join in the Database window to add it.");
+    expect(note).toContain("The copy runs, but its address was not added to the main's list: the stored join code cannot be read. Paste the main's join code into Join on the Database screen to add it.");
   });
 
   it('a copy without an address gets no note about the address list', async () => {

@@ -145,7 +145,7 @@ describe('ensureMainGeneration', () => {
 
 describe('handOverMain refuses a slot name that is not whole', () => {
   it.each(['Xslot_c', 'slot_c-'])('%s', async slot => {
-    expect(await handOverMain('a', slot, false)).toEqual({ success: false, status: 409, text: `No copy uses the slot ${slot} any more; reload the Database window and pick a copy that is streaming` });
+    expect(await handOverMain('a', slot, false)).toEqual({ success: false, status: 409, text: `No copy uses the slot ${slot} any more; open the Database screen again and pick a copy that is streaming` });
   });
 });
 
@@ -225,7 +225,7 @@ describe('the lanes', () => {
 });
 
 describe('switchAdmissionNotice', () => {
-  const NOTICE = 'A restore of x.dump has not finished cleanly (its notice is on the Database window), so the hand-over was refused and nothing was changed: the database would move in that state. Restore a dump again, or dismiss the notice, first.';
+  const NOTICE = 'A restore of x.dump has not finished cleanly (its notice is on the Database screen), so the hand-over was refused and nothing was changed: the database would move in that state. Restore a dump again, or dismiss the notice, first.';
   it('a restore notice refuses unless skipped', async () => {
     h.memoryNotice = 'x.dump';
     expect(await switchAdmissionNotice('a', 'the hand-over was refused')).toBe(NOTICE);

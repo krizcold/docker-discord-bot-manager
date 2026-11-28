@@ -192,7 +192,7 @@ describe('the verdict', () => {
     expect(run([mutant(1, true, { a: pass('CompileError') }), mutant(2, false, { a: pass('Killed', { killedBy: 'x' }) })]).lines.at(-1))
       .toBe('Verdict: NO RESULT (every gating mutant was a type error, so no test ran against the change)');
     const none = run([mutant(1, false, { a: pass('Killed', { killedBy: 'x' }) })], {
-      skipped: [{ file: 'src/webui/public/app.js', why: 'a browser view' }],
+      skipped: [{ file: 'src/bot/view.jsx', why: 'not code' }],
       unmatched: ['src/missing.ts:1-2'],
       noMutant: [{ file: 'src/a.ts', lines: [4, 9] }],
       brackets: [{ file: 'src/a.ts', lines: [5] }],
@@ -200,7 +200,7 @@ describe('the verdict', () => {
     });
     expect(none).toMatchObject({ verdict: 'NO RESULT', code: 2 });
     const text = none.lines.join('\n');
-    expect(text).toContain('  src/webui/public/app.js: a browser view');
+    expect(text).toContain('  src/bot/view.jsx: not code');
     expect(text).toContain('  src/missing.ts:1-2');
     expect(text).toMatch(/^Changed lines of code no mutant lies wholly on \(.*the code lines of a multi-line object, array, arrow body, call or condition with no mutant of their own; a changed line of brackets and separators only, in a diff, is listed apart\):\n {2}src\/a\.ts: 4, 9$/m);
     expect(text).toMatch(/^Changed lines that can move the unchanged lines beside them into or out of a block \(brackets and separators only, a brace of a block, or an else, case, default, catch or finally; the lines they move are not gated, so check them\):\n {2}src\/a\.ts: 5$/m);

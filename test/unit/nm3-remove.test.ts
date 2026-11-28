@@ -128,6 +128,6 @@ describe('O9: Remove replica takes the copy off the main\'s list and the bot\'s'
     res.status = (c: number) => { res.statusCode = c; return res; };
     res.json = (b: unknown) => { res.body = b; return res; };
     await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id: 'b' }, query: {}, body: {} }, res);
-    expect(res.body).toEqual({ success: true, warning: "The primary keeps replication slot fleet_standby_b, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it. Its address could not be taken off the main's list (ERROR:  boom), and the main stops listing it once the slot is dropped there." });
+    expect(res.body).toEqual({ success: true, warning: "The primary keeps replication slot fleet_standby_b, which retains WAL until it is dropped there: its Database screen lists the slot with a Drop action once nothing streams on it. Its address could not be taken off the main's list (ERROR:  boom), and the main stops listing it once the slot is dropped there." });
   });
 });

@@ -176,7 +176,7 @@ describe('F8 (NM5 J9): the stale-primary re-seed joins the main it was rebuilt f
     const bot = await finished();
     expect(bot.fleetDbReplicaSeed).toBeUndefined();
     const note = (await getFleetReplicaStatus(bot)).seedNote ?? '';
-    expect(note).toMatch(/^This machine's database was rebuilt as a copy of primary\.invalid\. A dump of the old database is kept with the backups \(pre-reseed-[^)]+\.dump\)\. The copy runs, but joining primary\.invalid did not finish \(.+\), so the bot's database list is not written and the bot does not start\. The manager tries again every 5 minutes; Join with the current main's join code in the Database window tries now\.$/);
+    expect(note).toMatch(/^This machine's database was rebuilt as a copy of primary\.invalid\. A dump of the old database is kept with the backups \(pre-reseed-[^)]+\.dump\)\. The copy runs, but joining primary\.invalid did not finish \(.+\), so the bot's database list is not written and the bot does not start\. The manager tries again every 5 minutes; Join with the current main's join code on the Database screen tries now\.$/);
   });
 });
 
@@ -205,7 +205,7 @@ describe('NM22 L22 and L23: the stale-primary re-seed mints at request time', ()
   const stored = () => JSON.parse(fs.readFileSync(REGISTRY, 'utf-8')).instances.a;
 
   it.each([
-    ['JOIN-BLOCKED', () => { tmp.mint = 'blocked'; }, CODE, `The main at primary.invalid:5433 has a login for this machine (${OWN}), but the main blocked it: a Remove there did not finish, or the main found it streaming on another machine's slot. Nothing was changed. In the main's Database window, remove the login ${OWN}, then join again.`],
+    ['JOIN-BLOCKED', () => { tmp.mint = 'blocked'; }, CODE, `The main at primary.invalid:5433 has a login for this machine (${OWN}), but the main blocked it: a Remove there did not finish, or the main found it streaming on another machine's slot. Nothing was changed. On the main's Database screen, remove the login ${OWN}, then join again.`],
     ['JOIN-SAVE', () => { tmp.saveFail = 'EACCES: permission denied'; }, CODE, "The password of this machine's own login to the main could not be saved (EACCES: permission denied); nothing was changed."],
     ['an unreachable main', () => { certSource.fetch = async () => ({ ok: false, reason: 'timeout' }); }, CODE, unreachableText('primary.invalid', 5433, 'timeout')],
     ['a client image that cannot be pulled', () => { tmp.imageMissing = true; }, CODE, 'could not pull postgres:16-alpine: Error response from daemon: pull access denied for postgres'],

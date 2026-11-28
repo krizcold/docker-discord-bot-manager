@@ -21,7 +21,7 @@ import {
 
 export const LIST_EVERY_MS = 5000;
 
-/** followLostProvisioning (index.html:3258): 20 reads of the copy's state, 3 s apart. */
+/** followLostProvisioning: 20 reads of the copy's state, 3 s apart. */
 export const LOST_CHECK = { reads: 20, everyMs: 3000 };
 const ORPHAN_LIMIT_MS = 15_000;
 
@@ -52,7 +52,7 @@ export interface ActionRun {
 export class Session {
   list: ListState = { bots: [], readAt: null, error: null };
   runs = new Map<string, ActionRun>();
-  /** The newest deployment mode a list read carried; kept when a later read has none, as the page's loadBots does (index.html:1469). */
+  /** The newest deployment mode a list read carried; kept when a later read has none, as the page's loadBots does. */
   deploymentMode: string | null = null;
   /** BOT_PORT_BIND from the last list read; replaced on each read, as the page's loadBots did. */
   portBind: PortBind | null = null;
@@ -153,7 +153,7 @@ export class Session {
   }
 
   /**
-   * followLostProvisioning (index.html:3258): reads the copy's state until a seed run or a stopped one shows, or the
+   * followLostProvisioning: reads the copy's state until a seed run or a stopped one shows, or the
    * reads run out; `end` gets true when one showed, false when none did. One check per bot at a time.
    */
   async followLost(botId: string, limitMs: number, end: (started: boolean) => void): Promise<void> {

@@ -73,7 +73,7 @@ describe('O11 Keep this machine as the main', () => {
   });
   it('K5: a restore notice stands', async () => {
     withConflict(CONFLICT, { fleetRestoreError: { file: 'r.dump', text: 'x', at: 'y', doubt: true } });
-    expect((await keepThisMain('a')).text).toBe('A restore of r.dump has not finished cleanly here (its notice is on the Database window), so this machine was not kept as the main and nothing was changed. Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of b.example.');
+    expect((await keepThisMain('a')).text).toBe('A restore of r.dump has not finished cleanly here (its notice is on the Database screen), so this machine was not kept as the main and nothing was changed. Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of b.example.');
     expect(fake.dbs['a-pg'].generation?.generation).toBe(3);
   });
   it('K6: the read-only layer on, or unread', async () => {

@@ -28,7 +28,6 @@ const { Minimatch, minimatch, escape } = strykerRequire('minimatch');
 // (unit/mutationRanges.test.ts) reads what the planner makes of src.
 export const CODE = /\.(ts|tsx|mts|cts|js|cjs|mjs)$/;
 const DECLARATION = /\.d\.[cm]?ts$/;
-const VIEWS = 'src/webui/public/';
 
 /**
  * Why a changed file gets no mutants, or null when it gets them.
@@ -37,7 +36,6 @@ const VIEWS = 'src/webui/public/';
  */
 export function notMutated(file) {
   if (!file.startsWith('src/')) return 'outside src';
-  if (file.startsWith(VIEWS)) return 'a browser view: copied into dist and never compiled; its tests read it as text or run it in a vm, so vitest related never selects them and L5 does not cover it';
   if (DECLARATION.test(file) || !CODE.test(file)) return 'not code';
   if (file.split('/').includes('node_modules')) return 'under a node_modules dir, which Stryker links into a sandbox and never copies, so no mutant can be made in it';
   if (file.includes('node_modules')) return "its path holds the text node_modules, and vitest's related runs drop every import whose path holds it, so no test would reach its mutants; rename it";

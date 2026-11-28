@@ -50,7 +50,7 @@ export function updateText(bot: Bot): string {
 
 const short = (commit: string) => commit.substring(0, 7);
 
-/** The page's source tag and commit line (index.html:1564 to :1638): built commit, the source's commit, its name or image. */
+/** The page's source tag and commit line: built commit, the source's commit, its name or image. */
 export function versionText(bot: Bot): string {
   if (bot.sourceType === 'docker-image') return `Image ${bot.imageRef || '-'}`;
   const from = bot.source ? `source ${sourceName(bot.source)}` : 'its source is not in the source list';
@@ -59,7 +59,7 @@ export function versionText(bot: Bot): string {
   return `${built}; ${from}${at}`;
 }
 
-/** The page's Open button (index.html:1697): the bot's web address while it runs. */
+/** The page's Open button: the bot's web address while it runs. */
 export function webPageText(bot: Bot): string {
   if (bot.status !== 'running' || !(bot.publicUrl || bot.webOpenUrl || bot.hostPort)) return '-';
   if (!bot.webUiReady) return WEB_STARTING;

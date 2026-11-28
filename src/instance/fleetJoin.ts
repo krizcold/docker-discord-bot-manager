@@ -182,11 +182,11 @@ export function joinSaveText(error: string): string {
 }
 
 export function joinTakenText(host: string, port: number, login: string, reason: string): string {
-  return `The main at ${host}:${port} already has a login for this machine (${login}), and it refused this manager's password for it (${reason}); nothing was changed. In the main's Database window, remove the login ${login}, then join again.`;
+  return `The main at ${host}:${port} already has a login for this machine (${login}), and it refused this manager's password for it (${reason}); nothing was changed. On the main's Database screen, remove the login ${login}, then join again.`;
 }
 
 export function joinBlockedText(host: string, port: number, login: string): string {
-  return `The main at ${host}:${port} has a login for this machine (${login}), but the main blocked it: a Remove there did not finish, or the main found it streaming on another machine's slot. Nothing was changed. In the main's Database window, remove the login ${login}, then join again.`;
+  return `The main at ${host}:${port} has a login for this machine (${login}), but the main blocked it: a Remove there did not finish, or the main found it streaming on another machine's slot. Nothing was changed. On the main's Database screen, remove the login ${login}, then join again.`;
 }
 
 export function joinCodeOldText(host: string, port: number, reason: string): string {
@@ -486,7 +486,7 @@ export function addressTakenText(t: AddressTaken): string {
   if ('main' in t) {
     return `its address ${t.host}:${t.port} is listed on the main as the main's own address. If that is the main's current address, give this copy another one; otherwise the main's operator presses Enable replication there, which keeps only the main's current entry`;
   }
-  return `its address ${t.host}:${t.port} is listed on the main for the machine login ${t.holder}. If no machine uses that address under that login any more, remove the login ${t.holder} in the main's Database window; this machine then adds its address at its next hourly check`;
+  return `its address ${t.host}:${t.port} is listed on the main for the machine login ${t.holder}. If no machine uses that address under that login any more, remove the login ${t.holder} on the main's Database screen; this machine then adds its address at its next hourly check`;
 }
 
 export async function registerAddress(instance: InstanceConfig, code: JoinCode, pem: string, row: CopyAddress): Promise<string | null> {
@@ -650,13 +650,13 @@ export function addressesState(r: { ok: boolean; status?: number; unknown?: bool
 export function addressesText(o: AddressesOutcome | undefined): string {
   if (!o || o.state === 'not-running') return '';
   if (o.state === 'applied') return o.note ? ` The bot took the new database list (${o.note}).` : ' The running bot took the new database list.';
-  if (o.state === 'refused') return ` The bot refused the new database list (${o.error}), so it uses the list only from its next start (Apply on the card, or Restart).`;
+  if (o.state === 'refused') return ` The bot refused the new database list (${o.error}), so it uses the list only from its next start (Apply or Restart on the bot screen).`;
   if (o.state === 'files') {
-    if (o.next === true) return ' The running bot keeps its data in files, so it uses the new database list from its next start (Apply on the card, or Restart).';
+    if (o.next === true) return ' The running bot keeps its data in files, so it uses the new database list from its next start (Apply or Restart on the bot screen).';
     if (o.next === false) return ' The bot keeps its data in files, and its settings keep it on files, so it does not use the new database list.';
     return ` The running bot keeps its data in files, and the manager can't read the bot's settings, so it can't confirm whether the bot's next start uses the new database list.`;
   }
-  if (o.state === 'unsupported') return " This bot's build does not take a new database list while it runs, so it uses the list from its next start (Apply on the card, or Restart).";
+  if (o.state === 'unsupported') return " This bot's build does not take a new database list while it runs, so it uses the list from its next start (Apply or Restart on the bot screen).";
   return ` The manager can't confirm that the running bot took the new database list (${o.error}); it sends the list again every minute until the bot answers.`;
 }
 
@@ -910,7 +910,7 @@ async function joinRun(found: InstanceConfig, code: JoinCode, text: string, opts
   return result;
 }
 
-/** The last reason an owed join with the stored code did not finish, for the refusals and the Database window. */
+/** The last reason an owed join with the stored code did not finish, for the refusals and the Database screen. */
 function notePendingError(botId: string, tried: string, error: string): void {
   const join = containerManager.getBot(botId)?.fleetJoin;
   if (!join?.pending || join.code !== tried || join.pending.error === error) return;
@@ -956,8 +956,8 @@ async function endPending(botId: string, spec: { env: { url: string } }): Promis
 /** What starts the bot of an instance whose owed join just finished. */
 function startWords(instance: InstanceConfig): string {
   const state = instance.maintenance?.state ?? 'running';
-  if (state === 'off' || instance.laneStoppedAt !== undefined) return 'choose Running in the State window to start it';
-  return state === 'running' ? 'press Start to start it' : 'choose Running in the State window, then press Start if it is still stopped';
+  if (state === 'off' || instance.laneStoppedAt !== undefined) return 'choose Running on the State screen to start it';
+  return state === 'running' ? 'press Start on the bot screen to start it' : 'choose Running on the State screen, then press Start on the bot screen if it is still stopped';
 }
 
 async function joinSteps(found: InstanceConfig, code: JoinCode, text: string, opts: JoinOpts): Promise<JoinResult> {
@@ -1048,7 +1048,7 @@ async function joinSteps(found: InstanceConfig, code: JoinCode, text: string, op
     ? `Joined the main at ${code.host}:${code.port}.${addressesText(written.addresses)}`
     : written.addresses?.state === 'applied'
     ? `Joined the main at ${code.host}:${code.port}. The bot uses the ${count} database address(es) now.${addressesText(written.addresses)}`
-    : `Joined the main at ${code.host}:${code.port}. The bot uses the ${count} database address(es) from its next start${owed && written.addresses?.state === 'not-running' && instance.status !== 'running' ? `; ${startWords(containerManager.getBot(instance.id) ?? instance)}` : ' (Apply on the card, or Restart)'}.${addressesText(written.addresses)}`;
+    : `Joined the main at ${code.host}:${code.port}. The bot uses the ${count} database address(es) from its next start${owed && written.addresses?.state === 'not-running' && instance.status !== 'running' ? `; ${startWords(containerManager.getBot(instance.id) ?? instance)}` : ' (Apply or Restart on the bot screen)'}.${addressesText(written.addresses)}`;
   if (rec && (rec.primaryHost !== code.host || rec.primaryPort !== code.port)) {
     message += ` The copy on this machine still follows ${rec.primaryHost}:${rec.primaryPort}; press Re-seed to rebuild it from ${code.host}:${code.port}.`;
   }
@@ -1309,7 +1309,7 @@ export async function refreshJoin(instance: InstanceConfig): Promise<void> {
   }
 }
 
-/** The Database window's line about a list that was not read from the join code's own machine; null when it was. */
+/** The Database screen's line about a list that was not read from the join code's own machine; null when it was. */
 export function listSourceText(join: FleetJoinRecord): string | null {
   if (!join.readFrom) return null;
   const { machine, host, port } = join.readFrom;

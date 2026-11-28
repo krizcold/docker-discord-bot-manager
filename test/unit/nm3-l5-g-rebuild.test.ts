@@ -197,7 +197,7 @@ describe('NM3 L5 g: the automatic run', () => {
     h.onApply = () => { throw new Error('daemon gone'); };
     fleetReplica.startAutoRebuild(bot(), 'absent', async () => true);
     const after = await settled();
-    expect(after.fleetDbReplicaSeed?.lastError).toBe('could not stop the copy: compose rewrite refused; starting the copy again also failed (daemon gone), so press Build on the card, then Apply (or Start if the instance is stopped)');
+    expect(after.fleetDbReplicaSeed?.lastError).toBe('could not stop the copy: compose rewrite refused; starting the copy again also failed (daemon gone), so press Build on the bot screen, then Apply (or Start if the instance is stopped)');
   });
 
   it('a cancel before the wipe clears the seed and holds rebuilding', async () => {

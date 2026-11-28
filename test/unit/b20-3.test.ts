@@ -93,13 +93,13 @@ describe('the stuck-fence warning seeded at start names a remedy that works', ()
     pg.inRecovery = 'f';
     seedRegistry({ fleetDb: undefined, fleetDbReplica: copy });
     const text = await seededWarning();
-    expect(text).not.toMatch(/re-seeding this copy on its Database modal clears it/);
+    expect(text).not.toMatch(/re-seeding this copy on its Database screen clears it/);
     expect(text).toMatch(/promoted/);
   });
 
   it('a copy still in recovery keeps the re-seed remedy', async () => {
     pg.fenced = new Map([[copy.containerName, true]]);
     seedRegistry({ fleetDb: undefined, fleetDbReplica: copy });
-    expect(await seededWarning()).toMatch(/re-seeding this copy on its Database modal clears it/);
+    expect(await seededWarning()).toMatch(/re-seeding this copy on its Database screen clears it/);
   });
 });

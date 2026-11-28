@@ -386,7 +386,7 @@ describe('the timers', () => {
   });
 });
 
-describe('the Database window', () => {
+describe('the Database screen', () => {
   it('counts no addresses when none were read, and names an unreadable code', () => {
     writeRegistry({ fleetJoin: { ...fakeJoinRecord(), addresses: undefined } });
     expect(joinView(bot())).toMatchObject({ addressCount: 0, codeUnreadable: false });

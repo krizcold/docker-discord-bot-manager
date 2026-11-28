@@ -30,7 +30,7 @@ import { fake, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } fr
 
 const FILE = 'pre-move-2026-10-28T12-00-00-000Z.dump';
 const DIR = path.join(tmp.dir, 'backups', 'a', 'fleet-postgres');
-const S_FILE = `The backup ${FILE} is ready and is downloading. Upload it in the other machine's manager (Upload a backup in the bot's Database window), then restore it there with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
+const S_FILE = `The backup ${FILE} is ready in this bot's backups folder. Copy only the dump to the other machine's backups folder for that bot, rename it there from pre-move-<time>.dump to moved-<time>.dump, and restore it with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
 
 beforeEach(() => {
   resetHarness();
@@ -73,31 +73,10 @@ describe('O7 Move out by file', () => {
   });
   it('F14: a restore notice, or the read-only layer', async () => {
     h.memoryNotice = 'r.dump';
-    expect((await moveOutByFile('a')).text).toMatch(/^A restore of r\.dump has not finished cleanly \(its notice is on the Database window\), so the move was refused and nothing was changed/);
+    expect((await moveOutByFile('a')).text).toMatch(/^A restore of r\.dump has not finished cleanly \(its notice is on the Database screen\), so the move was refused and nothing was changed/);
     h.memoryNotice = null;
     h.fence = { ok: false, cls: 'other', error: 'timeout' };
     expect((await moveOutByFile('a')).text).toBe("The manager could not read whether the bot's database is READ-ONLY (timeout), so the move was refused and nothing was changed");
     expect(h.events).not.toContain('dump:pre-move-');
-  });
-});
-
-describe('F13: a .tmp left in the backups folder', () => {
-  const DIR2 = path.join(tmp.dir, 'backups', 'a', 'fleet-postgres');
-  const left = () => fs.readdirSync(DIR2);
-
-  it('F13: a .tmp a crash left is deleted at the next start; a finished dump stays', async () => {
-    const fb = await import('../../src/instance/fleetBackup');
-    fs.writeFileSync(path.join(DIR2, 'moved-2026-10-30T10-00-00-000Z.dump.tmp'), 'PGDMP part');
-    fs.writeFileSync(path.join(DIR2, 'moved-2026-10-29T10-00-00-000Z.dump'), 'PGDMP whole');
-    const spy = vi.spyOn(globalThis, 'setInterval').mockImplementation((() => 0) as unknown as typeof setInterval);
-    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    try {
-      fb.startFleetBackupScheduler();
-    } finally {
-      spy.mockRestore();
-      fb.stopFleetBackupScheduler();
-      log.mockRestore();
-    }
-    expect(left()).toEqual(['moved-2026-10-29T10-00-00-000Z.dump']);
   });
 });

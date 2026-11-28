@@ -208,11 +208,11 @@ describe('O3 Take over', () => {
 
     resetTo();
     writeRegistry({ c: copyFixture({ maintenance: { state: 'off', message: '', orderedAt: 'x', settled: true, hook: 'confirmed', login: 'blocked', savedByBot: 'maintenance' } }) });
-    expect((await takeOverMain('c')).text).toContain(" The bot's state is Off; choose Running in the State window to start it here.");
+    expect((await takeOverMain('c')).text).toContain(" The bot's state is Off; choose Running on the State screen to start it here.");
     expect(h.events).not.toContain('order:running');
 
     resetTo();
-    expect((await takeOverMain('c', { start: false })).text).toContain(' The bot was not started; choose Running in the State window when ready.');
+    expect((await takeOverMain('c', { start: false })).text).toContain(' The bot was not started; choose Running on the State screen when ready.');
 
     resetTo();
     h.app = false;
@@ -242,7 +242,7 @@ describe('O3 Take over', () => {
     fake.dbs['c-pg'].handover = null;
     fake.dbs['c-pg'].restoreState = { pending: true, file: 'old.dump', at: '2026-10-28T09:00:00Z', generation: 3, machine: 'main.invalid', since: null };
     const asked = await takeOverMain('c');
-    expect(asked.text).toContain(' The main was restoring the dump old.dump (started 2026-10-28 09:00 UTC) and had not finished it when this copy last received a change, so this copy may hold a missing or partial database. If you take over, the Database window here shows a restore notice and the bot is not started. Take over now?');
+    expect(asked.text).toContain(' The main was restoring the dump old.dump (started 2026-10-28 09:00 UTC) and had not finished it when this copy last received a change, so this copy may hold a missing or partial database. If you take over, the Database screen here shows a restore notice and the bot is not started. Take over now?');
     const saves: any[] = [];
     const spy = vi.spyOn(containerManager, 'adoptFleetDbReplicaAsPrimary');
     const r = await takeOverMain('c', { confirm: true });
@@ -252,7 +252,7 @@ describe('O3 Take over', () => {
     expect(saves[0].fleetDb).toBeDefined();
     expect(saves[0].fleetRestoreError).toMatchObject({ file: 'old.dump', doubt: true });
     expect(saves[0].fleetRestoreError.text).toMatch(/^The main this copy took over from was restoring the dump old\.dump \(started 2026-10-28 09:00 UTC\)/);
-    expect(r.text).toContain(" The bot was not started: the old main's restore had not finished, and its notice is on the Database window.");
+    expect(r.text).toContain(" The bot was not started: the old main's restore had not finished, and its notice is on the Database screen.");
     expect(h.events).not.toContain('order:running');
     expect(h.events).not.toContain('start-bot');
   });
@@ -277,7 +277,7 @@ describe('O3 Take over', () => {
     writeRegistry({ c: copyFixture({ fleetDbReplica: { ...copyFixture().fleetDbReplica as object, takeover: { startedAt: 'x', planned: false, generation: 4, inherit: { file: 'old.dump', at: '2026-10-28T09:00:00Z' } } } }) });
     const r = await takeOverMain('c');
     expect(stored('c').fleetRestoreError).toMatchObject({ file: 'old.dump', doubt: true });
-    expect(r.text).toContain('its notice is on the Database window');
+    expect(r.text).toContain('its notice is on the Database screen');
     expect(h.events).not.toContain('order:running');
   });
 
@@ -426,8 +426,8 @@ describe('T36 to T45: the bot login blocked on the copy until the raise (D35), a
   it.each([
     [{ state: 'applied' }, ' The running bot took the new database list.'],
     [{ state: 'applied', note: 'no bot process runs' }, ' The bot took the new database list (no bot process runs).'],
-    [{ state: 'refused', error: 'the list names no writable database' }, ' The bot refused the new database list (the list names no writable database), so it uses the list only from its next start (Apply on the card, or Restart).'],
-    [{ state: 'unsupported' }, " This bot's build does not take a new database list while it runs, so it uses the list from its next start (Apply on the card, or Restart)."],
+    [{ state: 'refused', error: 'the list names no writable database' }, ' The bot refused the new database list (the list names no writable database), so it uses the list only from its next start (Apply or Restart on the bot screen).'],
+    [{ state: 'unsupported' }, " This bot's build does not take a new database list while it runs, so it uses the list from its next start (Apply or Restart on the bot screen)."],
     [{ state: 'pending', error: 'addresses sent, no answer within 10 s' }, " The manager can't confirm that the running bot took the new database list (addresses sent, no answer within 10 s); it sends the list again every minute until the bot answers."],
     [{ state: 'not-running' }, ''],
   ])('T45: adopt answers the list offer %j: its tail before the Running order', async (addresses, tail) => {
@@ -594,7 +594,7 @@ describe('T29, T46 to T54: the promoted path, the copies list and the old main k
     expect(r.text).toMatch(P_LEAD);
     expect(h.events.some(e => e.startsWith('probe:'))).toBe(false);
   });
-  const TK_PUSHED = "When this copy last received a change, the main still held the mark of a Receive, and its database had been replaced since that Receive (by a push or a restore) with no record that a push finished, so a take-over could run the bot on data no one checked; nothing was changed. If the main's machine still runs, its Database window says what stands there: let the push finish, or restore the dump it names with the bot in Maintenance or Off. If that window names no unfinished push and no receive, the mark was left over: start that database if it is stopped, and its manager removes the mark within a minute; then hand over from there. If that machine is gone, the machine that pushed keeps its own database until its push finishes or is cancelled: Cancel the push in its manager to keep that database as the main, then remove this copy and join that main. If no machine pushed, keep this copy, which may hold the bot's only database: when the manager cannot check the old main, Take over asks whether to take over anyway.";
+  const TK_PUSHED = "When this copy last received a change, the main still held the mark of a Receive, and its database had been replaced since that Receive (by a push or a restore) with no record that a push finished, so a take-over could run the bot on data no one checked; nothing was changed. If the main's machine still runs, its Database screen says what stands there: let the push finish, or restore the dump it names with the bot in Maintenance or Off. If that screen names no unfinished push and no receive, the mark was left over: start that database if it is stopped, and its manager removes the mark within a minute; then hand over from there. If that machine is gone, the machine that pushed keeps its own database until its push finishes or is cancelled: Cancel the push in its manager to keep that database as the main, then remove this copy and join that main. If no machine pushed, keep this copy, which may hold the bot's only database: when the manager cannot check the old main, Take over asks whether to take over anyway.";
   const W_UNCHECKED_Q = " The manager could not check the old main (the warning above says why), so it cannot tell whether a push into it finished; you can take over anyway. Do so only if you know that no machine was pushing into the old main, or that the machine that pushed holds no newer database than this copy. If that is wrong, this copy becomes the main with a database a push may have emptied or only partly filled; the machine that pushed keeps its own database and the pre-push- dump it made, and the data is recovered from there by a restore. Take over anyway?";
   const W_UNPLANNED_BODY = "The main at main.invalid:15432 did not answer (connection refused). Taking over now makes this copy the main without the main's last changes: the last change this copy received is from 2026-10-28 11:00 UTC. If the main can come back, waiting for it loses nothing; then hand over from its manager. If you take over, power the old main's machine off in its provider's panel if you can, so it cannot run as a second main.";
   const W_PROMOTED_BODY = "This copy no longer follows a main: it was promoted outside the manager. The main at main.invalid:15432 did not answer (connection refused). Taking over raises this copy's generation so bots use it as the main, and files it as this machine's database; changes the old main took after this copy stopped following it are not here. If you take over, power the old main's machine off in its provider's panel if you can, so it cannot run as a second main.";

@@ -560,7 +560,7 @@ CREATE AGGREGATE "${A}".json_agg(json) (SFUNC = "${A}".shadow_step, STYPE = json
     }
     expect(blockState(B)).toBe('false|false|true');
     expect(admin(`SELECT count(*) FROM pg_replication_slots WHERE slot_name = '${slotA}';`)).toBe('0');
-    expect(warns.seen).toContain(`[Switch] NM22 main: the login ${B} streamed on the slot ${slotA}, which belongs to another machine. The login is now blocked (it cannot log in, and other machines stop listing its machine within an hour); its stream was ended when the login was blocked; the slot was dropped, so its machine rebuilds its copy. Remove the login in the Database window.`);
+    expect(warns.seen).toContain(`[Switch] NM22 main: the login ${B} streamed on the slot ${slotA}, which belongs to another machine. The login is now blocked (it cannot log in, and other machines stop listing its machine within an hour); its stream was ended when the login was blocked; the slot was dropped, so its machine rebuilds its copy. Remove the login on the Database screen.`);
 
     ok(asLogin(A, ownPassword('a'), ['pg_receivewal', '--create-slot', '-S', slotA, '-d', replConn(A)]));
     streamOnA(A, ownPassword('a'), '/tmp/nm22-pg3-a2');

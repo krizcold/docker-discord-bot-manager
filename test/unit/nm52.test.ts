@@ -245,7 +245,7 @@ describe('NM52 the counts file read from a dump file', () => {
 
   it('M2 the difference names the counts it compared with', () => {
     expect(compareCounts({ 'a.b': 1 }, { 'a.b': 0 }).text).toBe('1 table(s) differ from the counts recorded when the backup was taken: a.b: 1 recorded, 0 restored');
-    expect(compareCounts({ 'a.b': 1 }, { 'a.b': 0 }, 'the counts read from the uploaded file').text).toBe('1 table(s) differ from the counts read from the uploaded file: a.b: 1 recorded, 0 restored');
+    expect(compareCounts({ 'a.b': 1 }, { 'a.b': 0 }, 'the counts read from the dump file itself').text).toBe('1 table(s) differ from the counts read from the dump file itself: a.b: 1 recorded, 0 restored');
   });
 });
 
@@ -284,7 +284,7 @@ const BODY = 'PGDMP the archive';
 const place = (body = BODY) => fs.writeFileSync(path.join(DIR, FILE), body);
 const restore = (file = FILE) => fleetBackup.restoreFleetBackup('a', file);
 const COUNT_ARGS = ['exec', '-i', 'bot-a-postgres', 'timeout', '-s', 'KILL', '600', 'pg_restore', '-f', '-'];
-const UP_CT = '1 table(s) differ from the counts read from the uploaded file: smdb_data.meta: 1 recorded, 0 restored';
+const UP_CT = '1 table(s) differ from the counts read from the dump file itself: smdb_data.meta: 1 recorded, 0 restored';
 
 describe('NM52 the restore of a placed file counts it and compares', () => {
   it('S1 equal counts: counted by pg_restore -f - in the database container with the file on stdin, matched, marked as read from the file', async () => {
@@ -294,10 +294,10 @@ describe('NM52 the restore of a placed file counts it and compares', () => {
     expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
     expect(pg.countArgs).toEqual([COUNT_ARGS]);
     expect(pg.countInput).toBe(BODY);
-    expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: 2 tables and 3 rows match the counts read from the uploaded file`);
+    expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: 2 tables and 3 rows match the counts read from the dump file itself`);
   });
 
-  it('S2 a table restored with fewer rows: the difference names the uploaded file, and the login stays blocked', async () => {
+  it('S2 a table restored with fewer rows: the difference names the dump file, and the login stays blocked', async () => {
     place();
     claimDb.restoredCounts = { 'smdb_data.guild_ownership': 2, 'smdb_data.meta': 0 };
     const r = await restore();
@@ -316,8 +316,8 @@ describe('NM52 the restore of a placed file counts it and compares', () => {
     expect(r.success).toBe(true);
     expect(r.steps.counts).toEqual({ result: 'unrecorded', tables: 2, rows: 3, text: null });
     expect(pg.countArgs).toHaveLength(1);
-    expect(logs.warn).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: the rows in the uploaded backup could not be counted (pg_restore exited with code 1: Error response from daemon: container bot-a-postgres is not running), so the restored tables will not be compared`);
-    expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: the uploaded backup has no counts file, so the restored 2 tables and 3 rows were not compared`);
+    expect(logs.warn).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: the rows in the moved- dump could not be counted (pg_restore exited with code 1: Error response from daemon: container bot-a-postgres is not running), so the restored tables will not be compared`);
+    expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: the moved- dump has no counts file and the rows in it could not be counted, so the restored 2 tables and 3 rows were not compared`);
   });
 
   it('S5 a file placed while the database was stopped: the restore starts it, counts the file and compares', async () => {
@@ -328,7 +328,7 @@ describe('NM52 the restore of a placed file counts it and compares', () => {
     expect(r.success).toBe(true);
     expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
     expect(pg.countArgs).toEqual([COUNT_ARGS]);
-    expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: 2 tables and 3 rows match the counts read from the uploaded file`);
+    expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: 2 tables and 3 rows match the counts read from the dump file itself`);
   });
 
   it('S6 a file with a counts file beside it is not counted again', async () => {
@@ -351,7 +351,7 @@ describe('NM52 the restore of a placed file counts it and compares', () => {
     const tuiText = (c: unknown) => restoreOutcome('old.dump', { ok: true, value: { success: true, steps: steps(c) as any } }).text;
     const up = { result: 'matched', tables: 2, rows: 3, text: null, fromFile: true };
     const own = { result: 'matched', tables: 2, rows: 3, text: null };
-    expect(tuiText(up)).toContain(', 2 tables and 3 rows matched the counts read from the uploaded file,');
+    expect(tuiText(up)).toContain(', 2 tables and 3 rows matched the counts read from the dump file itself,');
     expect(tuiText(own)).toContain(", 2 tables and 3 rows matched the dump's counts,");
   });
 });

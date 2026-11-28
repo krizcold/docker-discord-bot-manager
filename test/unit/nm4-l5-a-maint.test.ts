@@ -144,7 +144,7 @@ function setup(kind: Kind, maintenance?: any): void {
 
 const HOOK = (restarting?: unknown) => () => ({ ok: true, status: 200, body: restarting === undefined ? { success: true, state: 'running' } : { success: true, state: 'running', restarting } });
 const NOTICE = { file: 'old.dump', text: 'Restore of old.dump has not finished: ...' };
-const R13 = 'A restore of old.dump has not finished cleanly (its notice is on the Database window), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway';
+const R13 = 'A restore of old.dump has not finished cleanly (its notice is on the Database screen), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway';
 
 const H_TRUE = ' It restarts itself once it has saved what it holds (a change the database refuses for its content is dropped at that restart), then loads its data again.';
 const RESTORE_OWNER = 'restore:1793181600000';

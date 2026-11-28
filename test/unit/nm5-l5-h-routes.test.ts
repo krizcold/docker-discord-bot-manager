@@ -83,7 +83,7 @@ afterAll(() => fs.rmSync(r.dir, { recursive: true, force: true }));
 
 describe('H1: validate-db refuses a move code without probing', () => {
   it('answers the move-code text; a plain address is probed', async () => {
-    expect(await call('post', '/:id/validate-db', { url: ' smdbmove1.abc ' })).toEqual({ status: 200, body: { success: true, ok: false, notTested: true, error: 'This is a move code, not a database address; paste it into Push the main in the Database window of the machine that holds the main.' } });
+    expect(await call('post', '/:id/validate-db', { url: ' smdbmove1.abc ' })).toEqual({ status: 200, body: { success: true, ok: false, notTested: true, error: 'This is a move code, not a database address; paste it into Push the main on the Database screen of the machine that holds the main.' } });
     expect((await call('post', '/:id/validate-db', { url: 'postgres://u@h/d' })).body).toMatchObject({ ok: true });
   });
 });

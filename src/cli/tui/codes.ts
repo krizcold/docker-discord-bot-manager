@@ -11,7 +11,7 @@ export const PASTE_OFF = '\x1b[?2004l';
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
 
-// index.html:2910 and the warning of copyJoinCode (:3065).
+// The join code's notes and the warning of copyJoinCode.
 export const JOIN_CODE_NOTES = [
   'Other machines paste this code to use this database (a live copy, shards, or both).',
   'It holds database passwords: paste it only into your own managers.',
@@ -32,8 +32,8 @@ export interface CodeShown {
 }
 
 /**
- * fetchJoinCode (index.html:3049): a refusal is the route's error or the page's own text; no answer is the page's
- * showNoAnswer('join code') (:1398), with the reason.
+ * fetchJoinCode: a refusal is the route's error or the page's own text; no answer is the page's
+ * showNoAnswer('join code'), with the reason.
  */
 export function joinCodeFailure(r: { ok: false | null; text: string }): string {
   if (r.ok === null) return `No answer from the manager (${r.text}); the join code may still be running. Check its state before trying again.`;

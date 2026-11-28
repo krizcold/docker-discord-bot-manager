@@ -20,7 +20,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 
-const N_NOTE = 'The bot stays in its state until you choose Running in its State window. Then the bot loads the restored data: a process of it that ran before the restore, on this machine or another, restarts itself first. The State window says whether the bot here confirmed its restart.';
+const N_NOTE = 'The bot stays in its state until you choose Running on its State screen. Then the bot loads the restored data: a process of it that ran before the restore, on this machine or another, restarts itself first. The State screen says whether the bot here confirmed its restart.';
 const STEPS = { stopped: ['w'], preRestoreDump: 'pre.dump', restored: true, claimFloor: 7, guildsRaised: ['g1'], claimRaisedTo: 8, botState: 'maintenance', restarted: ['w'] };
 
 const router = createBotRoutes({ clients: new Set() } as any);
@@ -98,7 +98,7 @@ describe('DELETE /:id/fleet-backups/restore-error (N3)', () => {
     expect(stored()).toBeUndefined();
   });
 
-  it('the Database window status sends the notice and its time', async () => {
+  it('the Database screen status sends the notice and its time', async () => {
     withNotice();
     const fleetBackup = await import('../../src/instance/fleetBackup');
     const containerManager = await import('../../src/docker/containerManager');

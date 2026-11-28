@@ -73,7 +73,7 @@ const NOT_ENDED = 'could not be ended, and the next check tries again';
 const GONE = 'had already ended';
 const DROPPED = 'was dropped, so its machine rebuilds its copy';
 const KEPT = 'was kept because its machine streams on it again; if that copy stops following, re-seed it on its machine';
-const LOG_FOREIGN = (login: string, slot: string, stream: string, kept: string) => `[Switch] A: the login ${login} streamed on the slot ${slot}, which belongs to another machine. The login is now blocked (it cannot log in, and other machines stop listing its machine within an hour); its stream ${stream}; the slot ${kept}. Remove the login in the Database window.`;
+const LOG_FOREIGN = (login: string, slot: string, stream: string, kept: string) => `[Switch] A: the login ${login} streamed on the slot ${slot}, which belongs to another machine. The login is now blocked (it cannot log in, and other machines stop listing its machine within an hour); its stream ${stream}; the slot ${kept}. Remove the login on the Database screen.`;
 const LOG_OWN = (slot: string, tail: string) => `[Switch] A: this machine's own login ${OWN} streamed on the slot ${slot}, which belongs to another machine, so its password is known outside this manager. Its stream ${ENDED}; the slot ${DROPPED}.${tail}`;
 
 describe('O6 the main tick (R3, R31): W1 to W16', () => {
@@ -335,7 +335,7 @@ describe('O7 switches and peers (3.9, R5, R10, R11)', () => {
     const FORMER = { code: fakeJoinCode({ host: 'old.example', port: 5500, machine: 'old.example' }), slot: OWN_SLOT, machine: 'old.example', host: 'old.example', port: 5500, generation: 2, at: '2026-11-01T00:00:00.000Z' };
     withMain({ formerMain: FORMER });
     h.peer = (host: string) => (host === 'old.example' ? { kind: 'writable', systemId: '7001', timeline: 3, gen: { generation: 2, machine: 'old.example', since: null }, receiveMark: false } : { kind: 'unreachable', reason: 'x' }) as any;
-    const taken = `its address main.example:5433 is listed on the main for the machine login ${LOGIN_B}. If no machine uses that address under that login any more, remove the login ${LOGIN_B} in the main's Database window; this machine then adds its address at its next hourly check`;
+    const taken = `its address main.example:5433 is listed on the main for the machine login ${LOGIN_B}. If no machine uses that address under that login any more, remove the login ${LOGIN_B} on the main's Database screen; this machine then adds its address at its next hourly check`;
     h.register = taken;
     await switchTick(now);
     expect(h.registerCalls).toEqual([{ host: 'old.example', port: 5500, row: { host: 'main.example', port: 5433, cert: COPY_PEM, machine: 'main.example' } }]);

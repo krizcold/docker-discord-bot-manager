@@ -242,7 +242,7 @@ describe('nm31 put back: admission (P0) refuses and changes nothing', () => {
     await keptAfterStart('main');
     const del: KeptOpRecord = { op: 'delete', set: fwd().stamp, stamp: LATER_STAMP, startedAt: LATER_ISO, parts: ['db', 'folder'], dataDir: dataDirOf('a'), outDir: '', inDir: '', offMessage: '', sharers: [], step: 'recorded' };
     expect(containerManager.createKeptOpIf('a', del)).toBeNull();
-    await refusedWith('Delete did not finish on this bot; finish it in the Database window first; nothing was changed');
+    await refusedWith('Delete did not finish on this bot; finish it on the Database screen first; nothing was changed');
   });
 
   it('P0 (5 of 10): a database set while the instance holds a live copy: T-P-CROSS', async () => {

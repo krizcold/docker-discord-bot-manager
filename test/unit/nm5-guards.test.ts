@@ -121,7 +121,7 @@ const PUSHBROKEN = { at: '2026-10-30T10:00:00.000Z', safetyDump: 'pre-receive-x.
 const SW_TWOMAINS = 'Two databases of this bot are mains with the same generation, so the bot does not start here; keep this machine as the main, or rejoin it as a copy';
 const SW_PUSHBROKEN = 'A push replaced this database and did not finish, so the bot does not start here; restore the dump pre-receive-x.dump, or receive a push again';
 
-describe('G1 to G3, G9, G10: R15 in the State window, before R13 and R13_FENCE', () => {
+describe('G1 to G3, G9, G10: R15 on the State screen, before R13 and R13_FENCE', () => {
   it.each(['running', 'maintenance', 'off'] as const)('G1: %s while a hand-over stands: R15-H', async to => {
     withMark({ handover: HANDOVER });
     const r = await maintenance.runMaintenanceOrder('b1', to, '');

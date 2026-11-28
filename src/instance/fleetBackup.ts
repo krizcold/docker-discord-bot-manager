@@ -223,7 +223,7 @@ export function forgetRestoreNotice(botId: string): void {
   unsavedRestoreErrors.delete(botId);
 }
 
-/** The file of the notice the Database window shows; null when none stands. */
+/** The file of the notice the Database screen shows; null when none stands. */
 export function shownRestoreNoticeFile(botId: string): string | null {
   return restoreNotice(botId)?.file ?? null;
 }
@@ -1131,9 +1131,9 @@ async function seedStuckFences(): Promise<void> {
 async function copyFenceText(copyDb: RestoreFleetDb, layers: FenceState): Promise<string> {
   const recovery = await readDocker(dbLogin.clusterPsql(copyDb.containerName, 'SELECT pg_is_in_recovery()').args);
   const inRecovery = recovery.ok ? recovery.stdout.trim() : '';
-  const remedy = inRecovery === 't' ? 're-seeding this copy on its Database modal clears it'
-    : inRecovery === 'f' ? `this copy is promoted and the Database modal does not re-seed a promoted copy, so ${HAND_LIFT}`
-      : 'whether this copy is still a standby could not be read: re-seeding on its Database modal clears a standby, and a promoted copy is lifted only by hand';
+  const remedy = inRecovery === 't' ? 're-seeding this copy on its Database screen clears it'
+    : inRecovery === 'f' ? `this copy is promoted and the Database screen does not re-seed a promoted copy, so ${HAND_LIFT}`
+      : 'whether this copy is still a standby could not be read: re-seeding on its Database screen clears a standby, and a promoted copy is lifted only by hand';
   return `${fencedState(layers, 'The copy')}: a write fence is on (${ownersText(layers)}); ${remedy}`;
 }
 
@@ -1798,7 +1798,7 @@ function failingBaseline(instance: InstanceConfig, family: BackupFamily, names: 
 
 function dumpsAlertText(instance: InstanceConfig, family: BackupFamily, since: number): string {
   const error = lastErrors.get(familyKey(instance.id, family));
-  return `No backup of ${backupCheck.familyText(instance, family)}${backupCheck.whereText(instance, family)} has succeeded since ${utcText(since)}.${error ? ` Last error: ${error}.` : ''} The manager tries again every hour; its Database window has the details.`;
+  return `No backup of ${backupCheck.familyText(instance, family)}${backupCheck.whereText(instance, family)} has succeeded since ${utcText(since)}.${error ? ` Last error: ${error}.` : ''} The manager tries again every hour; its Database screen has the details.`;
 }
 
 function testAlertText(instance: InstanceConfig, family: BackupFamily, last: FleetBackupTestRecord): string {
@@ -1875,7 +1875,7 @@ function copyDataAt(botId: string, file: string): number | null {
   return dataAtCache.get(file) ?? null;
 }
 
-/** What the Database window and the card show about the instance's backups; null for an instance that holds no database. */
+/** What the Database screen and the card show about the instance's backups; null for an instance that holds no database. */
 export function fleetBackupStatus(instance: InstanceConfig): {
   enabled: boolean; hour: number; scoped: boolean | null; restoreError: string | null; restoreErrorAt: string | null; main: FamilyStatus | null; copy: FamilyStatus | null;
 } {
@@ -1950,7 +1950,7 @@ type RestoreSteps = {
   counts: RestoreCounts | null;
 };
 
-/** The restored tables, counted right after pg_restore: compared with the dump's counts file (fromFile: counts read from an uploaded dump, by the upload or by the restore), or unrecorded when neither could count it. */
+/** The restored tables, counted right after pg_restore: compared with the dump's counts file (fromFile: counts read from a moved- dump itself, which has no counts file), or unrecorded when its rows could not be counted. */
 type RestoreCounts = { result: 'matched' | 'differ' | 'unread' | 'unrecorded'; tables: number | null; rows: number | null; text: string | null; fromFile?: true };
 
 const lastLine = (text: string) => text.trim().split('\n').map(l => l.trim()).filter(l => l && !/(^|: )(WARNING|NOTICE): /.test(l)).pop() || 'unknown reason';
@@ -2053,9 +2053,9 @@ export async function previewFleetRestore(botId: string): Promise<{ success: tru
 function restoreAdmissionBlock(instance: InstanceConfig, lane = false): { refusal: string; step: string; whole?: boolean } | null {
   if (instance.migrate) return { refusal: 'A data migration of this bot is open; finish it before restoring a dump', step: 'finish the migration with Migrate' };
   const kept = containerManager.keptOpOpen(instance);
-  if (kept) return { refusal: containerManager.keptGateText(kept, 'db'), step: `finish ${containerManager.keptOpName(kept.op)} in the Database window` };
+  if (kept) return { refusal: containerManager.keptGateText(kept, 'db'), step: `finish ${containerManager.keptOpName(kept.op)} on the Database screen` };
   const keptHold = containerManager.keptSharerText(instance.id, 'a restore of a dump');
-  if (keptHold) return { refusal: keptHold, step: "finish the other bot's operation in its Database window" };
+  if (keptHold) return { refusal: keptHold, step: "finish the other bot's operation on its Database screen" };
   const held = containerManager.migrationHolds(instance.id)[0];
   if (held) {
     const other = held.other.displayName;
@@ -2070,7 +2070,7 @@ function restoreAdmissionBlock(instance: InstanceConfig, lane = false): { refusa
     if (db.pushBroken) return { refusal: noAddressRestoreRefusal(db), step: 'press Run the main here again, which restores the dump again and retries the lift', whole: true };
     return { refusal: noAddressRestoreRefusal(db), step: db.handover?.phase === 'waiting' ? 'cancel the hand-over, move the main back, or press Run the main here again' : 'move the main back, or press Run the main here again' };
   }
-  if (db?.handover && !noAddress) return { refusal: `A move of this database is recorded (${moveModeText(db.handover)}); Cancel it in the Database window before restoring a dump`, step: 'cancel the move' };
+  if (db?.handover && !noAddress) return { refusal: `A move of this database is recorded (${moveModeText(db.handover)}); Cancel it on the Database screen before restoring a dump`, step: 'cancel the move' };
   if (db?.receive) return { refusal: 'This database is waiting to receive a main pushed from another machine; Stop receiving before restoring a dump', step: 'stop receiving' };
   if (db?.replacedBy) {
     return { refusal: `${db.replacedBy.machine} replaced this database as the main; rejoin this machine as a copy instead of restoring a dump`, step: 'rejoining this machine as a copy rebuilds the database without the fence', whole: true };
@@ -2645,7 +2645,7 @@ async function sharersRunning(sharing: InstanceConfig[]): Promise<{ ids: string[
 
 const RESTORE_OP = 'restore';
 
-/** The dump's counts file, read before the restore changes anything; meta null for an uploaded dump that has none. */
+/** The dump's counts file, read before the restore changes anything; meta null for a moved- dump, which has none. */
 function readRestoreMeta(botId: string, file: string, lane = false): { ok: true; meta: DumpMeta | null } | { ok: false; error: string } {
   const other = lane ? 'Run the main here again restores only this dump' : 'restore another dump';
   const refused = `so the manager cannot check what it restores and the restore was refused (nothing was changed); ${other}`;
@@ -2693,8 +2693,9 @@ const totalsOf = (counts: Record<string, number>) => ({ tables: Object.keys(coun
  * and the claim sequence raised above the kept number, and every restored shard claim expired; fence lifted; the notice cleared only when the lift ended
  * lifted; the other stopped instances started. The dump's counts file is checked against the dump before anything
  * changes, and the restored tables are counted and compared with it right after pg_restore: on a difference the lane
- * still raises and lifts, but leaves a notice, keeps the other instances stopped and reports no success (an uploaded
- * dump without a counts file is counted, not compared). The bot keeps its state and its process; it loads the restored data
+ * still raises and lifts, but leaves a notice, keeps the other instances stopped and reports no success (a moved-
+ * dump without a counts file is compared with the counts read from the dump itself, and only counted when those cannot
+ * be read). The bot keeps its state and its process; it loads the restored data
  * when the operator chooses Running. A failure past the drop keeps the fence on and the instances stopped. docker's
  * stderr can quote the database URL, so the answer passes the secret filter, as do the notices and logs built from
  * stderr.
@@ -2941,7 +2942,7 @@ async function restoreLocked(
         unsavedRestoreErrors.set(botId, prior.text.endsWith(UNSAVED_MARK) ? prior : { ...prior, text: `${prior.text}${UNSAVED_MARK}` });
         return `; the earlier restore notice is shown, but only this manager's memory holds it: after a manager restart, the notice that this restore of ${file} had not finished stands instead`;
       }
-      return '; the notice that this restore had not finished could not be removed (dismiss it on the Database window)';
+      return '; the notice that this restore had not finished could not be removed (dismiss it on the Database screen)';
     }
     if (priorUnsaved) unsavedRestoreErrors.set(botId, priorUnsaved);
     else unsavedRestoreErrors.delete(botId);
@@ -3023,11 +3024,11 @@ async function restoreLocked(
     if (!managerToc.ok) return await refuseBeforeFence(`The dump ${file} could not be read, so the restore was refused`, scrubbed(botId, managerToc.error), 'dumpRead');
     const lists = restoreLists(toc.toc, managerToc.toc);
     if (lists.refused !== null) return await refuseBeforeFence(`The dump ${file} could not be read, so the restore was refused`, lists.refused, 'shape');
-    // An upload counts its file only when the database runs; one uploaded while it was stopped is counted here.
+    // A moved- dump has no counts file, so its rows are counted from the file itself.
     if (meta === null) {
       const counted = await readArchiveCounts(fleetDb.containerName, dumpPath);
       if (counted.ok) meta = uploadedDumpMeta(file, Date.now(), counted.counts);
-      else console.warn(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the rows in the uploaded backup could not be counted (${scrubbed(botId, counted.error)}), so the restored tables will not be compared`);
+      else console.warn(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the rows in the moved- dump could not be counted (${scrubbed(botId, counted.error)}), so the restored tables will not be compared`);
     }
     if (meta) {
       const gaps = metaTocGaps(meta.counts, toc.toc);
@@ -3380,10 +3381,10 @@ async function restoreLocked(
     } else if (restoredCounts) {
       const totals = totalsOf(unrecordedCounts(restoredCounts, toc.toc));
       steps.counts = { result: 'unrecorded', ...totals, text: null };
-      console.log(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the uploaded backup has no counts file, so the restored ${totals.tables} tables and ${totals.rows} rows were not compared`);
+      console.log(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the moved- dump has no counts file and the rows in it could not be counted, so the restored ${totals.tables} tables and ${totals.rows} rows were not compared`);
     } else {
       steps.counts = { result: 'unrecorded', tables: null, rows: null, text: countError };
-      console.warn(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the uploaded backup has no counts file, and the restored tables could not be counted (${countError})`);
+      console.warn(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the moved- dump has no counts file, the rows in it could not be counted, and the restored tables could not be counted (${countError})`);
     }
     const doubtful = countsText !== '';
     if (doubtful) console.error(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: ${countsText}`);
@@ -3495,7 +3496,7 @@ async function restoreLocked(
       } catch (err) {
         cleared = false;
         console.error(`[FleetBackup] Could not clear the restore notice for ${botId}: ${err}`);
-        noticeWarning = '; the notice that this restore had not finished could not be cleared (dismiss it on the Database modal)';
+        noticeWarning = '; the notice that this restore had not finished could not be cleared (dismiss it on the Database screen)';
       }
       if (cleared) {
         const done = await clusterCall(fleetDb, RESTORE_STATE_CLEAR);
@@ -3515,10 +3516,10 @@ async function restoreLocked(
       if (lift === 'lifted') {
         const self = steps.botState === 'off' ? 'The bot stays off' : 'The bot stays in maintenance';
         if (isLane && !pushCleared) return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running stays refused while the hand-over is recorded. ${stillBroken}${handStart}`, steps, saysAgain: true };
-        if (isLane) return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running and Run the main here again are refused while the notice on the Database window stands: dismiss it to keep the restored data (${doubtBack}), then press Run the main here again, which ends the hand-over without restoring again. To restore ${file} again or another dump instead, do the same, then restore with the bot in Maintenance or Off${handStart}`, steps };
-        return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running is refused while the notice on the Database window stands: restore a dump again (${doubtBack}), or dismiss the notice to keep the restored data${handStart}`, steps };
+        if (isLane) return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running and Run the main here again are refused while the notice on the Database screen stands: dismiss it to keep the restored data (${doubtBack}), then press Run the main here again, which ends the hand-over without restoring again. To restore ${file} again or another dump instead, do the same, then restore with the bot in Maintenance or Off${handStart}`, steps };
+        return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running is refused while the notice on the Database screen stands: restore a dump again (${doubtBack}), or dismiss the notice to keep the restored data${handStart}`, steps };
       }
-      const keep = isLane ? `${againText} (${doubtBack})` : `restore a dump again (${doubtBack}), or dismiss the notice on the Database window to keep the restored data`;
+      const keep = isLane ? `${againText} (${doubtBack})` : `restore a dump again (${doubtBack}), or dismiss the notice on the Database screen to keep the restored data`;
       const way = lift === 'stripped' ? `Restart the instance, then ${keep}`
         : lift === 'held' ? `Once the fence is lifted, ${keep}`
         : lift === 'gone' ? (isLane ? `Press Run the main here again, which restores ${file} again` : 'With the bot in Maintenance or Off, restore a dump again')

@@ -5,6 +5,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { TEST_WAIT_MS } from './wait';
 
 // M7 lane M2 (decisions 12, 13 and 15): a files bot's backups downloaded into the manager's backups folder and
 // restored from an archive there, through the settings routes, with docker exec replaced by a scripted child.
@@ -241,7 +242,7 @@ describe('row 22: a download keeps an archive only when it is whole and its sha 
     h.scripts.push(listScript([snapshot()]), (_c, io) => { io.stdout.write(ARCHIVE.subarray(0, 50_000)); });
     const start = await call('post', '/:id/settings/backups/download', { body: { name: NAME } });
     expect(start.status).toBe(200);
-    const ended = await Promise.race([jobSettled('b1').then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), 2000))]);
+    const ended = await Promise.race([jobSettled('b1').then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), TEST_WAIT_MS))]);
     expect(ended).toBe(true);
     const job = (await call('get', '/:id/settings/backups/download')).body.job;
     expect(job.state).toBe('failed');

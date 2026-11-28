@@ -133,7 +133,7 @@ describe('O10 the switch tick', () => {
     expect(atBlock).toEqual([undefined, undefined]);
     expect(stored('a').fleetDb.mainConflict).toMatchObject({ machine: 'copy.example', generation: 3 });
     expect(stored('a').fleetDb.mainConflict.blockError).toBeUndefined();
-    expect(h.notified[0]).toEqual({ key: 'a:two-mains:3', text: "Two databases of A are mains with the same generation: main.example and copy.example. The manager on main.example blocked the bot's database login there; choose which one stays the main in either machine's manager (the bot's Database window)." });
+    expect(h.notified[0]).toEqual({ key: 'a:two-mains:3', text: "Two databases of A are mains with the same generation: main.example and copy.example. The manager on main.example blocked the bot's database login there; choose which one stays the main in either machine's manager (the bot's Database screen)." });
     expect(switchView(stored('a')).lines[0]).toMatch(/^Two databases of A are mains with the same generation 3: this one and copy\.example \(copy\.example:5434\)\. The manager blocked the bot's database login here, so no bot writes to this database until you choose; copy\.example's manager does the same when it finds this one \(it checks every 5 minutes while it can reach it\)\. Keep this machine as the main raises this one's generation and opens the login here; or rejoin this machine as a copy of copy\.example, which replaces this database after a dump of it\./);
     h.peer = () => ({ kind: 'in-recovery', systemId: '7001', timeline: 2, gen: null }) as any;
     await switchTick(now + 6 * 60_000);
@@ -552,7 +552,7 @@ describe('N45 to N56 and V19 to V25 (the tick): receiving, two mains, the old ma
     h.block = { ok: false, cls: 'other', error: 'permission denied to alter role' };
     await switchTick(now);
     expect(stored('a').fleetDb.mainConflict).toMatchObject({ blockError: 'permission denied to alter role' });
-    expect(h.notified[0].text).toBe("Two databases of A are mains with the same generation: main.example and copy.example. The manager on main.example could not block the bot's database login there (permission denied to alter role) and tries again every 5 minutes; choose which one stays the main in either machine's manager (the bot's Database window).");
+    expect(h.notified[0].text).toBe("Two databases of A are mains with the same generation: main.example and copy.example. The manager on main.example could not block the bot's database login there (permission denied to alter role) and tries again every 5 minutes; choose which one stays the main in either machine's manager (the bot's Database screen).");
     expect(switchView(stored('a')).lines[0]).toContain(': this one and copy.example (copy.example:5434). The manager could not block the bot\'s database login here (permission denied to alter role) and tries again every 5 minutes, so bots may still write to this database. Keep this machine');
     h.events.length = 0;
     await switchTick(now + 6 * 60_000);

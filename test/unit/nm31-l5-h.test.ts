@@ -52,7 +52,7 @@ import { dataDirOf, resetSeed, seedExternal, treeOf } from './nm31-seed';
 import { keptAfterStart, NOW, resetBack } from './nm31-back';
 
 const names = () => newStartNames({ sanitizedName: 'bota' }, dataDirOf('a'), NOW);
-const filesGate = (p: string) => `${p} is kept data of this bot (Kept data in its Database window), and the Files panel does not change it; nothing was changed`;
+const filesGate = (p: string) => `${p} is kept data of this bot (Kept data on its Database screen), and the Files screen does not change it; nothing was changed`;
 const posix = (p: string) => p.replace(/\\/g, '/');
 const botDir = () => path.dirname(dataDirOf('a'));
 
@@ -106,7 +106,7 @@ afterEach(() => {
 });
 afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 
-describe('nm31 l5 h: the Files panel kept-folder gate', () => {
+describe('nm31 l5 h: the Files screen kept-folder gate', () => {
   it('a folder whose name only contains data.kept- is not kept: a save there succeeds', async () => {
     await keptUnderFilesBase();
     fs.mkdirSync(path.join(botDir(), 'mydata.kept-1'));

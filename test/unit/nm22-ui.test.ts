@@ -141,13 +141,13 @@ describe('NM22 Remove a machine\'s login (O5 M1 to M32, as R4, R20, R27, R31 and
   });
 
   it.each(['replicator', 'smdb_join', 'smdb_copy_ABC', `${A}x`])('M3 a name off the pattern (%s): RM-UNKNOWN, no docker call', async (name) => {
-    expect(await removeCopyLogin(bot(), name, true)).toEqual({ success: false, error: `No machine login named ${name} exists on this database; reload the Database window.` });
+    expect(await removeCopyLogin(bot(), name, true)).toEqual({ success: false, error: `No machine login named ${name} exists on this database; open the Database screen again.` });
     expect(lane.dockerCalls).toBe(0);
   });
 
   it('M3 no role of that name: RM-UNKNOWN, nothing changed', async () => {
     lane.roleExists = 'false';
-    expect(await removeCopyLogin(bot(), A, true)).toEqual({ success: false, error: `No machine login named ${A} exists on this database; reload the Database window.` });
+    expect(await removeCopyLogin(bot(), A, true)).toEqual({ success: false, error: `No machine login named ${A} exists on this database; open the Database screen again.` });
     expect(block()).toBeUndefined();
   });
 
@@ -468,7 +468,7 @@ describe('NM22 the New join code route (E16 to E18, E32 through POST /fleet-repl
 
 describe('NM22 the delete route answers the notes as warning (R24)', () => {
   const DEL_ROW = "This machine's address could not be taken off the main's list (the main at main.invalid:15432 did not answer).";
-  const DEL_LOGIN = `Its login ${OWN} stays on the main at main.invalid:15432 until the main's operator removes it in the Database window, which also drops its slot and any row left.`;
+  const DEL_LOGIN = `Its login ${OWN} stays on the main at main.invalid:15432 until the main's operator removes it on the Database screen, which also drops its slot and any row left.`;
   const del = () => route('delete', '/:id', { id: ID }, {}, { keepData: 'false', keepEnv: 'false' });
 
   it('the notes deleteBot pushed come back as one warning, in order', async () => {
@@ -719,7 +719,7 @@ describe('NM22 the terminal\'s Database screen: the logins list, Remove and New 
 });
 
 describe('NM22 the delete\'s warning in the terminal and in `dbm bots delete` (R36, R42)', () => {
-  const W = `Its login ${OWN} stays on the main at main.invalid:15432 until the main's operator removes it in the Database window, which also drops its slot and any row left.`;
+  const W = `Its login ${OWN} stays on the main at main.invalid:15432 until the main's operator removes it on the Database screen, which also drops its slot and any row left.`;
 
   it('the terminal\'s delete line holds the success text and the warning', async () => {
     const f = fake()
@@ -806,7 +806,7 @@ const N_D = 'smdb_copy_dddddddddddddddddddddddddddddddd';
 const N_READ = { login: A, machine: 'y.example.net', bot: 'SMDB Test', readAt: '2026-12-12T20:00:00Z', agoSeconds: 300 };
 const nReads = (reads: unknown[], since = '2026-12-01T00:00:00Z', sinceSeconds = 1000000) => JSON.stringify({ since, sinceSeconds, reads });
 const N_LOST = "A machine whose login is removed no longer learns this database's new addresses. Remove it?";
-const N_RECENT = `SMDB Test on y.example.net uses the login ${A}; its manager last read this database's list of databases 5 minutes ago (2026-12-12 20:00 UTC), so that machine most likely still uses this database. Removing its login stops those reads: that machine no longer learns this database's new addresses, and only its own Database window shows the error. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`;
+const N_RECENT = `SMDB Test on y.example.net uses the login ${A}; its manager last read this database's list of databases 5 minutes ago (2026-12-12 20:00 UTC), so that machine most likely still uses this database. Removing its login stops those reads: that machine no longer learns this database's new addresses, and only its own Database screen shows the error. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`;
 const READS_CALL = 'FROM smdb_manager.list_reads_since';
 
 describe("NM68 Remove asks first for a login whose machine read the list within a day, or whose last read can't be shown", () => {

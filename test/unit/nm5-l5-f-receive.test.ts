@@ -103,7 +103,7 @@ describe('L5 f: Receive', () => {
     ['an unsettled Off', { ...OFF, settled: false }, 'Off, not confirmed'],
   ])('not a settled Off: %s', async (_n, rec, shown) => {
     off({ maintenance: rec });
-    expect((await receive('a')).text).toBe(`Receiving replaces this machine's database, so the bot must be Off first (its state is ${shown}); choose Off in the State window${NOTHING}`);
+    expect((await receive('a')).text).toBe(`Receiving replaces this machine's database, so the bot must be Off first (its state is ${shown}); choose Off on the State screen${NOTHING}`);
   });
   it('maintenance not proven: its error', async () => {
     h.proof = { ok: false, error: 'the bot did not confirm its maintenance' };

@@ -92,7 +92,7 @@ type Asked = { ask: () => void; lost: Said };
 
 type Kind = 'state' | 'memory' | 'connections' | 'replica' | 'replication' | 'switch' | 'backups';
 
-// The panels each layout of showFleetBackups (index.html:2551) fills.
+// The panels each layout of showFleetBackups fills.
 const KINDS: Record<DbLayout, Kind[]> = {
   none: ['state', 'memory'],
   copy: ['state', 'memory', 'replica', 'switch', 'backups'],
@@ -315,7 +315,7 @@ export class DatabaseScreen {
     return this.source.bot(this.botId);
   }
 
-  // saveFleetBackupConfig (:3910): only the changed fields, each with the stored value it replaces.
+  // saveFleetBackupConfig: only the changed fields, each with the stored value it replaces.
   private async saveSchedule(next: { enabled: boolean; hour: number }): Promise<void> {
     const stored = this.stored;
     if (!stored) return;
@@ -363,7 +363,7 @@ export class DatabaseScreen {
     this.hourTimer.unref?.();
   }
 
-  // restoreFleetBackupFile (:3959): the preview, the question, then one POST held until the restore ends.
+  // restoreFleetBackupFile: the preview, the question, then one POST held until the restore ends.
   private async restore(file: string): Promise<void> {
     if (this.busy) return;
     const mine = { text: 'Reading the instances that share this database.', escape: false };
@@ -379,13 +379,13 @@ export class DatabaseScreen {
     });
   }
 
-  // The page offers the join code buttons while replication is on (index.html:2910 to :2917).
+  // The page offers the join code buttons while replication is on.
   private replicationOn(): boolean {
     const r = this.got.replication;
     return !!r && r.ok === true && !!(r.value as { replication?: ReplicationStatus }).replication?.enabled;
   }
 
-  // fetchJoinCode (:3049): one read per press; the code goes only to the code screen, never to a notice or a report.
+  // fetchJoinCode: one read per press; the code goes only to the code screen, never to a notice or a report.
   private async joinCode(): Promise<void> {
     if (this.busy) return;
     const mine = { text: 'Reading the join code.', escape: true };
@@ -412,7 +412,7 @@ export class DatabaseScreen {
     return { title: `Join code of ${bot ? botName(bot) : this.botId}`, code, notes: note ? [...JOIN_CODE_NOTES, note] : JOIN_CODE_NOTES };
   }
 
-  // renewJoinCode (index.html): the renewal, then one read of the new code for the code screen. A renewal that stands
+  // renewJoinCode: the renewal, then one read of the new code for the code screen. A renewal that stands
   // with no code shown is one line, RENEW-NOCODE (R47); the note joins the renewal's line (R43).
   private renewCode(): void {
     void this.act('Making a new join code.', true, async () => {
@@ -430,7 +430,7 @@ export class DatabaseScreen {
     });
   }
 
-  // removeMachineLogin (index.html): the first call never confirms; the question for a login that streams, read the list within a day or whose last read can't be shown comes from the server.
+  // removeMachineLogin: the first call never confirms; the question for a login that streams, read the list within a day or whose last read can't be shown comes from the server.
   private removeLogin(login: string, confirm: boolean): void {
     void this.act(`Removing the login ${login}.`, true, async () => {
       const r = await removeMachineLogin(this.client, this.botId, login, confirm);
@@ -478,14 +478,14 @@ export class DatabaseScreen {
     this.changed();
   }
 
-  // refuseWhileChecking (:3253): the Session holds the check, so a reopened screen refuses too.
+  // refuseWhileChecking: the Session holds the check, so a reopened screen refuses too.
   private refuseWhileChecking(): boolean {
     if (!this.source.lostChecks?.has(this.botId)) return false;
     this.say(CHECKING_REFUSAL);
     return true;
   }
 
-  // followLostProvisioning (:3258), after a provision or re-seed whose answer was lost. The end reaches the bot's open
+  // followLostProvisioning, after a provision or re-seed whose answer was lost. The end reaches the bot's open
   // Database screen, this one or one opened after it.
   private followLost(): void {
     void this.source.followLost?.(this.botId, this.limitMs, (started) => {
@@ -539,7 +539,7 @@ export class DatabaseScreen {
     });
   }
 
-  // joinFleetFromPanel (:3319): a refusal or no answer keeps the form.
+  // joinFleetFromPanel: a refusal or no answer keeps the form.
   private join(form: JoinForm, joinCode: string): void {
     void this.act(CHECKING_TEXT, true, async () => {
       const said = joinOutcome(await joinFleet(this.client, this.botId, joinCode) as Outcome<CopyAnswer>);
@@ -548,8 +548,8 @@ export class DatabaseScreen {
     });
   }
 
-  // provisionFleetReplica (:3335) through postProvision (:3277): each question is a further dialog, its flag kept in the
-  // body; after three the answer is shown as it is. A refusal keeps the form (:3347).
+  // provisionFleetReplica through postProvision: each question is a further dialog, its flag kept in the
+  // body; after three the answer is shown as it is. A refusal keeps the form.
   private provision(form: JoinForm, body: ProvisionBody, round: number): void {
     void this.act(body.joinCode ? CHECKING_TEXT : 'Starting the copy.', true, async () => {
       const r = await provisionReplica(this.client, this.botId, body);
@@ -573,7 +573,7 @@ export class DatabaseScreen {
     });
   }
 
-  // removeFleetReplica (:3387): a promoted copy asks once more and is sent with confirmPromoted.
+  // removeFleetReplica: a promoted copy asks once more and is sent with confirmPromoted.
   private removeCopy(confirmPromoted: boolean): void {
     void this.act('Removing the copy.', true, async () => {
       const r = await removeReplica(this.client, this.botId, confirmPromoted ? { confirmPromoted: true } : undefined);
@@ -589,7 +589,7 @@ export class DatabaseScreen {
     });
   }
 
-  // reseedStandbyNow (:3434): the route's question is a further dialog, then sent with confirm.
+  // reseedStandbyNow: the route's question is a further dialog, then sent with confirm.
   private reseed(confirm: boolean): void {
     if (this.refuseWhileChecking()) return;
     void this.act('Starting the re-seed.', true, async () => {
@@ -608,7 +608,7 @@ export class DatabaseScreen {
   }
 
   /**
-   * switchRequest (:3553): one lane route through laneCall. A route question is a further dialog, sent again once with
+   * switchRequest: one lane route through laneCall. A route question is a further dialog, sent again once with
    * confirm and its confirmFlag (DELETE with ?confirm=1); an accepted lane waits for its bot:switch frame, keys held.
    */
   private lane(
@@ -640,7 +640,7 @@ export class DatabaseScreen {
     });
   }
 
-  // receiveFleet (:3652): the answer's move code opens the code screen while this screen is the one shown; otherwise it
+  // receiveFleet: the answer's move code opens the code screen while this screen is the one shown; otherwise it
   // is held in the Session for this bot only, and the notice names where to show it, never the code.
   private receive(waitText: string): void {
     this.lane('receive', 'POST', 'fleet-receive', undefined, false, waitText, (r) => {
@@ -671,7 +671,7 @@ export class DatabaseScreen {
     };
   }
 
-  // pushFleet (:3667): the pasted code, sent once per Y; a success drops it from the field.
+  // pushFleet: the pasted code, sent once per Y; a success drops it from the field.
   private push(form: JoinForm, moveCode: string): void {
     this.lane('push', 'POST', 'fleet-push', { moveCode }, false, 'Pushing: this database is dumped first, which can take minutes.', (r) => {
       const said = laneOutcome('push', r);
@@ -692,7 +692,7 @@ export class DatabaseScreen {
     this.showCode(this.untilWhole(codes, shown));
   }
 
-  // rejoinFleet (:3683): one POST, recorded or with a pasted code. A lost answer is checked as a lost re-seed is: the
+  // rejoinFleet: one POST, recorded or with a pasted code. A lost answer is checked as a lost re-seed is: the
   // route starts the same seed run (rejoinComposed, fleetSwitch.ts:1507).
   private rejoin(body: { replaced: true } | { joinCode: string }, form: JoinForm | null): void {
     void this.act('Starting the rejoin.', true, async () => {
@@ -704,7 +704,7 @@ export class DatabaseScreen {
     });
   }
 
-  // reseedStalePrimary (:3361) through postProvision with its verb 're-seed' (:3374): a refusal keeps the form.
+  // reseedStalePrimary through postProvision with its verb 're-seed': a refusal keeps the form.
   private stale(form: JoinForm, body: ProvisionBody, round: number): void {
     void this.act(CHECKING_TEXT, true, async () => {
       const r = await rejoinCopy(this.client, this.botId, body);
@@ -737,7 +737,7 @@ export class DatabaseScreen {
     this.changed();
   }
 
-  // keptAnswer (:2812): one POST held until the operation ends; Esc leaves, and the outcome then reaches the bot screen.
+  // keptAnswer: one POST held until the operation ends; Esc leaves, and the outcome then reaches the bot screen.
   private kept(lines: string[], yes: string, what: string, doing: string, send: () => Promise<Outcome<KeptAnswer>>): void {
     this.ask(lines, yes, () => {
       void this.act(`The manager works on ${doing}; the result shows here when it finishes. Esc leaves this screen; the outcome then shows on the bot screen.`, true,
@@ -910,7 +910,7 @@ export class DatabaseScreen {
     if (row.kind === 'seed') this.seedCancel({ startedAt: row.startedAt, parked: row.parked }, 0);
   }
 
-  // cancelReplicaSeed (:3410): each question the route asks is a further dialog, sent again with the seed it names; a
+  // cancelReplicaSeed: each question the route asks is a further dialog, sent again with the seed it names; a
   // third question means the seed changed at every round, and nothing is asked or sent after it.
   private seedCancel(body: { startedAt: number; parked: boolean; committed?: boolean; confirm?: boolean }, round: number): void {
     void this.act(body.parked ? 'Dismissing the stopped seed.' : 'Cancelling the seed.', true, async () => {

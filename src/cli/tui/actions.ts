@@ -49,7 +49,7 @@ export interface ActionReads {
 
 /** The actions the page offers for the bot's state, in the page's order. */
 export function actionRows(layout: DbLayout, reads: ActionReads, bot?: Bot): ActionRow[] {
-  // The page shows the move code once, under the Move buttons (:3660); a code held after Esc is shown from here.
+  // The page shows the move code once, under the Move buttons; a code held after Esc is shown from here.
   const held: ActionRow[] = reads.moveCodeHeld ? [{ kind: 'showcode', label: 'Show the move code' }] : [];
   const kept = bot ? keptRows(bot) : [];
   if (layout === 'copy') return [...held, ...copyRows(reads, bot), ...copySwitchRows(reads), ...kept];
@@ -57,7 +57,7 @@ export function actionRows(layout: DbLayout, reads: ActionReads, bot?: Bot): Act
   return [...held, ...mainRows(reads), ...mainSwitchRows(reads, bot), ...kept];
 }
 
-// keptDataHtml's buttons (:2785 to :2800): the open record's Run it again, Put back and Keep it, each set's Put back and
+// keptDataHtml's buttons: the open record's Run it again, Put back and Keep it, each set's Put back and
 // Delete, then Start on a new database. The section comes last in every layout.
 function keptRows(bot: Bot): ActionRow[] {
   const rows: ActionRow[] = [];
@@ -65,7 +65,7 @@ function keptRows(bot: Bot): ActionRow[] {
   if (rec) {
     const date = keptSetDate(rec.set);
     const back = rec.op === 'put-back' && rec.asideSet ? rec.asideSet : rec.set;
-    // An undo of a new-start goes on through put-back (:2786 to :2788); the server refuses new-start while it is open.
+    // An undo of a new-start goes on through put-back; the server refuses new-start while it is open.
     const again = rec.op === 'delete' ? 'delete' : rec.op === 'new-start' && !rec.undo ? 'new-start' : 'put-back';
     rows.push({ kind: 'kept-again', label: `Run it again: ${keptDoing(again, date)}`, op: again, set: rec.set, date });
     if (rec.op !== 'delete' && !rec.undo) {
@@ -82,35 +82,35 @@ function keptRows(bot: Bot): ActionRow[] {
   return rows;
 }
 
-// renderFleetSwitch (:3577): a switch read that failed shows its line and no button (:3584); the page fills the panel
-// only from a read that answered (:3588).
+// renderFleetSwitch: a switch read that failed shows its line and no button; the page fills the panel
+// only from a read that answered.
 function switchRead(reads: ActionReads): SwitchAnswer | null {
   const r = reads.switch;
   return r && r.ok === true ? r.value : null;
 }
 
-// The copy layout's Take over: the switch panel of a bot with no main database (:3596), or a copy promoted outside
-// the manager (:3204 to :3206). One row for both: they press the same takeOverFleet.
+// The copy layout's Take over: the switch panel of a bot with no main database, or a copy promoted outside
+// the manager. One row for both: they press the same takeOverFleet.
 function copySwitchRows(reads: ActionReads): ActionRow[] {
   const replica = reads.replica && reads.replica.ok === true ? reads.replica.value.replica : null;
   const promoted = !!replica?.record && !!replica.live?.running && replica.live.inRecovery === false;
   return switchRead(reads) || promoted ? [{ kind: 'takeover', label: 'Take over' }] : [];
 }
 
-// switchPanelHtml (:3592) for a bot with a main database.
+// switchPanelHtml for a bot with a main database.
 function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
   const view = switchRead(reads);
   const db = bot?.fleetDb;
   if (!view || !db) return [];
   const rows: ActionRow[] = [];
-  // One Hand over per copy that streams now (:3606 to :3608).
+  // One Hand over per copy that streams now.
   for (const c of view.copies || []) {
     if (c.streaming && typeof c.slot === 'string' && c.slot) {
       const machine = c.machine || c.slot;
       rows.push({ kind: 'handover', label: `Hand over to ${machine}`, slot: c.slot, machine });
     }
   }
-  // Cancel the hand-over or the move while one is recorded (:3609).
+  // Cancel the hand-over or the move while one is recorded.
   if (db.handover) {
     rows.push({
       kind: 'cancel', label: db.handover.mode === 'stream' ? 'Cancel the hand-over' : 'Cancel the move', mode: db.handover.mode || '',
@@ -119,8 +119,8 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
     });
   }
   if (view.runAgain) rows.push({ kind: 'runagain', label: 'Run the main here again', machine: db.handover?.machine || 'another machine' });
-  // Stop receiving while receiving (:3610), with a new move code (plan section 9.5); Receive a main with no move recorded
-  // (:3611), naming the kept dump of a push that did not finish (:3653 to :3655).
+  // Stop receiving while receiving, with a new move code (plan section 9.5); Receive a main with no move recorded,
+  // naming the kept dump of a push that did not finish.
   if (db.receive) {
     rows.push({ kind: 'stopreceive', label: 'Stop receiving', safetyDump: db.receive.safetyDump || '' });
     rows.push({ kind: 'newcode', label: 'Make a new move code (the code shown before stops working)' });
@@ -131,14 +131,14 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
       ...(db.handover ? { takeBack: db.handover.machine || 'another machine', ...(db.handover.phase === 'waiting' ? { unfinished: true } : {}) } : {}),
     });
   }
-  // Download for a move and Push the main with no move and no receive recorded (:3612 to :3615).
+  // Download for a move and Push the main with no move and no receive recorded.
   if (!db.handover && !db.receive) {
     rows.push({ kind: 'moveout', label: 'Make a backup for a move' });
     rows.push({ kind: 'push', label: 'Push the main' });
   }
-  // Keep this machine as the main while two mains are recorded (:3617).
+  // Keep this machine as the main while two mains are recorded.
   if (db.mainConflict) rows.push({ kind: 'keep', label: 'Keep this machine as the main', machine: db.mainConflict.machine || 'the other machine' });
-  // Rejoin as a copy of a recorded main (:3618 to :3622): with its address on record no code is asked.
+  // Rejoin as a copy of a recorded main: with its address on record no code is asked.
   const pushed = db.handover?.mode === 'push';
   const stoppedHandover = !!db.handover && db.handover.mode === 'stream' && db.handover.phase === 'stopped';
   const recordedRejoin = !!db.replacedBy || !!db.mainConflict || stoppedHandover || pushed;
@@ -146,7 +146,7 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
     const machine = (db.replacedBy || db.mainConflict || db.handover)?.machine || 'the main';
     rows.push({ kind: 'rejoin', label: 'Rejoin as a copy', machine, recorded: !!db.replacedBy || (!!db.handover?.host && (!pushed || db.handover.hasCode === true)) });
   }
-  // The stale-primary rejoin with a pasted code (:3623 to :3634): while replication is on and no main is recorded.
+  // The stale-primary rejoin with a pasted code: while replication is on and no main is recorded.
   if (db.replication && !recordedRejoin) {
     rows.push({
       kind: 'stale', label: 'Rejoin as a copy (join code)', host: db.replication.publicHost || '',
@@ -159,8 +159,8 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
 function mainRows(reads: ActionReads): ActionRow[] {
   const rows: ActionRow[] = [];
   const replica = reads.replica;
-  // renderSeedBanner (index.html:2711): a seed in flight shows Cancel while cancelable and not yet cancelled (:2729 to
-  // :2733); a stopped one shows Dismiss (:2738 to :2741). A failed read shows the retry line and no button (:2721).
+  // renderSeedBanner: a seed in flight shows Cancel while cancelable and not yet cancelled; a stopped one shows
+  // Dismiss. A failed read shows the retry line and no button.
   if (replica && replica.ok === true) {
     const r = replica.value.replica || null;
     const p = r?.provisioning;
@@ -173,19 +173,19 @@ function mainRows(reads: ActionReads): ActionRow[] {
       rows.push({ kind: 'seed', label: 'Dismiss the stopped seed', startedAt: k.startedAt, parked: true });
     }
   }
-  // renderFleetReplication (:2829): a failed read shows the retry line and no control (:2840 to :2843).
+  // renderFleetReplication: a failed read shows the retry line and no control.
   const repl = reads.replication;
   if (!repl || repl.ok !== true) return rows;
   const rep = repl.value.replication || { enabled: false };
-  // Replication off: the host, port and bound form with Enable (:2846 to :2858).
+  // Replication off: the host, port and bound form with Enable.
   if (!rep.enabled) {
     rows.push({ kind: 'enable', label: 'Enable replication' });
     return rows;
   }
   const live = rep.live;
-  // Apply 4096 MB bound while the retention is unbounded (:2902 to :2903).
+  // Apply 4096 MB bound while the retention is unbounded.
   if (live && live.slotWalKeep === '-1') rows.push({ kind: 'bound', label: 'Apply the 4096 MB WAL bound' });
-  // Drop slot on each fleet slot that is not active (:2884 and :2886); slots come only from a live read.
+  // Drop slot on each fleet slot that is not active; slots come only from a live read.
   for (const s of (live && live.slots) || []) {
     if (s.fleet && !s.active) rows.push({ kind: 'drop', label: `Drop slot ${s.slot}${s.machine ? ` (the copy on ${s.machine})` : ''}`, slot: s.slot });
   }
@@ -197,45 +197,45 @@ function mainRows(reads: ActionReads): ActionRow[] {
     }
   }
   rows.push({ kind: 'renew-code', label: 'New join code' });
-  // Disable replication (:2920).
+  // Disable replication.
   rows.push({ kind: 'disable', label: 'Disable replication' });
   return rows;
 }
 
-// renderFleetReplica (:3125): a failed read shows the retry line and no button (:3132 to :3138).
+// renderFleetReplica: a failed read shows the retry line and no button.
 function copyRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
   const rows: ActionRow[] = [];
   const read = reads.replica;
   if (!read || read.ok !== true) return rows;
   const r = read.value.replica || { present: false };
   const parked = r.parkedSeed;
-  // A stopped seed: Finish retire while env pins are left, and Dismiss (:3145 to :3147).
+  // A stopped seed: Finish retire while env pins are left, and Dismiss.
   if (parked) {
     if (parked.pinsUnretired && parked.pinsUnretired.length) rows.push({ kind: 'retire', label: 'Finish retire (remove the env pins)' });
     if (typeof parked.startedAt === 'number') rows.push({ kind: 'seed', label: 'Dismiss the stopped seed', startedAt: parked.startedAt, parked: true });
   } else if (r.seedNote && typeof r.seedNoteStartedAt === 'number') {
-    // The seed note's Dismiss (:3148 to :3149).
+    // The seed note's Dismiss.
     rows.push({ kind: 'seed', label: 'Dismiss the seed note', startedAt: r.seedNoteStartedAt, parked: true });
   }
-  // A seed in flight: Cancel while cancelable and not yet cancelled, and nothing else (:3152 to :3166).
+  // A seed in flight: Cancel while cancelable and not yet cancelled, and nothing else.
   const p = r.provisioning;
   if (p) {
     if (!p.cancelRequested && p.cancelable && typeof p.startedAt === 'number') rows.push({ kind: 'seed', label: 'Cancel the seed', startedAt: p.startedAt, parked: false });
     return rows;
   }
-  // No copy recorded: Join and Add a live copy (:3168 to :3181).
+  // No copy recorded: Join and Add a live copy.
   if (!r.record) {
     rows.push({ kind: 'join', label: 'Join the main with a join code' }, { kind: 'add', label: 'Add a live copy' });
     return rows;
   }
-  // A recorded copy: Remove replica, Re-seed now while it is still a copy, Join (:3207 to :3234). Take over is part 4's.
+  // A recorded copy: Remove replica, Re-seed now while it is still a copy, Join. Take over is part 4's.
   rows.push({ kind: 'remove', label: 'Remove replica', slot: bot?.fleetDbReplica?.slot ?? null });
   if (r.live && r.live.inRecovery !== false) rows.push({ kind: 'reseed', label: 'Re-seed now' });
   rows.push({ kind: 'join', label: 'Join the main with a join code' });
   return rows;
 }
 
-/** showNoAnswer (:1398) with its op name, and the reason the answer was lost. */
+/** showNoAnswer with its op name, and the reason the answer was lost. */
 export function noAnswerText(op: string, why: string): string {
   return `No answer from the manager (${why}); the ${op} may still be running. Check its state before trying again.`;
 }
@@ -249,7 +249,6 @@ export interface ReplicationAnswer {
   addressesText?: string;
 }
 
-// fleetReplEnableNotes (:2954).
 export function enableNotes(res: ReplicationAnswer): string {
   let notes = '';
   if (res.certRotated) notes += ' Another server certificate was installed: every other machine that does not hold it needs the new join code.';
@@ -262,7 +261,7 @@ export function enableNotes(res: ReplicationAnswer): string {
 
 type Said = { ok: boolean | null; text: string };
 
-// enableFleetReplication (:2968) and fleetReplEnabledText (:2964).
+// enableFleetReplication and fleetReplEnabledText.
 export function enableOutcome(r: Outcome<ReplicationAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('replication change', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'Failed to enable replication' };
@@ -273,7 +272,7 @@ export function enableOutcome(r: Outcome<ReplicationAnswer>): Said {
   return { ok: false, text: res.error || 'Failed to enable replication' };
 }
 
-// applyFleetReplBound (:2996), after the settings were read.
+// applyFleetReplBound, after the settings were read.
 export function boundOutcome(r: Outcome<ReplicationAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('WAL bound change', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'Failed to apply the bound' };
@@ -287,7 +286,6 @@ export function boundReadFailure(r: { ok: false | null; text: string }): Said {
   return { ok: false, text: `Could not read the replication settings (${r.ok === null ? `no answer: ${r.text}` : r.text || 'unknown error'}), so the bound was not applied; nothing was sent.` };
 }
 
-// dropFleetSlot (:3013).
 export const dropQuestion = (slot: string) => [
   `Drop replication slot ${slot} on this main?`,
   'The WAL it retains is released. A copy that used it can no longer resume and must be re-seeded to attach again.',
@@ -306,7 +304,7 @@ export interface LoginAnswer {
   needsConfirm?: boolean;
 }
 
-// removeMachineLogin (index.html): the server's text, whatever the answer.
+// removeMachineLogin: the server's text, whatever the answer.
 export function removeLoginOutcome(login: string, r: Outcome<LoginAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('login removal', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || `The login ${login} was not removed` };
@@ -314,7 +312,7 @@ export function removeLoginOutcome(login: string, r: Outcome<LoginAnswer>): Said
   return { ok: false, text: r.value.error || `The login ${login} was not removed` };
 }
 
-// renewJoinCode (index.html): RENEW-ASK.
+// renewJoinCode: RENEW-ASK.
 export const RENEW_QUESTION = [
   'Make a new join code?',
   'The current code stops adding machines at once, and its open sessions on this database are ended. This machine\'s own login also gets a new password. Machines that joined already keep their own logins.',
@@ -330,7 +328,6 @@ export function renewOutcome(r: Outcome<LoginAnswer>): Said {
 /** RENEW-NOCODE (R47): the renewal stands, and the read of the new code failed. */
 export const renewNoCodeText = (done: string, reason: string) => `${done} But the code could not be shown: ${reason}`;
 
-// disableFleetReplication (:3024).
 export const DISABLE_QUESTION = [
   'Disable replication?',
   'Refused while a copy streams or a seed copies this database, or while a backup or restore runs. Otherwise the inactive copies\' slots are dropped and the join login and every machine\'s login are closed at once; the published port closes at the next restart, and a database URL that names this database is set back to its private form then.',
@@ -354,7 +351,7 @@ export interface SeedCancelAnswer {
   seed?: { startedAt: number; parked: boolean; committed: boolean };
 }
 
-// cancelReplicaSeed (:3410): the end of one round that did not ask.
+// cancelReplicaSeed: the end of one round that did not ask.
 export function seedCancelOutcome(r: Outcome<SeedCancelAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('seed cancel', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'Failed to cancel the seed' };
@@ -362,11 +359,11 @@ export function seedCancelOutcome(r: Outcome<SeedCancelAnswer>): Said {
   return { ok: false, text: r.value.error || 'Failed to cancel the seed' };
 }
 
-// :3424, when the seed changed at each of the three rounds.
+// When the seed changed at each of the three rounds.
 export const SEED_CHANGED_TEXT = 'The seed changed each time it was confirmed, so nothing was cancelled; look again';
 export const SEED_ROUNDS = 3;
 
-// The form of renderFleetReplication's off state (:2848 to :2852): host, port and WAL bound.
+// The form of renderFleetReplication's off state: host, port and WAL bound.
 const ENABLE_FIELDS = [
   { label: 'Public host', tip: 'Public host or IP of THIS machine' },
   { label: 'Port', tip: 'empty for 15432' },
@@ -396,7 +393,7 @@ export class EnableForm {
     return null;
   }
 
-  /** The body to send, or the page's refusal (refuseBadNumbers :2384, the host check :2973); nothing is sent then. */
+  /** The body to send, or the page's refusal (refuseBadNumbers, the host check); nothing is sent then. */
   body(): EnableBody | { refusal: string } {
     const [host, port, keep] = this.fields.map((f) => f.text.trim());
     const bad = [[port, 'port'], [keep, 'WAL bound']].filter(([v]) => v !== '' && !Number.isFinite(Number(v))).map(([, l]) => l);
@@ -419,15 +416,13 @@ export class EnableForm {
   }
 }
 
-// joinFleetFromPanel and provisionFleetReplica (:3322, :3344): shown while a code is checked.
+// joinFleetFromPanel and provisionFleetReplica: shown while a code is checked.
 export const CHECKING_TEXT = 'Checking the join code; the first check on a machine downloads the database image and can take a few minutes.';
-// refuseWhileChecking (:3255).
 export const CHECKING_REFUSAL = 'The last request on this instance got no answer; its state is still being checked.';
-// followLostProvisioning's end (:3271), which names the page's panel.
+// followLostProvisioning's end, which names the page's panel.
 export const NO_SEED_TEXT = "No seed run shows on this instance after 60 s, so the request most likely did not start one. Check the copy's lines on the Database screen before trying again.";
-// joinFleetFromPanel (:3321).
 export const NO_CODE_TEXT = "Paste the join code from the main's manager first";
-// postProvision (:3280): the questions asked before the last answer is shown as it is.
+// postProvision: the questions asked before the last answer is shown as it is.
 export const PROVISION_ROUNDS = 3;
 
 export const joinQuestion = (name: string) => [
@@ -440,7 +435,7 @@ export const addQuestion = (name: string, coded: boolean) => [
   `${coded ? 'The manager joins the main in the pasted join code first. ' : ''}The copy then seeds in the background: it copies the whole database from the main, and its phase shows in the copy's lines here.`,
 ];
 
-/** postProvision (:3281 to :3288): the question for one round and the body that confirms it; `verb` is 'provision' or 're-seed'. */
+/** postProvision: the question for one round and the body that confirms it; `verb` is 'provision' or 're-seed'. */
 export function provisionQuestion(error: string, confirmVolume: string | undefined, body: ProvisionBody, verb = 'provision'): { lines: string[]; yes: string; body: ProvisionBody } {
   const Verb = `${verb.charAt(0).toUpperCase()}${verb.slice(1)}`;
   if (confirmVolume) return { lines: [error, `Clear ${confirmVolume} and ${verb}?`], yes: `Y Clear and ${verb}`, body: { ...body, confirmVolume } };
@@ -449,7 +444,6 @@ export function provisionQuestion(error: string, confirmVolume: string | undefin
 
 export type CopyAnswer = { success?: boolean; error?: string; message?: string; joinMessage?: string; warning?: string; needsConfirm?: boolean; confirmVolume?: string };
 
-// joinFleetFromPanel (:3319).
 export function joinOutcome(r: Outcome<CopyAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('join', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'The join code was not used' };
@@ -462,7 +456,7 @@ export function joinedFirst(joinMessage: string | undefined, text: string): stri
   return joinMessage ? `${joinMessage} The copy was not started: ${text}` : text;
 }
 
-// provisionFleetReplica (:3335): an answer that did not ask, or asked once more after the last round.
+// provisionFleetReplica: an answer that did not ask, or asked once more after the last round.
 export function provisionOutcome(r: Outcome<CopyAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('provisioning', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'Failed to start provisioning' };
@@ -470,10 +464,9 @@ export function provisionOutcome(r: Outcome<CopyAnswer>): Said {
   return { ok: true, text: `Provisioning started${r.value.joinMessage ? `. ${r.value.joinMessage}` : ''}` };
 }
 
-// removeFleetReplica (:3387).
 export const removeQuestion = (slot: string | null) => [
   'Remove this copy?',
-  `The data volume is kept, but the MAIN keeps this copy's replication slot${slot ? ` (${slot})` : ''}, which retains WAL until it is dropped there: the main's Database window lists it with a Drop action once nothing streams on it. A later live copy here takes this volume again, unless it is Kept data, and asks before clearing it; removing the bot without keeping its data deletes it.`,
+  `The data volume is kept, but the MAIN keeps this copy's replication slot${slot ? ` (${slot})` : ''}, which retains WAL until it is dropped there: the main's Database screen lists it with a Drop action once nothing streams on it. A later live copy here takes this volume again, unless it is Kept data, and asks before clearing it; removing the bot without keeping its data deletes it.`,
 ];
 
 export function removeOutcome(r: Outcome<CopyAnswer>): Said {
@@ -483,7 +476,6 @@ export function removeOutcome(r: Outcome<CopyAnswer>): Said {
   return { ok: false, text: r.value.error || 'Failed to remove the copy' };
 }
 
-// reseedStandbyNow (:3434).
 export const RESEED_QUESTION = [
   'Re-seed this copy now?',
   "The manager checks the main in this machine's join code, takes a dump of the copy (kept with the backups), then replaces the copy with a fresh copy of the main. If the check or the dump fails, nothing is deleted.",
@@ -496,7 +488,6 @@ export function reseedOutcome(r: Outcome<CopyAnswer>): Said {
   return { ok: false, text: r.value.error || 'Failed to start the re-seed' };
 }
 
-// finishPinsRetire (:3237).
 export function retireOutcome(r: Outcome<CopyAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('pins retire', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'Failed to remove the env pins' };
@@ -504,7 +495,7 @@ export function retireOutcome(r: Outcome<CopyAnswer>): Said {
   return r.value.warning ? { ok: false, text: r.value.warning } : { ok: true, text: 'The env pins are removed' };
 }
 
-/** The lanes of part 4 by the page's op names (switchRequest's `what`, :3639 to :3686). */
+/** The lanes of part 4 by the page's op names (switchRequest's `what`). */
 export type LaneOp = 'hand-over' | 'cancel' | 'take-over' | 'keep' | 'receive' | 'stop' | 'push' | 'move' | 'run-again';
 
 // SWITCH_TIMING (fleetSwitch.ts:31 to :44) plus a Running order's hook wait of 120 s: how long an accepted hand-over or
@@ -524,10 +515,10 @@ export const RUN_AGAIN_LIMIT_MS = 60 * 60_000;
 
 const capitalized = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
-// switchRequest (:3564), while an accepted lane runs.
+// switchRequest, while an accepted lane runs.
 export const workingText = (name: string) => `Working on ${name}; the result shows here when it finishes`;
 
-/** switchRequest (:3553 to :3574) and onBotSwitch (:3534): the outcome of a lane's last answer. */
+/** switchRequest and onBotSwitch: the outcome of a lane's last answer. */
 export function laneOutcome(op: LaneOp, r: LaneResult): Said {
   switch (r.kind) {
     case 'no-stream':
@@ -560,26 +551,24 @@ export const LANE_NOT_CONFIRMED: Record<LaneOp, string> = {
   'run-again': 'Cancelled: nothing was changed.',
 };
 
-// handOverFleet (:3638).
 export const handOverQuestion = (machine: string) => [
   `Hand over the main to ${machine}?`,
   `The bot stays in maintenance; this machine's database stops once the copy holds every change, and it rejoins as a copy after ${machine} takes over.`,
 ];
 
-// takeOverFleet (:3647) and the start checkbox (:3598).
+// takeOverFleet and the start checkbox.
 export const takeOverQuestion = (start: boolean) => [
   'Make this copy the main database?',
   'The manager checks the old main first; if it handed over to this copy, nothing is lost.',
   `[${start ? 'x' : ' '}] Start the bot here when done (Space changes it)`,
 ];
 
-// keepFleetMain (:3679).
 export const keepQuestion = (machine: string) => [
   'Make this machine the main?',
   `Its generation is raised above ${machine}'s; ${machine}'s manager blocks its bot's login when it next reads this machine (it checks every 5 minutes while it can reach it).`,
 ];
 
-// receiveFleet (:3653 to :3655): the variant of a push that did not finish names the dump it keeps.
+// receiveFleet: the variant of a push that did not finish names the dump it keeps.
 export const receiveQuestion = (safetyDump: string | null, takeBack?: string, unfinished = false) => takeBack && unfinished
   ? [`Take the main back from ${takeBack}?`, `The hand-over to ${takeBack} did not finish. When ${takeBack}'s copy is not connected, the manager first stops this machine's database and the bot, records the hand-over as finished, then starts the database to wait for a push from ${takeBack}'s manager; a dump of it is kept first. When the copy still follows this database, Receive is refused.`]
   : takeBack
@@ -663,13 +652,11 @@ export const pushQuestion = (name: string) => [
   "That machine's database is replaced with this one and checked by counts and checksums; it becomes the main, and this machine then rebuilds itself as its copy. A dump of this database is kept with the backups.",
 ];
 
-// moveOutFleet (:3674).
 export const MOVE_OUT_QUESTION = [
   'Make a backup for a move to a machine without an open port?',
   'The bot stays stopped here until you Cancel the move.',
 ];
 
-// pushFleet (:3669).
 export const NO_MOVE_CODE_TEXT = 'Paste the move code from the receiving machine first';
 
 /** The notice when a move code was made while its screen was not shown; the code itself is never in it. */
@@ -678,16 +665,15 @@ export const moveCodeReadyText = (name: string) => `The move code for ${name} is
 /** The outcome after the move code was shown on its own screen. */
 export const MOVE_CODE_SHOWN_TEXT = 'The move code opened on its own screen. Once that screen has shown it whole, it is not kept after the screen closes; until then, A, Show the move code opens it again. While this machine receives, Make a new move code gives a new one; the code shown before then stops working.';
 
-// rejoinFleet (:3687): recorded, then with a pasted code.
+// rejoinFleet: recorded, then with a pasted code.
 export const rejoinQuestion = (machine: string, coded: boolean) => [
   `Rebuild this machine's database as a copy of ${machine}${coded ? ' from the pasted join code' : ''}?`,
   `A dump of it is kept with the backups first; it holds every change this machine has that ${machine} lacks.`,
 ];
 
-// rejoinFleet's prompt (:3690).
+// rejoinFleet's prompt.
 export const rejoinPrompt = (machine: string) => `Paste ${machine}'s join code to rebuild this machine's database as its copy. A dump of it is kept with the backups first; it holds every change this machine has that ${machine} lacks.`;
 
-// rejoinFleet (:3693 to :3697).
 export function rejoinOutcome(r: Outcome<CopyAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('rejoin', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'The rejoin was refused' };
@@ -695,18 +681,18 @@ export function rejoinOutcome(r: Outcome<CopyAnswer>): Said {
   return { ok: true, text: 'Rejoining as a copy; the Database screen shows its progress' };
 }
 
-// The stale-primary rejoin's tip (:3626) and the line shown instead of the form while the bot runs (:3627).
+// The stale-primary rejoin's tip and the line shown instead of the form while the bot runs.
 export const STALE_TIP = "When the bot now runs on another machine's database, this database is a stale fork that must never serve again. Rejoining makes it a copy of the new main: it is dumped once under a write fence (kept with the backups) and then deleted; if the dump fails, nothing is deleted. Anything written here after the other machine became the main survives only in that dump.";
 export const STALE_RUNNING = 'Stop the bot to rejoin this machine as a copy: that deletes the database it runs on.';
 
-// reseedStalePrimary (:3367), whole; the page's window is the terminal's screen.
+// reseedStalePrimary, whole; the page's window is the terminal's screen.
 export const STALE_QUESTION = [
   'Rejoin this machine as a copy?',
   "This instance's database is dumped once under a write fence (outside connections refused, read-only, sessions closed) and the dump is kept with the backups, then the database is DELETED and replaced with a fresh copy of the pasted main. Before the delete, the pasted main must report a copy of this database (the same system id) on the same or a later timeline; if it does not, or if the dump fails, nothing is deleted. Whatever this database holds that the pasted main does not is discarded; anything written here after the other machine became the main survives only in that dump.",
   'When it finishes, this database is a copy that follows the pasted main and takes no writes of its own. Start the instance, then open its Database screen: the copy\'s lines show "caught up" or the replay lag.',
 ];
 
-// reseedStalePrimary (:3371 to :3381): an answer that did not ask, or asked once more after the last round.
+// reseedStalePrimary: an answer that did not ask, or asked once more after the last round.
 export function staleOutcome(r: Outcome<CopyAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('re-seed', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'Failed to start re-seeding' };
@@ -727,8 +713,8 @@ const FORM_TITLES: Record<FormKind, string> = {
 };
 
 /**
- * The form of Join and Add a live copy (:3170 to :3181), Rejoin as a copy with a code (:3690) and the stale-primary
- * rejoin (:3625 to :3633): the code field, and for Add and the stale rejoin the host and port. Enter never sends: it
+ * The form of Join and Add a live copy, Rejoin as a copy with a code and the stale-primary
+ * rejoin: the code field, and for Add and the stale rejoin the host and port. Enter never sends: it
  * asks the screen for the Y dialog.
  */
 export class JoinForm {
@@ -737,7 +723,7 @@ export class JoinForm {
   port: Field;
   focus = 0;
 
-  /** `machine` names the main for Rejoin; `host` and `port` start the stale rejoin's fields at the replication settings (:3630, :3631). */
+  /** `machine` names the main for Rejoin; `host` and `port` start the stale rejoin's fields at the replication settings. */
   constructor(readonly kind: FormKind, hooks: { onEnter: () => void; onEscape: () => void }, readonly opts: { machine?: string; host?: string; port?: string } = {}) {
     this.code = new CodeField(hooks);
     this.host = field(opts.host ?? '');
@@ -773,7 +759,7 @@ export class JoinForm {
     return null;
   }
 
-  /** The body the page sends (:3320, :3336 to :3345, :3364 to :3370, :3691), or its refusal; nothing is sent then. */
+  /** The body the page sends, or its refusal; nothing is sent then. */
   body(): ProvisionBody | { refusal: string } {
     const joinCode = this.code.text;
     if (this.kind === 'join' || this.kind === 'rejoin') return joinCode ? { joinCode } : { refusal: NO_CODE_TEXT };

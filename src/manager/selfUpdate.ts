@@ -597,7 +597,7 @@ async function doManagerUpdate(
   const laneRefusal = (lane: string) => new Error(`The images were rebuilt, but the stack was not recreated: ${lane}, and a recreate would cut it short. Update again once it ends.`);
   const lane = updateLaneBlocker();
   if (lane) throw laneRefusal(lane);
-  emit('[Update] Recreating the stack - the UI will drop and reconnect in a few seconds...', 'info');
+  emit('[Update] Recreating the stack: the manager restarts, and a terminal open in its container closes; open it again in a few seconds', 'info');
   // A container can't recreate itself in-process, so launch a detached one-shot that
   // runs `compose up -d` after we return. It uses the manager's own image (has compose).
   // The repo is mounted at its OWN host path so compose resolves the relative binds

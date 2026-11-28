@@ -1519,7 +1519,7 @@ async function removeQuestion(container: string, db: string, login: string, slot
   }
   if (rec.state === 'read') {
     if (rec.read.agoSeconds >= RECENT_READ_SECONDS) return null;
-    return `${readWho(rec.read)} uses the login ${login}; its manager last read this database's list of databases ${readAtText(rec.read)}, so that machine most likely still uses this database. Removing its login stops those reads: that machine no longer learns this database's new addresses, and only its own Database window shows the error. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`;
+    return `${readWho(rec.read)} uses the login ${login}; its manager last read this database's list of databases ${readAtText(rec.read)}, so that machine most likely still uses this database. Removing its login stops those reads: that machine no longer learns this database's new addresses, and only its own Database screen shows the error. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`;
   }
   if (rec.state === 'none') {
     if (rec.sinceSeconds >= RECENT_READ_SECONDS) return null;
@@ -1547,7 +1547,7 @@ export function removeCopyLogin(instance: InstanceConfig, login: string, confirm
 async function removeInLane(instance: InstanceConfig, login: string, confirm: boolean): Promise<RemoveResult> {
   const fleetDb = instance.fleetDb;
   if (!fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
-  const unknown = { success: false, error: `No machine login named ${String(login).slice(0, 80)} exists on this database; reload the Database window.` };
+  const unknown = { success: false, error: `No machine login named ${String(login).slice(0, 80)} exists on this database; open the Database screen again.` };
   if (typeof login !== 'string' || !COPY_LOGIN_RE.test(login)) return unknown;
   if (login === copyLogin(instance.id)) {
     return { success: false, error: `${login} is this machine's own login, which it uses to rejoin another machine as a copy; it is not removed here.` };

@@ -87,18 +87,18 @@ const PROBE_REFUSED = `psql: error: connection to server at "main.invalid" (192.
 const PROBE_REASON = `connection to server at "main.invalid" (192.0.2.10), port 15432 failed: FATAL:  password authentication failed for user "${LOGIN}"`;
 const MINT_REFUSED = 'psql: error: connection to server at "main.invalid" (192.0.2.10), port 15432 failed: FATAL:  password authentication failed for user "smdb_join"';
 const MINT_REFUSED_REASON = 'connection to server at "main.invalid" (192.0.2.10), port 15432 failed: FATAL:  password authentication failed for user "smdb_join"';
-const CAP = "this database already has 100 machine logins; remove the ones no longer used in the main's Database window";
+const CAP = "this database already has 100 machine logins; remove the ones no longer used on the main's Database screen";
 const MINT_CAP = `psql:<stdin>:2: ERROR:  smdb-join: ${CAP}\nCONTEXT:  PL/pgSQL function smdb_manager.add_copy_login(text,text) line 14 at RAISE`;
 const MINT_NOFN = 'psql:<stdin>:2: ERROR:  schema "smdb_manager" does not exist\nLINE 1: SELECT smdb_manager.add_copy_login($1, $2);\n               ^';
 const NO_OWN_LOGIN = "this machine's own login to the main is not stored; press Re-seed (or Join, on a machine without a copy) to get a new one; if the main still has this machine's earlier login, the answer names it";
 
-const JOIN_TAKEN = (reason: string) => `The main at main.invalid:15432 already has a login for this machine (${LOGIN}), and it refused this manager's password for it (${reason}); nothing was changed. In the main's Database window, remove the login ${LOGIN}, then join again.`;
-const JOIN_BLOCKED = `The main at main.invalid:15432 has a login for this machine (${LOGIN}), but the main blocked it: a Remove there did not finish, or the main found it streaming on another machine's slot. Nothing was changed. In the main's Database window, remove the login ${LOGIN}, then join again.`;
+const JOIN_TAKEN = (reason: string) => `The main at main.invalid:15432 already has a login for this machine (${LOGIN}), and it refused this manager's password for it (${reason}); nothing was changed. On the main's Database screen, remove the login ${LOGIN}, then join again.`;
+const JOIN_BLOCKED = `The main at main.invalid:15432 has a login for this machine (${LOGIN}), but the main blocked it: a Remove there did not finish, or the main found it streaming on another machine's slot. Nothing was changed. On the main's Database screen, remove the login ${LOGIN}, then join again.`;
 const JOIN_CODE_OLD = (reason: string) => `The main at main.invalid:15432 refused the join code's login (${reason}), and it has no login for this machine that opens with this manager's password; nothing was changed. Copy a new join code from the main's manager.`;
 const JOIN_MINT = (reason: string) => `The main at main.invalid:15432 could not make a login for this machine (${reason}); nothing was changed.`;
 const LOGIN_REFUSED = (reason: string) => `The main at main.invalid:15432 refused this machine's login (${reason}); nothing was changed. Replication may have been disabled there, or the main's operator removed this machine's login: join again with the main's current join code.`;
 const JOIN_SAVE = (error: string) => `The password of this machine's own login to the main could not be saved (${error}); nothing was changed.`;
-const ADDR_TAKEN = `its address copy.invalid:15433 is listed on the main for the machine login ${OTHER}. If no machine uses that address under that login any more, remove the login ${OTHER} in the main's Database window; this machine then adds its address at its next hourly check`;
+const ADDR_TAKEN = `its address copy.invalid:15433 is listed on the main for the machine login ${OTHER}. If no machine uses that address under that login any more, remove the login ${OTHER} on the main's Database screen; this machine then adds its address at its next hourly check`;
 const ADDR_TAKEN_MAIN = "its address copy.invalid:15433 is listed on the main as the main's own address. If that is the main's current address, give this copy another one; otherwise the main's operator presses Enable replication there, which keeps only the main's current entry";
 
 const realFetch = certSource.fetch;
@@ -401,7 +401,7 @@ describe('the address row (O3 R1, R2, R8; O2 S6, S8 at fj:696 and fj:827)', () =
   it('a slot that is not a machine\'s slot is named as it is', async () => {
     writeRegistry({ fleetJoin: fakeJoinRecord(), fleetDbReplica: REPLICA });
     docker.registerFail = 'ERROR:  smdb-address-taken: copy.invalid:15433 is listed with the slot handmade_slot';
-    expect(await registerOwnCopy(bot(), FIXTURE_PEM)).toBe('its address copy.invalid:15433 is listed on the main for the machine login handmade_slot. If no machine uses that address under that login any more, remove the login handmade_slot in the main\'s Database window; this machine then adds its address at its next hourly check');
+    expect(await registerOwnCopy(bot(), FIXTURE_PEM)).toBe('its address copy.invalid:15433 is listed on the main for the machine login handmade_slot. If no machine uses that address under that login any more, remove the login handmade_slot on the main\'s Database screen; this machine then adds its address at its next hourly check');
   });
 });
 

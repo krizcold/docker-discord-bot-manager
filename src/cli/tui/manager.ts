@@ -7,13 +7,13 @@ import type { Session } from './session';
 
 export const MANAGER_RUNNING_NOTICE = 'A manager update is running; M follows it.';
 export const READING_VERSION = 'Reading the version (git fetch, up to 30 s)';
-// The page's confirm (index.html:1145) says the UI reconnects; under dbm.sh and dbm.ps1 the terminal closes instead.
+// The page's confirm says the UI reconnects; under dbm.sh and dbm.ps1 the terminal closes instead.
 export const UPDATE_QUESTION = "Update the Bot Manager now? It pulls, rebuilds and restarts the manager. If this terminal runs inside the manager's container (./dbm.sh, .\\dbm.ps1), it closes when the manager restarts; open it again and press M to see the outcome.";
-/** updateManager's texts (index.html:1158 to :1163). */
+/** updateManager's texts. */
 export const UPDATE_NOT_CHANGED = 'Nothing was changed.';
 export const UPDATE_NO_ANSWER = 'Whether the update started cannot be confirmed; check the version again.';
 export const UPDATE_LIMIT = "can't confirm the manager update: no outcome within 15 min. The Manager screen shows the last update when the manager answers.";
-/** resolveManagerReconnect's text for a new process with no record of the update (index.html:1118). */
+/** resolveManagerReconnect's text for a new process with no record of the update. */
 export const NO_RECORD = 'The manager restarted but recorded no outcome for this update, so whether it applied cannot be confirmed.';
 
 export const DEPLOYMENT_MODES = ['casaos', 'docker'] as const;
@@ -37,7 +37,7 @@ export interface ManagerReads {
 
 const MAX_LINES = 2000;
 const FOLLOWED = ['running', 'restarting', 'pending'];
-// The states resolveManagerReconnect ends on while the same process answers (index.html:1104).
+// The states resolveManagerReconnect ends on while the same process answers.
 const FINAL_SAME_BOOT = ['applied', 'noop', 'failed', 'unknown'];
 const UNKNOWN_TITLE = 'Update outcome unknown';
 const UNKNOWN_TOAST = 'Manager update: outcome unknown';
@@ -49,7 +49,7 @@ export function liveFollow(session: Session): ManagerFollow | null {
   return f && !f.end ? f : null;
 }
 
-/** GET /api/manager/version; with `join`, an answer that shows a running update starts following it (the page's loadManagerVersion, :1026). */
+/** GET /api/manager/version; with `join`, an answer that shows a running update starts following it (the page's loadManagerVersion). */
 export function readVersion(session: Session, join: boolean): Promise<void> {
   const m = session.manager;
   if (join) m.joinPending = true;
@@ -112,7 +112,7 @@ export function joinUpdate(session: Session, v: ManagerVersion | null): ManagerF
 
 /**
  * One manager update followed from the terminal: the /ws frames of its opId (manager.ts:60 to :78) and, every
- * pollMs, GET /version judged as the page's resolveManagerReconnect (index.html:1091 to :1123). It lives in the
+ * pollMs, GET /version judged as the page's resolveManagerReconnect. It lives in the
  * Session, so Esc and a reopened screen keep it.
  */
 export class ManagerFollow {
@@ -233,7 +233,7 @@ export class ManagerFollow {
     this.handle(type, data);
   }
 
-  // The page's ws handler (index.html:1341 to :1366).
+  // The page's ws handler.
   private handle(type: string, d: Record<string, unknown>): void {
     if (type === 'manager:log') this.add(str(d.line));
     else if (type === 'manager:restarting') {
@@ -279,7 +279,6 @@ export class ManagerFollow {
     this.judge(r.value);
   }
 
-  /** resolveManagerReconnect (index.html:1091 to :1123). */
   judge(v: ManagerVersion): void {
     const lu = v.lastUpdate && typeof v.lastUpdate === 'object' ? v.lastUpdate : null;
     if (!this.opId && lu && FOLLOWED.includes(str(lu.state)) && str(lu.opId)) {
@@ -300,7 +299,7 @@ export class ManagerFollow {
     this.finish(null, NO_RECORD, UNKNOWN_TITLE, UNKNOWN_TOAST);
   }
 
-  /** finishFromLastUpdate (index.html:1076 to :1088), without the reload. */
+  /** finishFromLastUpdate, without the reload. */
   private fromLast(lu: ManagerLastUpdate): void {
     const message = str(lu.message);
     if (lu.state === 'applied') this.finish(true, message || 'Updated.', 'Bot Manager updated', 'Bot Manager updated');
@@ -345,7 +344,7 @@ function when(at: string | undefined): string {
   return Number.isNaN(t) ? at : `${new Date(t).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
 }
 
-/** The version lines with the page's words (index.html:1009 to :1023). */
+/** The version lines with the page's words. */
 function lastUpdateLine(v: ManagerVersion): string {
   const lu = v.lastUpdate;
   return lu ? `Last update: ${lu.state || 'unknown'} at ${when(lu.at)}${lu.message ? `: ${lu.message}` : ''}` : 'Last update: none recorded.';
@@ -413,7 +412,7 @@ export class ManagerScreen {
     this.dialog = null;
   }
 
-  // A read that starts a follow shows the update view, as the page opens its log (index.html:1026).
+  // A read that starts a follow shows the update view, as the page opens its log.
   private readVersion(): void {
     const s = this.session;
     const before = s.managerFollow;

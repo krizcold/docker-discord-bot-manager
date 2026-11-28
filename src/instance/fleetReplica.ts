@@ -716,7 +716,7 @@ function startProvisioning(
         const back = await containerManager.applyFleetDbReplicaService(instance.id)
           .catch((e: unknown) => ({ success: false, error: errorText(e) }));
         if (!back.success && err instanceof Error && !(err instanceof SeedCancelled)) {
-          err.message += `; starting the copy again also failed (${back.error}), so press ${joinOwed(containerManager.getBot(instance.id) ?? instance) ? "Join with the current main's join code in the Database window, which starts it" : 'Build on the card, then Apply (or Start if the instance is stopped)'}`;
+          err.message += `; starting the copy again also failed (${back.error}), so press ${joinOwed(containerManager.getBot(instance.id) ?? instance) ? "Join with the current main's join code on the Database screen, which starts it" : 'Build on the bot screen, then Apply (or Start if the instance is stopped)'}`;
         }
       }
       throw err;
@@ -867,7 +867,7 @@ export function provisionFleetReplica(
   }
   // An instance with its own managed database is the primary side; a standby
   // lives beside a node that uses another node's database.
-  if (instance.fleetDb) return { success: false, error: 'This instance hosts the fleet database itself - replication is managed from its Database modal' };
+  if (instance.fleetDb) return { success: false, error: 'This instance hosts the fleet database itself, so its replication is managed from its Database screen' };
   if (!containerManager.deployedComposeExists(instance.id)) {
     return { success: false, error: 'Install/build the instance first - the standby joins its compose project' };
   }
@@ -1200,7 +1200,7 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
     if (ctx.noticeFile) note += ` The restore notice of ${ctx.noticeFile} was about the old database and went with it; that dump holds the old database as it was.`;
     const joined = await joinFleet(containerManager.getBot(instance.id) ?? instance, ctx.joinText, { inLock: true });
     if (!joined.success) {
-      ctx.notes.push(`${note} The copy runs, but joining ${target} did not finish (${joined.error.replace(/\.$/, '')}), so the bot's database list is not written and the bot does not start. The manager tries again every 5 minutes; Join with the current main's join code in the Database window tries now.`);
+      ctx.notes.push(`${note} The copy runs, but joining ${target} did not finish (${joined.error.replace(/\.$/, '')}), so the bot's database list is not written and the bot does not start. The manager tries again every 5 minutes; Join with the current main's join code on the Database screen tries now.`);
       return;
     }
     ctx.notes.push(`${note} ${joined.message}`);
@@ -1210,7 +1210,7 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
   if (!storedJoin(fresh)) {
     // No hourly retry runs without a readable join code, so nothing here promises one.
     const why = fresh.fleetJoin ? 'the stored join code cannot be read' : 'this machine keeps no join code';
-    if (record.publicHost) ctx.notes.push(`The copy runs, but its address was not added to the main's list: ${why}. Paste the main's join code into Join in the Database window to add it.`);
+    if (record.publicHost) ctx.notes.push(`The copy runs, but its address was not added to the main's list: ${why}. Paste the main's join code into Join on the Database screen to add it.`);
     console.warn(`[FleetReplica] ${instance.id}: the Database URL was not written: ${why}`);
     return;
   }
@@ -1329,7 +1329,7 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
     } catch (err) {
       const why = errorText(err);
       return { success: false, error: recordCleared
-        ? `The standby service, container and record were removed, but the seed record could not be cleared (${why}); Dismiss it on this panel`
+        ? `The standby service, container and record were removed, but the seed record could not be cleared (${why}); dismiss it from the Database screen's actions`
         : `The standby service and container were removed, but its record could not be cleared (${why}); the record is kept, so Remove replica again clears it` };
     }
     const notes: string[] = [];
@@ -1343,7 +1343,7 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
     if (after.fleetJoin?.pending) {
       try {
         markOwedWithoutCode(instance.id, rec);
-        notes.push("The bot does not start until this machine joins a main: paste the current main's join code into Join in the Database window.");
+        notes.push("The bot does not start until this machine joins a main: paste the current main's join code into Join on the Database screen.");
       } catch (err) {
         notes.push(`The kept join code could not be removed (${errorText(err)}), so the manager still tries to join with it every 5 minutes.`);
       }
@@ -1400,12 +1400,12 @@ export async function instanceRemovalRefusal(
   if (instance.fleetDb) {
     const state = await dockerVolumeState(instance.fleetDb.volume);
     if (state === 'unknown') return { error: `Docker did not say whether the fleet database volume ${instance.fleetDb.volume} exists, so the manager can't confirm deleting the data would not destroy it; nothing was removed, try again` };
-    if (state === 'exists') return { error: `This instance hosts the fleet database in volume ${instance.fleetDb.volume}. Decommission it on the Database modal first, which takes a safety dump before destroying it, or remove the instance and keep its data. Nothing was removed` };
+    if (state === 'exists') return { error: `This instance hosts the fleet database in volume ${instance.fleetDb.volume}. Decommission it on the Database screen first, which takes a safety dump before destroying it, or remove the instance and keep its data. Nothing was removed` };
   }
   if (instance.fleetDbReplica) {
     const state = await dockerVolumeState(instance.fleetDbReplica.volume);
     if (state === 'unknown') return { error: `Docker did not say whether the replica volume ${instance.fleetDbReplica.volume} exists, so the manager can't confirm deleting the data would not destroy it; nothing was removed, try again` };
-    if (state === 'exists') return { error: `This instance holds a copy of the fleet database in volume ${instance.fleetDbReplica.volume}, and a copy can be promoted and hold writes no other database has. Remove the replica on the Database modal first (a later data-deleting Remove deletes the volume it leaves, and asks first when the copy had been promoted), or remove the instance and keep its data. Nothing was removed` };
+    if (state === 'exists') return { error: `This instance holds a copy of the fleet database in volume ${instance.fleetDbReplica.volume}, and a copy can be promoted and hold writes no other database has. Remove the replica on the Database screen first (a later data-deleting Remove deletes the volume it leaves, and asks first when the copy had been promoted), or remove the instance and keep its data. Nothing was removed` };
   }
   // A data-deleting Remove deletes each volume Remove replica left; one that held a promoted or unknown copy asks first.
   if (!confirmPromoted) {
@@ -2420,7 +2420,7 @@ async function seedCancelQuestion(botId: string, seed: FleetReplicaSeedRecord): 
   const whole = parked && seedBuiltRecord(rec, seed) && !clearHeld;
   let tail = '';
   if (whole && rec) {
-    const next = instance && joinOwed(instance) ? "pressing Join with the current main's join code in the Database window starts its container" : 'pressing Build on its card, then Apply (or Start if the instance is stopped), starts its container';
+    const next = instance && joinOwed(instance) ? "pressing Join with the current main's join code on the Database screen starts its container" : 'pressing Build on its bot screen, then Apply (or Start if the instance is stopped), starts its container';
     const running = await containerRunning(rec.containerName);
     tail = running === true
       ? 'Its standby container is running. Dismissing this note keeps the copy.'
@@ -2564,8 +2564,8 @@ export async function reseedStandby(instance: InstanceConfig, opts: { confirm?: 
   // itself already cleared it: there is then nothing left to protect.
   if (rec.copyCleared !== true && !status.live?.running) {
     if (!status.live) return refuse(`Could not read the standby container (${status.probeError || 'no output'}), so it cannot be verified as an unpromoted copy; try again`);
-    if (joinOwed(instance)) return refuse("The standby container is not running, so it cannot be verified as an unpromoted copy; press Join with the current main's join code in the Database window, which starts it");
-    return refuse('The standby container is not running, so it cannot be verified as an unpromoted copy; start the instance if it is stopped, and press Build on its card, then Apply (or Start if the instance is stopped), if a stopped re-seed took the standby service out of its compose');
+    if (joinOwed(instance)) return refuse("The standby container is not running, so it cannot be verified as an unpromoted copy; press Join with the current main's join code on the Database screen, which starts it");
+    return refuse('The standby container is not running, so it cannot be verified as an unpromoted copy; start the instance if it is stopped, and press Build on its bot screen, then Apply (or Start if the instance is stopped), if a stopped re-seed took the standby service out of its compose');
   }
   const shown = await mainCertificate(join);
   if (!shown.ok) return refuse(shown.text);

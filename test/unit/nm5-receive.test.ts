@@ -90,7 +90,7 @@ describe('O5 Receive', () => {
   });
   it('V3: not a settled Off', async () => {
     writeRegistry({ a: mainFixture() });
-    expect((await receive('a')).text).toBe(`Receiving replaces this machine's database, so the bot must be Off first (its state is Maintenance); choose Off in the State window${NOTHING}`);
+    expect((await receive('a')).text).toBe(`Receiving replaces this machine's database, so the bot must be Off first (its state is Maintenance); choose Off on the State screen${NOTHING}`);
   });
   it('V4: the dump fails', async () => {
     h.dump = { success: false, error: 'pg_dump: connection lost' };
@@ -209,7 +209,7 @@ describe('O5 Receive', () => {
   ])('V16: a restore notice %s', async (_n, over, mem) => {
     off(over);
     h.memoryNotice = mem;
-    expect((await receive('a')).text).toBe(`Receiving was refused and nothing was changed: a restore of ${mem ?? 'old.dump'} has not finished cleanly here (its notice is on the Database window), and a push would replace the database that notice is about. Dismiss the notice, or restore a dump again, then press Receive.`);
+    expect((await receive('a')).text).toBe(`Receiving was refused and nothing was changed: a restore of ${mem ?? 'old.dump'} has not finished cleanly here (its notice is on the Database screen), and a push would replace the database that notice is about. Dismiss the notice, or restore a dump again, then press Receive.`);
     expect(h.events).not.toContain('dump:pre-receive-');
   });
   it('V17: the read-only layer on, or its read failing', async () => {

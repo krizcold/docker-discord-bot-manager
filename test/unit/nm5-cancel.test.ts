@@ -45,7 +45,7 @@ beforeEach(() => {
 });
 afterAll(() => fs.rmSync(tmp.dir, { recursive: true, force: true }));
 
-const X_OK = "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running in the State window to start the bot here.";
+const X_OK = "The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running on the State screen to start the bot here.";
 
 describe('O2 Cancel', () => {
   it('X1: the target answers in recovery: database started with the override, row deleted, the copy replays the delete, mark cleared, login untouched', async () => {
@@ -90,14 +90,14 @@ describe('O2 Cancel', () => {
   it('X7: the mark clear throws', async () => {
     h.peer = peer('in-recovery');
     h.failSwitchWrite = 'disk full';
-    expect((await cancelHandOver('a')).text).toBe(`${X_OK} The manager could not record this (disk full); press the same button again to finish recording it.`);
+    expect((await cancelHandOver('a')).text).toBe(`${X_OK} The manager could not record this (disk full); choose the same action again to finish recording it.`);
     expect(fake.dbs['a-pg'].handover).toBeNull();
   });
   it('X8 to X10: a push mark', async () => {
     withMark({ mode: 'push', machine: 'srv', host: 'srv', port: 5432, generation: 5, file: 'pre-push-x.dump', phase: 'pushing', at: 'x' });
     const asked = await cancelHandOver('a');
     expect(asked).toMatchObject({ needsConfirm: true, text: "The push to srv did not finish here, and the manager can't confirm whether srv took over as the main: it could not read srv's database (the record of the push holds no join code of that machine that this manager can read). Cancel only if srv's manager does not show the database as received: if it does, two machines would each run the bot as the main. Cancelling keeps this machine's database as the main. Cancel the push?" });
-    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: true, text: "The push is cancelled. If srv's manager does not show the database as received, first press Stop receiving on srv; then choose Running in the State window to start the bot here. The manager can't confirm whether srv took over as the main: it could not read srv's database (the record of the push holds no join code of that machine that this manager can read). The push changed none of the bot's data in this database." });
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: true, text: "The push is cancelled. If srv's manager does not show the database as received, first press Stop receiving on srv; then choose Running on the State screen to start the bot here. The manager can't confirm whether srv took over as the main: it could not read srv's database (the record of the push holds no join code of that machine that this manager can read). The push changed none of the bot's data in this database." });
     expect(stored('a').fleetDb.handover).toBeUndefined();
     withMark({ mode: 'push', machine: 'srv', phase: 'done', at: 'x' });
     expect((await cancelHandOver('a', true)).text).toBe('The push finished: srv is the main. Rejoin this machine as a copy instead.');
@@ -106,7 +106,7 @@ describe('O2 Cancel', () => {
   it('X11: a file mark asks, then cancels', async () => {
     withMark({ mode: 'file', file: 'pre-move-x.dump', phase: 'done', at: 'x' });
     expect((await cancelHandOver('a')).text).toBe('Cancel the move only if the backup pre-move-x.dump was not restored on another machine: if it was, two machines would each run the bot as the main. Cancel the move?');
-    expect(await cancelHandOver('a', true)).toEqual({ success: true, text: 'The move is cancelled; choose Running in the State window to start the bot here.' });
+    expect(await cancelHandOver('a', true)).toEqual({ success: true, text: 'The move is cancelled; choose Running on the State screen to start the bot here.' });
   });
   it('X12: no mark', async () => {
     withMark(null);

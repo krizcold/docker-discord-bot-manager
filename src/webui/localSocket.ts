@@ -18,6 +18,7 @@ export type LocalDeps = {
 };
 
 const PROBE_MS = 2000;
+const RETRY_MS = 30000;
 
 export function socketOwner(raw: string | undefined): SocketOwner | null {
   const m = /^(\d{1,10}):(\d{1,10})$/.exec(raw || '');
@@ -58,19 +59,70 @@ function probe(socketPath: string, ms: number, connect: (socketPath: string) => 
   });
 }
 
+type Attempt = { ok: boolean; line: string };
+
 export async function listenLocal(
   server: http.Server,
   socketPath: string,
   owner: SocketOwner | null,
   deps: LocalDeps = {},
 ): Promise<boolean> {
-  const fs = deps.fs || nodeFs;
+  const r = await attemptLocal(server, socketPath, owner, deps);
+  (deps.log || ((line: string) => console.log(line)))(r.line);
+  return r.ok;
+}
+
+export type KeepDeps = LocalDeps & { retryMs?: number };
+
+/**
+ * Opens the socket and, while it cannot, tries again every 30 s: with no socket the manager has no way in. The reason
+ * is logged when it first fails and again only when it changes.
+ */
+export function keepLocalSocket(
+  server: http.Server,
+  socketPath: string,
+  owner: SocketOwner | null,
+  deps: KeepDeps = {},
+): { first: Promise<boolean>; stop: () => void } {
   const log = deps.log || ((line: string) => console.log(line));
-  const umask = deps.umask || ((mask: number) => process.umask(mask));
-  const notOpened = (why: string): false => {
-    log(`[Server] The local socket was not opened: ${why}`);
+  const retryMs = deps.retryMs ?? RETRY_MS;
+  let lastFailure = '';
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const once = async (): Promise<boolean> => {
+    timer = null;
+    const r = await attemptLocal(server, socketPath, owner, deps);
+    if (r.ok) {
+      log(r.line);
+      return true;
+    }
+    if (r.line !== lastFailure) log(r.line);
+    lastFailure = r.line;
+    if (!stopped) {
+      timer = setTimeout(() => { void once(); }, retryMs);
+      timer.unref?.();
+    }
     return false;
   };
+  return {
+    first: once(),
+    stop: () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
+async function attemptLocal(
+  server: http.Server,
+  socketPath: string,
+  owner: SocketOwner | null,
+  deps: LocalDeps,
+): Promise<Attempt> {
+  const fs = deps.fs || nodeFs;
+  const umask = deps.umask || ((mask: number) => process.umask(mask));
+  const notOpened = (why: string): Attempt => ({ ok: false, line: `[Server] The local socket was not opened: ${why}` });
 
   let found: nodeFs.Stats | null = null;
   try {
@@ -116,18 +168,15 @@ export async function listenLocal(
     fs.chmodSync(socketPath, 0o600);
   } catch (err) {
     await close(server);
-    log(`[Server] The local socket ${socketPath} was closed again: its mode could not be set to 0600 (${reason(err)})`);
-    return false;
+    return { ok: false, line: `[Server] The local socket ${socketPath} was closed again: its mode could not be set to 0600 (${reason(err)})` };
   }
   if (owner) {
     try {
       fs.chownSync(socketPath, owner.uid, owner.gid);
     } catch (err) {
       await close(server);
-      log(`[Server] The local socket ${socketPath} was closed again: it could not be given to uid ${owner.uid}, gid ${owner.gid} (${reason(err)})`);
-      return false;
+      return { ok: false, line: `[Server] The local socket ${socketPath} was closed again: it could not be given to uid ${owner.uid}, gid ${owner.gid} (${reason(err)})` };
     }
   }
-  log(`[Server] The local socket ${socketPath} is open for ${owner ? `uid ${owner.uid}, gid ${owner.gid}` : "this process's own user"}`);
-  return true;
+  return { ok: true, line: `[Server] The local socket ${socketPath} is open for ${owner ? `uid ${owner.uid}, gid ${owner.gid}` : "this process's own user"}` };
 }

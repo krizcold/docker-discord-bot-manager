@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
-import { PassThrough } from 'stream';
 
-type Mode = 'throw' | 'nostdio' | 'list' | 'tty';
+type Mode = 'throw' | 'nostdio';
 
 const h = vi.hoisted(() => ({ mode: 'throw' as Mode, queue: [] as Mode[] }));
 
@@ -14,16 +13,6 @@ vi.mock('child_process', async (importOriginal) => {
     if (mode === 'throw') throw Object.assign(new Error('spawn ENOMEM'), { code: 'ENOMEM' });
     const child: any = new EventEmitter();
     child.kill = () => true;
-    if (mode === 'tty') {
-      child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
-      setImmediate(() => child.stderr.write('the input device is not a TTY'));
-      return child;
-    }
-    if (mode === 'list') {
-      child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
-      setImmediate(() => { child.stdout.write('app-bot-1\trunning\n'); child.stdout.end(); child.emit('close', 0); });
-      return child;
-    }
     child.stdin = null; child.stdout = null; child.stderr = null;
     process.nextTick(() => child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })));
     return child;
@@ -129,35 +118,6 @@ describe.each(modes)('NM19 spawn sites, %s', (mode) => {
     await settle();
     expect(r.value?.code).toBe(1);
     expect(r.value?.stderr).toBe(mode === 'throw' ? reason : 'spawn failed');
-    expect(faults).toEqual([]);
-  });
-
-  it('the terminal sends its error and no ready', async () => {
-    h.queue.push('list');
-    const { WebSocket } = await import('ws');
-    const { handleTerminalMessage } = await import('../../src/webui/terminal');
-    const sent: any[] = [];
-    const ws: any = { readyState: WebSocket.OPEN, send: (m: string) => sent.push(JSON.parse(m)) };
-    handleTerminalMessage(ws, JSON.stringify({ type: 'terminal:start', botId: 'b1', container: 'app-bot-1' }));
-    await settle();
-    expect(sent.map(m => m.type)).toEqual(mode === 'throw' ? ['terminal:error'] : ['terminal:ready', 'terminal:error']);
-    expect(sent.find(m => m.type === 'terminal:error').message).toBe(reason);
-    if (mode === 'throw') expect(ws.__term).toBeUndefined();
-    expect(faults).toEqual([]);
-  });
-});
-
-describe('NM19 terminal no-TTY retry', () => {
-  it('a retry that cannot start leaves no session behind', async () => {
-    h.queue.push('list', 'tty', 'throw');
-    const { WebSocket } = await import('ws');
-    const { handleTerminalMessage } = await import('../../src/webui/terminal');
-    const sent: any[] = [];
-    const ws: any = { readyState: WebSocket.OPEN, send: (m: string) => sent.push(JSON.parse(m)) };
-    handleTerminalMessage(ws, JSON.stringify({ type: 'terminal:start', botId: 'b1', container: 'app-bot-1' }));
-    await settle();
-    expect(sent.map(m => m.type)).toEqual(['terminal:ready', 'terminal:error']);
-    expect(ws.__term).toBeUndefined();
     expect(faults).toEqual([]);
   });
 });

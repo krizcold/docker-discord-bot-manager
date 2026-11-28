@@ -1,12 +1,11 @@
 /**
  * Moving the main off a machine without an open port: Receive on the server (a time-limited login and a move code),
  * Push from the main (dump, replace the receiver's database, compare counts and checksums, raise its generation),
- * and the move by file (a backup downloaded here and uploaded in the other manager).
+ * and the move by file (a backup carried through the backups folders from this manager to the other one).
  */
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Request } from 'express';
 import * as containerManager from '../docker/containerManager';
 import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
@@ -17,7 +16,7 @@ import { addressTableSql, getJoinCode } from './fleetReplication';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import { getBotDir } from '../git/repoManager';
 import {
-  backupDir, CHECKSUM_SQL, compareChecksums, compareCounts, COUNTS_SQL, parseChecksumLines, parseCountLines, uploadedDumpMeta, utcText, validateDumpMeta,
+  backupDir, CHECKSUM_SQL, compareChecksums, compareCounts, COUNTS_SQL, parseChecksumLines, parseCountLines, utcText, validateDumpMeta,
 } from './backupFiles';
 import { decodeJoinCode, decodeMoveCode, encodeJoinCode, encodeMoveCode, JoinLogin, MoveCode, sqlLiteral } from '../config/joinCode';
 import {
@@ -33,7 +32,6 @@ import { FleetDbReceive, InstanceConfig, JoinAddress } from '../types';
 export const MOVE_TIMING = { receiveForMs: 24 * 60 * 60_000, clientMs: 60_000, pushMs: 30 * 60_000, verifyMs: 10 * 60_000, sessionPauseMs: 1_000, endRounds: 3 };
 export const RECEIVE_ROLE = 'smdb_receive';
 export const RECEIVE_META_ROLE = 'smdb_receive_meta';
-const MIN_FREE_BYTES = 512 * 1024 * 1024;
 const NOTHING = '; nothing was changed';
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const lastLine = (text: string) => text.trim().split('\n').map(l => l.trim()).filter(l => l && !/(^|: )(WARNING|NOTICE): /.test(l)).pop() || 'no reason given';
@@ -927,136 +925,3 @@ export const receive = (botId: string) => runLane(botId, 'receive', () => receiv
 export const stopReceive = (botId: string) => runLane(botId, 'receive', () => stopReceiving(botId));
 export const push = (botId: string, moveCode: string, confirm = false) => runLane(botId, 'push', admit => pushMain(botId, moveCode, confirm, admit));
 export const moveOutByFile = (botId: string, confirm = false) => runLane(botId, 'move-out', () => moveOut(botId, confirm));
-
-// ─── Download and upload ───
-
-const DUMP_NAME_RE = /^[A-Za-z0-9._-]+\.dump$/;
-
-/** The path of a dump of this bot's folder, or why it cannot be served. */
-export function downloadPath(botId: string, file: string): { ok: true; path: string } | { ok: false; status: number; error: string } {
-  if (!DUMP_NAME_RE.test(file) || file.includes('..')) return { ok: false, status: 400, error: 'Invalid dump file name' };
-  const p = path.join(backupDir(botId), file);
-  try {
-    if (!fs.statSync(p).isFile()) return { ok: false, status: 404, error: 'Dump file not found' };
-  } catch {
-    return { ok: false, status: 404, error: 'Dump file not found' };
-  }
-  return { ok: true, path: p };
-}
-
-const gib = (n: number) => `${(n / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
-
-/** The free bytes of the backups folder's file system; null when it cannot be read. */
-export const freeSpace = { of(dir: string): number | null {
-  try {
-    const s = fs.statfsSync(dir);
-    return Number(s.bavail) * Number(s.bsize);
-  } catch {
-    return null;
-  }
-} };
-
-/**
- * O8: the request body streamed to moved-<stamp>.dump.tmp, synced, checked for the custom-format header, renamed and
- * the folder synced. The name is the manager's own, never the browser's.
- */
-export function receiveUpload(botId: string, req: Request): Promise<{ status: number; body: Record<string, unknown> }> {
-  return new Promise(resolve => {
-    const inst = containerManager.getBot(botId);
-    if (!inst) return resolve({ status: 404, body: { success: false, error: 'Bot not found' } });
-    if (containerManager.isShuttingDown()) return resolve({ status: 503, body: { success: false, error: containerManager.SHUTDOWN_REFUSAL } });
-    if (!inst.fleetDb) return resolve({ status: 409, body: { success: false, error: 'This instance holds no main database to restore into; install it with a blank Database URL first' } });
-    const length = Number(req.headers['content-length']);
-    if (!req.headers['content-length'] || !Number.isSafeInteger(length) || length < 0) return resolve({ status: 411, body: { success: false, error: 'The upload carries no length' } });
-    const dir = backupDir(botId);
-    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* the write below reports it */ }
-    const free = freeSpace.of(dir);
-    const need = length + MIN_FREE_BYTES;
-    if (free !== null && free < need) return resolve({ status: 507, body: { success: false, error: `Not enough free disk space for this file (${gib(free)} free, ${gib(need)} needed), so nothing was written` } });
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const file = `moved-${stamp}.dump`;
-    const final = path.join(dir, file);
-    const tmp = `${final}.tmp`;
-    let done = false;
-    const out = fs.createWriteStream(tmp, { mode: 0o600 });
-    const fail = (status: number, error: string) => {
-      if (done) return;
-      done = true;
-      out.destroy();
-      try { fs.rmSync(tmp, { force: true }); } catch { /* the sweep at the next start deletes it */ }
-      resolve({ status, body: { success: false, error } });
-    };
-    req.setTimeout?.(60_000, () => { req.destroy(); fail(408, 'The upload stopped sending data for 60 seconds, so nothing was kept'); });
-    req.on('aborted', () => fail(400, 'The upload was cut off, so nothing was kept'));
-    req.on('error', err => fail(500, `The file could not be written (${errText(err)}), so nothing was kept`));
-    out.on('error', err => fail(500, `The file could not be written (${errText(err)}), so nothing was kept`));
-    out.on('finish', () => {
-      if (done) return;
-      try {
-        const fd = fs.openSync(tmp, 'r+');
-        const head = Buffer.alloc(5);
-        const n = fs.readSync(fd, head, 0, 5, 0);
-        fs.fsyncSync(fd);
-        fs.closeSync(fd);
-        if (n < 5 || head.toString('latin1') !== 'PGDMP') return fail(400, 'This file is not a database backup made by the manager (pg_dump custom format), so it was not kept');
-      } catch (err) {
-        return fail(500, `The file could not be written (${errText(err)}), so nothing was kept`);
-      }
-      // The body is in: the count may take minutes, and no request event may delete the file under it.
-      done = true;
-      req.setTimeout?.(0);
-      keepCounted(inst.displayName, inst.fleetDb!.containerName, dir, tmp, final, file).then(resolve, err => {
-        try { fs.rmSync(tmp, { force: true }); } catch { /* the sweep at the next start deletes it */ }
-        resolve({ status: 500, body: { success: false, error: `The upload stopped on an error (${errText(err)}), so nothing was kept` } });
-      });
-    });
-    req.pipe(out);
-  });
-}
-
-const UPLOAD_NEXT = 'Put the bot in Maintenance or Off, then restore this file: the restore makes this machine the main.';
-
-/**
- * NM52: the uploaded file's rows counted from the file and written as its counts file, marked as read from the file,
- * then the file renamed into place, so the restore compares what it restores with them as it does for its own dumps.
- * A count that cannot be read or written leaves no counts file, and the answer says so; the file is kept, and its
- * restore counts it once the database runs.
- */
-async function keepCounted(name: string, container: string, dir: string, tmp: string, final: string, file: string): Promise<{ status: number; body: Record<string, unknown> }> {
-  const metaPath = `${final}.json`;
-  const counted = await fleetBackup.readArchiveCounts(container, tmp);
-  let countError = counted.ok ? null : counted.error;
-  let totals: { tables: number; rows: number } | null = null;
-  try {
-    if (counted.ok) {
-      const meta = uploadedDumpMeta(file, Date.now(), counted.counts);
-      fleetBackup.writeCountsFile(metaPath, meta);
-      totals = { tables: meta.tables, rows: meta.rows };
-    } else {
-      fs.rmSync(metaPath, { force: true });
-    }
-  } catch (err) {
-    countError = `its counts file could not be written: ${errText(err)}`;
-    try { fs.rmSync(`${metaPath}.tmp`, { force: true }); fs.rmSync(metaPath, { force: true }); } catch { /* the sweep at the next start deletes a counts file without its dump */ }
-  }
-  try {
-    fs.renameSync(tmp, final);
-    try {
-      const dfd = fs.openSync(dir, 'r');
-      fs.fsyncSync(dfd);
-      fs.closeSync(dfd);
-    } catch { /* a folder sync is not supported everywhere */ }
-  } catch (err) {
-    try { fs.rmSync(tmp, { force: true }); fs.rmSync(metaPath, { force: true }); } catch { /* the sweep at the next start deletes them */ }
-    return { status: 500, body: { success: false, error: `The file could not be written (${errText(err)}), so nothing was kept` } };
-  }
-  const when = utcText(Date.now());
-  if (totals) {
-    console.log(`[Switch] ${name}: uploaded a backup as ${file} (${when}); ${totals.tables} tables and ${totals.rows} rows counted from the file`);
-    return { status: 200, body: { success: true, file, tables: totals.tables, rows: totals.rows,
-      message: `Uploaded as ${file}, with ${totals.tables} tables and ${totals.rows} rows counted from the file; its restore compares the restored tables with these counts. ${UPLOAD_NEXT}` } };
-  }
-  console.warn(`[Switch] ${name}: uploaded a backup as ${file} (${when}), but its rows could not be counted now (${countError}); its restore counts them once the database runs`);
-  return { status: 200, body: { success: true, file,
-    message: `Uploaded as ${file}, but the rows in the file could not be counted now (${countError}; the bot's database may be stopped). Its restore starts the database and counts the rows in the file again; when they can be counted, it compares the restored tables with them. ${UPLOAD_NEXT}` } };
-}

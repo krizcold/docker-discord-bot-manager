@@ -1,11 +1,9 @@
 /**
- * Web UI Server
- * Express server for Discord Bot Manager
+ * The manager's two listeners: the network port answers only the bots' hooks, and the local socket carries the
+ * whole API and /ws for dbm. A route a listener does not mount cannot be reached through it.
  */
 
 import express, { Express, Request, Response, NextFunction } from 'express';
-import cors from 'cors';
-import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
 import http from 'http';
 import type { Duplex } from 'stream';
@@ -16,60 +14,25 @@ import { createVaultRoutes } from './routes/vault';
 import { createConfigRoutes } from './routes/config';
 import { createDiscordRoutes } from './routes/discord';
 import { createManagerRoutes } from './routes/manager';
+import { createHookApp } from './routes/hooks';
 import { setSourceBroadcast } from '../source/sourceUpdater';
 import { setInstanceBroadcast } from '../instance/instanceUpdater';
 import { setContainerBroadcast } from '../docker/containerManager';
 import { reconcileNow } from '../docker/stateReconciler';
 import { handleTerminalMessage, closeTerminal } from './terminal';
 import { jsonBodies } from './fsWriteBody';
-import type { Gate } from './gate';
-import { listenLocal, socketOwner, type LocalDeps } from './localSocket';
+import { keepLocalSocket, socketOwner, type KeepDeps } from './localSocket';
+import { managerSocketPath } from '../config/socketPath';
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 
-export function createServer(gate: Gate): { app: Express; server: http.Server; local: http.Server; wss: WebSocketServer } {
+export type Servers = { hookApp: Express; socketApp: Express; hooks: http.Server; local: http.Server; wss: WebSocketServer };
+
+function createSocketApp(wss: WebSocketServer): Express {
   const app = express();
-  const server = http.createServer(app);
-  const local = http.createServer(app);
-
-  // WebSocket server for real-time updates
-  const wss = new WebSocketServer({ noServer: true });
-
-  // Only the local server adds to this set, so no header or address can claim the bypass.
-  const acceptedLocally = new WeakSet<object>();
-  local.on('connection', (socket) => acceptedLocally.add(socket));
-
-  const onUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
-    const pathname = (req.url || '').split('?')[0];
-    if (pathname !== '/ws' || (gate.active && !acceptedLocally.has(req.socket) && !gate.allows(req))) {
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
-  };
-  server.on('upgrade', onUpgrade);
-  local.on('upgrade', onUpgrade);
-
-  app.use((req: Request, res: Response, next: NextFunction) => {
-    if (acceptedLocally.has(req.socket)) return next();
-    gate.middleware(req, res, next);
-  });
-
-  // Middleware
-  app.use(cors());
+  app.disable('x-powered-by');
   app.use(jsonBodies());
 
-  // Static files. HTML is served no-cache so a post-update reload always fetches the
-  // new SPA; other assets keep ETag/Last-Modified revalidation (304 when unchanged).
-  app.use(express.static(path.join(__dirname, 'public'), {
-    etag: true,
-    lastModified: true,
-    setHeaders: (res: Response, filePath: string) => {
-      if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-    },
-  }));
-
-  // API Routes
   app.use('/api/sources', createSourceRoutes(wss));
   app.use('/api/bots', createBotRoutes(wss));
   app.use('/api/bots', createBotSettingsRoutes());
@@ -80,34 +43,42 @@ export function createServer(gate: Gate): { app: Express; server: http.Server; l
   app.use('/api/discord', createDiscordRoutes());
   app.use('/api/manager', createManagerRoutes(wss));
 
-  // Wire source updater broadcast to WebSocket
-  setSourceBroadcast((type, data) => broadcastToClients(wss, type, data));
-
-  // Wire instance updater broadcast to WebSocket
-  setInstanceBroadcast((type, data) => broadcastToClients(wss, type, data));
-
-  // Wire container manager status broadcasts (fires on every bot status transition)
-  setContainerBroadcast((type, data) => broadcastToClients(wss, type, data));
-
-  // Health check
   app.get('/api/health', (req: Request, res: Response) => {
     res.json({ status: 'ok', timestamp: new Date().toISOString() });
   });
 
-  // Serve index.html for all other routes (SPA support). No-cache so the browser
-  // revalidates the shell every load and picks up a new build after an update.
-  app.get('*', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  app.use((req: Request, res: Response) => {
+    res.status(404).json({ success: false, error: 'Not found' });
   });
 
-  // Error handler
   app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
     console.error('[Server] Error:', err);
     res.status(500).json({ success: false, error: err.message });
   });
 
-  // WebSocket handling
+  return app;
+}
+
+export function createServers(): Servers {
+  const wss = new WebSocketServer({ noServer: true });
+  const hookApp = createHookApp(wss);
+  const socketApp = createSocketApp(wss);
+  const hooks = http.createServer(hookApp);
+  const local = http.createServer(socketApp);
+
+  hooks.on('upgrade', (_req: http.IncomingMessage, socket: Duplex) => socket.destroy());
+  local.on('upgrade', (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+    if ((req.url || '').split('?')[0] !== '/ws') {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  });
+
+  setSourceBroadcast((type, data) => broadcastToClients(wss, type, data));
+  setInstanceBroadcast((type, data) => broadcastToClients(wss, type, data));
+  setContainerBroadcast((type, data) => broadcastToClients(wss, type, data));
+
   wss.on('connection', (ws: WebSocket) => {
     const wasEmpty = wss.clients.size === 1;
     console.log(`[WebSocket] Client connected (${wss.clients.size} total)`);
@@ -129,33 +100,32 @@ export function createServer(gate: Gate): { app: Express; server: http.Server; l
     });
   });
 
-  return { app, server, local, wss };
+  return { hookApp, socketApp, hooks, local, wss };
 }
 
-export async function startLocalSocket(local: http.Server, env: NodeJS.ProcessEnv = process.env, deps: LocalDeps = {}): Promise<boolean> {
-  const socketPath = env.MANAGER_SOCKET || '';
-  if (!socketPath) return false;
+/** Opens the local socket at MANAGER_SOCKET, else the default path, and keeps trying while it cannot. */
+export async function startLocalSocket(local: http.Server, env: NodeJS.ProcessEnv = process.env, deps: KeepDeps = {}): Promise<boolean> {
+  const socketPath = managerSocketPath(env);
   const rawOwner = env.MANAGER_SOCKET_OWNER || '';
   const owner = socketOwner(rawOwner);
   if (rawOwner && !owner) {
-    (deps.log || ((line: string) => console.log(line)))(`[Server] The local socket was not opened: ${socketPath} is set in MANAGER_SOCKET, and MANAGER_SOCKET_OWNER is not <uid>:<gid>`);
+    (deps.log || ((line: string) => console.log(line)))(`[Server] The local socket ${socketPath} was not opened: MANAGER_SOCKET_OWNER is not <uid>:<gid>`);
     return false;
   }
-  return listenLocal(local, socketPath, owner, deps);
+  return keepLocalSocket(local, socketPath, owner, deps).first;
 }
 
-export function startServer(gate: Gate, deps: LocalDeps = {}): { wss: WebSocketServer; server: http.Server; local: http.Server } {
-  const { server, local, wss } = createServer(gate);
+export function startServer(deps: KeepDeps = {}): { wss: WebSocketServer; hooks: http.Server; local: http.Server } {
+  const { hooks, local, wss } = createServers();
 
-  server.listen(PORT, () => {
-    console.log(`[Server] Discord Bot Manager running on port ${PORT}`);
-    console.log(`[Server] Web UI: http://localhost:${PORT}`);
+  hooks.listen(PORT, () => {
+    console.log(`[Server] The bots' hooks answer on port ${PORT}`);
   });
   startLocalSocket(local, process.env, deps).catch((err) => {
     console.log(`[Server] The local socket was not opened: ${err instanceof Error ? err.message : String(err)}`);
   });
 
-  return { wss, server, local };
+  return { wss, hooks, local };
 }
 
 /**

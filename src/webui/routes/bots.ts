@@ -47,6 +47,7 @@ import { hasAppHooks } from '../../instance/appHookClient';
 import { dataPlace } from '../../instance/dataPlace';
 import { findAppCapabilities } from '../../config/appCapabilities';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
+import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';
 
 const BOT_MANAGER_KEYS = new Set(['BOT_ID', 'BOT_MANAGER_UPDATE_TOKEN', 'BOT_MANAGER_INTERNAL_URL']);
 
@@ -108,16 +109,12 @@ export function collectHealthChanges(seen: Map<string, string>): HealthPush[] {
 
 const HEALTH_PUSH_MS = 15000;
 
-const UPDATE_HEAD_UNREAD = "The source checkout's current commit could not be read, so the manager can't confirm whether an update is available.";
-const UPDATE_BUILT_UNKNOWN = "The manager has no record of the commit this bot was built from, so it can't confirm whether an update is available. Rebuilding the bot records it.";
-const UPDATE_SOURCE_MISSING = "The bot's source is not in the source list, so the manager can't confirm whether an update is available.";
-
 export function createBotRoutes(wss: WebSocketServer): Router {
   const router = Router();
 
-  // A lane admitted during SIGTERM's bounded wait would be cut short by the exit; a bot's web-UI ping changes no lane.
+  // A lane admitted during SIGTERM's bounded wait would be cut short by the exit.
   router.use(function shutdownGate(req: Request, res: Response, next: NextFunction) {
-    if (!containerManager.isShuttingDown() || req.method === 'GET' || req.method === 'HEAD' || /^\/[^/]+\/webui-ready$/.test(req.path)) return next();
+    if (!containerManager.isShuttingDown() || req.method === 'GET' || req.method === 'HEAD') return next();
     res.status(503).json({ success: false, error: containerManager.SHUTDOWN_REFUSAL });
   });
 
@@ -1073,9 +1070,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /**
-   * GET /api/bots/:id/updates - Check if instance needs update
-   */
+  /** GET /api/bots/:id/updates - Whether the bot needs an update, for dbm bots check-updates; the bot's own check is a hook. */
   router.get('/:id/updates', async (req: Request, res: Response) => {
     try {
       const bot = containerManager.getBot(req.params.id);
@@ -1083,59 +1078,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         res.status(404).json({ success: false, error: 'Bot not found' });
         return;
       }
-
-      // Bot-originated checks carry X-Bot-Token; validate it when present.
-      // UI calls come through the gateway and send no token.
-      const givenToken = req.headers['x-bot-token'];
-      if (givenToken !== undefined && givenToken !== bot.updateToken) {
-        res.status(403).json({ success: false, error: 'Invalid bot token' });
-        return;
-      }
-
-      if (bot.sourceType === 'docker-image') {
-        res.json({ success: true, hasUpdates: false, message: 'Cannot check updates for docker-image source type' });
-        return;
-      }
-
-      if (!bot.sourceId) {
-        res.json({ success: true, hasUpdates: false, behindBy: 0 });
-        return;
-      }
-
-      // Fetch source first to ensure we have the latest remote state
-      let fetched = true;
-      try {
-        await sourceManager.fetchSource(bot.sourceId);
-      } catch (err) {
-        fetched = false;
-        console.warn(`[API] Failed to fetch source for update check: ${err}`);
-      }
-
-      if (!sourceManager.getSource(bot.sourceId)) {
-        res.json({ success: true, hasUpdates: false, behindBy: 0, cantConfirm: UPDATE_SOURCE_MISSING });
-        return;
-      }
-      const head = await sourceManager.readSourceHead(bot.sourceId);
-      if (head === null) {
-        res.json({ success: true, hasUpdates: false, behindBy: 0, cantConfirm: UPDATE_HEAD_UNREAD });
-        return;
-      }
-
-      if (!bot.lastBuiltCommit) {
-        res.json({ success: true, hasUpdates: false, behindBy: 0, cantConfirm: UPDATE_BUILT_UNKNOWN });
-        return;
-      }
-
-      if (bot.lastBuiltCommit !== head) {
-        const behindBy = await sourceManager.getCommitsBehind(bot.sourceId, bot.lastBuiltCommit);
-        res.json({ success: true, hasUpdates: true, behindBy: behindBy || 1 });
-        return;
-      }
-      if (!fetched) {
-        res.json({ success: true, hasUpdates: false, behindBy: 0, cantConfirm: "The source could not be fetched from its repository, so the manager can't confirm whether an update is available." });
-        return;
-      }
-      res.json({ success: true, hasUpdates: false, behindBy: 0 });
+      res.json(await updateCheck(bot));
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
@@ -1557,83 +1500,6 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const { target, from, to, overwrite } = req.body as { target?: string; from?: string; to?: string; overwrite?: boolean };
       if (typeof from !== 'string' || typeof to !== 'string') { res.status(400).json({ success: false, error: 'from and to are required' }); return; }
       res.json(await terminal.fsRename(req.params.id, target || 'host', from, to, { overwrite: overwrite === true }));
-    } catch (error) {
-      res.status(500).json({ success: false, error: String(error) });
-    }
-  });
-
-  /**
-   * POST /api/bots/:id/webui-ready - Bot reports its web UI is serving.
-   * The bot pings this once its HTTP server is listening, so the Open button
-   * stays disabled until the web UI is actually reachable after a (re)start.
-   */
-  router.post('/:id/webui-ready', async (req: Request, res: Response) => {
-    try {
-      const botId = req.params.id;
-      const token = req.headers['x-bot-token'] as string;
-      const bot = containerManager.getBot(botId);
-      if (!bot) {
-        res.status(404).json({ success: false, error: 'Bot not found' });
-        return;
-      }
-      if (!token || bot.updateToken !== token) {
-        res.status(403).json({ success: false, error: 'Invalid token' });
-        return;
-      }
-      containerManager.setWebUiReady(botId, true);
-      broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(botId)));
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ success: false, error: String(error) });
-    }
-  });
-
-  /**
-   * POST /api/bots/:id/request-update - Bot requests its own update
-   */
-  router.post('/:id/request-update', async (req: Request, res: Response) => {
-    try {
-      const botId = req.params.id;
-      const token = req.headers['x-bot-token'] as string;
-
-      if (!token) {
-        res.status(401).json({ success: false, error: 'X-Bot-Token header required' });
-        return;
-      }
-
-      const bot = containerManager.getBot(botId);
-      if (!bot) {
-        res.status(404).json({ success: false, error: 'Bot not found' });
-        return;
-      }
-
-      if (bot.updateToken !== token) {
-        res.status(403).json({ success: false, error: 'Invalid token' });
-        return;
-      }
-
-      console.log(`[API] Bot ${botId} requested self-update`);
-      broadcastToClients(wss, 'bot:update-requested', { id: botId });
-      res.json({ success: true, message: 'Update started' });
-
-      // Fetch source first if available, then rebuild
-      if (bot.sourceId) {
-        try {
-          await sourceManager.fetchSource(bot.sourceId);
-        } catch (err) {
-          console.warn(`[API] Failed to fetch source for self-update: ${err}`);
-        }
-      }
-
-      containerManager.pullAndRebuild(botId).then((result) => {
-        if (result.success) {
-          broadcastToClients(wss, 'bot:rebuilt', { ...withActiveOp(publicBot(containerManager.getBot(botId))), ...(result.warning ? { warning: result.warning } : {}) });
-        } else {
-          broadcastToClients(wss, 'bot:pull-failed', { id: botId, error: result.error });
-        }
-      }).catch((err) => {
-        broadcastToClients(wss, 'bot:pull-failed', { id: botId, error: String(err) });
-      });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
@@ -2273,34 +2139,6 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       await laneRoute(req, res, 'keep-main', () => fleetSwitch.keepMain(req.params.id));
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
-    }
-  });
-
-  /** GET /api/bots/:id/fleet-backups/:file/download - One dump of this bot, streamed. */
-  router.get('/:id/fleet-backups/:file/download', (req: Request, res: Response) => {
-    if (!containerManager.getBot(req.params.id)) {
-      res.status(404).json({ success: false, error: 'Bot not found' });
-      return;
-    }
-    const found = fleetMove.downloadPath(req.params.id, req.params.file);
-    if (!found.ok) {
-      res.status(found.status).json({ success: false, error: found.error });
-      return;
-    }
-    const stream = fs.createReadStream(found.path);
-    stream.on('error', () => res.destroy());
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Disposition', `attachment; filename="${req.params.file}"`);
-    stream.pipe(res);
-  });
-
-  /** POST /api/bots/:id/fleet-backups/upload - A backup from another machine, as application/octet-stream. */
-  router.post('/:id/fleet-backups/upload', async (req: Request, res: Response) => {
-    try {
-      const r = await fleetMove.receiveUpload(req.params.id, req);
-      if (!res.headersSent && !res.writableEnded) res.status(r.status).json(r.body);
-    } catch (error) {
-      if (!res.headersSent) res.status(500).json({ success: false, error: String(error) });
     }
   });
 

@@ -91,7 +91,7 @@ export async function runShellRoute(client: Pick<Client, 'openWs'>, botId: strin
         onMessage,
         () => {
           opened = true;
-          conn?.send({ type: 'terminal:start', botId, container, tty: true, ...size() });
+          conn?.send({ type: 'terminal:start', botId, container, ...size() });
         },
         (reason) => {
           if (ready) finish({ kind: 'lost' });

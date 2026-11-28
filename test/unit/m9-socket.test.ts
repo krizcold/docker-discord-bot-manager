@@ -30,10 +30,10 @@ import * as http from 'http';
 import * as net from 'net';
 import * as path from 'path';
 import WebSocket from 'ws';
-import { broadcastToClients, createServer, startLocalSocket, startServer } from '../../src/webui/server';
+import { broadcastToClients, createServers, startLocalSocket, startServer } from '../../src/webui/server';
 import { listenLocal, socketOwner } from '../../src/webui/localSocket';
-import { createGate, type Gate } from '../../src/webui/gate';
-import { Client, LoopbackError, resolveTarget } from '../../src/cli/client';
+import { MANAGER_SOCKET_DEFAULT } from '../../src/config/socketPath';
+import { Client } from '../../src/cli/client';
 import { isReservedName, sanitizeName } from '../../src/naming';
 import { RESERVED_NAMES } from '../../src/types';
 
@@ -47,12 +47,10 @@ const sockPath = (): string => {
   return WIN ? `\\\\.\\pipe\\m9-${process.pid}-${seq}` : path.join(tmp.dir, `s${seq}.sock`);
 };
 
-const closedGate = (): Gate => createGate({ secret: '', network: '', failClosed: true, readAddresses: async () => [] });
-
 type Served = { port: number; sock: string; server: http.Server; local: http.Server; wss: any; close: () => Promise<void> };
 
-async function serve(gate: Gate, remote: string | null = PCS.remote): Promise<Served> {
-  const { server, local, wss } = createServer(gate);
+async function serve(remote: string | null = PCS.remote): Promise<Served> {
+  const { hooks: server, local, wss } = createServers();
   server.prependListener('connection', (s: any) => {
     Object.defineProperty(s, 'remoteAddress', { value: remote ?? undefined, configurable: true });
     Object.defineProperty(s, 'localAddress', { value: PCS.local, configurable: true });
@@ -122,21 +120,19 @@ const closeServer = (s: http.Server) => new Promise<void>((r) => { if (!s.listen
 describe("M9: the manager's local socket", () => {
   let s: Served;
   it('setup', async () => {
-    const gate = closedGate();
-    expect(gate.active).toBe(true);
-    s = await serve(gate);
+    s = await serve();
   });
 
-  it('1. the API answers on the local socket under a gate that accepts nothing else', async () => {
+  it('1. the API answers on the local socket', async () => {
     expect((await get({ socketPath: s.sock }, '/api/health')).status).toBe(200);
     const bots = await get({ socketPath: s.sock }, '/api/bots');
     expect(bots.status).toBe(200);
     expect(bots.body.success).toBe(true);
   });
 
-  it('2. TCP from pcs stays refused, beside an open local connection and with any header', async () => {
-    expect((await get({ port: s.port }, '/api/health')).status).toBe(403);
-    expect((await get({ port: s.port }, '/api/bots')).status).toBe(403);
+  it('2. TCP from pcs gets Not found for the API, beside an open local connection and with any header', async () => {
+    expect((await get({ port: s.port }, '/api/health')).status).toBe(404);
+    expect((await get({ port: s.port }, '/api/bots')).status).toBe(404);
     const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
     const held = await new Promise<number>((resolve, reject) => {
       const req = http.request({ socketPath: s.sock, path: '/api/health', agent }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode || 0)); });
@@ -153,9 +149,9 @@ describe("M9: the manager's local socket", () => {
     agent.destroy();
     expect(held).toBe(200);
     expect(openLocal).toBeGreaterThanOrEqual(1);
-    expect(during.status).toBe(403);
-    expect(withHeaders.status).toBe(403);
-    expect(withHeaders.body).toEqual({ success: false, error: 'The manager refused this request: MANAGER_GATE_NETWORK is not set, so it cannot tell its AppShield from other apps on this machine. Update the app; its compose sets it.' });
+    expect(during.status).toBe(404);
+    expect(withHeaders.status).toBe(404);
+    expect(withHeaders.body).toEqual({ success: false, error: 'Not found' });
   });
 
   it('3. /ws opens on the local socket and not over TCP from pcs', async () => {
@@ -164,8 +160,8 @@ describe("M9: the manager's local socket", () => {
     expect(await wsOutcome('ws://localhost/other', { createConnection: () => net.connect(s.sock) })).toBe('refused');
   }, 4 * TEST_WAIT_MS);
 
-  it('3b. a TCP connection whose address is missing gets no bypass: 403 and a refused /ws', async () => {
-    const noAddress = await serve(closedGate(), null);
+  it('3b. a TCP connection whose address is missing gets no bypass: 404 and a refused /ws', async () => {
+    const noAddress = await serve(null);
     const seen: unknown[] = [];
     noAddress.server.on('request', (req) => seen.push(req.socket.remoteAddress));
     const health = await get({ port: noAddress.port }, '/api/health');
@@ -174,8 +170,8 @@ describe("M9: the manager's local socket", () => {
     const onSocket = await get({ socketPath: noAddress.sock }, '/api/health');
     await noAddress.close();
     expect(seen).toEqual([undefined, undefined]);
-    expect(health.status).toBe(403);
-    expect(bots.status).toBe(403);
+    expect(health.status).toBe(404);
+    expect(bots.status).toBe(404);
     expect(ws).toBe('refused');
     expect(onSocket.status).toBe(200);
   }, 4 * TEST_WAIT_MS);
@@ -194,35 +190,31 @@ describe("M9: the manager's local socket", () => {
     expect(frames.length).toBeGreaterThan(0);
   });
 
-  it('10b. an abort signal ends an SSE read on the socket as it does over TCP', async () => {
-    const streams: http.ServerResponse[] = [];
+  it('10b. an abort signal ends an SSE read on the socket and closes its stream', async () => {
     const closed: string[] = [];
-    const handler = (name: string) => (_req: http.IncomingMessage, res: http.ServerResponse) => {
+    const onSock = http.createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: {"n":1}\n\n');
-      streams.push(res);
-      res.on('close', () => closed.push(name));
-    };
-    const onSock = http.createServer(handler('socket'));
-    const onTcp = http.createServer(handler('tcp'));
+      res.on('close', () => closed.push('socket'));
+    });
     const p = sockPath();
     await new Promise<void>((r) => onSock.listen(p, () => r()));
-    await new Promise<void>((r) => onTcp.listen(0, '127.0.0.1', () => r()));
-    const read = async (c: Client): Promise<{ outcome: string; frames: unknown[] }> => {
-      const abort = new AbortController();
-      const frames: unknown[] = [];
-      const outcome = await c.sse('/x', (f) => { frames.push(f.data); abort.abort(); }, { signal: abort.signal })
-        .then((v) => `resolved:${v}`, (e) => `rejected:${e?.name}`);
-      return { outcome, frames };
-    };
-    const viaSocket = await read(new Client({ socketPath: p }));
-    const viaTcp = await read(new Client({ host: '127.0.0.1', port: (onTcp.address() as any).port }));
-    await vi.waitFor(() => { if (closed.length < 2) throw new Error('streams still open'); }, { timeout: TEST_WAIT_MS, interval: 20 });
+    const abort = new AbortController();
+    const frames: unknown[] = [];
+    const outcome = await new Client({ socketPath: p }).sse('/x', (f) => { frames.push(f.data); abort.abort(); }, { signal: abort.signal })
+      .then((v) => `resolved:${v}`, (e) => `rejected:${e?.name}`);
+    await vi.waitFor(() => { if (closed.length < 1) throw new Error('stream still open'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     await closeServer(onSock);
-    await closeServer(onTcp);
-    expect(viaSocket.frames).toEqual([{ n: 1 }]);
-    expect(viaSocket.outcome).toBe(viaTcp.outcome);
-    expect(closed.sort()).toEqual(['socket', 'tcp']);
+    expect(frames).toEqual([{ n: 1 }]);
+    expect(outcome).toBe('rejected:AbortError');
+    expect(closed).toEqual(['socket']);
+  });
+
+  it('10c. a socket that does not answer gives the line that names it and the way in', async () => {
+    const p = WIN ? `\\\\.\\pipe\\m9-none-${process.pid}` : path.join(tmp.dir, 'none.sock');
+    const said = await new Client({ socketPath: p }).request('GET', '/api/health').then(() => 'answered', (e: Error) => e.message);
+    expect(said.startsWith(`The manager's local socket ${p} did not answer (`)).toBe(true);
+    expect(said.endsWith("). Run dbm inside the manager's container (dbm.sh, dbm.ps1) or set MANAGER_SOCKET.")).toBe(true);
   });
 
   it('11. openWs on the socket receives a broadcast frame and closes', async () => {
@@ -498,13 +490,13 @@ describe("M9: the manager's local socket", () => {
     expect(refusedLines).toEqual([`[Server] The local socket was not opened: ${file} exists and is not a socket, so it was left as it is`]);
   });
 
-  it('7. a path in a missing folder: false, one line, and the TCP server still answers', async () => {
-    const { server, local, wss } = createServer(createGate({ secret: '', network: '', failClosed: false, readAddresses: async () => [] }));
+  it('7. a path in a missing folder: false, one line, and the hook port still answers', async () => {
+    const { hooks: server, local, wss } = createServers();
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
     const missing = WIN ? path.join(tmp.dir, 'none', 'x', 'manager.sock') : path.join(tmp.dir, 'none', 'manager.sock');
     const lines: string[] = [];
     const ok = await listenLocal(local, missing, null, { log: (l) => lines.push(l) });
-    const health = await get({ port: (server.address() as any).port }, '/api/health');
+    const health = await get({ port: (server.address() as any).port }, '/api/bots/a/updates', { 'x-bot-token': 'tok-a' });
     const localListening = local.listening;
     wss.clients.forEach((c: any) => c.terminate());
     await closeServer(server);
@@ -517,17 +509,35 @@ describe("M9: the manager's local socket", () => {
     expect(health.status).toBe(200);
   });
 
-  it('8. MANAGER_SOCKET unset: no listen call and no file-system call', async () => {
+  it('8. MANAGER_SOCKET unset or empty: the socket opens at the default path', async () => {
+    const saved = MANAGER_SOCKET_DEFAULT.path;
     const calls: Call[] = [];
     const lines: string[] = [];
-    const fake: any = { listen: (...a: unknown[]) => { calls.push(['listen', ...a]); }, once: () => fake, off: () => fake, on: () => fake };
-    const fsAll = fakeFs(calls);
-    const unset = await startLocalSocket(fake, {}, { fs: fsAll, log: (l) => lines.push(l) });
-    const empty = await startLocalSocket(fake, { MANAGER_SOCKET: '', MANAGER_SOCKET_OWNER: '1000:1000' }, { fs: fsAll, log: (l) => lines.push(l) });
-    expect(unset).toBe(false);
-    expect(empty).toBe(false);
-    expect(calls).toEqual([]);
-    expect(lines).toEqual([]);
+    const a = http.createServer();
+    const b = http.createServer();
+    let unset = false;
+    let empty = false;
+    const pa = sockPath();
+    const pb = sockPath();
+    try {
+      MANAGER_SOCKET_DEFAULT.path = pa;
+      unset = await startLocalSocket(a, {}, { fs: fakeFs(calls), log: (l) => lines.push(l) });
+      MANAGER_SOCKET_DEFAULT.path = pb;
+      empty = await startLocalSocket(b, { MANAGER_SOCKET: '', MANAGER_SOCKET_OWNER: '1000:1000' }, { fs: fakeFs(calls), log: (l) => lines.push(l) });
+    } finally {
+      MANAGER_SOCKET_DEFAULT.path = saved;
+    }
+    const listening = [a.listening, b.listening];
+    await closeServer(a);
+    await closeServer(b);
+    expect(unset).toBe(true);
+    expect(empty).toBe(true);
+    expect(listening).toEqual([true, true]);
+    expect(calls).toEqual([['lstat', pa], ['chmod', pa, 0o600], ['lstat', pb], ['chmod', pb, 0o600], ['chown', pb, 1000, 1000]]);
+    expect(lines).toEqual([
+      `[Server] The local socket ${pa} is open for this process's own user`,
+      `[Server] The local socket ${pb} is open for uid 1000, gid 1000`,
+    ]);
   });
 
   it('8b. MANAGER_SOCKET set: the socket opens for MANAGER_SOCKET_OWNER; an owner that cannot be read opens nothing', async () => {
@@ -549,54 +559,27 @@ describe("M9: the manager's local socket", () => {
     expect(bad).toBe(false);
     expect(badListening).toBe(false);
     expect(badCalls).toEqual([]);
-    expect(lines[1]).toBe(`[Server] The local socket was not opened: ${p} is set in MANAGER_SOCKET, and MANAGER_SOCKET_OWNER is not <uid>:<gid>`);
+    expect(lines[1]).toBe(`[Server] The local socket ${p} was not opened: MANAGER_SOCKET_OWNER is not <uid>:<gid>`);
   });
 
-  it('8c. startServer opens the socket named in MANAGER_SOCKET on the gated app', async () => {
+  it('8c. startServer opens the socket named in MANAGER_SOCKET on the socket app', async () => {
     const p = sockPath();
     const lines: string[] = [];
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     process.env.MANAGER_SOCKET = p;
     let started: ReturnType<typeof startServer>;
     try {
-      started = startServer(closedGate(), { fs: fakeFs([]), log: (l) => lines.push(l) });
+      started = startServer({ fs: fakeFs([]), log: (l) => lines.push(l) });
     } finally {
       delete process.env.MANAGER_SOCKET;
     }
-    await vi.waitFor(() => { if (lines.length === 0 || !started.server.listening) throw new Error('not up'); }, { timeout: TEST_WAIT_MS, interval: 20 });
+    await vi.waitFor(() => { if (lines.length === 0 || !started.hooks.listening) throw new Error('not up'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     const health = await get({ socketPath: p }, '/api/bots');
     started.wss.clients.forEach((c: any) => c.terminate());
-    await closeServer(started.server);
+    await closeServer(started.hooks);
     await closeServer(started.local);
     log.mockRestore();
     expect(health.status).toBe(200);
     expect(lines).toEqual([`[Server] The local socket ${p} is open for this process's own user`]);
-  });
-
-  it('9. resolveTarget: DBM_SOCKET gives the socket unless --port or --url is given', () => {
-    const saved = { sock: process.env.DBM_SOCKET, port: process.env.PORT };
-    const out: Record<string, unknown> = {};
-    try {
-      process.env.PORT = '8123';
-      process.env.DBM_SOCKET = '/run/dbm/manager.sock';
-      out.socket = resolveTarget({});
-      out.port = resolveTarget({ port: '8090' });
-      out.url = resolveTarget({ url: 'http://localhost:9000' });
-      try { resolveTarget({ url: 'http://10.0.0.5:8080' }); out.remote = 'accepted'; } catch (e) { out.remote = e; }
-      delete process.env.DBM_SOCKET;
-      out.unset = resolveTarget({});
-      process.env.DBM_SOCKET = '';
-      out.empty = resolveTarget({});
-    } finally {
-      if (saved.sock === undefined) delete process.env.DBM_SOCKET; else process.env.DBM_SOCKET = saved.sock;
-      if (saved.port === undefined) delete process.env.PORT; else process.env.PORT = saved.port;
-    }
-    expect(out.socket).toEqual({ socketPath: '/run/dbm/manager.sock' });
-    expect(out.port).toEqual({ host: '127.0.0.1', port: 8090 });
-    expect(out.url).toEqual({ host: 'localhost', port: 9000 });
-    expect(out.remote).toBeInstanceOf(LoopbackError);
-    expect((out.remote as Error).message).toBe('--url must be loopback (127.0.0.1/::1/localhost), got 10.0.0.5');
-    expect(out.unset).toEqual({ host: '127.0.0.1', port: 8123 });
-    expect(out.empty).toEqual({ host: '127.0.0.1', port: 8123 });
   });
 });

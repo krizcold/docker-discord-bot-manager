@@ -135,12 +135,10 @@ describe('collectHealthChanges lastAt', () => {
 });
 
 describe('the shutdown gate', () => {
-  it('passes HEAD and a bot web-UI ping, and refuses other writes with the shutdown text', () => {
+  it('passes HEAD and refuses writes with the shutdown text', () => {
     h.shutting = true;
     expect(gate('HEAD', '/b1/logs').passed).toBe(true);
-    expect(gate('POST', '/b1/webui-ready').passed).toBe(true);
-    expect(gate('POST', '/x/b1/webui-ready').passed).toBe(false);
-    expect(gate('POST', '/b1/webui-ready/x').passed).toBe(false);
+    expect(gate('POST', '/b1/webui-ready').passed).toBe(false);
     const refused = gate('POST', '/b1/start');
     expect(refused).toEqual({ passed: false, status: 503, body: { success: false, error: SHUTDOWN_REFUSAL } });
   });

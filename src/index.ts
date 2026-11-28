@@ -7,7 +7,6 @@
 
 import { execSync } from 'child_process';
 import { startServer } from './webui/server';
-import { initGate } from './webui/gate';
 import { checkDockerConnection } from './docker/dockerClient';
 import { syncContainerStates, resetTransientStatuses, beginShutdown, loadOpRecords } from './docker/containerManager';
 import { seedDefaultSources } from './source/sourceManager';
@@ -113,10 +112,8 @@ async function main(): Promise<void> {
   await bootPass('Container state sync', syncContainerStates);
   await bootPass('Replica seed park', parkInterruptedReplicaSeeds);
 
-  // Start web server
-  console.log('[Init] Starting web server...');
-  const gate = await initGate();
-  const { wss } = startServer(gate);
+  console.log('[Init] Opening the hook port and the local socket...');
+  const { wss } = startServer();
 
   // Resumes the state orders a restart cut, then keeps the database logins in line with each bot's state.
   startMaintenanceReconciler();

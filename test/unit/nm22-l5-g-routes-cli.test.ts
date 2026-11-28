@@ -25,7 +25,7 @@ vi.mock('../../src/instance/fleetReplication', async (importOriginal) => ({
 }));
 
 import http from 'http';
-import { AddressInfo } from 'net';
+import { testSocketPath } from './socket-path';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { Client } from '../../src/cli/client';
 import { dispatch } from '../../src/cli/commands';
@@ -62,7 +62,8 @@ const deleteRun = async (flags: Record<string, string | boolean>, answer: Record
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(answer));
   });
-  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const sock = testSocketPath('nm22-g');
+  await new Promise<void>(r => server.listen(sock, () => r()));
   const out: string[] = [];
   const exit = vi.spyOn(process, 'exit').mockImplementation(((c?: number) => { throw Object.assign(new Error('exit'), { exitCode: c ?? 0 }); }) as never);
   const o = vi.spyOn(process.stdout, 'write').mockImplementation(((s: string) => { out.push(String(s)); return true; }) as never);
@@ -70,7 +71,7 @@ const deleteRun = async (flags: Record<string, string | boolean>, answer: Record
   const tty = process.stdout.isTTY;
   process.stdout.isTTY = true;
   try {
-    await dispatch(new Client({ host: '127.0.0.1', port: (server.address() as AddressInfo).port }), ['bots', 'delete', 'b1'], flags);
+    await dispatch(new Client({ socketPath: sock }), ['bots', 'delete', 'b1'], flags);
   } catch (x) {
     if ((x as { exitCode?: number }).exitCode === undefined) throw x;
   } finally {

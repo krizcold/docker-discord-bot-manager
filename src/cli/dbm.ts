@@ -1,17 +1,16 @@
 /**
  * dbm - console control for the Discord Bot Manager.
- * A loopback-only HTTP client over the manager's own web-UI API. Every verb maps to
- * an existing route, so the console does exactly what the UI does and nothing more.
+ * A client over the manager's local socket. Every verb maps to an existing route of the manager's API.
  */
 
-import { parseArgs, flagStr } from './args';
-import { resolveTarget, Client, LoopbackError } from './client';
+import { parseArgs } from './args';
+import { resolveTarget, Client, SocketError, UsageError } from './client';
 import { dispatch } from './commands';
-import { fail, EXIT_USAGE } from './output';
+import { fail, EXIT_ERR, EXIT_USAGE } from './output';
 
 const HELP = `dbm - Discord Bot Manager console
 
-Usage: dbm [--port N | --url URL] [--json] <command> [args]
+Usage: dbm [--json] <command> [args]
 
 Sources:  sources list | add <url> [--name N] [--branch B] | info <id> | rm <id> | fetch <id> | envs <id> [--scan]
 Bots:     bots list | info <id> | create (--source <id>|--image <ref> --name N) | start|restart|build|update <id> [--wait]
@@ -34,10 +33,8 @@ Raw:      api <METHOD> <path> [--body JSON]
           wait --get <path> --until <expr> [--interval MS] [--timeout S]
 
 Global flags:
-  --port N        target 127.0.0.1:N (default: $PORT or 8080; standalone host uses 8090)
-  --url URL       loopback URL override (rejected if not 127.0.0.1/::1/localhost)
-  DBM_SOCKET      environment: path of the manager's local socket, used when neither --port nor --url is given
-  --json          force JSON output (also implied when stdout is not a TTY)
+  MANAGER_SOCKET  environment: path of the manager's local socket (default /run/dbm/manager.sock)
+  --json         force JSON output (also implied when stdout is not a TTY)
   --wait          block on the terminal WebSocket event for async lifecycle verbs
   --timeout S     seconds before --wait / wait / SSE gives up
 `;
@@ -54,9 +51,9 @@ async function main(): Promise<void> {
 
   let client: Client;
   try {
-    client = new Client(resolveTarget({ url: flagStr(flags, 'url'), port: flagStr(flags, 'port') }));
+    client = new Client(resolveTarget(flags));
   } catch (err) {
-    if (err instanceof LoopbackError) fail(err.message, EXIT_USAGE);
+    if (err instanceof UsageError) fail(err.message, EXIT_USAGE);
     throw err;
   }
 
@@ -71,5 +68,9 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
+  if (err instanceof SocketError) {
+    process.stderr.write(`[Error] ${err.message}\n`);
+    process.exit(EXIT_ERR);
+  }
   fail(err instanceof Error ? err.message : String(err));
 });

@@ -1,18 +1,15 @@
 /**
- * HTTP/SSE/WS client for the dbm CLI, over loopback TCP or the manager's local socket.
- * Refuses any non-loopback target by construction: the console system talks only
- * to a manager running on this same host (direct in standalone, via docker exec on
- * a server, over the socket in DBM_SOCKET). Nothing here reaches across a network.
+ * HTTP/SSE/WS client for the dbm CLI, over the manager's local socket only. Nothing here reaches across a network.
  */
 
 import http from 'http';
 import net from 'net';
 import { WebSocket } from 'ws';
+import { managerSocketPath } from '../config/socketPath';
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost', '::ffff:127.0.0.1']);
 export const WS_HANDSHAKE_MS = 45000;
 
-export type Target = { host: string; port: number } | { socketPath: string };
+export type Target = { socketPath: string };
 
 export interface CliResponse {
   status: number;
@@ -20,36 +17,30 @@ export interface CliResponse {
   body: unknown;
 }
 
-export class LoopbackError extends Error {}
+export class UsageError extends Error {}
 
-export function resolveTarget(opts: { url?: string; port?: string }): Target {
-  if (opts.url) {
-    let parsed: URL;
-    try {
-      parsed = new URL(opts.url);
-    } catch {
-      throw new LoopbackError(`invalid --url: ${opts.url}`);
+/** A connect to the socket that failed, with the line dbm prints for it. */
+export class SocketError extends Error {}
+
+/** The manager's local socket: MANAGER_SOCKET, else the default path. --port and --url are refused. */
+export function resolveTarget(flags: Record<string, string | boolean> = {}, env: NodeJS.ProcessEnv = process.env): Target {
+  for (const gone of ['port', 'url']) {
+    if (gone in flags) {
+      throw new UsageError(`--${gone} is not an option: dbm reaches the manager only over its local socket; set MANAGER_SOCKET to name another path`);
     }
-    if (!LOOPBACK_HOSTS.has(parsed.hostname)) {
-      throw new LoopbackError(`--url must be loopback (127.0.0.1/::1/localhost), got ${parsed.hostname}`);
-    }
-    return { host: parsed.hostname, port: parseInt(parsed.port || '8080', 10) };
   }
-  if (opts.port) return { host: '127.0.0.1', port: parseInt(opts.port, 10) };
-  if (process.env.DBM_SOCKET) return { socketPath: process.env.DBM_SOCKET };
-  return { host: '127.0.0.1', port: parseInt(process.env.PORT || '8080', 10) };
+  return { socketPath: managerSocketPath(env) };
 }
 
 export class Client {
   constructor(private target: Target) {}
 
-  /** True when this client talks to the manager's local socket (DBM_SOCKET). */
-  get onSocket(): boolean {
-    return 'socketPath' in this.target;
+  private where(): Target {
+    return { socketPath: this.target.socketPath };
   }
 
-  private where(): Target {
-    return 'socketPath' in this.target ? { socketPath: this.target.socketPath } : { host: this.target.host, port: this.target.port };
+  private unanswered(err: Error): SocketError {
+    return new SocketError(`The manager's local socket ${this.target.socketPath} did not answer (${err.message}). Run dbm inside the manager's container (dbm.sh, dbm.ps1) or set MANAGER_SOCKET.`);
   }
 
   request(
@@ -88,7 +79,7 @@ export class Client {
           });
         },
       );
-      req.on('error', reject);
+      req.on('error', (err) => reject(this.unanswered(err)));
       if (payload) req.write(payload);
       req.end();
     });
@@ -138,7 +129,7 @@ export class Client {
           res.on('close', () => resolve('end'));
         },
       );
-      req.on('error', reject);
+      req.on('error', (err) => reject(err.name === 'AbortError' ? err : this.unanswered(err)));
       if (opts.timeoutMs) {
         req.setTimeout(opts.timeoutMs, () => {
           resolve('timeout');
@@ -161,12 +152,13 @@ export class Client {
     onClose?: (reason: string) => void,
     handshakeMs: number = WS_HANDSHAKE_MS,
   ): { close: () => void; send: (msg: unknown) => boolean } {
-    const target = this.target;
+    const socketPath = this.target.socketPath;
     // ws drops a socketPath option, and its ws+unix: URL splits the path at a colon. ws leaves the handshake timer
     // to whoever makes the socket, so the socket made here takes the timeout ws hands over.
-    const ws = 'socketPath' in target
-      ? new WebSocket('ws://localhost/ws', { handshakeTimeout: handshakeMs, createConnection: (o: { timeout?: number }) => net.connect({ path: target.socketPath, timeout: o.timeout }) })
-      : new WebSocket(`ws://${target.host}:${target.port}/ws`, { handshakeTimeout: handshakeMs });
+    const ws = new WebSocket('ws://localhost/ws', {
+      handshakeTimeout: handshakeMs,
+      createConnection: (o: { timeout?: number }) => net.connect({ path: socketPath, timeout: o.timeout }),
+    });
     let closing = false;
     const lost = (reason: string) => {
       if (closing) return;

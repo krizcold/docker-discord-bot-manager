@@ -1,8 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { TEST_WAIT_MS } from './wait';
 
-// NM52: an uploaded backup's rows are counted from the file and written as its counts file, and its restore compares
-// the restored tables with them. The restore lane is faked as in nm18-restore; the count's pg_restore answers pg.script.
+// NM52: the restore of a backup placed in the backups folder without a counts file counts its rows from the file and
+// compares the restored tables with them. The restore lane is faked as in nm18-restore; the count's pg_restore answers
+// pg.script.
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
   const nodeFs = require('fs') as typeof import('fs');
@@ -26,7 +26,6 @@ const pg = vi.hoisted(() => ({
   countStderr: '',
   countArgs: [] as string[][],
   countInput: '',
-  countGate: null as Promise<void> | null,
 }));
 
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => {
@@ -113,7 +112,6 @@ vi.mock('child_process', async (importOriginal) => {
     child.stdin.on('data', (d: Buffer) => { pg.countInput += d.toString(); });
     child.stdin.on('finish', () => {
       void (async () => {
-        if (pg.countGate) await pg.countGate;
         const out = pg.countCode ? '' : pg.script;
         const step = pg.scriptChunk || out.length || 1;
         for (let i = 0; i < out.length; i += step) child.stdout.write(Buffer.from(out.slice(i, i + step)));
@@ -132,13 +130,9 @@ vi.mock('child_process', async (importOriginal) => {
 });
 
 import * as fs from 'fs';
-import * as http from 'http';
 import * as path from 'path';
 import * as vm from 'vm';
-import { PassThrough } from 'stream';
-import { AddressInfo } from 'net';
 import * as fleetBackup from '../../src/instance/fleetBackup';
-import { receiveUpload } from '../../src/instance/fleetMove';
 import { ArchiveCountReader, compareCounts, uploadedDumpMeta, validateDumpMeta } from '../../src/instance/backupFiles';
 import { restoreOutcome } from '../../src/cli/tui/dbtext';
 import { fenceOwners } from './fence-fake';
@@ -150,7 +144,6 @@ const DIR = path.join(tmp.dir, 'backups', 'a', 'fleet-postgres');
 const primary = { containerName: 'bot-a-postgres', user: 'app', db: 'app', volume: 'bot-a-pgdata' };
 const AT = Date.parse('2026-12-02T10:00:00.000Z');
 const FILE = 'moved-2026-12-02T10-00-00-000Z.dump';
-const NEXT = 'Put the bot in Maintenance or Off, then restore this file: the restore makes this machine the main.';
 
 function writeRegistry(): void {
   fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {
@@ -243,7 +236,7 @@ describe('NM52 the count read from pg_restore -f -', () => {
   });
 });
 
-describe('NM52 the counts file of an upload', () => {
+describe('NM52 the counts file read from a dump file', () => {
   it('M1 its shape is a counts file, marked as read from the file; a mark that is not true is refused', () => {
     const meta = uploadedDumpMeta(FILE, AT, CLAIM_COUNTS);
     expect(meta).toEqual({ file: FILE, takenAt: AT, family: 'main', kind: 'other', inRecovery: false, dataAt: null, dbBytes: 0, tables: 2, rows: 3, counts: CLAIM_COUNTS, readFromFile: true });
@@ -260,7 +253,7 @@ describe('NM52 the counts file of an upload', () => {
 const logs = { log: [] as string[], warn: [] as string[], error: [] as string[] };
 
 function reset(): void {
-  Object.assign(pg, { sidecar: true, shutdown: false, restoreCode: 0, script: CLAIMS, scriptChunk: 0, countCode: 0, countStderr: '', countGate: null, countInput: '' });
+  Object.assign(pg, { sidecar: true, shutdown: false, restoreCode: 0, script: CLAIMS, scriptChunk: 0, countCode: 0, countStderr: '', countInput: '' });
   pg.events.length = 0;
   pg.countArgs.length = 0;
   pg.urls = { a: 'postgres://app:pw@bot-a-postgres/app' };
@@ -288,107 +281,25 @@ afterAll(() => { fs.rmSync(tmp.dir, { recursive: true, force: true }); });
 
 const BODY = 'PGDMP the archive';
 
-async function upload(body = BODY): Promise<{ status: number; body: any }> {
-  const server = http.createServer((req, res) => {
-    void receiveUpload('a', req as any).then(r => { res.writeHead(r.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(r.body)); });
-  });
-  const port = await new Promise<number>(resolve => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)));
-  try {
-    return await new Promise((resolve, reject) => {
-      const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/', headers: { 'content-type': 'application/octet-stream', 'content-length': String(Buffer.byteLength(body)) } }, res => {
-        let text = '';
-        res.on('data', d => { text += d; });
-        res.on('end', () => resolve({ status: res.statusCode!, body: JSON.parse(text) }));
-      });
-      req.on('error', reject);
-      req.end(body);
-    });
-  } finally {
-    server.close();
-  }
-}
-
-const left = () => fs.readdirSync(DIR).sort();
-const metaOf = (file = FILE) => JSON.parse(fs.readFileSync(path.join(DIR, `${file}.json`), 'utf-8'));
-const NOT_COUNTED = (why: string) => `Uploaded as ${FILE}, but the rows in the file could not be counted now (${why}; the bot's database may be stopped). Its restore starts the database and counts the rows in the file again; when they can be counted, it compares the restored tables with them. ${NEXT}`;
-
-describe('NM52 the upload counts the file', () => {
-  it('U1 the counts file is written beside the dump, from pg_restore -f - in the database container with the file on stdin', async () => {
-    const r = await upload();
-    expect(r).toEqual({ status: 200, body: { success: true, file: FILE, tables: 2, rows: 3, message: `Uploaded as ${FILE}, with 2 tables and 3 rows counted from the file; its restore compares the restored tables with these counts. ${NEXT}` } });
-    expect(left()).toEqual([FILE, `${FILE}.json`]);
-    expect(metaOf()).toEqual(uploadedDumpMeta(FILE, AT, CLAIM_COUNTS));
-    expect(pg.countArgs).toEqual([['exec', '-i', 'bot-a-postgres', 'timeout', '-s', 'KILL', '600', 'pg_restore', '-f', '-']]);
-    expect(pg.countInput).toBe(BODY);
-    expect(logs.log).toContain(`[Switch] a: uploaded a backup as ${FILE} (2026-12-02 10:00 UTC); 2 tables and 3 rows counted from the file`);
-  });
-
-  it('U2 a pg_restore that fails: the file kept, no counts file, the answer says the rows were not counted', async () => {
-    pg.countCode = 1;
-    pg.countStderr = 'pg_restore: error: could not read from input file: end of file';
-    const r = await upload();
-    const why = 'pg_restore exited with code 1: pg_restore: error: could not read from input file: end of file';
-    expect(r).toEqual({ status: 200, body: { success: true, file: FILE, message: NOT_COUNTED(why) } });
-    expect(left()).toEqual([FILE]);
-    expect(logs.warn).toContain(`[Switch] a: uploaded a backup as ${FILE} (2026-12-02 10:00 UTC), but its rows could not be counted now (${why}); its restore counts them once the database runs`);
-  });
-
-  it('U3 output it cannot read, and a counts file of the same name left from before is removed', async () => {
-    pg.script = `${HEAD}${table('public.a')}`;
-    fs.writeFileSync(path.join(DIR, `${FILE}.json`), JSON.stringify(uploadedDumpMeta(FILE, AT - 1, { 'public.old': 9 })));
-    const r = await upload();
-    expect(r.body.message).toBe(NOT_COUNTED('pg_restore did not print a whole dump script'));
-    expect(left()).toEqual([FILE]);
-  });
-
-  it('U4 a counts file that cannot be written: the file kept, no counts file, a true answer', async () => {
-    fs.mkdirSync(path.join(DIR, `${FILE}.json.tmp`));
-    const r = await upload();
-    expect(r.status).toBe(200);
-    expect(r.body.message).toMatch(new RegExp(`^Uploaded as ${FILE.replace(/[.]/g, '\\.')}, but the rows in the file could not be counted now \\(its counts file could not be written: E[A-Z]+: .*; the bot's database may be stopped\\)\\. Its restore starts the database`));
-    expect(left().filter(n => n !== `${FILE}.json.tmp`)).toEqual([FILE]);
-  });
-
-  it('U5 the output in small chunks counts the same', async () => {
-    pg.scriptChunk = 5;
-    expect((await upload()).body.tables).toBe(2);
-    expect(metaOf().counts).toEqual(CLAIM_COUNTS);
-  });
-
-  it('U6 once the body is in, the idle timeout is off and a request event during the count deletes nothing', async () => {
-    let open!: () => void;
-    pg.countGate = new Promise(resolve => { open = resolve; });
-    const req: any = new PassThrough();
-    req.headers = { 'content-length': String(BODY.length) };
-    const timeouts: number[] = [];
-    req.setTimeout = (ms: number) => { timeouts.push(ms); return req; };
-    const answer = receiveUpload('a', req);
-    req.end(BODY);
-    await vi.waitFor(() => expect(pg.countArgs).toHaveLength(1), TEST_WAIT_MS);
-    expect(timeouts).toEqual([60_000, 0]);
-    req.emit('aborted');
-    req.emit('error', new Error('ECONNRESET'));
-    open();
-    const r = await answer;
-    expect(r.status).toBe(200);
-    expect(left()).toEqual([FILE, `${FILE}.json`]);
-  });
-});
-
+/** The file as the operator puts it in the backups folder, carried from the other manager without its counts file. */
+const place = (body = BODY) => fs.writeFileSync(path.join(DIR, FILE), body);
 const restore = (file = FILE) => fleetBackup.restoreFleetBackup('a', file);
+const COUNT_ARGS = ['exec', '-i', 'bot-a-postgres', 'timeout', '-s', 'KILL', '600', 'pg_restore', '-f', '-'];
 const UP_CT = '1 table(s) differ from the counts read from the uploaded file: smdb_data.meta: 1 recorded, 0 restored';
 
-describe('NM52 the restore of an uploaded file compares its counts', () => {
-  it('S1 equal counts: matched, marked as read from the file, and the log says so', async () => {
-    await upload();
+describe('NM52 the restore of a placed file counts it and compares', () => {
+  it('S1 equal counts: counted by pg_restore -f - in the database container with the file on stdin, matched, marked as read from the file', async () => {
+    place();
     const r = await restore();
     expect(r.success).toBe(true);
     expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
+    expect(pg.countArgs).toEqual([COUNT_ARGS]);
+    expect(pg.countInput).toBe(BODY);
     expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: 2 tables and 3 rows match the counts read from the uploaded file`);
   });
 
   it('S2 a table restored with fewer rows: the difference names the uploaded file, and the login stays blocked', async () => {
-    await upload();
+    place();
     claimDb.restoredCounts = { 'smdb_data.guild_ownership': 2, 'smdb_data.meta': 0 };
     const r = await restore();
     expect(r.success).toBe(false);
@@ -398,39 +309,42 @@ describe('NM52 the restore of an uploaded file compares its counts', () => {
     expect(logs.error).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: ${UP_CT}`);
   });
 
-  it('S3 a file whose rows neither the upload nor the restore could count restores without the comparison, as before', async () => {
+  it('S3 a file whose rows the restore could not count restores without the comparison, as before', async () => {
     pg.countCode = 1;
     pg.countStderr = 'Error response from daemon: container bot-a-postgres is not running';
-    await upload();
+    place();
     const r = await restore();
     expect(r.success).toBe(true);
     expect(r.steps.counts).toEqual({ result: 'unrecorded', tables: 2, rows: 3, text: null });
-    expect(pg.countArgs).toHaveLength(2);
+    expect(pg.countArgs).toHaveLength(1);
     expect(logs.warn).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: the rows in the uploaded backup could not be counted (pg_restore exited with code 1: Error response from daemon: container bot-a-postgres is not running), so the restored tables will not be compared`);
     expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: the uploaded backup has no counts file, so the restored 2 tables and 3 rows were not compared`);
   });
 
-  it('S5 a file uploaded while the database was stopped: the restore starts it, counts the file and compares', async () => {
-    pg.countCode = 1;
-    pg.countStderr = 'Error response from daemon: container bot-a-postgres is not running';
+  it('S5 a file placed while the database was stopped: the restore starts it, counts the file and compares', async () => {
     pg.sidecar = false;
-    await upload();
-    expect(left()).toEqual([FILE]);
-    pg.countCode = 0;
-    pg.countStderr = '';
     pg.live = { a: [] };
+    place();
     const r = await restore();
     expect(r.success).toBe(true);
     expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
-    expect(pg.countArgs).toHaveLength(2);
-    expect(pg.countArgs[1]).toEqual(['exec', '-i', 'bot-a-postgres', 'timeout', '-s', 'KILL', '600', 'pg_restore', '-f', '-']);
+    expect(pg.countArgs).toEqual([COUNT_ARGS]);
     expect(logs.log).toContain(`[FleetBackup] Restore of ${FILE} on bot-a-postgres: 2 tables and 3 rows match the counts read from the uploaded file`);
   });
 
-  it('S6 the restore of a file counted at upload does not count it again', async () => {
-    await upload();
-    await restore();
-    expect(pg.countArgs).toHaveLength(1);
+  it('S6 a file with a counts file beside it is not counted again', async () => {
+    place();
+    fleetBackup.writeCountsFile(path.join(DIR, `${FILE}.json`), uploadedDumpMeta(FILE, AT, CLAIM_COUNTS));
+    const r = await restore();
+    expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
+    expect(pg.countArgs).toHaveLength(0);
+  });
+
+  it('S7 the output in small chunks counts the same', async () => {
+    pg.scriptChunk = 5;
+    place();
+    const r = await restore();
+    expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
   });
 
   it('S4 the restore texts of the page and the console say where the counts came from', () => {

@@ -1,11 +1,8 @@
 /**
  * Per-bot Console + Files backend.
  *
- * Interactive terminal: spawns `docker exec -it <container> <shell>` via the docker
- * CLI and bridges its stdio to the browser over the existing /ws WebSocket
- * (multiplexed as terminal:* messages). Using the CLI (not the raw Engine socket)
- * keeps it cross-platform - it works on the Windows Docker Desktop named pipe too.
- * A terminal:start with `tty: true` asks the Docker daemon for a pseudo-terminal instead (execTty.ts).
+ * Interactive terminal: a terminal:start on the local socket's /ws asks the Docker daemon for a
+ * pseudo-terminal in the bot's container (execTty.ts) and bridges it as terminal:* messages.
  *
  * File operations: against the bot's running container they run scoped `docker exec`
  * commands (argv arrays, never a shell string, so paths cannot inject). The
@@ -19,7 +16,6 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { ChildProcess } from 'child_process';
 import { startProcess } from '../docker/processStart';
 import { createHash, randomBytes } from 'crypto';
 import { WebSocket } from 'ws';
@@ -1335,7 +1331,7 @@ export async function fsRename(botId: string, target: string, fromPath: string, 
 
 // ─── Interactive terminal (multiplexed over the /ws connection) ─────────────
 
-interface TermSession { child?: ChildProcess; tty?: ExecTty; closed?: boolean }
+interface TermSession { tty?: ExecTty; closed?: boolean }
 
 // Output the channel has not sent yet: over the first mark the daemon's stream is no longer read; it is read again
 // under the second, or once none of the shell's own frames is waiting (other frames can keep the channel full).
@@ -1348,7 +1344,6 @@ function send(ws: WebSocket, type: string, extra: Record<string, unknown> = {}):
 
 export function closeTerminal(ws: WebSocket): void {
   const sess = (ws as any).__term as TermSession | undefined;
-  if (sess?.child) { try { sess.child.kill('SIGKILL'); } catch { /* ignore */ } }
   if (sess) {
     sess.closed = true;
     sess.tty?.close();
@@ -1359,14 +1354,6 @@ export function closeTerminal(ws: WebSocket): void {
 // The wrapper sets the initial TTY size, then execs bash if present else sh.
 function shellWrap(cols: number, rows: number): string {
   return `stty rows ${rows} cols ${cols} 2>/dev/null; if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi`;
-}
-
-// `docker exec` args for an interactive shell.
-function buildExecArgs(container: string, useTty: boolean, cols: number, rows: number): string[] {
-  const args = ['exec', '-i'];
-  if (useTty) args.push('-t');
-  args.push(container, '/bin/sh', '-c', shellWrap(cols, rows));
-  return args;
 }
 
 // The shell under a pseudo-terminal the Docker daemon allocates; the session exists from before the first call, so a
@@ -1440,52 +1427,7 @@ async function startTerminal(ws: WebSocket, msg: any): Promise<void> {
   if (match.state !== 'running') { send(ws, 'terminal:error', { message: 'Container is not running' }); return; }
 
   closeTerminal(ws);
-
-  if (msg.tty === true) {
-    await startTty(ws, target, msg);
-    return;
-  }
-
-  const cols = Number(msg.cols) || 80;
-  const rows = Number(msg.rows) || 24;
-  let retried = false;
-
-  // Node's stdin is a pipe, so some daemons refuse `-t` ("the input device is not
-  // a TTY"). On that error, retry once without a TTY (line-buffered but usable).
-  const launch = (useTty: boolean): boolean => {
-    const started = startProcess('docker', buildExecArgs(target, useTty, cols, rows), { windowsHide: true });
-    if (!started.child) {
-      send(ws, 'terminal:error', { message: started.reason });
-      return false;
-    }
-    const child = started.child;
-    (ws as any).__term = { child } as TermSession;
-    child.stdin?.on('error', () => { /* the exit event tells the browser the session ended */ });
-
-    const forward = (d: Buffer) => send(ws, 'terminal:data', { data: d.toString('base64') });
-    child.stdout?.on('data', forward);
-    child.stderr?.on('data', (d: Buffer) => {
-      if (useTty && !retried && /not a TTY/i.test(d.toString())) {
-        retried = true;
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
-        if (!launch(false)) (ws as any).__term = undefined;
-        return;
-      }
-      forward(d);
-    });
-    child.on('exit', () => {
-      if (retried && useTty) return;   // this is the TTY attempt we replaced
-      if (((ws as any).__term as TermSession | undefined)?.child === child) (ws as any).__term = undefined;
-      send(ws, 'terminal:exit', {});
-    });
-    child.on('error', (err) => {
-      if (retried && useTty) return;
-      send(ws, 'terminal:error', { message: err instanceof Error ? err.message : String(err) });
-    });
-    return true;
-  };
-
-  if (launch(true)) send(ws, 'terminal:ready', { container: target });
+  await startTty(ws, target, msg);
 }
 
 /**
@@ -1507,10 +1449,8 @@ export function handleTerminalMessage(ws: WebSocket, raw: string): boolean {
       break;
     case 'terminal:input':
       if (sess?.tty) sess.tty.write(Buffer.from(String(msg.data || ''), 'base64'));
-      else if (sess?.child?.stdin) sess.child.stdin.write(Buffer.from(String(msg.data || ''), 'base64'));
       break;
     case 'terminal:resize': {
-      // Only a session under the daemon's pseudo-terminal can change size; a docker exec child keeps its first size.
       const size = sess?.tty ? resizeSize(msg.cols, msg.rows) : null;
       if (size) sess!.tty!.resize(size.cols, size.rows);
       break;

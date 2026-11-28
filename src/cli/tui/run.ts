@@ -1,4 +1,5 @@
 import { spawn } from 'child_process';
+import fs from 'fs';
 import os from 'os';
 import { createElement } from 'react';
 import { createApp, FrameState, InkApi } from './app';
@@ -10,6 +11,7 @@ import { startRead } from './manager';
 import { editBody, editorCommand, EditRequest, EditResult } from './editbody';
 import { runShell, shellBanner, ShellDeps } from './shell';
 import { RouteDeps, runShellRoute } from './shellroute';
+import { dockerSocketPath } from '../../webui/execTty';
 
 const SHOW_CURSOR = '\x1b[?25h';
 
@@ -57,9 +59,10 @@ export function shellHandOff(container: string, modes: ScreenModes, deps: ShellD
   return suspended(modes, shellBanner(container, process.stdout.columns || 80), () => runShell(container, deps));
 }
 
-/** A terminal on the manager's local socket has no docker of its own, so its shell goes through the manager's console route. */
-export function shellWay(client: { onSocket?: boolean }): 'route' | 'docker' {
-  return client.onSocket === true ? 'route' : 'docker';
+/** docker exec where this process reaches the Docker daemon (the manager's container), else the manager's console route (the ttyd service). */
+export function shellWay(deps: { env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean } = {}): 'route' | 'docker' {
+  const socketPath = dockerSocketPath(deps.env ?? process.env);
+  return socketPath && (deps.exists ?? fs.existsSync)(socketPath) ? 'docker' : 'route';
 }
 
 /** The shell hand-off through the manager's console route; the result is the frame's notice. */
@@ -138,7 +141,7 @@ export async function runTui(client: Client, deps: { ink?: InkApi } = {}): Promi
       if (outcome.shell !== undefined && outcome.next) {
         state = outcome.next;
         process.stdin.pause();
-        const notice = shellWay(client) === 'route'
+        const notice = shellWay() === 'route'
           ? await shellRouteHandOff(client, state.botId ?? '', outcome.shell, modes)
           : await shellHandOff(outcome.shell, modes);
         state = { ...state, notice };

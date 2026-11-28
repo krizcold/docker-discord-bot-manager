@@ -10,7 +10,7 @@ import path from 'path';
 import { WebSocketServer } from 'ws';
 import { Client, WS_HANDSHAKE_MS } from '../../src/cli/client';
 import { PASTE_OFF } from '../../src/cli/tui/codes';
-import { shellRouteHandOff, shellWay } from '../../src/cli/tui/run';
+import { shellRouteHandOff } from '../../src/cli/tui/run';
 import { SHELL_RETURN } from '../../src/cli/tui/shell';
 import { runShellRoute } from '../../src/cli/tui/shellroute';
 
@@ -98,19 +98,16 @@ const atRest = (t: ReturnType<typeof terminal>) => ({
 const REST = { data: 0, end: 0, close: 0, resize: 0, paused: true };
 
 describe('m9 shell: the client', () => {
-  it('onSocket says whether the target is the local socket', () => {
-    expect(new Client({ socketPath: '/run/dbm/manager.sock' }).onSocket).toBe(true);
-    expect(new Client({ host: '127.0.0.1', port: 8080 }).onSocket).toBe(false);
-  });
-
   it('openWs returns send: false before the channel opens, then the message reaches the manager as JSON', async () => {
-    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/ws' });
-    await new Promise<void>((r) => wss.once('listening', () => r()));
+    const dir = process.platform === 'win32' ? '' : fs.mkdtempSync(path.join(os.tmpdir(), 'm9-wsend-'));
+    const sock = dir ? path.join(dir, 'm.sock') : `\\\\.\\pipe\\m9-wsend-${process.pid}`;
+    const server = http.createServer();
+    const wss = new WebSocketServer({ server, path: '/ws' });
+    await new Promise<void>((r) => server.listen(sock, () => r()));
     const got: string[] = [];
     wss.on('connection', (ws) => ws.on('message', (raw) => got.push(raw.toString())));
-    const port = (wss.address() as { port: number }).port;
     let opened = false;
-    const conn = new Client({ host: '127.0.0.1', port }).openWs(() => {}, () => { opened = true; });
+    const conn = new Client({ socketPath: sock }).openWs(() => {}, () => { opened = true; });
     const early = conn.send({ type: 'terminal:stop' });
     await pollUntil(() => opened, 15);
     const late = conn.send({ type: 'terminal:input', data: 'eA==' });
@@ -119,6 +116,8 @@ describe('m9 shell: the client', () => {
     await pollUntil(() => wss.clients.size === 0, 15);
     const after = conn.send({ type: 'terminal:stop' });
     await new Promise<void>((r) => wss.close(() => r()));
+    await new Promise<void>((r) => server.close(() => r()));
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
     expect(early).toBe(false);
     expect(opened).toBe(true);
     expect(late).toBe(true);
@@ -129,18 +128,15 @@ describe('m9 shell: the client', () => {
 
 describe('m9 shell: the client, a manager that accepts and says nothing', () => {
   let seq = 0;
-  // Where a stand-in manager listens: a TCP port, or a socket path (a pipe path on Windows).
-  const places = (kind: string): { listen: unknown[]; client: (srv: net.Server | http.Server) => Client; done: () => void } => {
-    if (kind === 'tcp') {
-      return { listen: [0, '127.0.0.1'], client: (srv) => new Client({ host: '127.0.0.1', port: (srv.address() as net.AddressInfo).port }), done: () => {} };
-    }
+  // Where a stand-in manager listens: a socket path (a pipe path on Windows).
+  const places = (_kind: string): { listen: unknown[]; client: (srv: net.Server | http.Server) => Client; done: () => void } => {
     seq += 1;
     const dir = process.platform === 'win32' ? '' : fs.mkdtempSync(path.join(os.tmpdir(), 'm9-ws-'));
     const sock = dir ? path.join(dir, 'm.sock') : `\\\\.\\pipe\\m9-shell-${process.pid}-${seq}`;
     return { listen: [sock], client: () => new Client({ socketPath: sock }), done: () => { if (dir) fs.rmSync(dir, { recursive: true, force: true }); } };
   };
 
-  it.each(['tcp', 'socket'])('openWs reports the channel lost when the handshake is not answered within its bound, 45 s unless given (%s)', async (kind) => {
+  it.each(['socket'])('openWs reports the channel lost when the handshake is not answered within its bound, 45 s unless given (%s)', async (kind) => {
     const place = places(kind);
     const held: net.Socket[] = [];
     const silent = net.createServer((sock) => { held.push(sock); sock.on('error', () => {}); });
@@ -163,7 +159,7 @@ describe('m9 shell: the client, a manager that accepts and says nothing', () => 
     expect(WS_HANDSHAKE_MS).toBe(45000);
   });
 
-  it.each(['tcp', 'socket'])('an open channel with nothing on it outlives the handshake bound (%s)', async (kind) => {
+  it.each(['socket'])('an open channel with nothing on it outlives the handshake bound (%s)', async (kind) => {
     const place = places(kind);
     const server = http.createServer();
     const wss = new WebSocketServer({ server, path: '/ws' });
@@ -199,7 +195,7 @@ describe('m9 shell: a manager that does not answer', () => {
     f.open();
     expect(await within(p, TEST_WAIT_MS)).toBe(SILENT);
     expect(f.sent).toEqual([
-      { type: 'terminal:start', botId: 'b1', container: 'mybot-bot-1', tty: true, cols: 120, rows: 40 },
+      { type: 'terminal:start', botId: 'b1', container: 'mybot-bot-1', cols: 120, rows: 40 },
       { type: 'terminal:stop' },
     ]);
     expect(t.rawCalls).toEqual([]);
@@ -245,12 +241,12 @@ describe('m9 shell: a manager that does not answer', () => {
 });
 
 describe('m9 shell: opening', () => {
-  it('sends terminal:start with tty and the terminal size once the channel opens, and raw mode waits for ready', async () => {
+  it('sends terminal:start with the terminal size once the channel opens, and raw mode waits for ready', async () => {
     const { t, f, p } = setup();
     await tick();
     expect(f.sent).toEqual([]);
     f.open();
-    expect(f.sent).toEqual([{ type: 'terminal:start', botId: 'b1', container: 'mybot-bot-1', tty: true, cols: 120, rows: 40 }]);
+    expect(f.sent).toEqual([{ type: 'terminal:start', botId: 'b1', container: 'mybot-bot-1', cols: 120, rows: 40 }]);
     t.input.write('early');
     await tick();
     expect(t.rawCalls).toEqual([]);
@@ -471,12 +467,6 @@ describe('m9 shell: endings', () => {
 describe('m9 shell: the hand-off', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('shellWay is the route when the client is on the socket and docker exec otherwise', () => {
-    expect(shellWay({ onSocket: true })).toBe('route');
-    expect(shellWay({ onSocket: false })).toBe('docker');
-    expect(shellWay({})).toBe('docker');
-  });
-
   it('turns bracketed paste off and writes the banner before the channel opens, then enters the frame again', async () => {
     const writes: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
@@ -499,7 +489,7 @@ describe('m9 shell: the hand-off', () => {
     expect(writes[0]).toBe(PASTE_OFF);
     expect(writes[1]).toContain('<leave>');
     expect(writes[1]).toContain('Shell in mybot-bot-1.');
-    expect(start).toMatchObject({ type: 'terminal:start', botId: 'b1', container: 'mybot-bot-1', tty: true });
+    expect(start).toMatchObject({ type: 'terminal:start', botId: 'b1', container: 'mybot-bot-1' });
     expect(notice).toBe('Could not open a shell in mybot-bot-1: Bot not found');
     expect(writes.at(-1)).toBe('<enter>');
   });

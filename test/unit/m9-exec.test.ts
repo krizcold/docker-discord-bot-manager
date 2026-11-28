@@ -181,7 +181,7 @@ async function until(cond: () => boolean, ms = TEST_WAIT_MS): Promise<boolean> {
 }
 const pause = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 
-const START = { type: 'terminal:start', botId: 'b1', container: 'app-bot-1', tty: true, cols: 100, rows: 30 };
+const START = { type: 'terminal:start', botId: 'b1', container: 'app-bot-1', cols: 100, rows: 30 };
 const say = (c: Channel, msg: unknown) => handleTerminalMessage(c.ws, JSON.stringify(msg));
 const types = (c: Channel) => c.sent.map((m) => m.type);
 const execSpawns = () => h.spawns.filter((a) => a[0] === 'exec');
@@ -235,7 +235,7 @@ describe('m9 exec: where the daemon is and the size', () => {
   });
 });
 
-describe('m9 exec: terminal:start with tty', () => {
+describe('m9 exec: terminal:start', () => {
   it('creates an exec with a TTY and the page wrapper, starts it with an upgrade to a raw stream, and says ready', async () => {
     const c = await open();
     expect(await until(() => c.sent.length > 0)).toBe(true);
@@ -609,19 +609,5 @@ describe('m9 exec: endings from the channel', () => {
     expect(types(c)).toEqual(['terminal:ready', 'terminal:ready']);
     d.streams[1].write('second');
     expect(await until(() => c.sent.some((m) => m.type === 'terminal:data'))).toBe(true);
-  });
-});
-
-describe('m9 exec: a start without tty', () => {
-  it('runs docker exec as before and makes no call to the daemon', async () => {
-    const c = await open({ type: 'terminal:start', botId: 'b1', container: 'app-bot-1', cols: 100, rows: 30 });
-    expect(await until(() => c.sent.length > 0)).toBe(true);
-    expect(c.sent).toEqual([{ type: 'terminal:ready', container: 'app-bot-1' }]);
-    expect(execSpawns()).toEqual([['exec', '-i', '-t', 'app-bot-1', '/bin/sh', '-c', WRAP]]);
-    say(c, { type: 'terminal:resize', cols: 132, rows: 43 });
-    await pause();
-    expect(d.calls).toEqual([]);
-    h.children.at(-1).emit('exit', 0);
-    expect(c.sent.at(-1)).toEqual({ type: 'terminal:exit' });
   });
 });

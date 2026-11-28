@@ -1,5 +1,4 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PassThrough } from 'stream';
 
 const r = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -13,8 +12,6 @@ const r = vi.hoisted(() => {
     broadcasts: [] as Array<{ type: string; data: any }>,
     lane: null as null | ((admit: () => void) => Promise<any>),
     calls: [] as unknown[][],
-    upload: null as null | ((res: any) => Promise<any>),
-    download: null as any,
   };
 });
 
@@ -38,8 +35,6 @@ vi.mock('../../src/instance/fleetMove', async (o) => ({
   stopReceiving: () => { r.calls.push(['stop']); return r.lane!(() => undefined); },
   pushMain: (_id: string, code: string, c: boolean, admit: () => void) => { r.calls.push(['push', code, c]); return r.lane!(admit); },
   moveOut: (_id: string, c: boolean) => { r.calls.push(['moveout', c]); return r.lane!(() => undefined); },
-  downloadPath: () => r.download,
-  receiveUpload: (_id: string, req: any) => r.upload!(req.res),
 }));
 vi.mock('../../src/instance/fleetReplica', async (o) => ({
   ...(await o<typeof import('../../src/instance/fleetReplica')>()),
@@ -178,63 +173,5 @@ describe('H5: each lane route passes its op name and its confirm', () => {
     expect(await call('post', '/:id/fleet-move-out', {}, {}, null)).toEqual(crash);
     expect(await call('post', '/:id/fleet-keep-main', {}, {}, null)).toEqual(crash);
     expect(await call('get', '/:id/fleet-switch', {}, {}, null)).toEqual(crash);
-  });
-});
-
-describe('H6: the backup download', () => {
-  const download = async (id: string, done: (res: any) => boolean) => {
-    const res: any = new PassThrough();
-    res.statusCode = 200;
-    res.headers = {} as Record<string, string>;
-    res.status = (c: number) => { res.statusCode = c; return res; };
-    res.json = (b: unknown) => { res.body = b; return res; };
-    res.setHeader = (k: string, v: string) => { res.headers[k] = v; };
-    const chunks: Buffer[] = [];
-    res.on('data', (c: Buffer) => chunks.push(c));
-    handlerOf('get', '/:id/fleet-backups/:file/download')({ params: { id, file: 'b.dump' }, query: {} }, res);
-    for (let i = 0; i < 50 && !done(res); i++) await settle();
-    return { res, data: Buffer.concat(chunks).toString() };
-  };
-  it('an unknown bot is 404', async () => {
-    const { res } = await download('zz', () => true);
-    expect([res.statusCode, res.body]).toEqual([404, { success: false, error: 'Bot not found' }]);
-  });
-  it('a refused file answers its status and error', async () => {
-    r.download = { ok: false, status: 410, error: 'That backup is gone' };
-    const { res } = await download('a', () => true);
-    expect([res.statusCode, res.body]).toEqual([410, { success: false, error: 'That backup is gone' }]);
-  });
-  it('a file streams with its headers', async () => {
-    const file = path.join(r.dir, 'b.dump');
-    fs.writeFileSync(file, 'DUMPDATA');
-    r.download = { ok: true, path: file };
-    const { res, data } = await download('a', x => x.writableEnded);
-    expect(data).toBe('DUMPDATA');
-    expect(res.headers).toEqual({ 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="b.dump"' });
-  });
-  it('a read error destroys the response', async () => {
-    r.download = { ok: true, path: path.join(r.dir, 'missing.dump') };
-    const { res } = await download('a', x => x.destroyed);
-    expect(res.destroyed).toBe(true);
-  });
-});
-
-describe('H7: the backup upload answers once', () => {
-  const upload = async (impl: (res: any) => Promise<any>, params: any = { id: 'a' }) => {
-    r.upload = impl;
-    const res: any = { statusCode: 200, headersSent: false, writableEnded: false, sent: [] as unknown[] };
-    res.status = (c: number) => { res.statusCode = c; return res; };
-    res.json = (b: unknown) => { res.sent.push([res.statusCode, b]); return res; };
-    await handlerOf('post', '/:id/fleet-backups/upload')({ params, query: {}, res }, res);
-    return res.sent;
-  };
-  it('the outcome is sent only while nothing was sent', async () => {
-    expect(await upload(async () => ({ status: 201, body: { success: true } }))).toEqual([[201, { success: true }]]);
-    expect(await upload(async res => { res.headersSent = true; return { status: 201, body: {} }; })).toEqual([]);
-    expect(await upload(async res => { res.writableEnded = true; return { status: 201, body: {} }; })).toEqual([]);
-  });
-  it('an error answers 500 unless headers went out', async () => {
-    expect(await upload(async () => { throw new Error('disk'); })).toEqual([[500, { success: false, error: 'Error: disk' }]]);
-    expect(await upload(async res => { res.headersSent = true; throw new Error('disk'); })).toEqual([]);
   });
 });

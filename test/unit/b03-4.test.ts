@@ -1,5 +1,5 @@
 import http from 'http';
-import { AddressInfo } from 'net';
+import { testSocketPath } from './socket-path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -13,6 +13,7 @@ class Exit extends Error {
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse, ws: { send: (type: string, data: unknown) => void; closeAll: () => void }) => void;
 
 let server: http.Server;
+let sock = '';
 let wss: WebSocketServer;
 let handler: Handler;
 let out = '';
@@ -30,7 +31,8 @@ beforeEach(async () => {
   err = '';
   server = http.createServer((req, res) => handler(req, res, wsApi));
   wss = new WebSocketServer({ server, path: '/ws' });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  sock = testSocketPath('b03-4');
+  await new Promise<void>((r) => server.listen(sock, () => r()));
   vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Exit(code ?? 0); }) as never);
   vi.spyOn(process.stdout, 'write').mockImplementation(((s: string) => { out += s; return true; }) as never);
   vi.spyOn(process.stderr, 'write').mockImplementation(((s: string) => { err += s; return true; }) as never);
@@ -45,7 +47,7 @@ afterEach(async () => {
 });
 
 function client(): Client {
-  return new Client({ host: '127.0.0.1', port: (server.address() as AddressInfo).port });
+  return new Client({ socketPath: sock });
 }
 
 async function run(positionals: string[], flags: Record<string, string | boolean> = {}): Promise<number> {
@@ -154,10 +156,9 @@ describe('B03-4 dbm streams, lookups and polls', () => {
   });
 
   it('wait --until polls through a refused connection', async () => {
-    const port = (server.address() as AddressInfo).port;
     let n = 0;
     handler = (_q, res) => json(res, 200, { ready: true });
-    const c = new Client({ host: '127.0.0.1', port });
+    const c = new Client({ socketPath: sock });
     const orig = c.request.bind(c);
     c.request = ((...a: Parameters<Client['request']>) => (n++ === 0 ? Promise.reject(new Error('connect ECONNREFUSED')) : orig(...a))) as Client['request'];
     let code = -1;

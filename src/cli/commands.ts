@@ -3,7 +3,7 @@
  * holds no business logic. Uncurated or future routes are reachable via `api`.
  */
 
-import { Client, CliResponse } from './client';
+import { Client, CliResponse, SocketError } from './client';
 import { emit, printJson, fail, table, jsonMode, EXIT_OK, EXIT_ERR, EXIT_TIMEOUT, EXIT_USAGE } from './output';
 import { flagStr, flagInt } from './args';
 import { waitForEvent, pollUntil, WaitTimeoutError } from './waiter';
@@ -89,6 +89,7 @@ async function lifecycle(
       },
     );
   } catch (err) {
+    if (err instanceof SocketError) throw err;
     if (err instanceof WaitTimeoutError) {
       fail(`${err.message}; the operation may still be running (dbm bots info ${id})`, EXIT_TIMEOUT);
     }

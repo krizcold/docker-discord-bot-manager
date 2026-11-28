@@ -48,7 +48,7 @@ import { getFleetReplicationStatus, getJoinCode, removeCopyLogin as removeInLane
 import { REMOVE_BLOCK_SQL, ROLE_SETTINGS_RESET_SQL } from '../../src/instance/switchSql';
 import { lane, LIST_READS_OLD, resetLane } from './nm22-lane-fake';
 import http from 'http';
-import { AddressInfo } from 'net';
+import { testSocketPath } from './socket-path';
 import { Client } from '../../src/cli/client';
 import { dispatch } from '../../src/cli/commands';
 import { actionRows, DISABLE_QUESTION } from '../../src/cli/tui/actions';
@@ -1042,14 +1042,15 @@ describe('NM22 the delete\'s warning in the terminal and in `dbm bots delete` (R
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(body));
     });
-    await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+    const sock = testSocketPath('nm22-ui');
+    await new Promise<void>(r => server.listen(sock, () => r()));
     const exit = vi.spyOn(process, 'exit').mockImplementation(((c?: number) => { throw Object.assign(new Error('exit'), { exitCode: c ?? 0 }); }) as never);
     const o = vi.spyOn(process.stdout, 'write').mockImplementation(((s: string) => { out += s; return true; }) as never);
     const e = vi.spyOn(process.stderr, 'write').mockImplementation(((s: string) => { err += s; return true; }) as never);
     const tty = process.stdout.isTTY;
     process.stdout.isTTY = true;
     try {
-      await dispatch(new Client({ host: '127.0.0.1', port: (server.address() as AddressInfo).port }), ['bots', 'delete', 'b1'], flags);
+      await dispatch(new Client({ socketPath: sock }), ['bots', 'delete', 'b1'], flags);
     } catch (x) {
       if ((x as { exitCode?: number }).exitCode === undefined) throw x;
       code = (x as { exitCode: number }).exitCode;

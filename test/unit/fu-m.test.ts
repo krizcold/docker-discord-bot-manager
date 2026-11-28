@@ -1,5 +1,5 @@
 import http from 'http';
-import { AddressInfo } from 'net';
+import { testSocketPath } from './socket-path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
@@ -126,13 +126,15 @@ class Exit extends Error {
 describe('FU-M: bots build-logs exits apart on an idle frame that carries cutOp', () => {
   let server: http.Server;
   let frames: object[] = [];
+  let sock = '';
   beforeEach(async () => {
     server = http.createServer((_q, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`);
       res.end();
     });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    sock = testSocketPath('fu-m');
+    await new Promise<void>((r) => server.listen(sock, () => r()));
     vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Exit(code ?? 0); }) as never);
     vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never);
     vi.spyOn(process.stderr, 'write').mockImplementation((() => true) as never);
@@ -143,7 +145,7 @@ describe('FU-M: bots build-logs exits apart on an idle frame that carries cutOp'
     await new Promise<void>((r) => server.close(() => r()));
   });
   const run = async (): Promise<number> => {
-    const client = new Client({ host: '127.0.0.1', port: (server.address() as AddressInfo).port });
+    const client = new Client({ socketPath: sock });
     try { await dispatch(client, ['bots', 'build-logs', 'b1'], { json: true }); } catch (e) { if (e instanceof Exit) return e.code; throw e; }
     throw new Error('no exit');
   };

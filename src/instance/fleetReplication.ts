@@ -3,8 +3,8 @@
  *
  * Enable turns the manager-provisioned fleet Postgres into a replication-ready
  * primary: a pinned self-signed cert + ssl=on, a scram replication role and a
- * physical slot, an authored pg_hba (non-TLS stays private-subnet only, all
- * off-host access is hostssl), and a host-published port. Everything lives in
+ * physical slot, an authored pg_hba (TCP without TLS only from loopback and
+ * the kept addresses, all else hostssl), and a host-published port. Everything lives in
  * PGDATA via docker exec, so it survives container recreation and needs no
  * compose changes beyond the published port (synced on every start).
  *
@@ -48,15 +48,16 @@ const DEFAULT_SLOT_WAL_KEEP_MB = 4096;
 const PGDATA = '/var/lib/postgresql/data';
 const EXEC_TIMEOUT_MS = 30_000;
 
-// Non-TLS access is limited to docker's default address pools (172.16/12);
-// 10/8 and 192.168/16 are real-LAN ranges and deliberately absent - traffic
-// arriving through the published port keeps its LAN source address, so listing
-// them would let off-host clients skip TLS. Everything else is hostssl with
-// scram. First match wins. keptPlain holds the addresses outside 172.16/12 that
-// a running bot on a custom address pool may still dial its old URL from: they
-// keep non-TLS access until a start finds none of them connected that way
-// (narrowKeptPlainHba). The join login reaches only the postgres database, and no
-// machine login reaches template1 (R2); only machine logins replicate.
+// TCP without TLS is admitted only from loopback, inside the container. No
+// address pool is safe to trust: a port published on IPv6 without IPv6 NAT is
+// served by docker-proxy, whose connections arrive from the bridge gateway's
+// 172.x address whatever the client's real address is. Everything else is
+// hostssl with scram. First match wins. keptPlain holds the addresses of the
+// project's own containers that a running bot may still dial its old URL
+// from: they keep non-TLS access, one address each, until a start finds none
+// of them connected that way (narrowKeptPlainHba). The join login reaches only
+// the postgres database, and no machine login reaches template1 (R2); only
+// machine logins replicate.
 export function pgHbaContent(db: string, keptPlain: string[] = []): string {
   const kept = keptPlain.map(addr => {
     const cidr = `${addr}/${addr.includes(':') ? 128 : 32}`;
@@ -68,7 +69,7 @@ host    template1       ${JOIN_LOGIN},+${COPY_GROUP}  all             reject
 host    ${`"${db}"`.padEnd(15)} ${JOIN_LOGIN}               all             reject
 host    all             all             127.0.0.1/32            trust
 host    all             all             ::1/128                 trust
-host    all             all             172.16.0.0/12           scram-sha-256
+hostssl all             all             172.16.0.0/12           scram-sha-256
 ${kept}hostssl all             all             0.0.0.0/0               scram-sha-256
 hostssl replication     +${COPY_GROUP}    0.0.0.0/0               scram-sha-256
 `;
@@ -76,13 +77,12 @@ hostssl replication     +${COPY_GROUP}    0.0.0.0/0               scram-sha-256
 
 function admittedWithoutTls(addr: string): boolean {
   if (addr === '::1') return true;
-  const m = /^(?:::ffff:)?(\d+)\.(\d+)\.\d+\.\d+$/i.exec(addr);
-  if (!m) return false;
-  return Number(m[1]) === 127 || (Number(m[1]) === 172 && Number(m[2]) >= 16 && Number(m[2]) <= 31);
+  const m = /^(?:::ffff:)?(\d+)\.\d+\.\d+\.\d+$/i.exec(addr);
+  return m !== null && Number(m[1]) === 127;
 }
 
 /** The addresses of live TCP clients without TLS that the narrowed pg_hba would refuse on their next connection. */
-async function plainClientsOutsidePool(containerName: string): Promise<{ ok: true; addrs: string[] } | { ok: false; error: string }> {
+async function plainTcpClients(containerName: string): Promise<{ ok: true; addrs: string[] } | { ok: false; error: string }> {
   const read = await clusterSql(containerName,
     `SELECT COALESCE(string_agg(DISTINCT host(a.client_addr), ' '), '') FROM pg_stat_activity a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE a.client_addr IS NOT NULL AND NOT s.ssl;`);
   if (!read.ok) return { ok: false, error: read.stderr.trim() };
@@ -91,11 +91,11 @@ async function plainClientsOutsidePool(containerName: string): Promise<{ ok: tru
 }
 
 /**
- * The addresses outside 172.16/12 of the project's running containers other
- * than the sidecar: on a first Enable the bot may hold no connection at that
- * moment (its pool closes idle ones) and still dial without TLS later.
+ * The addresses of the project's running containers other than the sidecar:
+ * on a first Enable the bot may hold no connection at that moment (its pool
+ * closes idle ones) and still dial without TLS later.
  */
-function ownContainersOutsidePool(projectName: string, sidecarName: string): Promise<{ ok: true; addrs: string[] } | { ok: false; error: string }> {
+function ownContainerAddrs(projectName: string, sidecarName: string): Promise<{ ok: true; addrs: string[] } | { ok: false; error: string }> {
   return new Promise(resolve => {
     execFileGuarded('docker', ['ps', '-q', '--filter', `label=com.docker.compose.project=${projectName}`], { timeout: EXEC_TIMEOUT_MS }, (psErr, psOut, psStderr) => {
       if (psErr) return resolve({ ok: false, error: probeErrorTail(String(psStderr || psErr)) });
@@ -687,17 +687,16 @@ async function enableInLane(
   }
   const recordAtStart = fleetDbShape(fleetDb);
 
-  const live = await plainClientsOutsidePool(fleetDb.containerName);
+  const live = await plainTcpClients(fleetDb.containerName);
   if (!live.ok) return { success: false, error: `could not read which clients connect without TLS (replication was not set up): ${live.error}` };
-  // With a record, the bot already got the TLS URL at a start since, or its
-  // addresses are in keptPlain; only a start may drop a kept line.
-  let own: string[] = [];
-  if (!fleetDb.replication) {
-    const containers = await ownContainersOutsidePool(instance.sanitizedName, fleetDb.containerName);
-    if (!containers.ok) return { success: false, error: `could not read the addresses of this instance's containers (replication was not set up): ${containers.error}` };
-    own = containers.addrs;
-  }
-  const plain = { addrs: [...new Set([...live.addrs, ...(fleetDb.replication?.keptPlain ?? fleetDb.keptPlain ?? []), ...own])].sort() };
+  const containers = await ownContainerAddrs(instance.sanitizedName, fleetDb.containerName);
+  if (!containers.ok) return { success: false, error: `could not read the addresses of this instance's containers (replication was not set up): ${containers.error}` };
+  // Only this project's containers keep non-TLS access: any other live client
+  // (the bridge gateway docker-proxy connects from, for one) is not the bot on
+  // its old URL. With a record, the bot already got the TLS URL at a start
+  // since, or its addresses are in keptPlain; only a start may drop a kept line.
+  const own = new Set(containers.addrs);
+  const plain = { addrs: [...new Set([...live.addrs.filter(a => own.has(a)), ...(fleetDb.replication?.keptPlain ?? fleetDb.keptPlain ?? []), ...(fleetDb.replication ? [] : containers.addrs)])].sort() };
 
   const previousCertHost = fleetDb.replication?.certHost;
   const cert = await ensureServerCert(fleetDb.containerName, host, previousCertHost);
@@ -774,8 +773,7 @@ async function enableInLane(
   // The stored URL stays the container-name form (the public form cannot
   // hairpin from containers sharing a docker network with the sidecar, which
   // includes this instance's own bot). TLS on it too (ssl=on just activated): the authored pg_hba
-  // accepts non-TLS only from 172.16/12, and a docker daemon with custom
-  // address pools allocates outside it; hostssl covers every subnet.
+  // admits non-TLS TCP only from loopback and the kept addresses.
   const changed = `the database already has the join login, this machine's own login, ssl, the WAL settings, the server certificate${certRotated ? ' (a new one)' : ''} and the managed pg_hba`;
   if (fleetDbShape(containerManager.getBot(instance.id)?.fleetDb) !== recordAtStart) {
     return { success: false, certRotated, error: `The instance's database record changed while this Enable ran, so the record and the database URL were not written; ${changed}. Check the Replication section, then press Enable again` };
@@ -923,7 +921,7 @@ async function disableInLane(
     return { success: false, error: "The instance's database record changed while this Disable ran, so the record and the database URL were not written; the slots are dropped and the join login and the machines' logins are closed. Check the Replication section, then press Disable replication again to finish it" };
   }
   // ssl=on and the authored pg_hba survive the disable, so the local form
-  // keeps TLS (see the enable-side note on custom address pools).
+  // keeps TLS.
   // The bot may still dial its old non-TLS URL until it restarts, so the lines stay until a start narrows them.
   const keptPlain = fleetDb.replication.keptPlain ?? [];
   const plainKept = keptPlain.length > 0 ? { plainClientsKept: keptPlain.length } : {};
@@ -956,7 +954,7 @@ export async function narrowKeptPlainHba(botId: string): Promise<string | null> 
   const notNarrowed = 'the database still admits non-TLS connections from the addresses Enable kept, and the next start tries again';
   const fenced = await fenceLinesRefusal(fleetDb.containerName);
   if (fenced) return `pg_hba was not narrowed: ${fenced}; ${notNarrowed}`;
-  const live = await plainClientsOutsidePool(fleetDb.containerName);
+  const live = await plainTcpClients(fleetDb.containerName);
   if (!live.ok) return `Could not read which clients connect to the database without TLS (${live.error}), so ${notNarrowed}`;
   const plain = { addrs: live.addrs.filter(a => keptPlain.includes(a)) };
   const hbaFile = `${PGDATA}/pg_hba.conf`;
@@ -976,7 +974,7 @@ export async function narrowKeptPlainHba(botId: string): Promise<string | null> 
     console.warn(`[FleetReplication] ${botId}: pg_hba is narrowed, but the record could not be updated: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (plain.addrs.length > 0) {
-    return `${plain.addrs.length} client(s) still connect to the database without TLS from outside 172.16.0.0/12, so the database keeps admitting them that way; the next start checks again`;
+    return `${plain.addrs.length} client(s) still connect to the database without TLS, so the database keeps admitting them that way; the next start checks again`;
   }
   return null;
 }

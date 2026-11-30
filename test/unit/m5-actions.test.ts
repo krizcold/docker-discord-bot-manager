@@ -62,7 +62,7 @@ describe('m5 the texts', () => {
   it('Enable: success with and without the URL kept, every note, refusal, page fallback and no answer', () => {
     expect(enableOutcome({ ok: true, value: { success: true } }).text).toBe('Replication enabled. Restart the instance to publish the port and apply the new database URL.');
     expect(enableOutcome({ ok: true, value: { success: true, certRotated: true, plainClientsKept: 2, urlKept: 'Kept.', addressesText: ' Took it.' } }).text)
-      .toBe('Replication enabled. Restart the instance to publish the port. A new server certificate was installed: every other machine needs the new join code. The database keeps admitting connections without TLS from 2 address(es) outside 172.16.0.0/12 that the bot may still use on its old URL, until a start finds none of them connected that way. Kept. Took it.');
+      .toBe('Replication enabled. Restart the instance to publish the port. A new server certificate was installed: every other machine needs the new join code. The database keeps admitting connections without TLS from 2 address(es) that the bot may still use on its old URL, until a start finds none of them connected that way. Kept. Took it.');
     expect(enableOutcome({ ok: true, value: { success: false, error: 'Invalid port' } })).toEqual({ ok: false, text: 'Invalid port' });
     expect(enableOutcome({ ok: true, value: { success: false } }).text).toBe('Failed to enable replication');
     expect(enableOutcome({ ok: null, text: 'socket hang up' }).text).toBe('No answer from the manager (socket hang up); the replication change may still be running. Check its state before trying again.');
@@ -77,7 +77,7 @@ describe('m5 the texts', () => {
     expect(dropOutcome('s1', { ok: true, value: {} }).text).toBe('Failed to drop the slot');
     expect(dropOutcome('s1', { ok: null, text: 'x' }).text).toContain('the slot drop may still be running');
     expect(disableOutcome({ ok: true, value: { success: true, urlKept: 'U.', plainClientsKept: 1, addressesText: ' A.' } }).text)
-      .toBe('Replication disabled. Restart the instance to apply. U. The database keeps admitting connections without TLS from 1 address(es) outside 172.16.0.0/12 that the bot may still use on its old URL, until a start finds none of them connected that way. A.');
+      .toBe('Replication disabled. Restart the instance to apply. U. The database keeps admitting connections without TLS from 1 address(es) that the bot may still use on its old URL, until a start finds none of them connected that way. A.');
     expect(disableOutcome({ ok: true, value: { success: false } }).text).toBe('Failed to disable replication');
     expect(seedCancelOutcome({ ok: true, value: { success: true } }).text).toBe('Cancel requested');
     expect(seedCancelOutcome({ ok: true, value: { success: true, dismissed: true } }).text).toBe('Dismissed');

@@ -45,7 +45,7 @@ describe('the WAL bound toast reports what its Enable changed', () => {
 
   it('says which addresses the database keeps admitting without TLS, claiming no live connection', async () => {
     const [[, text]] = await applyBound({ success: true, restartRequired: true, certRotated: false, plainClientsKept: 1 });
-    expect(text).toMatch(/database keeps admitting connections without TLS from 1 address\(es\) outside 172\.16\.0\.0\/12 that the bot may still use on its old URL, until a start finds none of them connected that way/);
+    expect(text).toMatch(/database keeps admitting connections without TLS from 1 address\(es\) that the bot may still use on its old URL, until a start finds none of them connected that way/);
     expect(text).not.toMatch(/is still connected/);
     expect(text).not.toMatch(/certificate/);
   });

@@ -252,16 +252,18 @@ describe('certRotated says whether a pair was installed over an existing one', (
 });
 
 describe('a running bot on its old URL keeps reaching its database', () => {
-  it('keeps a non-TLS line for a client outside 172.16/12 and records it', async () => {
-    h.plainClients = '10.5.0.7 172.18.0.3 127.0.0.1';
+  it('keeps a non-TLS line for a live non-TLS client that is one of the project\'s containers, 172.16/12 included, and records it', async () => {
+    writeRegistry({ fleetDb: { ...fleetDb, replication } });
+    h.plainClients = '10.5.0.7 172.17.0.1 172.18.0.3 127.0.0.1';
+    h.projectContainers = 'c1\nc2\n';
+    h.containerAddrs = '/bot1 172.18.0.3  \n/bot1-fleet-postgres 172.18.0.2  \n';
     const res = await enable();
     expect(res.success).toBe(true);
     expect(res.plainClientsKept).toBe(1);
     const hba = hbaWrites()[0].stdin;
-    expect(hba).toMatch(/^host +all +all +10\.5\.0\.7\/32 +scram-sha-256$/m);
-    expect(hba).not.toMatch(/172\.18\.0\.3/);
-    expect(hba.indexOf('10.5.0.7')).toBeLessThan(hba.indexOf('hostssl'));
-    expect(bot().fleetDb!.replication!.keptPlain).toEqual(['10.5.0.7']);
+    expect(hba).toBe(fleetReplication.pgHbaContent('smdb', ['172.18.0.3']));
+    expect(hba).not.toMatch(/10\.5\.0\.7|172\.17\.0\.1/);
+    expect(bot().fleetDb!.replication!.keptPlain).toEqual(['172.18.0.3']);
   });
 
   it('keeps a recorded line on a re-Enable while the bot holds no connection', async () => {
@@ -295,8 +297,17 @@ describe('a running bot on its old URL keeps reaching its database', () => {
     expect(ran(/ROLE smdb_join/)).toEqual([]);
   });
 
-  it('writes the narrowed pg_hba when no client is outside the pool', async () => {
-    h.plainClients = '172.20.0.5';
+  it('keeps a line for the instance\'s own container inside 172.16/12 on a first Enable', async () => {
+    h.projectContainers = 'c1\nc2\n';
+    h.containerAddrs = '/bot1 172.19.0.3  \n/bot1-fleet-postgres 172.19.0.2  \n';
+    const res = await enable();
+    expect(res.plainClientsKept).toBe(1);
+    expect(hbaWrites()[0].stdin).toBe(fleetReplication.pgHbaContent('smdb', ['172.19.0.3']));
+    expect(bot().fleetDb!.replication!.keptPlain).toEqual(['172.19.0.3']);
+  });
+
+  it('writes the narrowed pg_hba when the only non-TLS client is on loopback', async () => {
+    h.plainClients = '127.0.0.1';
     const res = await enable();
     expect(res.plainClientsKept).toBeUndefined();
     expect(hbaWrites()[0].stdin).toBe(fleetReplication.pgHbaContent('smdb'));

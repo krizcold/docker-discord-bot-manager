@@ -3184,7 +3184,7 @@
       let notes = '';
       if (res.certRotated) notes += ' A new server certificate was installed: every other machine needs the new join code.';
       if (res.plainClientsKept) {
-        notes += ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) outside 172.16.0.0/12 that the bot may still use on its old URL, until a start finds none of them connected that way.`;
+        notes += ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.`;
       }
       if (res.urlKept) notes += ` ${res.urlKept}`;
       return notes + (res.addressesText || '');
@@ -3256,7 +3256,7 @@
       if (btn) btn.disabled = true;
       try {
         const res = await api('POST', `/bots/${botId}/fleet-replication`, { enabled: false });
-        const keptNote = res.plainClientsKept ? ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) outside 172.16.0.0/12 that the bot may still use on its old URL, until a start finds none of them connected that way.` : '';
+        const keptNote = res.plainClientsKept ? ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.` : '';
         const urlNote = res.urlKept ? ` ${res.urlKept}` : '';
         if (res.success && res.warning) {
           showMessage('error', `${res.warning}. Restart the instance to apply.${urlNote}${keptNote}`);

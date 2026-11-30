@@ -209,7 +209,7 @@ describe('m5 Enable replication', () => {
     await v.until('No answer from the manager (the reply was not JSON, HTTP 502)');
     next = enabledBody({ urlKept: URL_KEPT_E, plainClientsKept: 2 });
     await v.press(ENTER);
-    await v.until(`Replication enabled. Restart the instance to publish the port. The database keeps admitting connections without TLS from 2 address(es) outside 172.16.0.0/12 that the bot may still use on its old URL, until a start finds none of them connected that way. ${URL_KEPT_E}`);
+    await v.until(`Replication enabled. Restart the instance to publish the port. The database keeps admitting connections without TLS from 2 address(es) that the bot may still use on its old URL, until a start finds none of them connected that way. ${URL_KEPT_E}`);
     expect(calls(f, 'POST', REPL).map((c) => c.body)).toEqual(Array(5).fill({ enabled: true, publicHost: 'h1', hostPort: 99999, slotWalKeepMb: 64 }));
   });
 });

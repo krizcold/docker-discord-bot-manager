@@ -218,7 +218,7 @@ export function enableNotes(res: ReplicationAnswer): string {
   let notes = '';
   if (res.certRotated) notes += ' A new server certificate was installed: every other machine needs the new join code.';
   if (res.plainClientsKept) {
-    notes += ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) outside 172.16.0.0/12 that the bot may still use on its old URL, until a start finds none of them connected that way.`;
+    notes += ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.`;
   }
   if (res.urlKept) notes += ` ${res.urlKept}`;
   return notes + (res.addressesText || '');
@@ -304,7 +304,7 @@ export function disableOutcome(r: Outcome<ReplicationAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('replication change', r.text) };
   if (r.ok === false) return { ok: false, text: r.text || 'Failed to disable replication' };
   const res = r.value;
-  const keptNote = res.plainClientsKept ? ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) outside 172.16.0.0/12 that the bot may still use on its old URL, until a start finds none of them connected that way.` : '';
+  const keptNote = res.plainClientsKept ? ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.` : '';
   const urlNote = res.urlKept ? ` ${res.urlKept}` : '';
   if (res.success === true) return { ok: true, text: `Replication disabled. Restart the instance to apply.${urlNote}${keptNote}${res.addressesText || ''}` };
   return { ok: false, text: res.error || 'Failed to disable replication' };

@@ -296,7 +296,7 @@ describe('refreshJoin', () => {
     writeRegistry({ fleetJoin: fakeJoinRecord() });
     docker.addressFail = 'ERROR: x';
     await refreshJoin(bot());
-    expect(bot().fleetJoin?.addressesError).toBe('The list of the other databases could not be read from the main (ERROR: x); the manager tries again every hour.');
+    expect(bot().fleetJoin?.addressesError).toBe('The list of the other databases could not be read from the main (ERROR: x); the manager tries again within 5 minutes.');
   });
   it('registers the copy and logs nothing when it is added', async () => {
     writeRegistry({ fleetJoin: fakeJoinRecord(), fleetDbReplica: REPLICA });

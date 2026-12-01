@@ -217,7 +217,7 @@ export interface ReplicationAnswer {
 // fleetReplEnableNotes (:2954).
 export function enableNotes(res: ReplicationAnswer): string {
   let notes = '';
-  if (res.certRotated) notes += ' A new server certificate was installed: every other machine needs the new join code.';
+  if (res.certRotated) notes += ' Another server certificate was installed: every other machine that does not hold it needs the new join code.';
   if (res.plainClientsKept) {
     notes += ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.`;
   }

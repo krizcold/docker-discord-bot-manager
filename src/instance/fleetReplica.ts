@@ -12,7 +12,6 @@
 import { startProcess, execFileGuarded } from '../docker/processStart';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import * as containerManager from '../docker/containerManager';
 import * as dockerClient from '../docker/dockerClient';
@@ -23,6 +22,7 @@ import * as dbLogin from './dbLogin';
 import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
+import { keepFound, keptPair, newPair, PAIR_READ_SCRIPT, seedPair } from './serverCert';
 import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, JOIN_LOGIN, joinOwed, parseGenRow, pushReceivedSql } from './switchSql';
 import { findAppCapabilities, CompanionDbSpec } from '../config/appCapabilities';
 import { capabilityRefusal } from './appHookClient';
@@ -401,6 +401,23 @@ function managerReplicaExec(containerName: string, sql: string): Promise<{ ok: b
   return replicaExec(containerName, dbLogin.clusterPsql(containerName, sql).args.slice(2));
 }
 
+/**
+ * Keeps the server certificate pair a database here serves before a lane clears or removes that database: from its
+ * running container, else from its volume when no usable pair is kept. A pair that cannot be read stops nothing. `host`
+ * is the address it serves at; a copy without one has no pair to keep.
+ */
+async function keepServedPair(botId: string, host: string | undefined, from: { container?: string; volume?: string }, mainFp?: string): Promise<void> {
+  if (!host) return;
+  if (from.container) {
+    const read = await replicaExec(from.container, ['sh', '-c', PAIR_READ_SCRIPT]);
+    if (read.ok && keepFound(botId, read.stdout, host, mainFp)) return;
+  }
+  if (!from.volume || keptPair(botId, host).pair) return;
+  if (await dockerVolumeState(from.volume) !== 'exists') return;
+  const read = await volExec(from.volume, PAIR_READ_SCRIPT);
+  if (read.ok) keepFound(botId, read.stdout, host, mainFp);
+}
+
 type ParsedDsn = PrimaryLogin;
 
 function certFilePath(botId: string): string {
@@ -677,7 +694,7 @@ function startProvisioning(
       assertVolumeOwnedHere(instance.id, record.volume);
       if (preflight) await preflight(ctx);
       try {
-        await runProvisioning(instance, record, login, certPem, purpose, confirmVolume, ctx);
+        await runProvisioning(instance, record, login, certPem, purpose, confirmVolume, ctx, intake.join.fp);
       } catch (err) {
         // A record still naming this slot means the standby's own copy survived
         // and may yet stream on it; anything else leaves it retaining WAL for a
@@ -1004,7 +1021,7 @@ function assertVolumeOwnedHere(botId: string, volume: string): void {
   if (shared) throw new Error(`the seed stopped before clearing the replica volume ${volume}: ${shared}`);
 }
 
-async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaRecord, dsn: ParsedDsn, certPem: string, purpose: FleetReplicaSeedPurpose, confirmVolume: string | undefined, ctx: SeedRunContext): Promise<void> {
+async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaRecord, dsn: ParsedDsn, certPem: string, purpose: FleetReplicaSeedPurpose, confirmVolume: string | undefined, ctx: SeedRunContext, intakeFp: string): Promise<void> {
   const hostCertPath = hostCertPathFor(instance.id);
   const seedName = seedContainerName(instance);
 
@@ -1058,6 +1075,11 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
     throw new Error(`could not prepare the replication slot on the primary: ${reason}`);
   }
 
+  // A cleared copy's volume can hold the main's pair, which a seed that stopped half way copied with its data.
+  if (containerManager.getBot(instance.id)?.fleetDbReplica?.copyCleared !== true) {
+    await keepServedPair(instance.id, record.publicHost, { volume: record.volume }, intakeFp);
+  }
+
   // The slot is ready before anything is deleted, so a main that refuses it refuses with the copy still whole.
   throwIfCancelled(instance.id);
   saveSeed(instance.id, { committed: true });
@@ -1102,18 +1124,14 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
   if (!conf.ok) throw new Error(`primary_conninfo write failed: ${conf.stderr.trim()}`);
 
   // The byte-copied PGDATA carries the PRIMARY's server cert (naming the
-  // primary's host); replace it with one naming THIS machine's endpoint.
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-replica-cert-'));
-  try {
-    const gen = await generateCertPair(dir, record.certHost);
-    if (!gen.ok) throw new Error(`standby cert generation failed: ${gen.error}`);
-    for (const file of ['server.key', 'server.crt']) {
-      const content = fs.readFileSync(path.join(dir, file), 'utf-8');
-      const res = await volExec(record.volume, `cat > ${PGDATA}/${file} && chown postgres:postgres ${PGDATA}/${file} && chmod 600 ${PGDATA}/${file}`, content);
-      if (!res.ok) throw new Error(`standby cert install failed (${file}): ${res.stderr.trim()}`);
-    }
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+  // primary's host); replace it with the one naming THIS machine's endpoint,
+  // which stays the same across rebuilds so the other machines keep trusting it.
+  // Without an address no other machine connects here, and the kept pair is the address's.
+  const own = record.publicHost ? await seedPair(instance.id, record.certHost, generateCertPair) : await newPair(record.certHost, generateCertPair);
+  if (!own.ok) throw new Error(`standby cert generation failed: ${own.error}`);
+  for (const [file, content] of [['server.key', own.pair.key], ['server.crt', own.pair.cert]]) {
+    const res = await volExec(record.volume, `cat > ${PGDATA}/${file} && chown postgres:postgres ${PGDATA}/${file} && chmod 600 ${PGDATA}/${file}`, content);
+    if (!res.ok) throw new Error(`standby cert install failed (${file}): ${res.stderr.trim()}`);
   }
 
   saveSeed(instance.id, { phase: 'starting' });
@@ -1166,6 +1184,7 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
     }
     ctx.notes.push(`${note} ${joined.message}`);
   }
+  markListDue(instance.id);
   const fresh = containerManager.getBot(instance.id) ?? instance;
   if (!storedJoin(fresh)) {
     // No hourly retry runs without a readable join code, so nothing here promises one.
@@ -1176,7 +1195,7 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
   }
   if (record.publicHost) {
     const registered = await registerOwnCopy(fresh, certPem);
-    if (registered) ctx.notes.push(`The copy runs, but its address could not be added to the main's list (${registered}).${ADDRESS_TAKEN_RE.test(registered) ? '' : ' The manager tries again every hour.'}`);
+    if (registered) ctx.notes.push(`The copy runs, but its address could not be added to the main's list (${registered}).${ADDRESS_TAKEN_RE.test(registered) ? '' : ' The manager tries again within 5 minutes.'}`);
   }
   try {
     const written = await writeEnvList(instance.id);
@@ -1188,6 +1207,18 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
     }
   } catch (err) {
     ctx.notes.push(`The join code is saved, but the Database URL could not be written (${errorText(err)}). The manager writes it again within 5 minutes; press Join again to try now.`);
+  }
+}
+
+/** The watcher's next check reads the main's address list, whatever the time of the last read. */
+function markListDue(botId: string): void {
+  const join = containerManager.getBot(botId)?.fleetJoin;
+  if (!join?.addressesReadAt) return;
+  const { addressesReadAt: _read, ...due } = join;
+  try {
+    containerManager.updateInstanceFleetJoin(botId, due);
+  } catch (err) {
+    console.warn(`[FleetReplica] ${botId}: the address list could not be marked for a new read (${errorText(err)}); the hourly read still runs`);
   }
 }
 
@@ -1264,6 +1295,7 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
   // Claimed in the same synchronous segment as the check above: a seed, build
   // or adopt entering during the docker rm then refuses on isBotBusy.
   return containerManager.withExternalBotOp(instance.id, 'replica-remove', async (): Promise<{ success: boolean; error?: string; needsConfirm?: boolean; warning?: string }> => {
+    if (rec.copyCleared !== true) await keepServedPair(instance.id, rec.publicHost, { container: rec.containerName, volume: rec.volume }, storedJoin(instance)?.fp);
     const removed = await containerManager.removeFleetDbReplicaService(instance.id, rec.containerName);
     if (!removed.success) return { success: false, error: `${removed.error}; the standby record was kept, so Remove can be retried` };
     let recordCleared = false;
@@ -1655,6 +1687,8 @@ export async function reseedStalePrimary(
       if (envManager.getEnvVarsWithStatus(instance.id).corrupt) {
         throw new Error('the env store corrupted while the safety dump ran (a copy is kept beside it as storage.json.corrupt-<time> when it could be read); nothing was destroyed - restore it and retry');
       }
+      // At the old main's own address: a rejoin without an address keeps that pair for a later one with it.
+      await keepServedPair(instance.id, fleetDb.replication?.certHost ?? record.publicHost, { container: fleetDb.containerName, volume: fleetDb.volume }, main.fp);
       // The dump above takes minutes, so a cancel filed during it is honoured
       // here, with the sidecar running and the record intact.
       throwIfCancelled(instance.id);
@@ -2431,6 +2465,7 @@ function reseedPreflight(instance: InstanceConfig, rec: FleetDbReplicaRecord, re
       if (!dump.success) throw new Error(`the safety dump of the copy failed, so nothing was deleted: ${dump.error}`);
       ctx.safetyDump = dump.file;
       saveSafetyDump(instance.id, dump.file, !!recheck);
+      await keepServedPair(instance.id, rec.publicHost, { container: rec.containerName }, storedJoin(instance)?.fp);
     }
     throwIfCancelled(instance.id);
     ctx.serviceOut = true;

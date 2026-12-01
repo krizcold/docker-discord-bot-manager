@@ -48,6 +48,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ensureClientImage, ensureProbeCert, mainProbe, probeFailureText, readAddresses, unreachableText } from '../../src/instance/fleetJoin';
 import { COPY_SESSION_OPTIONS } from '../../src/instance/dbLogin';
+import { GEN_READ_SQL } from '../../src/instance/switchSql';
 import { FIXTURE_FP, FIXTURE_PEM, fakeJoin } from './join-fake';
 
 const instance = { id: 'b1', sanitizedName: 'b1', fleetLogin: { password: 'Own-Machine-Secret-01' } } as any;
@@ -175,9 +176,10 @@ describe('readAddresses', () => {
     await read([]);
     expect(h.execs[0].args).toEqual(['rm', '-f', 'b1-fleet-join-list']);
     const a = h.spawns[0].args;
-    expect(a.slice(0, a.length - 1)).toEqual(['run', '--rm', '--name', 'b1-fleet-join-list', '-e', 'PGPASSWORD', '-v', mount,
+    expect(a.slice(0, a.length - 3)).toEqual(['run', '--rm', '--name', 'b1-fleet-join-list', '-e', 'PGPASSWORD', '-v', mount,
       '--entrypoint', 'psql', 'postgres:16-alpine', '-X', dsn, '-v', 'ON_ERROR_STOP=1', '-Atc']);
-    expect(a.at(-1)).toContain('FROM smdb_manager.addresses a');
+    expect(a.at(-3)).toContain('FROM smdb_manager.addresses a');
+    expect(a.slice(-2)).toEqual(['-c', GEN_READ_SQL]);
   });
 
   it('keeps a valid row with its slot, the trimmed certificate and a default machine name', async () => {

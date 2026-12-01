@@ -3182,7 +3182,7 @@
     // kept non-TLS line are independent facts.
     function fleetReplEnableNotes(res) {
       let notes = '';
-      if (res.certRotated) notes += ' A new server certificate was installed: every other machine needs the new join code.';
+      if (res.certRotated) notes += ' Another server certificate was installed: every other machine that does not hold it needs the new join code.';
       if (res.plainClientsKept) {
         notes += ` The database keeps admitting connections without TLS from ${res.plainClientsKept} address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.`;
       }
@@ -3567,9 +3567,10 @@
     function joinStateHtml(join) {
       if (!join) return '';
       const unread = join.codeUnreadable ? `<div class="error-message">The stored join code no longer decrypts (the manager encryption key changed or was lost); paste the join code again.</div>` : '';
+      const listSource = join.listSource ? `<div class="env-tip">${escapeHtml(join.listSource)}</div>` : '';
       const listErr = join.addressesError ? `<div class="error-message">${escapeHtml(join.addressesError)}</div>` : '';
       if (join.owed) return `<div class="error-message">${escapeHtml(join.owed)}</div>${listErr}`;
-      return `<div class="env-tip">Joined the main at <b>${escapeHtml(join.host)}:${Number(join.port)}</b> (${escapeHtml(join.machine)}).</div>${unread}${listErr}`;
+      return `<div class="env-tip">Joined the main at <b>${escapeHtml(join.host)}:${Number(join.port)}</b> (${escapeHtml(join.machine)}).</div>${listSource}${unread}${listErr}`;
     }
 
     // The outcome of one owner message about this copy (held or stopped); empty while it waits for its first send.

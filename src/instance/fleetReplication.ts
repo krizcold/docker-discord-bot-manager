@@ -19,8 +19,6 @@
  */
 
 import { startProcess, execFileGuarded } from '../docker/processStart';
-import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import * as containerManager from '../docker/containerManager';
 import * as envManager from '../env/manager';
@@ -33,6 +31,7 @@ import * as fleetBackupGuards from './fleetBackupGuards';
 import * as dbLogin from './dbLogin';
 import { certFingerprint, encodeJoinCode, machineText, splitBackendUrls } from '../config/joinCode';
 import { AddressesOutcome, sendAddresses } from './fleetJoin';
+import { keepPair, keptPair, logNewPair, newPair, pairFault, PAIR_READ_SCRIPT, parsePair } from './serverCert';
 import { hasHostParam, namesDatabaseOf, readDatabaseUrl, URL_FORM } from '../config/databaseUrl';
 import {
   ADDRESS_DDL_SQL, COMMITTING_SQL, COPY_GROUP, COPY_LOGIN_RE, COPY_ROLES_READ_SQL, JOIN_LOGIN, LOGINS_READ_SQL, OWN_ADDRESS_SQL, REMOVE_BLOCK_SQL,
@@ -409,19 +408,31 @@ export function generateCertPair(dir: string, publicHost: string): Promise<{ ok:
 }
 
 /**
- * Generate (manager-side; the sidecar image has no openssl) and install the
- * pinned cert pair into PGDATA when absent or when the host it names changed.
- * The caller's pg_reload_conf picks the new pair up (ssl files reload on
+ * Install the pinned cert pair into PGDATA when absent or when the host it
+ * names changed: the instance's kept pair when it names the host, else one
+ * generated here (the sidecar image has no openssl) and kept. With `botId` a
+ * pair found in place that can serve at the host is the one kept, so it always
+ * wins over an older kept one; without it (Start on a new database's interim
+ * pair) nothing is kept or used. The caller's pg_reload_conf picks the new pair up (ssl files reload on
  * sighup). `certHost` is the record's memory of what the cert names.
  * Both files are written under .new names and renamed into place only once
  * both are written, so a failed write leaves the installed pair as it was; a
  * .new file left behind marks an install that stopped between the renames and
- * forces a fresh pair. rotated: a pair was installed over an existing cert.
+ * forces an install. rotated: another pair was installed over an existing cert.
  */
-async function ensureServerCert(containerName: string, publicHost: string, certHost: string | undefined, again = 'press Enable again'): Promise<{ error: string | null; rotated: boolean }> {
+async function ensureServerCert(containerName: string, publicHost: string, certHost: string | undefined, opts: { botId?: string; again?: string } = {}): Promise<{ error: string | null; rotated: boolean }> {
+  const { botId, again = 'press Enable again' } = opts;
   const crt = `${PGDATA}/server.crt`;
   const key = `${PGDATA}/server.key`;
-  if (certHost === publicHost) {
+  const read = botId ? await dbExec(containerName, ['sh', '-c', PAIR_READ_SCRIPT]) : null;
+  const inPlace = read?.ok ? parsePair(read.stdout) : null;
+  const fault = inPlace ? pairFault(inPlace, publicHost) : null;
+  if (botId && inPlace && fault === null) {
+    keepPair(botId, inPlace);
+    return { error: null, rotated: false };
+  }
+  // With the host unchanged, a pair that is there but did not read is left alone.
+  if (certHost === publicHost && fault === null) {
     const present = await dbExec(containerName, ['sh', '-c', `test -f ${crt} && test -f ${key} && test ! -e ${crt}.new && test ! -e ${key}.new`]);
     if (present.ok) return { error: null, rotated: false };
   }
@@ -429,30 +440,41 @@ async function ensureServerCert(containerName: string, publicHost: string, certH
   // operator standbys may need the new block is the safe side.
   const had = await dbExec(containerName, ['test', '-f', crt]);
   const hadCert = had.ok || had.stderr.trim() !== '';
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-cert-'));
-  try {
-    const gen = await generateCertPair(dir, publicHost);
-    if (!gen.ok) return { error: `certificate generation failed: ${gen.error}`, rotated: false };
-    const keyPem = fs.readFileSync(path.join(dir, 'server.key'), 'utf-8');
-    const crtPem = fs.readFileSync(path.join(dir, 'server.crt'), 'utf-8');
+  const kept = botId ? keptPair(botId, publicHost) : { pair: null, fault: null };
+  let pair = kept.pair;
+  let rotated = hadCert;
+  if (pair) {
+    // A cert in place that does not read counts as another one, the same safe side.
+    const before = hadCert ? await dbExec(containerName, ['cat', crt]) : null;
+    if (before?.ok && sameCertificate(before.stdout, pair.cert)) rotated = false;
+  } else {
+    const made = await newPair(publicHost, generateCertPair);
+    if (!made.ok) return { error: `certificate generation failed: ${made.error}`, rotated: false };
+    pair = made.pair;
     try {
-      if (!new crypto.X509Certificate(crtPem).checkPrivateKey(crypto.createPrivateKey(keyPem))) {
+      if (!new crypto.X509Certificate(pair.cert).checkPrivateKey(crypto.createPrivateKey(pair.key))) {
         return { error: 'the generated key does not match the generated certificate (nothing was installed)', rotated: false };
       }
     } catch (err) {
       return { error: `the generated certificate pair could not be read (nothing was installed): ${err instanceof Error ? err.message : String(err)}`, rotated: false };
     }
-    for (const [file, content] of [[key, keyPem], [crt, crtPem]]) {
-      const put = await dbExec(containerName, ['sh', '-c',
-        `cat > ${file}.new && chown postgres:postgres ${file}.new && chmod 600 ${file}.new`], content);
-      if (!put.ok) return { error: `certificate install failed (${path.posix.basename(file)}; the installed pair was not changed): ${put.stderr.trim()}`, rotated: false };
+    if (botId) {
+      logNewPair(botId, publicHost, kept.fault, fault);
+      keepPair(botId, pair);
     }
-    const swap = await dbExec(containerName, ['sh', '-c', `mv -f ${key}.new ${key} && mv -f ${crt}.new ${crt}`]);
-    if (!swap.ok) return { error: `certificate install failed while moving the new pair into place, so the key and certificate on disk may not match (the configuration was not reloaded; ${again} to install a fresh pair): ${swap.stderr.trim()}`, rotated: false };
-    return { error: null, rotated: hadCert };
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  for (const [file, content] of [[key, pair.key], [crt, pair.cert]]) {
+    const put = await dbExec(containerName, ['sh', '-c',
+      `cat > ${file}.new && chown postgres:postgres ${file}.new && chmod 600 ${file}.new`], content);
+    if (!put.ok) return { error: `certificate install failed (${path.posix.basename(file)}; the installed pair was not changed): ${put.stderr.trim()}`, rotated: false };
+  }
+  const swap = await dbExec(containerName, ['sh', '-c', `mv -f ${key}.new ${key} && mv -f ${crt}.new ${crt}`]);
+  if (!swap.ok) return { error: `certificate install failed while moving the new pair into place, so the key and certificate on disk may not match (the configuration was not reloaded; ${again} to install a fresh pair): ${swap.stderr.trim()}`, rotated: false };
+  return { error: null, rotated };
+}
+
+function sameCertificate(a: string, b: string): boolean {
+  try { return certFingerprint(a) === certFingerprint(b); } catch { return false; }
 }
 
 export const LOCAL_TLS_TIMING = { tryMs: 10_000, gapMs: 500, deadlineMs: 10_000 };
@@ -539,7 +561,7 @@ export async function ensureLocalTls(containerName: string): Promise<{ why: stri
     if (pair === 'complete') {
       mayBeOn = true;
     } else {
-      const cert = await ensureServerCert(containerName, 'localhost', undefined, 'run it again');
+      const cert = await ensureServerCert(containerName, 'localhost', undefined, { again: 'run it again' });
       if (cert.error) return { why: cert.error, off: true };
     }
     const limit = `${dbLogin.PSQL_TIMEOUT_MS / 1000} s`;
@@ -699,13 +721,13 @@ async function enableInLane(
   const plain = { addrs: [...new Set([...live.addrs.filter(a => own.has(a)), ...(fleetDb.replication?.keptPlain ?? fleetDb.keptPlain ?? []), ...(fleetDb.replication ? [] : containers.addrs)])].sort() };
 
   const previousCertHost = fleetDb.replication?.certHost;
-  const cert = await ensureServerCert(fleetDb.containerName, host, previousCertHost);
+  const cert = await ensureServerCert(fleetDb.containerName, host, previousCertHost, { botId: instance.id });
   if (cert.error) return { success: false, error: cert.error };
   const certRotated = cert.rotated;
   const failed = (error: string): EnableResult => ({
     success: false,
     certRotated,
-    error: certRotated ? `${error} (a new server certificate is already installed and the database loads it at its next reload or restart; every other machine then needs the new join code)` : error,
+    error: certRotated ? `${error} (another server certificate is already installed and the database loads it at its next reload or restart; every other machine that does not hold it then needs the new join code)` : error,
   });
 
   const password = instance.fleetDb?.replication?.password || crypto.randomBytes(24).toString('base64url');
@@ -774,7 +796,7 @@ async function enableInLane(
   // hairpin from containers sharing a docker network with the sidecar, which
   // includes this instance's own bot). TLS on it too (ssl=on just activated): the authored pg_hba
   // admits non-TLS TCP only from loopback and the kept addresses.
-  const changed = `the database already has the join login, this machine's own login, ssl, the WAL settings, the server certificate${certRotated ? ' (a new one)' : ''} and the managed pg_hba`;
+  const changed = `the database already has the join login, this machine's own login, ssl, the WAL settings, the server certificate${certRotated ? ' (another one)' : ''} and the managed pg_hba`;
   if (fleetDbShape(containerManager.getBot(instance.id)?.fleetDb) !== recordAtStart) {
     return { success: false, certRotated, error: `The instance's database record changed while this Enable ran, so the record and the database URL were not written; ${changed}. Check the Replication section, then press Enable again` };
   }

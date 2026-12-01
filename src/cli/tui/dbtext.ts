@@ -342,6 +342,7 @@ export function joinStateLines(join: ReplicaAnswer['join']): DbLine[] {
   if (join.owed) return [err(join.owed), ...(join.addressesError ? [err(join.addressesError)] : [])];
   return [
     tip(`Joined the main at ${join.host}:${Number(join.port)} (${join.machine}).`),
+    ...(join.listSource ? [tip(join.listSource)] : []),
     ...(join.codeUnreadable ? [err('The stored join code no longer decrypts (the manager encryption key changed or was lost); paste the join code again.')] : []),
     ...(join.addressesError ? [err(join.addressesError)] : []),
   ];

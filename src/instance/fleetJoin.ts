@@ -393,14 +393,14 @@ WHERE a.slot IS NULL
                    WHERE r.rolname = 'smdb_copy_' || pg_catalog.substr(a.slot, 15) AND r.rolcanlogin
                      AND m.roleid = pg_catalog.to_regrole('smdb_copies')));`;
 
-/** One statement on the database the code names, as this machine's login; with no stored password, NO-OWN-LOGIN and no container. */
-export async function primarySql(instance: InstanceConfig, code: JoinCode, pem: string, suffix: string, sql: string): Promise<ClientResult> {
+/** Statements on the database the code names, as this machine's login; with no stored password, NO-OWN-LOGIN and no container. */
+export async function primarySql(instance: InstanceConfig, code: JoinCode, pem: string, suffix: string, sql: string, ...more: string[]): Promise<ClientResult> {
   const login = copyLoginOf(instance, code);
   if (!login) return { ok: false, stdout: '', stderr: NO_OWN_LOGIN };
   const mount = `${ensureProbeCert(instance.id, code.fp, pem)}:/primary-ca.crt:ro`;
   const name = `${instance.sanitizedName}-fleet-join-${suffix}`;
   await dockerRm(name);
-  return runPrimaryClient(name, login, [mount], 'psql', ['-X', seedDsnFor(login), '-v', 'ON_ERROR_STOP=1', '-Atc', sql], CLIENT_TIMEOUT_MS);
+  return runPrimaryClient(name, login, [mount], 'psql', ['-X', seedDsnFor(login), '-v', 'ON_ERROR_STOP=1', '-Atc', sql, ...more.flatMap(s => ['-c', s])], CLIENT_TIMEOUT_MS);
 }
 
 export function validAddress(row: unknown): JoinAddress | null {
@@ -424,14 +424,18 @@ export function parseAddressRows(text: string): JoinAddress[] {
   }
 }
 
-/** J7 and F2: the main's address list, rows with a malformed field left out. */
-export async function readAddresses(instance: InstanceConfig, code: JoinCode, pem: string): Promise<{ ok: true; addresses: JoinAddress[] } | { ok: false; reason: string }> {
-  const r = await primarySql(instance, code, pem, 'list', ADDRESS_READ_SQL);
-  if (!r.ok) return { ok: false, reason: clientReason(r, CLIENT_TIMEOUT_MS, code) };
+/** J7 and F2: the main's address list, rows with a malformed field left out, and its generation (absent when the answer holds none). */
+export async function readAddresses(instance: InstanceConfig, code: JoinCode, pem: string): Promise<{ ok: true; addresses: JoinAddress[]; generation?: number } | { ok: false; reason: string }> {
+  const r = await primarySql(instance, code, pem, 'list', ADDRESS_READ_SQL, GEN_READ_SQL);
+  // A main that never switched has no generation table; the list was read before that error.
+  const noGen = !r.ok && !r.timedOut && /relation "smdb_manager\.generation" does not exist/.test(r.stderr);
+  if (!r.ok && !noGen) return { ok: false, reason: clientReason(r, CLIENT_TIMEOUT_MS, code) };
+  const lines = r.stdout.trim().split('\n');
+  const row = noGen ? null : /^\d+\|/.test(lines[lines.length - 1]) ? parseGenRow(lines.pop() ?? '') : undefined;
   try {
-    const parsed = JSON.parse(r.stdout.trim() || '[]');
+    const parsed = JSON.parse(lines.join('\n').trim() || '[]');
     if (!Array.isArray(parsed)) return { ok: false, reason: 'the list is not a list' };
-    return { ok: true, addresses: parsed.map(validAddress).filter((a): a is JoinAddress => a !== null) };
+    return { ok: true, addresses: parsed.map(validAddress).filter((a): a is JoinAddress => a !== null), ...(row === undefined ? {} : { generation: row?.generation ?? 0 }) };
   } catch {
     return { ok: false, reason: 'the list could not be read' };
   }
@@ -522,6 +526,12 @@ export function storedJoin(instance: InstanceConfig): JoinCode | null {
   return d.ok ? d.code : null;
 }
 
+const sameAddress = (a: { host: string; port: number }, b: { host: string; port: number }) => a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
+
+function rowFp(row: JoinAddress | undefined): string | null {
+  try { return row ? certFingerprint(row.cert) : null; } catch { return null; }
+}
+
 /** The list the bot gets, from the registry alone; null when the stored code cannot be read or the instance holds the main itself. */
 export function computeEnvList(instance: InstanceConfig): string[] | null {
   if (instance.fleetDb) return null;
@@ -533,6 +543,8 @@ export function computeEnvList(instance: InstanceConfig): string[] | null {
     ? { container: rec.containerName, ...(rec.publicHost && rec.hostPort ? { host: rec.publicHost, port: rec.hostPort } : {}) }
     : undefined;
   const sameMain = sameManagerMain(code);
+  // A list read from another machine can name a newer certificate of the code's own host than the code does.
+  const mainRow = join.readFrom ? (join.addresses ?? []).find(a => sameAddress(a, code)) : undefined;
   const others = (join.addresses ?? []).flatMap(a => {
     try { return [{ host: a.host, port: a.port, fp: certFingerprint(a.cert) }]; } catch { return []; }
   });
@@ -541,7 +553,7 @@ export function computeEnvList(instance: InstanceConfig): string[] | null {
     db: code.db,
     certDir: `${appDataPath(instance)}/db-certs`,
     local,
-    main: { host: code.host, port: code.port, fp: code.fp, ...(sameMain?.fleetDb ? { container: sameMain.fleetDb.containerName } : {}) },
+    main: { host: code.host, port: code.port, fp: rowFp(mainRow) ?? code.fp, ...(sameMain?.fleetDb ? { container: sameMain.fleetDb.containerName } : {}) },
     others,
   });
 }
@@ -913,7 +925,8 @@ async function joinSteps(found: InstanceConfig, code: JoinCode, text: string, op
   // A failed read keeps what was known about the same main; another main starts from itself alone and is read again at the next check.
   const sameMain = same || (!!prior && prior.host === code.host && prior.port === code.port && !!prior.systemId && prior.systemId === probe.facts.systemId);
   const kept = !listed.ok && sameMain ? prior : undefined;
-  const addresses = listed.ok ? listed.addresses : (kept?.addresses ?? []);
+  // The code just proved the certificate at its own address, so a kept row with another one goes.
+  const addresses = listed.ok ? listed.addresses : (kept?.addresses ?? []).filter(a => !sameAddress(a, code) || rowFp(a) === code.fp);
   const readAt = listed.ok ? Date.now() : kept?.addressesReadAt;
   const certError = await writeCertFiles(instance, [cert.pem, ...addresses.map(a => a.cert)]);
   if (certError) return { success: false, error: certError };
@@ -928,7 +941,9 @@ async function joinSteps(found: InstanceConfig, code: JoinCode, text: string, op
     systemId: probe.facts.systemId,
     addresses,
     ...(typeof readAt === 'number' ? { addressesReadAt: readAt } : {}),
-    ...(listed.ok ? {} : { addressesError: `The list of the other databases could not be read from the main (${listed.reason}); the manager tries again every hour.` }),
+    ...(listed.ok ? (listed.generation === undefined ? {} : { generation: listed.generation })
+      : { ...(kept?.generation === undefined ? {} : { generation: kept.generation }), ...(kept?.readFrom ? { readFrom: kept.readFrom } : {}) }),
+    ...(listed.ok ? {} : { addressesError: `The list of the other databases could not be read from the main (${listed.reason}); the manager tries again within an hour.` }),
     ...(owed ? { pending: { since: prior?.pending?.since ?? new Date().toISOString() } } : {}),
   };
   try {
@@ -1042,9 +1057,9 @@ async function ownRow(instance: InstanceConfig): Promise<CopyAddress | null> {
   return { host: rec.publicHost, port: rec.hostPort, cert, machine: machineNameOf(instance) };
 }
 
-/** Registers this machine's copy on the main's list; null when done or nothing to register, else the reason. */
-export async function registerOwnCopy(instance: InstanceConfig, pem?: string): Promise<string | null> {
-  const code = storedJoin(instance);
+/** Registers this machine's copy on the main's list; null when done or nothing to register, else the reason. `at`: a main other than the stored code's. */
+export async function registerOwnCopy(instance: InstanceConfig, pem?: string, at?: JoinCode): Promise<string | null> {
+  const code = at ?? storedJoin(instance);
   if (!code) return 'the stored join code cannot be read';
   const row = await ownRow(instance);
   if (!row) return instance.fleetDbReplica?.publicHost ? "the copy's certificate could not be read" : null;
@@ -1057,7 +1072,98 @@ export async function registerOwnCopy(instance: InstanceConfig, pem?: string): P
   return registerAddress(instance, code, mainPem, row);
 }
 
-/** F2 and F3: the hourly read of the main. Records the error and keeps the list on any failure. */
+/** A database of this bot that answered the search, and how it answered. */
+interface Answered { code: JoinCode; pem: string; writable: boolean; generation: number | null }
+
+/** The main at the join code's own host, or why it is not read there; `search` when another address may be the main. */
+type CodeHostRead =
+  | { ok: true; code: JoinCode; pem: string; systemId: string; addresses: JoinAddress[]; generation?: number }
+  | { ok: false; error: string; search: boolean; answered?: Answered };
+
+async function readCodeHost(instance: InstanceConfig, join: FleetJoinRecord, code: JoinCode): Promise<CodeHostRead> {
+  const stop = (error: string): CodeHostRead => ({ ok: false, error, search: false });
+  const look = (error: string, answered?: Answered): CodeHostRead => ({ ok: false, error, search: true, ...(answered ? { answered } : {}) });
+  const cert = await mainCertificate(code);
+  if (!cert.ok) return look(cert.text);
+  const probe = await mainProbe(instance, code, cert.pem);
+  if (!probe.ok) return probe.kind === 'nologin' ? stop(probeFailureText(code, probe)) : look(probeFailureText(code, probe));
+  const sameSystem = !join.systemId || probe.facts.systemId === join.systemId;
+  if (probe.facts.inRecovery) return look(inRecoveryText(code.host, code.port), sameSystem ? { code, pem: cert.pem, writable: false, generation: null } : undefined);
+  if (!sameSystem) {
+    return look(`The database at ${code.host}:${code.port} is not the one this machine joined (its system id changed), so the address list was not updated; copy a new join code from the main's manager.`);
+  }
+  const listed = await readAddresses(instance, code, cert.pem);
+  if (!listed.ok) return stop(`The list of the other databases could not be read from the main (${listed.reason}); the manager tries again within 5 minutes.`);
+  if (join.generation !== undefined && (listed.generation === undefined || listed.generation < join.generation)) {
+    const holds = listed.generation === undefined ? 'did not give its generation' : `holds generation ${listed.generation}, below the ${join.generation} this machine read before`;
+    return look(`The database at ${code.host}:${code.port} accepts writes but ${holds}, so the address list was not taken from it.`, { code, pem: cert.pem, writable: true, generation: listed.generation ?? null });
+  }
+  return { ok: true, code, pem: cert.pem, systemId: probe.facts.systemId, addresses: listed.addresses, ...(listed.generation === undefined ? {} : { generation: listed.generation }) };
+}
+
+type Moved = { main: Answered & { generation: number } } | { error: string };
+
+/**
+ * The main among the other addresses of the list, each read with its own stored certificate as this machine's own
+ * login: the one that accepts writes, with the join's system id and a generation above that of every other one that
+ * accepts writes, not below any that answers nor the one this machine read before. Null when the list has no other address.
+ */
+async function findMovedMain(instance: InstanceConfig, join: FleetJoinRecord, code: JoinCode, host: Extract<CodeHostRead, { ok: false }>): Promise<Moved | null> {
+  const others = (join.addresses ?? []).flatMap(a => {
+    try {
+      const fp = certFingerprint(a.cert);
+      return sameAddress(a, code) && fp === code.fp ? [] : [{ ...code, host: a.host, port: a.port, fp, machine: a.machine }];
+    } catch {
+      return [];
+    }
+  });
+  if (others.length === 0) return null;
+  if (!join.systemId) return { error: "The other databases of the list were not tried, because the main's system id is not on record here; Join with the current main's join code records it." };
+  const answered: Answered[] = [];
+  const why: string[] = [];
+  const at = (c: JoinCode) => `${c.host}:${c.port}`;
+  if (host.answered) {
+    let own = host.answered;
+    if (!own.writable) {
+      const p = await peerProbe(instance, own.code, own.pem, 'refresh');
+      if (p.kind === 'in-recovery' && p.systemId === join.systemId) own = { ...own, generation: p.gen?.generation ?? 0 };
+      if (p.kind === 'writable' && p.systemId === join.systemId) own = { ...own, writable: true, generation: p.gen?.generation ?? 0 };
+    }
+    answered.push(own);
+  }
+  for (const other of others) {
+    const cert = await mainCertificate(other);
+    if (!cert.ok) {
+      why.push(`${at(other)} (${cert.kind === 'fingerprint' ? `it shows another certificate, ${cert.reason}` : cert.reason})`);
+      continue;
+    }
+    const p = await peerProbe(instance, other, cert.pem, 'refresh');
+    if ('reason' in p) why.push(`${at(other)} (${p.reason})`);
+    else if (p.systemId !== join.systemId) why.push(`${at(other)} (another database answers there, system id ${p.systemId})`);
+    else {
+      answered.push({ code: other, pem: cert.pem, writable: p.kind === 'writable', generation: p.gen?.generation ?? 0 });
+      if (p.kind === 'in-recovery') why.push(`${at(other)} (it follows another database)`);
+    }
+  }
+  const writable = answered.filter(a => a.writable);
+  const top = Math.max(...answered.map(a => a.generation ?? 0));
+  const highest = writable.filter(a => a.generation === top);
+  // A switch writes a higher generation, so only a tie at the top, or one that was not read, leaves the main unknown.
+  if (highest.length > 1 || (writable.length > 1 && writable.some(a => a.generation === null))) {
+    const names = writable.map(a => `${at(a.code)} (generation ${a.generation ?? 'not read'})`).join(' and ');
+    return { error: `${writable.length} databases accept writes: ${names}. The manager can't confirm which one is the main, so the address list was taken from none of them.` };
+  }
+  const main = highest.find(a => a.code !== code);
+  if (main && top >= (join.generation ?? 0)) return { main: { ...main, generation: top } };
+  for (const a of writable) {
+    if (a.code === code) continue;
+    const above = answered.find(o => (o.generation ?? 0) > (a.generation ?? 0));
+    why.push(`${at(a.code)} (it accepts writes, but holds generation ${a.generation}, below ${above ? `the ${above.generation} at ${at(above.code)}` : `the ${join.generation} this machine read before`})`);
+  }
+  return { error: `The manager also tried the other databases of the list and found the main at none of them: ${why.join('; ')}.` };
+}
+
+/** F2 and F3: the hourly read of the main, at the join code's host or where the main moved. Records the error and keeps the list on any failure. */
 export async function refreshJoin(instance: InstanceConfig): Promise<void> {
   const join = instance.fleetJoin;
   if (!join) return;
@@ -1069,25 +1175,50 @@ export async function refreshJoin(instance: InstanceConfig): Promise<void> {
     if (!now?.fleetJoin || now.fleetJoin.code !== startedCode) return;
     containerManager.updateInstanceFleetJoin(instance.id, { ...now.fleetJoin, addressesError: error });
   };
-  const cert = await mainCertificate(code);
-  if (!cert.ok) return keep(cert.text);
-  const probe = await mainProbe(instance, code, cert.pem);
-  if (!probe.ok) return keep(probeFailureText(code, probe));
-  if (probe.facts.inRecovery) return keep(inRecoveryText(code.host, code.port));
-  if (join.systemId && probe.facts.systemId !== join.systemId) {
-    return keep(`The database at ${code.host}:${code.port} is not the one this machine joined (its system id changed), so the address list was not updated; copy a new join code from the main's manager.`);
+  const host = await readCodeHost(instance, join, code);
+  let read: Omit<Extract<CodeHostRead, { ok: true }>, 'ok'>;
+  if (host.ok) {
+    read = host;
+  } else {
+    const moved = host.search ? await findMovedMain(instance, join, code, host) : null;
+    if (!moved) return keep(host.error);
+    if ('error' in moved) return keep(`${host.error} ${moved.error}`);
+    const { main } = moved;
+    const listed = await readAddresses(instance, main.code, main.pem);
+    if (!listed.ok) return keep(`${host.error} The database at ${main.code.host}:${main.code.port} (${main.code.machine}) is the main now, but its list of the databases could not be read (${listed.reason}); the manager tries again within 5 minutes.`);
+    // The main's own row is kept when its list lacks it, so the next read still finds it there.
+    const own: JoinAddress[] = listed.addresses.some(a => sameAddress(a, main.code)) ? [] : [{ host: main.code.host, port: main.code.port, slot: null, cert: main.pem.trim(), machine: main.code.machine }];
+    read = { code: main.code, pem: main.pem, systemId: join.systemId!, addresses: [...listed.addresses, ...own], generation: Math.max(main.generation, listed.generation ?? 0) };
   }
-  const listed = await readAddresses(instance, code, cert.pem);
-  if (!listed.ok) return keep(`The list of the other databases could not be read from the main (${listed.reason}); the manager tries again every hour.`);
   const live = containerManager.getBot(instance.id);
-  const registered = live && !containerManager.isBotBusy(instance.id) ? await registerOwnCopy(live, cert.pem) : null;
+  if (live?.fleetJoin?.code !== startedCode) return;
+  const registered = !containerManager.isBotBusy(instance.id) ? await registerOwnCopy(live, read.pem, read.code) : null;
   if (registered) console.warn(`[FleetCopy] ${instance.displayName}: the copy's address could not be added to the main's list: ${registered}`);
-  const certError = await writeCertFiles(instance, [cert.pem, ...listed.addresses.map(a => a.cert)]);
+  const certError = await writeCertFiles(instance, [read.pem, ...read.addresses.map(a => a.cert)]);
   if (certError) return keep(certError);
   const now = containerManager.getBot(instance.id);
   if (!now?.fleetJoin || now.fleetJoin.code !== startedCode) return;
-  const { addressesError: _gone, ...rest } = now.fleetJoin;
-  containerManager.updateInstanceFleetJoin(instance.id, { ...rest, systemId: rest.systemId ?? probe.facts.systemId, addresses: listed.addresses, addressesReadAt: Date.now() });
+  const { addressesError: _gone, readFrom: before, ...rest } = now.fleetJoin;
+  const readFrom = host.ok ? undefined : { host: read.code.host, port: read.code.port, machine: read.code.machine };
+  containerManager.updateInstanceFleetJoin(instance.id, {
+    ...rest, systemId: rest.systemId ?? read.systemId, addresses: read.addresses, addressesReadAt: Date.now(),
+    ...(read.generation === undefined ? {} : { generation: read.generation }), ...(readFrom ? { readFrom } : {}),
+  });
+  if (readFrom && !(before && sameAddress(before, readFrom))) {
+    const differs = sameAddress(readFrom, code) ? 'the join code names another certificate there' : `the join code names ${code.host}:${code.port}`;
+    console.log(`[FleetCopy] ${instance.displayName}: the address list was read from ${readFrom.machine} at ${readFrom.host}:${readFrom.port}, the main now; ${differs}`);
+  }
+}
+
+/** The Database window's line about a list that was not read from the join code's own machine; null when it was. */
+export function listSourceText(join: FleetJoinRecord): string | null {
+  if (!join.readFrom) return null;
+  const { machine, host, port } = join.readFrom;
+  const when = typeof join.addressesReadAt === 'number' ? ` on ${new Date(join.addressesReadAt).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+  if (sameAddress(join.readFrom, join)) {
+    return `The list of the databases was last read from ${host}:${port}${when}, which answered as the main with another certificate than the join code names. Join with the current main's join code changes the code.`;
+  }
+  return `The list of the databases was last read from ${machine} (${host}:${port})${when}, which answered as the main. The join code still names ${join.host}:${join.port}; Join with the current main's join code changes that.`;
 }
 
 /** Whether the hourly read is due, from the durable time of the last good read. */

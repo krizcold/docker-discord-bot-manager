@@ -112,7 +112,7 @@ describe('NM3 L5 g: the run of a first provision', () => {
     provisionFleetReplica(bot(), 'copy.invalid', 15433);
     const after = await settled();
     const s = await getFleetReplicaStatus(after);
-    expect(s.seedNote).toBe("The copy runs, but its address could not be added to the main's list (ERROR:  denied). The manager tries again every hour. The join code is saved, but the Database URL could not be written (EROFS). The manager writes it again within 5 minutes; press Join again to try now.");
+    expect(s.seedNote).toBe("The copy runs, but its address could not be added to the main's list (ERROR:  denied). The manager tries again within 5 minutes. The join code is saved, but the Database URL could not be written (EROFS). The manager writes it again within 5 minutes; press Join again to try now.");
     expect(s.rebuiltShown).toBeUndefined();
   });
 

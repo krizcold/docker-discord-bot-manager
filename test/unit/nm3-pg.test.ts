@@ -36,7 +36,7 @@ import { MANAGER_DB_ROLE } from '../../src/instance/dbLogin';
 import { provisionedCluster } from './pg-cluster';
 import { deleteAddress, ensureCopyLogin, fetchMainCertificate, mainProbe, readAddresses, readCopyFacts, registerAddress } from '../../src/instance/fleetJoin';
 import { rebuildVerdict, runFleetCopyTick, VerdictCopy, VerdictMain } from '../../src/instance/fleetCopyWatch';
-import { JOIN_LOGIN, copyLogin, copySlot } from '../../src/instance/switchSql';
+import { GENERATION_SCHEMA_SQL, JOIN_LOGIN, copyLogin, copySlot } from '../../src/instance/switchSql';
 import { InstanceConfig } from '../../src/types';
 import { enableAddressStep, enableRoleStep } from './nm22-enable';
 
@@ -211,6 +211,14 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code 
     const listed = await readAddresses(instance(), code(), pem);
     expect(listed.ok).toBe(true);
     if (listed.ok) expect(listed.addresses.map(a => `${a.host}|${a.slot}`).sort()).toEqual([`${MAIN_IP}|null`, `copy.invalid|${SLOT}`].sort());
+    if (listed.ok) expect(listed.generation).toBe(0);
+    const table = psql(MAIN, GENERATION_SCHEMA_SQL, 'dbm_meta');
+    expect(table.status, table.err).toBe(0);
+    const row = psql(MAIN, "INSERT INTO smdb_manager.generation (one_row, generation, machine) VALUES (true, 2, 'main') ON CONFLICT (one_row) DO UPDATE SET generation = 2, machine = 'main';", 'dbm_meta');
+    expect(row.status, row.err).toBe(0);
+    expect(await readAddresses(instance(), code(), pem)).toMatchObject({ ok: true, addresses: [{ host: expect.any(String) }, { host: expect.any(String) }], generation: 2 });
+    expect(psql(MAIN, 'DELETE FROM smdb_manager.generation;', 'dbm_meta').status).toBe(0);
+    expect(await readAddresses(instance(), code(), pem)).toMatchObject({ ok: true, generation: 0 });
     expect(psql(MAIN, "DELETE FROM smdb_manager.addresses WHERE host = 'noslot.invalid';").status).toBe(0);
   }, 300000);
 

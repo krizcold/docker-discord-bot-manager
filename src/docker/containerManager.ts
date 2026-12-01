@@ -244,6 +244,9 @@ function decryptRecordSecrets(inst: InstanceConfig): void {
   if (inst.fleetLogin) {
     inst.fleetLogin.password = decryptRecordSecret(inst.id, 'fleetLogin.password', inst.fleetLogin.password, 'restore the key; a Join or Re-seed instead makes a new password, which the main accepts only after its operator removes this machine\'s login there') ?? '';
   }
+  if (inst.fleetServerCert) {
+    inst.fleetServerCert.key = decryptRecordSecret(inst.id, 'fleetServerCert.key', inst.fleetServerCert.key, 'restore the key; the next Enable, or a rebuild of a copy with an address, keeps the pair the database serves, and makes a new one only when it cannot read it') ?? '';
+  }
 }
 
 function encryptedOrStashed(instId: string, field: string, plain: string | undefined): string | undefined {
@@ -316,7 +319,9 @@ function saveMovingStash(registry: InstanceRegistry, instance: InstanceConfig, c
 
 /** The record's own credentials and the env store's sensitive values (passwords inside URLs included). */
 export function recordSecrets(inst: InstanceConfig): string[] {
-  const secrets = [inst.updateToken, inst.fleetDb?.replication?.password, inst.fleetDb?.password, inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code, inst.fleetLogin?.password];
+  const secrets = [inst.updateToken, inst.fleetDb?.replication?.password, inst.fleetDb?.password, inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code, inst.fleetLogin?.password, inst.fleetServerCert?.key];
+  // A message can quote a key's lines without the rest of it.
+  secrets.push(...(inst.fleetServerCert?.key ?? '').split('\n').map(l => l.trim()).filter(l => l.length >= 16 && !l.startsWith('-----')));
   const codes = [inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code];
   for (const set of inst.keptSets || []) {
     secrets.push(set.db?.password, set.db?.replication?.password, set.db?.formerMain?.code, set.join?.code);
@@ -404,6 +409,9 @@ function withRecordSecretsEncrypted(inst: InstanceConfig): InstanceConfig {
   if (out.fleetJoin) {
     out.fleetJoin = { ...out.fleetJoin, code: encryptedOrStashed(inst.id, 'fleetJoin.code', out.fleetJoin.code) ?? '' };
   }
+  if (out.fleetServerCert) {
+    out.fleetServerCert = { ...out.fleetServerCert, key: encryptedOrStashed(inst.id, 'fleetServerCert.key', out.fleetServerCert.key) ?? '' };
+  }
   if (out.fleetLogin) {
     out.fleetLogin = { ...out.fleetLogin, password: encryptedOrStashed(inst.id, 'fleetLogin.password', out.fleetLogin.password) ?? '' };
   }
@@ -433,6 +441,7 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): (InstanceConf
   if (!inst) return inst;
   const out: InstanceConfig & { cutOp: CutOp | null } = { ...inst, cutOp: cutOpOf(inst.id) };
   delete out.updateToken;
+  delete out.fleetServerCert;
   // Explicit either way: the browser merges pushed records over what it holds,
   // and an absent key cannot clear a flag it already shows.
   out.pendingApply = inst.pendingApply === true;
@@ -1599,6 +1608,17 @@ export function updateInstanceFleetLogin(botId: string, login: { password: strin
   saveRegistry(registry);
 }
 
+/** Set the kept server certificate of this machine's database. Throws when the registry cannot be saved. */
+export function updateInstanceFleetServerCert(botId: string, pair: { cert: string; key: string }): void {
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
+  const instance = registry.instances[botId];
+  if (!instance) throw new Error('the bot is no longer in the registry');
+  instance.fleetServerCert = { cert: pair.cert, key: pair.key };
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+}
+
 /** Set or clear one of the owner's messages about this machine's copy, keyed held|stopped. Throws when the registry cannot be saved. */
 export function updateInstanceFleetCopyAlert(botId: string, key: string, alert: FleetBackupAlert | null): void {
   const registry = loadRegistry();
@@ -1984,7 +2004,8 @@ export async function databaseReady(fleetDb: { containerName: string; user: stri
  * set once the volume is gone, also on a failure after that point. rejoin: the
  * join record of the main this machine is rebuilt from; it lands in the save
  * that drops the database record, so no state between the two reads as a bot
- * with no database. Without it (a decommission) the lane-stop mark goes too.
+ * with no database. Without it (a decommission) the lane-stop mark and the kept
+ * server certificate go too.
  */
 export async function retireFleetDbSidecar(botId: string, rejoin?: FleetJoinRecord): Promise<LaneResult & { volumeRemoved?: boolean }> {
   const instance = getBot(botId);
@@ -2049,7 +2070,10 @@ export async function retireFleetDbSidecar(botId: string, rejoin?: FleetJoinReco
       delete stored.fleetDb;
       delete stored.fleetRestoreError;
       if (rejoin) stored.fleetJoin = rejoin;
-      else delete stored.laneStoppedAt;
+      else {
+        delete stored.laneStoppedAt;
+        delete stored.fleetServerCert;
+      }
       stored.updatedAt = new Date().toISOString();
       saveRegistry(registry);
     }

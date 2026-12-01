@@ -247,7 +247,7 @@ describe('certRotated says whether a pair was installed over an existing one', (
     const res = await enable();
     expect(res.success).toBe(false);
     expect(res.certRotated).toBe(true);
-    expect(res.error).toMatch(/new server certificate is already installed/);
+    expect(res.error).toMatch(/another server certificate is already installed/);
   });
 });
 

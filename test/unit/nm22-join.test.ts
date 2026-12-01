@@ -520,7 +520,7 @@ describe('O2 the seed and its slot as this machine\'s login (S1 to S8)', () => {
   it.each([
     ['S6 another machine\'s row', `ERROR:  smdb-address-taken: copy.invalid:15433 is listed with the slot fleet_standby_${OTHER.slice(10)}`, `The copy runs, but its address could not be added to the main's list (${ADDR_TAKEN}).`],
     ['S8 the main\'s own row', "ERROR:  smdb-address-taken: copy.invalid:15433 is listed as the main's own address", `The copy runs, but its address could not be added to the main's list (${ADDR_TAKEN_MAIN}).`],
-    ['any other failure', 'ERROR:  permission denied for function set_copy_address', "The copy runs, but its address could not be added to the main's list (ERROR:  permission denied for function set_copy_address). The manager tries again every hour."],
+    ['any other failure', 'ERROR:  permission denied for function set_copy_address', "The copy runs, but its address could not be added to the main's list (ERROR:  permission denied for function set_copy_address). The manager tries again within 5 minutes."],
   ])('%s at rp:1155: the seed\'s note, with the hourly sentence only outside ADDR-TAKEN', async (_n, stderr, note) => {
     writeRegistry({ fleetJoin: fakeJoinRecord() });
     docker.registerFail = stderr;

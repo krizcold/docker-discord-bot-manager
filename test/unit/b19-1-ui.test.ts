@@ -40,7 +40,7 @@ describe('the WAL bound toast reports what its Enable changed', () => {
     const [[kind, text]] = await applyBound({ success: true, restartRequired: true, certRotated: true });
     expect(kind).toBe('success');
     expect(text).toMatch(/WAL retention bound applied/);
-    expect(text).toMatch(/new server certificate was installed: every other machine needs the new join code/);
+    expect(text).toMatch(/Another server certificate was installed: every other machine that does not hold it needs the new join code/);
   });
 
   it('says which addresses the database keeps admitting without TLS, claiming no live connection', async () => {

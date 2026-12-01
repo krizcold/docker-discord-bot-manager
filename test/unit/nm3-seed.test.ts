@@ -124,7 +124,7 @@ describe('O5: a live copy from the stored join', () => {
     provisionFleetReplica(bot(), 'copy.invalid', 15433);
     const after = await settled();
     expect(after.fleetDbReplicaSeed).toBeUndefined();
-    expect((await getFleetReplicaStatus(after)).seedNote).toBe("The copy runs, but its address could not be added to the main's list (ERROR:  permission denied for table addresses). The manager tries again every hour.");
+    expect((await getFleetReplicaStatus(after)).seedNote).toBe("The copy runs, but its address could not be added to the main's list (ERROR:  permission denied for table addresses). The manager tries again within 5 minutes.");
   });
 
   it('C47: a refused env write finishes the seed with T-24', async () => {

@@ -379,6 +379,6 @@ describe('NM3 L5 g: more of the automatic run', () => {
     fleetReplica.startAutoRebuild(bot(), 'absent', async () => true);
     await settled();
     const s = await fleetReplica.getFleetReplicaStatus(bot());
-    expect(s.seedNote).toMatch(/ The owner was sent a Discord message\. The copy runs, but its address could not be added to the main's list \(ERROR: {2}denied\)\. The manager tries again every hour\.$/);
+    expect(s.seedNote).toMatch(/ The owner was sent a Discord message\. The copy runs, but its address could not be added to the main's list \(ERROR: {2}denied\)\. The manager tries again within 5 minutes\.$/);
   });
 });

@@ -183,7 +183,7 @@ describe('m5 Enable replication', () => {
     await v.until('Enter the public host or IP other machines will dial');
     expect(calls(f, 'POST', REPL)).toEqual([]);
     await v.press('\u001B[A', 'db.example.net', ENTER);
-    await v.until('Replication enabled. Restart the instance to publish the port and apply the new database URL. A new server certificate was installed: every other machine needs the new join code. The running bot took the new database list.');
+    await v.until('Replication enabled. Restart the instance to publish the port and apply the new database URL. Another server certificate was installed: every other machine that does not hold it needs the new join code. The running bot took the new database list.');
     expect(calls(f, 'POST', REPL).map((c) => c.body)).toEqual([{ enabled: true, publicHost: 'db.example.net', hostPort: 15432 }]);
     await v.until('Database: mybot');
     expect(flat(v.frame())).not.toContain('Public host');

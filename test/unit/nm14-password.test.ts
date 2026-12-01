@@ -535,7 +535,7 @@ describe('W1: the lanes compare the record without its password', () => {
     h.onText = (text) => { if (text.includes('pg_authid')) editRecord(db => { db.retiringAt = '2026-11-12T00:00:00.000Z'; }); };
     const en = await enableFleetReplication(bot(), 'main.invalid', 15432);
     expect(en.success).toBe(false);
-    expect(en.error).toBe("The instance's database record changed while this Enable ran, so the record and the database URL were not written; the database already has the join login, this machine's own login, ssl, the WAL settings, the server certificate (a new one) and the managed pg_hba. Check the Replication section, then press Enable again");
+    expect(en.error).toBe("The instance's database record changed while this Enable ran, so the record and the database URL were not written; the database already has the join login, this machine's own login, ssl, the WAL settings, the server certificate (another one) and the managed pg_hba. Check the Replication section, then press Enable again");
     expect(rawRecord().replication).toBeUndefined();
     expect(rawRecord().password).toBeUndefined();
     expect(urlNow()).toBe(MANAGED_URL);

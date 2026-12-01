@@ -8,7 +8,7 @@ import * as containerManager from '../docker/containerManager';
 import * as fleetBackupGuards from './fleetBackupGuards';
 import * as fleetReplica from './fleetReplica';
 import {
-  AddressesOutcome, addressesLogText, joinFleet, mainCertificate, mainProbe, machineNameOf, readCopyFacts, refreshDue, refreshJoin, SlotState, storedJoin, writeEnvList,
+  AddressesOutcome, addressesLogText, joinFleet, listSourceText, mainCertificate, mainProbe, machineNameOf, readCopyFacts, refreshDue, refreshJoin, SlotState, storedJoin, writeEnvList,
 } from './fleetJoin';
 import { alertStep, dmOutcomeText, ownerMessageKey, utcText } from './backupFiles';
 import { notifyOwner, withOutcome } from './backupCheck';
@@ -405,6 +405,7 @@ export function stopFleetCopyWatch(): void {
 export function joinView(instance: InstanceConfig): Record<string, unknown> | null {
   const j = instance.fleetJoin;
   const owed = joinOwedText(instance);
+  const listSource = j ? listSourceText(j) : null;
   if (!j) return owed ? { owed: `${owed}.` } : null;
   return {
     ...(owed ? { owed: `${owed}.` } : {}),
@@ -415,6 +416,7 @@ export function joinView(instance: InstanceConfig): Record<string, unknown> | nu
     addressCount: (j.addresses ?? []).length,
     addressesReadAt: j.addressesReadAt ?? null,
     addressesError: j.addressesError ?? null,
+    ...(listSource ? { listSource } : {}),
     codeUnreadable: storedJoin(instance) === null && joinOwed(instance) === null,
   };
 }

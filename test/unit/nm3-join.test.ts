@@ -124,7 +124,7 @@ describe('O3: a join that succeeds', () => {
     docker.addressFail = 'ERROR:  relation "smdb_manager.addresses" does not exist';
     const r = await joinFleet(bot(), fakeJoinCode());
     expect(r.success).toBe(true);
-    if (r.success) expect(r.message).toContain('The list of the other databases could not be read from the main (ERROR:  relation "smdb_manager.addresses" does not exist); the manager tries again every hour.');
+    if (r.success) expect(r.message).toContain('The list of the other databases could not be read from the main (ERROR:  relation "smdb_manager.addresses" does not exist); the manager tries again within an hour.');
     expect(bot().fleetJoin?.addressesError).toMatch(/could not be read from the main/);
     expect(envUrl()).toBe(MAIN_URL);
   });

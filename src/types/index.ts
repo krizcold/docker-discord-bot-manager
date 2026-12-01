@@ -299,6 +299,10 @@ export interface FleetJoinRecord {
   addresses?: JoinAddress[];
   addressesReadAt?: number;
   addressesError?: string;
+  /** The highest main generation read with the list. */
+  generation?: number;
+  /** The machine the list was last read from, when it is not the join code's own: the main moved there. */
+  readFrom?: { host: string; port: number; machine: string };
   /** This machine's own database was retired for this main, and the bot's mode key and database list are not written yet: the bot does not start. */
   pending?: { since: string; error?: string };
 }
@@ -400,6 +404,7 @@ export interface InstanceConfig {
   fleetJoin?: FleetJoinRecord;         // the main this instance joined with a join code
   laneStoppedAt?: string;              // when a hand-over, a move by file or Receive stopped the running bot; Running starts it while this stands
   fleetLogin?: { password: string };   // this machine's own login (smdb_copy_<id>) on every database of its lineage; never leaves this manager
+  fleetServerCert?: { cert: string; key: string }; // this machine's database's server certificate and private key (encrypted at rest); kept across a rebuild, a move and Remove replica
   fleetCopyAlerts?: Record<string, FleetBackupAlert>; // the owner's messages about this machine's copy, by held|stopped|rebuilt
 
   // Detection (for git source)

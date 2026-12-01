@@ -91,7 +91,7 @@ describe('O9: Remove replica takes the copy off the main\'s list and the bot\'s'
 
   it('C83: a row that cannot be deleted still succeeds, with T-45 in the warning', async () => {
     docker.unregisterFail = 'ERROR:  permission denied for table addresses';
-    expect(await removeFleetReplica(bot())).toEqual({ success: true, warning: "; its address could not be taken off the main's list (ERROR:  permission denied for table addresses), and the main stops listing it once the slot is dropped there" });
+    expect(await removeFleetReplica(bot())).toEqual({ success: true, warning: "Its address could not be taken off the main's list (ERROR:  permission denied for table addresses), and the main stops listing it once the slot is dropped there." });
     expect(bot().fleetDbReplica).toBeUndefined();
   });
 
@@ -99,7 +99,13 @@ describe('O9: Remove replica takes the copy off the main\'s list and the bot\'s'
     h.envWriteFail = 'EROFS';
     const r = await removeFleetReplica(bot());
     expect(r.success).toBe(true);
-    expect(r.warning).toBe('. The join code is saved, but the Database URL could not be written (EROFS). The manager writes it again within 5 minutes; press Join again to try now.');
+    expect(r.warning).toBe('The join code is saved, but the Database URL could not be written (EROFS). The manager writes it again within 5 minutes; press Join again to try now.');
+  });
+
+  it('NM45: the address note and a refused env write are two sentences', async () => {
+    docker.unregisterFail = 'ERROR:  boom';
+    h.envWriteFail = 'EROFS';
+    expect((await removeFleetReplica(bot())).warning).toBe("Its address could not be taken off the main's list (ERROR:  boom), and the main stops listing it once the slot is dropped there. The join code is saved, but the Database URL could not be written (EROFS). The manager writes it again within 5 minutes; press Join again to try now.");
   });
 
   it('a copy without an address deletes no row', async () => {
@@ -122,6 +128,6 @@ describe('O9: Remove replica takes the copy off the main\'s list and the bot\'s'
     res.status = (c: number) => { res.statusCode = c; return res; };
     res.json = (b: unknown) => { res.body = b; return res; };
     await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id: 'b' }, query: {}, body: {} }, res);
-    expect(res.body).toEqual({ success: true, warning: "The primary keeps replication slot fleet_standby_b, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it; its address could not be taken off the main's list (ERROR:  boom), and the main stops listing it once the slot is dropped there" });
+    expect(res.body).toEqual({ success: true, warning: "The primary keeps replication slot fleet_standby_b, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it. Its address could not be taken off the main's list (ERROR:  boom), and the main stops listing it once the slot is dropped there." });
   });
 });

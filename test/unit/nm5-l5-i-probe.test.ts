@@ -108,6 +108,25 @@ describe('peerProbe reads an answer that ran to the end', () => {
   });
 });
 
+describe('NM45: peerProbe with a push id', () => {
+  const pushProbe = () => peerProbe(inst, fakeJoin(), FIXTURE_PEM, 'peer', 'p1');
+  it('reads the received row after the generation, as this machine login on the bot database', async () => {
+    answer(`7001|2|0/5\nfalse\n${GEN}\n1\n1\n`);
+    expect(await pushProbe()).toMatchObject({ kind: 'writable', receiveMark: true, received: true });
+    const a = sp.args;
+    expect(a[12]).toBe(`${SCRIPT}; psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$5" 2>/tmp/received.err || { if grep -q "relation .* does not exist" /tmp/received.err; then echo 0; else echo unread; fi; }`);
+    expect(a[a.length - 1]).toBe("SELECT pg_catalog.count(*) FROM smdb_manager.received WHERE push_id = 'p1'");
+  });
+  it.each([['0', false], ['unread', null], ['', null]] as const)('the line %j -> received %s', async (line, want) => {
+    answer(`7001|2|0/5\nfalse\n${GEN}\n0\n${line}\n`);
+    expect(await pushProbe()).toMatchObject({ kind: 'writable', received: want });
+  });
+  it('without a push id nothing is read or answered', async () => {
+    answer(`7001|2|0/5\nfalse\n${GEN}\n0\n1\n`);
+    expect(await probe()).not.toHaveProperty('received');
+  });
+});
+
 describe('peerProbe reads a failed answer', () => {
   it('identified, one line, refused by pg_hba: fenced', async () => {
     answer('7001|2|0/5\n', 3, HBA);

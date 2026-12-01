@@ -23,7 +23,7 @@ import * as dbLogin from './dbLogin';
 import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
-import { COPY_LOGIN_RE, copyLogin, copySlot, JOIN_LOGIN } from './switchSql';
+import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, JOIN_LOGIN, parseGenRow, pushReceivedSql } from './switchSql';
 import { findAppCapabilities, CompanionDbSpec } from '../config/appCapabilities';
 import { capabilityRefusal } from './appHookClient';
 import { probeErrorTail, urlPassword, verifierAccepts } from '../config/secretText';
@@ -33,7 +33,7 @@ import { hasHostParam, readDatabaseUrl } from '../config/databaseUrl';
 import { alertStep, dmOutcomeText, ownerMessageKey, stampOf, utcText } from './backupFiles';
 import {
   AddressesOutcome, addressesText, clientReason, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sendAddresses, inRecoveryText, machineNameOf,
-  mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PrimaryLogin, probeFailureText, readCopyFacts, registerOwnCopy, runPrimaryClient, seedDsnFor,
+  mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PEER_RECOVERY_SQL, PrimaryLogin, probeFailureText, readCopyFacts, registerOwnCopy, runPrimaryClient, seedDsnFor,
   storedJoin, writeEnvList, joinFleet,
 } from './fleetJoin';
 import { notifyOwner, withOutcome, type OwnerMessageOutcome } from './backupCheck';
@@ -1278,22 +1278,22 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
         ? `The standby service, container and record were removed, but the seed record could not be cleared (${why}); Dismiss it on this panel`
         : `The standby service and container were removed, but its record could not be cleared (${why}); the record is kept, so Remove replica again clears it` };
     }
-    let warning = '';
+    const notes: string[] = [];
     const after = containerManager.getBot(instance.id) ?? instance;
     const join = storedJoin(after);
     if (rec.publicHost && rec.hostPort && join) {
       const shown = await mainCertificate(join);
       const reason = shown.ok ? await deleteAddress(after, join, shown.pem) : shown.reason;
-      if (reason) warning += `; its address could not be taken off the main's list (${reason}), and the main stops listing it once the slot is dropped there`;
+      if (reason) notes.push(`Its address could not be taken off the main's list (${reason}), and the main stops listing it once the slot is dropped there.`);
     }
     try {
       const written = await writeEnvList(instance.id);
-      const offered = addressesText(written.addresses);
-      if (offered) warning = warning ? `${warning}.${offered}` : offered.trim();
+      const offered = addressesText(written.addresses).trim();
+      if (offered) notes.push(offered);
     } catch (err) {
-      warning += `. The join code is saved, but the Database URL could not be written (${errorText(err)}). The manager writes it again within 5 minutes; press Join again to try now.`;
+      notes.push(`The join code is saved, but the Database URL could not be written (${errorText(err)}). The manager writes it again within 5 minutes; press Join again to try now.`);
     }
-    return warning ? { success: true, warning } : { success: true };
+    return notes.length ? { success: true, warning: notes.join(' ') } : { success: true };
   });
 }
 
@@ -1604,7 +1604,7 @@ export async function reseedStalePrimary(
         }
       }
       if (!opts.dumpDone && fenced) {
-        const foreign = await reseedIdentityRefusal(instance, fleetDb, own.login);
+        const foreign = await reseedIdentityRefusal(instance, fleetDb, own.login, main.app.user);
         if (foreign) throw new Error(`${foreign}; nothing was destroyed`);
       }
       // Re-check just before the destructive step: the dump above can take
@@ -1675,9 +1675,17 @@ export async function reseedStalePrimary(
 /**
  * Why the pasted primary must not replace this stale copy: a primary that took over from this machine is a physical
  * copy of it (the same system id) on a later timeline. A different cluster or a lower timeline is refused, and so is
- * an identity that could not be read on either side. Null when the two match.
+ * an identity that could not be read on either side. Null when the two match. The receiver of this machine's push is
+ * another cluster: its code must name this bot's database and role, and it must answer as a main at or above the push's
+ * generation that holds the push's received row.
  */
-async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNullable<InstanceConfig['fleetDb']>, dsn: ParsedDsn): Promise<string | null> {
+async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNullable<InstanceConfig['fleetDb']>, dsn: ParsedDsn, appUser: string): Promise<string | null> {
+  const push = fleetDb.handover;
+  if (push?.mode === 'push' && push.host?.toLowerCase() === dsn.host.toLowerCase() && push.port === dsn.port) {
+    if (dsn.db !== fleetDb.db || appUser !== fleetDb.user) return `the join code names the database ${dsn.db} and the role ${appUser}, and this bot's are ${fleetDb.db} and ${fleetDb.user}`;
+    if (push.generation === undefined || !push.pushId) return "the record of the push holds no generation or no push id, so the manager can't confirm that it finished there";
+    return pushReceiverRefusal(instance, dsn, push.generation, push.pushId);
+  }
   const local = await new Promise<{ ok: boolean; out: string }>(resolve => {
     execFileGuarded('docker', dbLogin.clusterPsql(fleetDb.containerName, 'SELECT (SELECT system_identifier FROM pg_control_system()), (SELECT timeline_id FROM pg_control_checkpoint())').args,
       { timeout: PROBE_TIMEOUT_MS }, (err, stdout, stderr) => resolve({ ok: !err, out: err ? String(stderr || err.message) : String(stdout) }));
@@ -1702,6 +1710,23 @@ async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNulla
     return `the pasted primary is on timeline ${primaryTl}, below this database's timeline ${localTl}: this copy was promoted after the two parted and may hold the newer writes`;
   }
   return null;
+}
+
+async function pushReceiverRefusal(instance: InstanceConfig, dsn: ParsedDsn, target: number, pushId: string): Promise<string | null> {
+  const probeName = primaryProbeContainerName(instance);
+  await dockerRmForce(probeName);
+  const r = await runPrimaryClient(probeName, dsn, [`${hostCertPathFor(instance.id)}:/primary-ca.crt:ro`], 'psql',
+    ['-X', seedDsnFor(dsn), '-v', 'ON_ERROR_STOP=1', '-At', '-c', PEER_RECOVERY_SQL, '-c', GEN_READ_SQL, '-c', pushReceivedSql(pushId)], PROBE_TIMEOUT_MS);
+  const [recovery, line, count] = r.ok ? r.stdout.trim().split('\n').map(l => l.trim()) : [];
+  const gen = parseGenRow(line ?? '');
+  if ((recovery !== 'true' && recovery !== 'false') || gen === undefined || !/^\d+$/.test(count ?? '')) {
+    const reason = (keptLines(r.stderr)[0] || 'no answer').split(dsn.password).join('***');
+    return `the generation and the record of the push could not be read in the database this machine pushed to (${reason}), so the manager can't confirm that it took over as the main`;
+  }
+  if (recovery === 'true') return 'the database this machine pushed to follows another database now, so it is not the main';
+  const generation = gen?.generation ?? 0;
+  if (generation < target) return `the database this machine pushed to holds generation ${generation}, below the ${target} the push writes, so it did not take over as the main`;
+  return Number(count) > 0 ? null : `the database this machine pushed to holds generation ${generation}, but no record that the push finished there, so the manager can't confirm that it holds this machine's data`;
 }
 
 const RESEED_LIFT_REMEDY = 'retrying the re-seed retries the lift';

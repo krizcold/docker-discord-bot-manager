@@ -454,7 +454,7 @@ describe('m5 fix 3: Cancel the move after a finished push (A4)', () => {
   });
 
   it('a push not finished keeps its text, and the row carries the phase', () => {
-    expect(cancelQuestion('push', 'yundera', '', 'pushing').lines[1]).toContain("This machine's database stays the main; the push never changed it.");
+    expect(cancelQuestion('push', 'yundera', '', 'pushing').lines[1]).toBe("The manager first reads yundera's database; if yundera took over as the main, the cancel is refused. Otherwise it says what it read, or that it could not read it, and asks once more before it cancels. This machine's database then stays the main; the push changed none of the bot's data in it. To push again with the same code, leave Receive on there; otherwise press Stop receiving on yundera before you choose Running here. Afterwards choose Running on the State screen, then press Start if the bot is still stopped.");
     const rows = (phase: string) => actionRows('main', { switch: { ok: true, value: {} } as never }, mainLaneBot({ handover: { mode: 'push', phase, machine: 'yundera' } }) as never);
     expect(rows('done').find((r) => r.kind === 'cancel')).toMatchObject({ phase: 'done' });
     expect(rows('pushing').find((r) => r.kind === 'cancel')).toMatchObject({ phase: 'pushing' });

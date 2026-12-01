@@ -324,16 +324,16 @@ describe('O2 Cancel', () => {
 
   it('a push mark with no machine names another machine', async () => {
     withMark({ mode: 'push', phase: 'pushing', at: 'x' });
-    expect((await cancelMove('a', false)).text).toBe("The push to another machine did not finish here. Cancel only if another machine's manager does not show the database as received: cancelling keeps this machine's database as the main. Cancel the push?");
+    expect((await cancelMove('a', false)).text).toBe("The push to another machine did not finish here, and the manager can't confirm whether another machine took over as the main: it could not read another machine's database (the record of the push holds no join code of that machine that this manager can read). Cancel only if another machine's manager does not show the database as received: if it does, two machines would each run the bot as the main. Cancelling keeps this machine's database as the main. Cancel the push?");
   });
   it('an unknown bot is 404', async () => {
     expect(await cancelMove('zz', false)).toEqual({ success: false, status: 404, text: 'Bot not found' });
   });
   it('a push mark asks with success false; a failed clear says so', async () => {
     withMark({ mode: 'push', machine: 'srv', phase: 'pushing', at: 'x' });
-    expect(await cancelMove('a', false)).toEqual({ success: false, needsConfirm: true, status: 409, text: "The push to srv did not finish here. Cancel only if srv's manager does not show the database as received: cancelling keeps this machine's database as the main. Cancel the push?" });
+    expect(await cancelMove('a', false)).toEqual({ success: false, needsConfirm: true, status: 409, confirmRead: 'unread', text: "The push to srv did not finish here, and the manager can't confirm whether srv took over as the main: it could not read srv's database (the record of the push holds no join code of that machine that this manager can read). Cancel only if srv's manager does not show the database as received: if it does, two machines would each run the bot as the main. Cancelling keeps this machine's database as the main. Cancel the push?" });
     h.failSwitchWrite = 'disk full';
-    expect(await cancelMove('a', true)).toEqual({ success: false, status: 500, text: 'The push could not be cancelled: disk full; try again.' });
+    expect(await cancelMove('a', true, 'unread')).toEqual({ success: false, status: 500, text: 'The push could not be cancelled: disk full; try again.' });
   });
   it('a file mark with no file asks with success false; confirm clears the mark; a failed clear says so', async () => {
     withMark({ mode: 'file', phase: 'done', at: 'x' });

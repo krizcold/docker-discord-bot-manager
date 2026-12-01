@@ -116,7 +116,7 @@ export const NOT_JOINED = "This instance has not joined a main yet: paste the ma
 export const PROVISION_RUNNING = 'Provisioning is already running';
 
 // DELETE /api/bots/:id/fleet-replica (bots.ts:2198 to 2216): success always carries the slot warning (:2210).
-export const REMOVED_WARNING = 'The primary keeps replication slot smdb_copy_b1, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it';
+export const REMOVED_WARNING = 'The primary keeps replication slot smdb_copy_b1, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it.';
 export const removedBody = () => ok({ success: true, warning: REMOVED_WARNING });
 // fleetReplica.ts:1230, a promoted copy; :1218, a seed running.
 export const PROMOTED = "This copy no longer follows a primary: it was promoted, so the fleet may be serving from it now, and it may hold writes no other database has. Adopt it below to keep it as this machine's database. Removing it takes its container down at once; the volume is kept, and a later Provision here asks before clearing it";
@@ -164,7 +164,7 @@ export const CATCH_UP_FAILED = "The copy yundera did not reach this database's p
 
 // Cancel (cancelMove, fleetSwitch.ts:715). The questions: a push (:723), a move by file (:729), a stream whose target was
 // not confirmed (:742), a cancel the copy has not received (:757).
-export const CANCEL_PUSH_Q = "The push to yundera did not finish here. Cancel only if yundera's manager does not show the database as received: cancelling keeps this machine's database as the main. Cancel the push?";
+export const CANCEL_PUSH_Q = "The push to yundera did not finish here. yundera's database answers with generation 3, below the 4 this push writes, so yundera has not taken over as the main with this push. Cancelling keeps this machine's database as the main. Cancel the push?";
 export const CANCEL_FILE_Q = 'Cancel the move only if the backup pre-move-2026-11-14T09-00-00-000Z.dump was not restored on another machine: if it was, two machines would each run the bot as the main. Cancel the move?';
 export const CANCEL_STREAM_Q = "The manager can't confirm whether yundera took over (connect ETIMEDOUT). Cancel only if yundera's manager shows its copy still following this database. If yundera does not receive the cancel, this database gets generation 4, the one a take-over there writes; if yundera took over or takes over later, both databases then hold that generation, and each manager blocks the bot's login on its side once it finds the other, until you choose one. Cancel the hand-over?";
 export const CANCEL_PROOF_Q = "This database runs again and the hand-over row is deleted here, but the copy yundera has not received that within 60 seconds (2048 bytes behind, catchup), so the hand-over is still recorded and the bot's login stays blocked. If yundera's manager presses Take over before its copy receives the cancel, it takes over as if it held every change. If you cancel anyway, this database gets generation 4, the one that take-over would write, so both databases would hold it, and each manager blocks the bot's login on its side once it finds the other, until you choose one. Cancel the hand-over?";
@@ -235,9 +235,9 @@ export const NOT_RECEIVING = 'This database is not waiting to receive a main';
 // pushMain's success (fleetMove.ts:496 to :498; NM20 the same sentences), sent in the bot:switch frame.
 export const PUSHED = "The database was pushed to yundera and checked: 12 tables and 3400 rows, with the same counts and checksums on both. yundera is the main now (generation 5); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of yundera; a dump of its database from before the push is kept with the backups (pre-push-2026-11-14T10-00-00-000Z.dump).";
 // pushLocked's failure that names the next step (fleetMove.ts:454; NM20:661).
-export const PUSH_FAILED = "The push to yundera failed (connection reset by peer). This machine's database is unchanged; yundera's database is incomplete, and its bot stays Off. Press Push again with the same code, or Cancel the push.";
+export const PUSH_FAILED = "The push to yundera failed (connection reset by peer). The bot's data in this machine's database is unchanged; yundera's database is incomplete, and its bot stays Off. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on yundera, before you choose Running here.";
 // NM20:663, sent at NM20:689, :696, :706 and :713.
-export const RECVLOGIN = "The push to yundera stopped: yundera refused the move code's login after the data was sent (code in the pushed database may have changed its password, or the code expired, or receiving was stopped or restarted there). yundera's database is incomplete, and its bot stays Off. On yundera, press Receive for a new move code and push with it, or Cancel the push.";
+export const RECVLOGIN = "The push to yundera stopped: yundera refused the move code's login after the data was sent (code in the pushed database may have changed its password, or the code expired, or receiving was stopped or restarted there). yundera's database is incomplete, and its bot stays Off. To push again, press Receive a main on yundera for a new move code; here, press Cancel the move, then Push the main with that code.";
 // decodeMoveCode's refusal of a code made before NM20 (src/config/joinCode.ts NM20:110), sent whole by pushMain (fleetMove.ts NM20:510) with 400.
 export const OLD_MOVE_CODE = 'This move code was made before the receive logins had a second login; make a new one with Receive.';
 // fleetMove.ts:216 (NM20:510 without old).

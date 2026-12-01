@@ -231,6 +231,9 @@ function decryptRecordSecrets(inst: InstanceConfig): void {
   if (inst.fleetDb?.formerMain) {
     inst.fleetDb.formerMain.code = decryptRecordSecret(inst.id, 'fleetDb.formerMain.code', inst.fleetDb.formerMain.code) ?? '';
   }
+  if (inst.fleetDb?.handover?.code !== undefined) {
+    inst.fleetDb.handover.code = decryptRecordSecret(inst.id, 'fleetDb.handover.code', inst.fleetDb.handover.code) ?? '';
+  }
   for (const set of inst.keptSets || []) {
     const at = `keptSets.${set.id}`;
     if (set.db && set.db.password !== undefined) set.db.password = decryptRecordSecret(inst.id, `${at}.db.password`, set.db.password, 'restore the key') ?? '';
@@ -254,7 +257,7 @@ function encryptedOrStashed(instId: string, field: string, plain: string | undef
   return lostRecordBlobs.get(`${instId}:${field}`) ?? plain;
 }
 
-const DB_SECRET_FIELDS = ['password', 'replication.password', 'formerMain.code'];
+const DB_SECRET_FIELDS = ['password', 'replication.password', 'formerMain.code', 'handover.code'];
 const JOIN_SECRET_FIELDS = ['code'];
 
 /** Each secret-holding record of an instance, with every field path its stash keys start with (a record can sit at two). */
@@ -313,8 +316,8 @@ function saveMovingStash(registry: InstanceRegistry, instance: InstanceConfig, c
 
 /** The record's own credentials and the env store's sensitive values (passwords inside URLs included). */
 export function recordSecrets(inst: InstanceConfig): string[] {
-  const secrets = [inst.updateToken, inst.fleetDb?.replication?.password, inst.fleetDb?.password, inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetLogin?.password];
-  const codes = [inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code];
+  const secrets = [inst.updateToken, inst.fleetDb?.replication?.password, inst.fleetDb?.password, inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code, inst.fleetLogin?.password];
+  const codes = [inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code];
   for (const set of inst.keptSets || []) {
     secrets.push(set.db?.password, set.db?.replication?.password, set.db?.formerMain?.code, set.join?.code);
     codes.push(set.db?.formerMain?.code, set.join?.code);
@@ -394,6 +397,9 @@ function withRecordSecretsEncrypted(inst: InstanceConfig): InstanceConfig {
   if (out.fleetDb?.formerMain) {
     out.fleetDb = { ...out.fleetDb, formerMain: { ...out.fleetDb.formerMain, code: encryptedOrStashed(inst.id, 'fleetDb.formerMain.code', out.fleetDb.formerMain.code) ?? '' } };
   }
+  if (out.fleetDb?.handover?.code !== undefined) {
+    out.fleetDb = { ...out.fleetDb, handover: { ...out.fleetDb.handover, code: encryptedOrStashed(inst.id, 'fleetDb.handover.code', out.fleetDb.handover.code) ?? '' } };
+  }
   if (out.fleetJoin) {
     out.fleetJoin = { ...out.fleetJoin, code: encryptedOrStashed(inst.id, 'fleetJoin.code', out.fleetJoin.code) ?? '' };
   }
@@ -443,6 +449,10 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): (InstanceConf
   }
   if (out.fleetDb?.formerMain) {
     out.fleetDb = { ...out.fleetDb, formerMain: { ...out.fleetDb.formerMain, code: '' } };
+  }
+  if (out.fleetDb?.handover?.code !== undefined) {
+    const { code, ...handover } = out.fleetDb.handover;
+    out.fleetDb = { ...out.fleetDb, handover: { ...handover, hasCode: decodeJoinCode(code).ok } };
   }
   if (out.fleetJoin) {
     out.fleetJoin = { ...out.fleetJoin, code: '' };

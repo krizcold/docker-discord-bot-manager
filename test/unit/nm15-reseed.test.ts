@@ -65,6 +65,7 @@ describe('NM15: fleet-reseed with replication off', () => {
     ['replacedBy', { replacedBy: { machine: 'b', host: 'h.invalid', port: 5432, generation: 2, own: 1, since: null, at: '2026-11-12T00:00:00.000Z' } }],
     ['mainConflict', { mainConflict: { machine: 'b', host: 'h.invalid', port: 5432, generation: 2, at: '2026-11-12T00:00:00.000Z' } }],
     ['stopped stream hand-over', { handover: { mode: 'stream', phase: 'stopped', at: '2026-11-12T00:00:00.000Z' } }],
+    ['push', { handover: { mode: 'push', phase: 'pushing', at: '2026-11-12T00:00:00.000Z' } }],
   ])('case 3: a recorded rejoin (%s) passes the code', async (_n, extra) => {
     seed(extra);
     expect(await post({ joinCode: 'code' })).toEqual(reseeded);
@@ -72,7 +73,7 @@ describe('NM15: fleet-reseed with replication off', () => {
   });
   it.each([
     ['stream not stopped', { handover: { mode: 'stream', phase: 'waiting', at: '2026-11-12T00:00:00.000Z' } }],
-    ['stopped, not a stream', { handover: { mode: 'push', phase: 'stopped', at: '2026-11-12T00:00:00.000Z' } }],
+    ['stopped, not a stream', { handover: { mode: 'file', phase: 'stopped', at: '2026-11-12T00:00:00.000Z' } }],
   ])('a hand-over %s refuses as case 1', async (_n, extra) => {
     seed(extra);
     expect(await post({ joinCode: 'code' })).toEqual(refused);

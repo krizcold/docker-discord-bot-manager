@@ -96,8 +96,8 @@ describe('O2 Cancel', () => {
   it('X8 to X10: a push mark', async () => {
     withMark({ mode: 'push', machine: 'srv', host: 'srv', port: 5432, generation: 5, file: 'pre-push-x.dump', phase: 'pushing', at: 'x' });
     const asked = await cancelHandOver('a');
-    expect(asked).toMatchObject({ needsConfirm: true, text: "The push to srv did not finish here. Cancel only if srv's manager does not show the database as received: cancelling keeps this machine's database as the main. Cancel the push?" });
-    expect(await cancelHandOver('a', true)).toEqual({ success: true, text: 'The push is cancelled; this database was never changed by it. Choose Running in the State window to start the bot here, and Stop receiving on srv.' });
+    expect(asked).toMatchObject({ needsConfirm: true, text: "The push to srv did not finish here, and the manager can't confirm whether srv took over as the main: it could not read srv's database (the record of the push holds no join code of that machine that this manager can read). Cancel only if srv's manager does not show the database as received: if it does, two machines would each run the bot as the main. Cancelling keeps this machine's database as the main. Cancel the push?" });
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: true, text: "The push is cancelled. If srv's manager does not show the database as received, first press Stop receiving on srv; then choose Running in the State window to start the bot here. The manager can't confirm whether srv took over as the main: it could not read srv's database (the record of the push holds no join code of that machine that this manager can read). The push changed none of the bot's data in this database." });
     expect(stored('a').fleetDb.handover).toBeUndefined();
     withMark({ mode: 'push', machine: 'srv', phase: 'done', at: 'x' });
     expect((await cancelHandOver('a', true)).text).toBe('The push finished: srv is the main. Rejoin this machine as a copy instead.');

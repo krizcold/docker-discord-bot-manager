@@ -2128,7 +2128,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
       const fdb = bot.fleetDb;
-      if (fdb && !fdb.replication && !fdb.replacedBy && !fdb.mainConflict && !(fdb.handover?.mode === 'stream' && fdb.handover.phase === 'stopped')) {
+      if (fdb && !fdb.replication && !fdb.replacedBy && !fdb.mainConflict && fdb.handover?.mode !== 'push' && !(fdb.handover?.mode === 'stream' && fdb.handover.phase === 'stopped')) {
         res.json({ success: false, error: 'Replication is not enabled on this database, so it cannot rejoin as a copy from a join code; enable it in the Replication section first; nothing was changed' });
         return;
       }
@@ -2163,7 +2163,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       res.json({ success: true, text: answer.text, ...(answer.moveCode ? { moveCode: answer.moveCode } : {}), ...(answer.file ? { file: answer.file } : {}) });
       return;
     }
-    res.status(answer.status ?? 409).json({ success: false, error: answer.text, ...(answer.needsConfirm ? { needsConfirm: true } : {}), ...(answer.confirmFlag ? { confirmFlag: answer.confirmFlag } : {}), ...(answer.confirmDump !== undefined ? { confirmDump: answer.confirmDump } : {}) });
+    res.status(answer.status ?? 409).json({ success: false, error: answer.text, ...(answer.needsConfirm ? { needsConfirm: true } : {}), ...(answer.confirmFlag ? { confirmFlag: answer.confirmFlag } : {}), ...(answer.confirmDump !== undefined ? { confirmDump: answer.confirmDump } : {}), ...(answer.confirmRead ? { confirmRead: answer.confirmRead } : {}) });
   };
 
   /** GET /api/bots/:id/fleet-switch - The switch records as the Database window reads them, and the streaming copies. */
@@ -2195,10 +2195,10 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** DELETE /api/bots/:id/fleet-handover?confirm=1 - Cancel the hand-over or the move. */
+  /** DELETE /api/bots/:id/fleet-handover?confirm=1&confirmRead= - Cancel the hand-over or the move. */
   router.delete('/:id/fleet-handover', async (req: Request, res: Response) => {
     try {
-      await laneRoute(req, res, 'handover', () => fleetSwitch.cancelMove(req.params.id, req.query.confirm === '1'));
+      await laneRoute(req, res, 'handover', () => fleetSwitch.cancelMove(req.params.id, req.query.confirm === '1', typeof req.query.confirmRead === 'string' ? req.query.confirmRead : ''));
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
@@ -2321,7 +2321,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const result = await fleetReplica.removeFleetReplica(bot, { confirmPromoted: (req.body as { confirmPromoted?: boolean } | undefined)?.confirmPromoted === true });
       if (result.success) {
         broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
-        res.json({ success: true, warning: `The primary keeps replication slot ${slot}, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it${result.warning ?? ''}` });
+        res.json({ success: true, warning: `The primary keeps replication slot ${slot}, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it.${result.warning ? ` ${result.warning}` : ''}` });
         return;
       }
       res.json(result);

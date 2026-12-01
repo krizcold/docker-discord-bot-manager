@@ -3792,7 +3792,7 @@
              ? `Its database runs to receive the main back; the hand-over stays recorded until a push from ${machine}'s manager finishes, or until you press Stop receiving and then Run the main here again if ${machine} is lost for good.`
              : `Its database stays stopped. To move the main back, press Receive a main here, then Push the main in ${machine}'s manager.${db.pushBroken ? '' : ` Cancel the hand-over only if ${machine} never took over.`} If ${machine} is lost for good, press Run the main here again.`}`, false);
         } else if (h.phase === 'done') html += b('Handed over', h.mode === 'push' ? `a push to ${machine}` : 'a backup made for a move', false);
-        else html += b('Hand-over not finished', 'Press Push again, or Cancel the push', true);
+        else html += b('Hand-over not finished', 'Press Cancel the move; to push again, press Push the main after it', true);
       }
       if (db.receive) html += b('Receiving', `Waiting for a push until ${switchDate(db.receive.expiresAt)}`, false);
       if (db.replacedBy) html += b(`Replaced by ${db.replacedBy.machine}`, `${db.replacedBy.machine} replaced this database as the main (generation ${db.replacedBy.generation}). Rejoin this machine as a copy.`, true);
@@ -3835,7 +3835,7 @@
         let res = await api(method, endpoint, body);
         for (let round = 0; round < 3 && !res.success && res.needsConfirm; round++) {
           if (!confirm(round === 0 ? res.error : 'The question changed; read it again:\n\n' + res.error)) return;
-          if (method === 'DELETE') res = await api(method, `${endpoint}${endpoint.includes('?') ? '&' : '?'}confirm=1`);
+          if (method === 'DELETE') res = await api(method, `${endpoint}${endpoint.includes('?') ? '&' : '?'}confirm=1${res.confirmRead ? `&confirmRead=${encodeURIComponent(res.confirmRead)}` : ''}`);
           else res = await api(method, endpoint, { ...(body || {}), confirm: true, ...(res.confirmFlag ? { [res.confirmFlag]: true } : {}), ...(typeof res.confirmDump === 'string' ? { confirmDump: res.confirmDump } : {}) });
         }
         if (!res.success && res.needsConfirm) { showMessage('error', 'The question changed again, so nothing was run. Press the button again to read the new question.'); return; }
@@ -3897,10 +3897,10 @@
       }
       parts.push(`<input type="file" id="fleet-upload-file" style="display:none" onchange="uploadFleetBackup(${id})">` + btn('Upload a backup', `document.getElementById('fleet-upload-file').click()`));
       if (db.mainConflict) parts.push(btn('Keep this machine as the main', `keepFleetMain(${id}, ${jsArg(db.mainConflict.machine)})`));
-      const recordedRejoin = db.replacedBy || db.mainConflict || (db.handover && db.handover.mode === 'stream' && db.handover.phase === 'stopped');
+      const recordedRejoin = db.replacedBy || db.mainConflict || (db.handover && (db.handover.mode === 'push' || (db.handover.mode === 'stream' && db.handover.phase === 'stopped')));
       if (recordedRejoin) {
         const target = (db.replacedBy || db.mainConflict || db.handover).machine || 'the main';
-        parts.push(btn('Rejoin as a copy', `rejoinFleet(${id}, ${jsArg(target)}, ${db.replacedBy || (db.handover && db.handover.host) ? 'true' : 'false'})`));
+        parts.push(btn('Rejoin as a copy', `rejoinFleet(${id}, ${jsArg(target)}, ${db.replacedBy || (db.handover && db.handover.host && (db.handover.mode !== 'push' || db.handover.hasCode === true)) ? 'true' : 'false'})`));
       }
       const r = db.replication || {};
       const tip = '<div class="env-tip">When the bot now runs on another machine\'s database, this database is a stale fork that must never serve again. Rejoining makes it a copy of the new main: it is dumped once under a write fence (kept with the backups) and then <b>deleted</b>; if the dump fails, nothing is deleted. Anything written here after the other machine became the main survives only in that dump.</div>';

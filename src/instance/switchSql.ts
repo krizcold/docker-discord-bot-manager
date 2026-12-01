@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS smdb_manager.copies (
   slot text PRIMARY KEY, machine text, client text, seen_at timestamptz NOT NULL DEFAULT now());
 GRANT USAGE ON SCHEMA smdb_manager TO PUBLIC, dbm_work;
 ${GENERATION_PUBLIC}
+GRANT SELECT ON smdb_manager.received TO PUBLIC;
 GRANT SELECT ON smdb_manager.generation, smdb_manager.handover, smdb_manager.received, smdb_manager.copies TO dbm_work;`;
 
 export const GENERATION_SCHEMA_SQL = TABLES;
@@ -262,11 +263,14 @@ END IF;
 END $$;`;
 }
 
+/** The head of a push's commit: it never waits for a synchronous standby, which would leave it committed and not yet visible. */
+export const LOCAL_COMMIT_SQL = 'SET LOCAL synchronous_commit = local;\n';
+
 /** The raise to a target fixed in advance: idempotent, and the hand-over row goes with it. Answers the row. */
-export function raiseSql(machine: string, target: number, extra = ''): string {
+export function raiseSql(machine: string, target: number, extra = '', head = ''): string {
   if (!Number.isSafeInteger(target) || target < 1) throw new Error('the target generation is not a positive whole number');
   return `BEGIN;
-${TABLES}
+${head}${TABLES}
 INSERT INTO smdb_manager.generation AS g (one_row, machine, generation, since) VALUES (true, ${sqlLiteral(machineText(machine))}, ${target}, now())
   ON CONFLICT (one_row) DO UPDATE SET machine = EXCLUDED.machine, generation = EXCLUDED.generation, since = now()
   WHERE g.generation < EXCLUDED.generation;
@@ -824,6 +828,9 @@ INSERT INTO smdb_manager.receive_mark AS m (one_row, mark_id, push_ids, db_oid, 
 }
 
 export const RECEIVE_MARK_READ_SQL = `SELECT coalesce((SELECT mark_id || '|' || push_ids || '|' || db_oid FROM smdb_manager.receive_mark), '')`;
+/** Whether the push with this id finished in this database, as the count of its received row. */
+export const pushReceivedSql = (pushId: string): string => `SELECT pg_catalog.count(*) FROM smdb_manager.received WHERE push_id = ${sqlLiteral(pushId)}`;
+
 export const RECEIVE_MARK_COUNT_SQL = 'SELECT pg_catalog.count(*) FROM smdb_manager.receive_mark';
 
 /** The mark removed: only the row of this mark id, or any row when null. Rerun-safe; nothing without the table. */

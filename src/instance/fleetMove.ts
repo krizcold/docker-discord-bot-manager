@@ -21,12 +21,12 @@ import {
 } from './backupFiles';
 import { decodeJoinCode, decodeMoveCode, encodeJoinCode, encodeMoveCode, JoinLogin, MoveCode, sqlLiteral } from '../config/joinCode';
 import {
-  copiesInsertSql, copyGroupEnsureSql, DB_OID_SQL, GEN_READ_SQL, machineNameOf, markIdOf, missingTable, OWN_COPIES_READ_SQL, parseGenRow, pushBrokenOf, raiseSql, RECEIVE_DROP_SQL,
+  copiesInsertSql, copyGroupEnsureSql, DB_OID_SQL, GEN_READ_SQL, LOCAL_COMMIT_SQL, machineNameOf, markIdOf, missingTable, OWN_COPIES_READ_SQL, parseGenRow, pushBrokenOf, raiseSql, RECEIVE_DROP_SQL,
   RECEIVE_END_SQL, RECEIVE_NOLOGIN_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkSql, SHARD_CAP_DO_SQL,
 } from './switchSql';
 import {
   clusterSql, DbStop, ensureMainGeneration, finishUnconnectedHandover, finishWaitingHandover, handedOverNoAddress, handoverNoAddress, LaneOutcome, mainAdmission, metaSql, noticeRefusal, ownGeneration,
-  provenMaintenance, runGuarded, runLane, sentence, setReceiveStep, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
+  provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, sentence, setReceiveStep, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
 } from './fleetSwitch';
 import { FleetDbReceive, InstanceConfig, JoinAddress } from '../types';
 
@@ -576,7 +576,7 @@ function recvDsn(code: MoveCode, db: string, as: ReceiverLogin): string {
   return `postgresql://${encodeURIComponent(loginOfCode(code, as).user)}@${code.host}:${code.port}/${db}?sslmode=verify-full&sslrootcert=/primary-ca.crt`;
 }
 
-interface ClientCall { as: ReceiverLogin; suffix: string; script: string; args: string[]; timeoutMs: number; input?: string; inputPath?: string; mounts?: string[] }
+interface ClientCall { as: ReceiverLogin; suffix: PushStep; script: string; args: string[]; timeoutMs: number; input?: string; inputPath?: string; mounts?: string[] }
 
 /**
  * A client tool against the receiver as one of the move code's logins, in a throwaway client container, with the
@@ -584,7 +584,7 @@ interface ClientCall { as: ReceiverLogin; suffix: string; script: string; args: 
  */
 async function receiverClient(inst: InstanceConfig, code: MoveCode, pem: string, call: ClientCall) {
   const mounts = [`${fleetJoin.ensureProbeCert(inst.id, code.fp, pem)}:/primary-ca.crt:ro`, ...(call.mounts ?? [])];
-  const name = `${inst.sanitizedName}-fleet-move-${call.suffix}`;
+  const name = pushStepContainer(inst, call.suffix);
   const stdin = call.input !== undefined || call.inputPath !== undefined;
   await runGuarded('docker', ['rm', '-f', name], { timeoutMs: 30_000 });
   const r = await runGuarded('docker', ['run', '--rm', ...(stdin ? ['-i'] : []), '--name', name, '-e', 'PGPASSWORD', '-e', `PGOPTIONS=${dbLogin.MANAGER_SESSION_OPTIONS}`,
@@ -629,6 +629,9 @@ const PUSH_LIST = 'push-restore.list';
 
 const LOGIN_RE = /password authentication failed|pg_hba\.conf rejects connection|no pg_hba\.conf entry|is not permitted to log in|role "[^"]*" does not exist|VALID UNTIL|expired/i;
 
+/** The join code's fields of a move code: the receiver's address, certificate and join login. */
+const joinTextOf = (code: MoveCode): string => encodeJoinCode({ v: 1, host: code.host, port: code.port, db: code.db, fp: code.fp, machine: code.machine, repl: code.repl, app: code.app });
+
 export async function pushMain(botId: string, moveCode: string, confirm: boolean, admit: () => void = () => undefined): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
   if (!inst) return refusal('Bot not found', 404);
@@ -666,8 +669,7 @@ export async function pushMain(botId: string, moveCode: string, confirm: boolean
     after: async () => {
       const fresh = containerManager.getBot(botId);
       if (!fresh) return first;
-      const joinText = encodeJoinCode({ v: 1, host: code.host, port: code.port, db: code.db, fp: code.fp, machine: code.machine, repl: code.repl, app: code.app });
-      const re = await fleetReplica.reseedStalePrimary(fresh, joinText, fresh.fleetDb?.replication?.publicHost, fresh.fleetDb?.replication?.hostPort, false, { dumpDone: !!safetyDump, ...(safetyDump ? { safetyDump } : {}) });
+      const re = await fleetReplica.reseedStalePrimary(fresh, joinTextOf(code), fresh.fleetDb?.replication?.publicHost, fresh.fleetDb?.replication?.hostPort, false, { dumpDone: !!safetyDump, ...(safetyDump ? { safetyDump } : {}) });
       return re.success ? first : { ...first, text: `${first.text} Rejoining as a copy did not start: ${re.error}; press Rejoin as a copy.` };
     },
   };
@@ -754,7 +756,7 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
     admit();
   }
   const prior = containerManager.getBot(botId)?.fleetDb?.handover;
-  const { lastError: _cleared, ...kept } = prior?.mode === 'push' ? prior : { mode: 'push' as const, machine, host: code.host, port: code.port, generation: target, file, at: new Date().toISOString(), phase: 'pushing' as const, lastError: undefined };
+  const { lastError: _cleared, ...kept } = prior?.mode === 'push' ? prior : { mode: 'push' as const, machine, host: code.host, port: code.port, code: joinTextOf(code), pushId: code.recv.id, generation: target, file, at: new Date().toISOString(), phase: 'pushing' as const, lastError: undefined };
   const doneError = saveSwitch(botId, { handover: { ...kept, phase: 'done' } });
   if (committedNow) await lastStep(inst, code, cert.pem);
   const meta = file ? readMeta(path.join(backupDir(botId), file)) : null;
@@ -762,7 +764,7 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
   const checked = compared ? `${Object.keys(compared).length} tables and ${Object.values(compared).reduce((a, b) => a + b, 0)} rows` : 'every table';
   let text = `The database was pushed to ${machine} and checked: ${checked}, with the same counts and checksums on both.`;
   text += ` ${machine} is the main now (generation ${target}); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of ${machine}; a dump of its database from before the push is kept with the backups (${file || 'none'}).`;
-  if (doneError) text += ` The manager could not record this (${doneError}); press the same button again to finish recording it.`;
+  if (doneError) text += ` The manager could not record this (${doneError}); if the rebuild does not start, press Rejoin as a copy.`;
   let stopped = true;
   if (await containerManager.appContainerRunning(botId) === true) {
     const stop = await containerManager.stopBotInOp(botId, 'push');
@@ -787,7 +789,7 @@ async function sendPush(inst: InstanceConfig, code: MoveCode, pem: string, p: Pu
   const botId = inst.id;
   const user = inst.fleetDb!.user;
   const machine = code.machine;
-  const marked = saveSwitch(botId, { handover: { mode: 'push', machine, host: code.host, port: code.port, generation: p.target, file: p.file, phase: 'pushing', at: new Date().toISOString() }, laneStoppedAt: null });
+  const marked = saveSwitch(botId, { handover: { mode: 'push', machine, host: code.host, port: code.port, code: joinTextOf(code), pushId: code.recv.id, generation: p.target, file: p.file, phase: 'pushing', at: new Date().toISOString() }, laneStoppedAt: null });
   if (marked) return { outcome: refusal(`The push could not be recorded (${marked}); the dump ${p.file} was kept and nothing was pushed`, 500), safetyDump: p.file };
   p.admit();
   const fail = (text: string) => {
@@ -795,10 +797,11 @@ async function sendPush(inst: InstanceConfig, code: MoveCode, pem: string, p: Pu
     return { outcome: refusal(text, 500), safetyDump: p.file };
   };
   const why = (r: { error?: string; stderr: string }) => r.error || lastLine(r.stderr);
-  const pushFailed = (r: { error?: string; stderr: string }) => fail(`The push to ${machine} failed (${why(r)}). This machine's database is unchanged; ${machine}'s database is incomplete, and its bot stays Off. Press Push again with the same code, or Cancel the push.`);
+  const AGAIN = `To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on ${machine}, before you choose Running here.`;
+  const pushFailed = (r: { error?: string; stderr: string }) => fail(`The push to ${machine} failed (${why(r)}). The bot's data in this machine's database is unchanged; ${machine}'s database is incomplete, and its bot stays Off. ${AGAIN}`);
   const loginGone = (r: { ok: boolean; stderr: string }) => !r.ok && RECEIVE_REFUSED_RE.test(r.stderr);
-  const RECVLOGIN = `The push to ${machine} stopped: ${machine} refused the move code's login after the data was sent (code in the pushed database may have changed its password, or the code expired, or receiving was stopped or restarted there). ${machine}'s database is incomplete, and its bot stays Off. On ${machine}, press Receive for a new move code and push with it, or Cancel the push.`;
-  const mismatch = (what: string) => fail(`The pushed copy on ${machine} does not match this database (${what}), so ${machine} was not made the main. Press Push again, or Cancel the push.`);
+  const RECVLOGIN = `The push to ${machine} stopped: ${machine} refused the move code's login after the data was sent (code in the pushed database may have changed its password, or the code expired, or receiving was stopped or restarted there). ${machine}'s database is incomplete, and its bot stays Off. To push again, press Receive a main on ${machine} for a new move code; here, press Cancel the move, then Push the main with that code.`;
+  const mismatch = (what: string) => fail(`The pushed copy on ${machine} does not match this database (${what}), so ${machine} was not made the main. ${AGAIN}`);
 
   const dbIdent = quoteIdent(code.db);
   const arg = (sql: string) => `'${sql.replace(/'/g, "'\\''")}'`;
@@ -821,7 +824,7 @@ async function sendPush(inst: InstanceConfig, code: MoveCode, pem: string, p: Pu
   } catch (err) {
     return mismatch(`the counts could not be read (${errText(err)})`);
   }
-  const read = (suffix: string, sql: string) => receiverClient(inst, code, pem, { as: 'recv', suffix, script: 'psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$2"', args: [recvDsn(code, code.db, 'recv'), sql], timeoutMs: MOVE_TIMING.verifyMs });
+  const read = (suffix: PushStep, sql: string) => receiverClient(inst, code, pem, { as: 'recv', suffix, script: 'psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$2"', args: [recvDsn(code, code.db, 'recv'), sql], timeoutMs: MOVE_TIMING.verifyMs });
   const counts = await read('counts', COUNTS_SQL);
   if (loginGone(counts)) return fail(RECVLOGIN);
   const theirCounts = counts.ok ? parseCountLines(counts.stdout) : null;
@@ -838,17 +841,18 @@ async function sendPush(inst: InstanceConfig, code: MoveCode, pem: string, p: Pu
   const sumCmp = compareChecksums(withoutAddresses(sums.sums), withoutAddresses(parsedTheirs.sums));
   if (!sumCmp.ok) return mismatch(`checksums: ${sumCmp.text}`);
 
-  const notMain = (r: { error?: string; stderr: string }) => fail(`The data reached ${machine} and matched, but ${machine} could not be made the main (${why(r)}). Press Push again.`);
+  const notMain = (r: { error?: string; stderr: string }) => fail(`The data reached ${machine} and matched, but ${machine} could not be made the main (${why(r)}). ${AGAIN}`);
   const capped = await receiverClient(inst, code, pem, { as: 'recv', suffix: 'cap', script: 'psql -X "$1" -v ON_ERROR_STOP=1 -tAq -c "$2"', args: [recvDsn(code, code.db, 'recv'), SHARD_CAP_DO_SQL], timeoutMs: MOVE_TIMING.clientMs });
   if (loginGone(capped)) return fail(RECVLOGIN);
   if (!capped.ok) return notMain(capped);
   const commit = `SET ROLE ${dbLogin.META_LOGIN};\n${raiseSql(code.machine, p.target, `${addressTableSql(code.host, code.port, pem, code.machine)}
 DELETE FROM smdb_manager.addresses WHERE NOT (host = ${sqlLiteral(code.host)} AND port = ${Number(code.port)});
 INSERT INTO smdb_manager.received (push_id, from_system_id, from_machine, generation) VALUES (${sqlLiteral(code.recv.id)}, ${sqlLiteral(p.systemId)}, ${sqlLiteral(machineNameOf(inst))}, ${p.target}) ON CONFLICT (push_id) DO NOTHING;
-`)}`;
+`, LOCAL_COMMIT_SQL)}`;
   const committed = await receiverClient(inst, code, pem, { as: 'meta', suffix: 'commit', script: 'psql -X "$1" -v ON_ERROR_STOP=1 -tAq', args: [recvDsn(code, code.db, 'meta')], timeoutMs: MOVE_TIMING.clientMs, input: commit });
   if (loginGone(committed)) return fail(RECVLOGIN);
-  if (!committed.ok) return notMain(committed);
+  if (!committed.ok && /\bERROR:/.test(committed.stderr)) return notMain(committed);
+  if (!committed.ok) return fail(`The data reached ${machine} and matched, but the manager can't confirm whether ${machine} was made the main (${why(committed)}). Press Cancel the move: it reads ${machine}'s database first, and refuses when ${machine} took over.`);
   return null;
 }
 

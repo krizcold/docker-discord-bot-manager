@@ -48,6 +48,8 @@ export interface Harness {
   open: { ok: true } | { ok: false; cls: 'other'; error: string };
   /** fleetJoin.registerAddress: the calls, and the error it answers (null: registered). */
   registerCalls: Array<{ host: string; port: number; row: unknown }>;
+  /** fleetJoin.ensureCopyLogin: what the mint on another database answers, or the failure. */
+  mint: { kind: 'created' | 'exists' } | { kind: 'login-refused' | 'failed'; reason: string } | { error: string };
   register: string | null;
   /** The app's companionDb mode (null: none, so postgresBackend is always true). */
   capsMode: { key: string; value: string } | null;
@@ -66,7 +68,7 @@ export function freshHarness(): Harness {
     hook: () => ({ ok: true, status: 200 }), dump: { success: true, file: 'pre-x-2026-10-28T12-00-00-000Z.dump' },
     notified: [], hookCalls: [], reseedCalls: [], adoptCalls: [], failSwitchWrite: null, failTakeoverWrite: null, endSessions: { ok: true }, onOrder: null,
     notifyOutcome: { dm: 'sent', posted: true, place: 'dm' },
-    block: { ok: true }, open: { ok: true }, registerCalls: [], register: null, capsMode: null,
+    block: { ok: true }, open: { ok: true }, mint: { kind: 'exists' }, registerCalls: [], register: null, capsMode: null,
   };
 }
 
@@ -191,7 +193,12 @@ export function fleetJoinMock(real: typeof import('../../src/instance/fleetJoin'
     ...real,
     mainCertificate: async () => h.cert,
     ensureClientImage: async () => null,
-    peerProbe: async (_inst: unknown, code: { host: string; port: number }) => { h.events.push(`probe:${code.host}`); return h.peer(code.host, code.port); },
+    ensureCopyLogin: async (_inst: unknown, code: { host: string; port: number; db: string; repl: { user: string } }) => {
+      h.events.push(`mint:${code.host}:${code.repl.user}`);
+      if ('error' in h.mint) return { ok: false, error: h.mint.error };
+      return { ok: true, login: { user: 'smdb_copy_a', password: 'ownpass', host: code.host, port: code.port, db: code.db }, minted: h.mint };
+    },
+    peerProbe: async (_inst: unknown, code: { host: string; port: number }, _pem: string, _suffix?: string, pushId?: string) => { h.events.push(`probe:${code.host}${pushId ? `:${pushId}` : ''}`); return h.peer(code.host, code.port); },
     readCopyFacts: async () => (Array.isArray(h.copyFacts) ? (h.copyFacts.length > 1 ? h.copyFacts.shift() : h.copyFacts[0]) : h.copyFacts),
     ensureProbeCert: () => '/host/probe.crt',
     readCopyCert: async () => COPY_PEM,

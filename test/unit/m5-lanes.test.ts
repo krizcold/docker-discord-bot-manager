@@ -170,7 +170,11 @@ describe('m5 the Move rows', () => {
     expect(labels({ replication: null })).toEqual([]);
     expect(labels({ handover: { mode: 'stream', phase: 'waiting', machine: 'yundera' } })).toEqual(['Cancel the hand-over', 'Rejoin as a copy (join code)']);
     expect(labels({ handover: { mode: 'file', phase: 'waiting' } })).toEqual(['Cancel the move', 'Rejoin as a copy (join code)']);
-    expect(labels({ handover: { mode: 'push', phase: 'waiting', machine: 'yundera' } })).toEqual(['Cancel the move', 'Rejoin as a copy (join code)']);
+    expect(labels({ handover: { mode: 'push', phase: 'waiting', machine: 'yundera' } })).toEqual(['Cancel the move', 'Rejoin as a copy']);
+    const pushed = (hasCode?: boolean) => part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ handover: { mode: 'push', phase: 'pushing', machine: 'yundera', host: 'y.example.net', ...(hasCode === undefined ? {} : { hasCode }) } }) as Bot)).find((r) => r.kind === 'rejoin');
+    expect(pushed(false)).toMatchObject({ recorded: false });
+    expect(pushed(true)).toEqual({ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true });
+    expect(pushed()).toMatchObject({ recorded: false });
     const stopped = actionRows('main', { switch: sw() as never }, mainLaneBot({ handover: { mode: 'stream', phase: 'stopped', machine: 'yundera', host: 'y.example.net' } }) as Bot);
     expect(stopped.map((r) => r.label)).toEqual(['Cancel the hand-over', 'Rejoin as a copy']);
     expect(stopped[1]).toEqual({ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true });
@@ -428,6 +432,19 @@ describe('m5 Cancel the hand-over or the move', () => {
     await v.until(CANCEL_PUSH_Q);
     await v.press('y');
     await v.until(CANCELLED_MOVE);
+    // NM45: a question bound to what was read; the confirm sends it back, and a changed question is asked again.
+    const bound = (text: string, read: string): Reply => refused(409, { success: false, error: text, needsConfirm: true, confirmRead: read });
+    first = bound(CANCEL_PUSH_Q, 'below');
+    f.on('DELETE', `${HANDOVER}?confirm=1&confirmRead=below`, bound('It could not be read now. Cancel the push?', 'unread')).on('DELETE', `${HANDOVER}?confirm=1&confirmRead=unread`, laneDone('Cancelled with the second read.'));
+    await take(v, 'Cancel the move');
+    await v.until('Y Cancel the move');
+    await v.press('y');
+    await v.until(CANCEL_PUSH_Q);
+    await v.press('y');
+    await v.until('The question changed; read it again:');
+    await v.press('y');
+    await v.until('Cancelled with the second read.');
+    expect(DELETE(f).slice(-3)).toEqual([HANDOVER, `${HANDOVER}?confirm=1&confirmRead=below`, `${HANDOVER}?confirm=1&confirmRead=unread`]);
     first = laneRefused(TOOK_OVER_ALREADY);
     await take(v, 'Cancel the move');
     await v.until('Y Cancel the move');
@@ -438,7 +455,8 @@ describe('m5 Cancel the hand-over or the move', () => {
     await v.until('Y Cancel the move');
     await v.press('y');
     await v.until('the cancel may still be running');
-    expect(DELETE(f)).toEqual([HANDOVER, HANDOVER, `${HANDOVER}?confirm=1`, HANDOVER, HANDOVER]);
+    expect(DELETE(f).slice(0, 3)).toEqual([HANDOVER, HANDOVER, `${HANDOVER}?confirm=1`]);
+    expect(DELETE(f).slice(-2)).toEqual([HANDOVER, HANDOVER]);
   });
 });
 

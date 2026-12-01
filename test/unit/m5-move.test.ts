@@ -105,6 +105,7 @@ describe('m5 move rows', () => {
     const served = (fleetDb: Record<string, unknown>, takeBack: boolean): Bot => ({ ...botOf(fleetDb), takeBack }) as Bot;
     const lead = 'Handed over to yundera, which has no address for other machines, so this machine does not rejoin it as a copy by itself. ';
     const stays = `${lead}Its database stays stopped. To move the main back, press Receive a main here, then Push the main in yundera's manager. Cancel the hand-over only if yundera never took over. If yundera is lost for good, press Run the main here again.`;
+    expect(switchBadges(botOf({ handover: { mode: 'push', phase: 'pushing', machine: 'yundera' } }))).toEqual([{ text: 'Hand-over not finished', title: 'Press Cancel the move; to push again, press Push the main after it', danger: true }]);
     expect(switchBadges(served({ handover: alone }, true))).toEqual([{ text: 'Handed over', title: stays, danger: false }]);
     expect(switchBadges(served({ handover: alone, receive: { expiresAt: '2026-11-15T10:00:00.000Z' } }, true))).toEqual([
       { text: 'Handed over', title: `${lead}Its database runs to receive the main back; the hand-over stays recorded until a push from yundera's manager finishes, or until you press Stop receiving and then Run the main here again if yundera is lost for good.`, danger: false },

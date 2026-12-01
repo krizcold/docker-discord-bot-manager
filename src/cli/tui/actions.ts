@@ -107,11 +107,12 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
   // Keep this machine as the main while two mains are recorded (:3617).
   if (db.mainConflict) rows.push({ kind: 'keep', label: 'Keep this machine as the main', machine: db.mainConflict.machine || 'the other machine' });
   // Rejoin as a copy of a recorded main (:3618 to :3622): with its address on record no code is asked.
+  const pushed = db.handover?.mode === 'push';
   const stoppedHandover = !!db.handover && db.handover.mode === 'stream' && db.handover.phase === 'stopped';
-  const recordedRejoin = !!db.replacedBy || !!db.mainConflict || stoppedHandover;
+  const recordedRejoin = !!db.replacedBy || !!db.mainConflict || stoppedHandover || pushed;
   if (recordedRejoin) {
     const machine = (db.replacedBy || db.mainConflict || db.handover)?.machine || 'the main';
-    rows.push({ kind: 'rejoin', label: 'Rejoin as a copy', machine, recorded: !!db.replacedBy || !!db.handover?.host });
+    rows.push({ kind: 'rejoin', label: 'Rejoin as a copy', machine, recorded: !!db.replacedBy || (!!db.handover?.host && (!pushed || db.handover.hasCode === true)) });
   }
   // The stale-primary rejoin with a pasted code (:3623 to :3634): while replication is on and no main is recorded.
   if (db.replication && !recordedRejoin) {
@@ -595,7 +596,7 @@ export function cancelQuestion(mode: string, machine: string, file: string, phas
     return {
       lines: [
         `Cancel the push to ${machine}?`,
-        `This machine's database stays the main; the push never changed it. The manager asks once more before it cancels. ${after} Then press Stop receiving on ${machine}.`,
+        `The manager first reads ${machine}'s database; if ${machine} took over as the main, the cancel is refused. Otherwise it says what it read, or that it could not read it, and asks once more before it cancels. This machine's database then stays the main; the push changed none of the bot's data in it. To push again with the same code, leave Receive on there; otherwise press Stop receiving on ${machine} before you choose Running here. ${after}`,
       ],
       yes: 'Y Cancel the push',
     };

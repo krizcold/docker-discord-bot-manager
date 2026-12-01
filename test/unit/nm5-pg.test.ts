@@ -16,15 +16,17 @@ import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { certFingerprint } from '../../src/config/joinCode';
+import { META_LOGIN, WORK_LOGIN } from '../../src/instance/dbLogin';
+import { enableRoleStep } from './nm22-enable';
 import { CHECKSUM_SQL, COUNTS_SQL, compareChecksums, compareCounts, parseChecksumLines, parseCountLines } from '../../src/instance/backupFiles';
 import { MANAGER_DB_ROLE } from '../../src/instance/dbLogin';
 import { addressTableSql } from '../../src/instance/fleetReplication';
-import { fenceHbaScript } from '../../src/instance/fleetBackup';
-import { peerProbe } from '../../src/instance/fleetJoin';
+import { fenceHbaScript, metaTransactionSql } from '../../src/instance/fleetBackup';
+import { ensureCopyLogin, peerProbe } from '../../src/instance/fleetJoin';
 import {
   COPIES_READ_SQL, COPIES_SYNC_SQL, DB_OID_SQL, ensureGenerationSql, GEN_READ_SQL, pushBrokenOf, GENERATION_SCHEMA_SQL, generationAfterRestore, generationBefore, parseGenRow, parseRestoreState, parseRestoreStateBefore, raiseSql,
   missingTable, parseReceiveMark, RECEIVE_DROP_SQL, RECEIVE_END_SQL, RECEIVE_MARK_COUNT_SQL, RECEIVE_MARK_READ_SQL, RECEIVE_NOLOGIN_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkSql,
-  copyGroupEnsureSql, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, restoreStateBackSql, restoreStateUpsertSql, takeoverBlockScript, takeoverLiftScript,
+  copyGroupEnsureSql, copyLogin, JOIN_LOGIN, LOCAL_COMMIT_SQL, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, restoreStateBackSql, restoreStateUpsertSql, takeoverBlockScript, takeoverLiftScript,
 } from '../../src/instance/switchSql';
 import { provisionedCluster } from './pg-cluster';
 
@@ -47,18 +49,24 @@ const COPY_VOL = `${ID}-copy-data`;
 const RECV_VOL = `${ID}-recv-data`;
 const R13 = `${ID}-r13`;
 const R13_VOL = `${ID}-r13-data`;
+const PUSHR = `${ID}-pushr`;
+const PUSHR_VOL = `${ID}-pushr-data`;
+const CLIENTS = [`${ID}-fleet-pg3-probe`, `${ID}-fleet-pg10-probe`, `${ID}-fleet-pg10b-probe`, `${ID}-nm45-fleet-join-login`, `${ID}-nm45-fleet-pg15-probe`];
 const OCTET = 100 + (process.pid % 100);
 const SUBNET = `10.214.${OCTET}.0/24`;
 const MAIN_IP = `10.214.${OCTET}.10`;
 const COPY_IP = `10.214.${OCTET}.11`;
 const RECV_IP = `10.214.${OCTET}.12`;
 const R13_IP = `10.214.${OCTET}.13`;
-const PORT = 20000 + (process.pid % 20000);
+/** The machine's own login on every database of the bot (NM22), the join login's password, and what the fixtures of PG1, PG6 and PG7 stream as. */
+const BOT_ID = '5a5a5a5a-5a5a-45a5-85a5-5a5a5a5a5a5a';
+const LOGIN = copyLogin(BOT_ID);
+const OWN_PW = 'nm5pg-own';
+const JOIN_PW = 'nm5pg-join';
 const REPL_PW = 'replpass';
 const APP_PW = 'app-pw';
 const BOT_PW = 'bot-pw';
 const SLOT = 'fleet_standby_nm5pg';
-const BOT = 'nm5bot';
 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const run = (args: string[], input?: string | Buffer, env?: NodeJS.ProcessEnv) => {
@@ -94,28 +102,63 @@ const okQuiet = (container: string, sql: string, db = 'smdb') => {
 };
 /** The bot role logging in over TCP inside a container, as a bot on another machine would. */
 const botTcp = (container: string, sql = 'SELECT 1') => run(['exec', '-e', `PGPASSWORD=${BOT_PW}`, container, 'psql', '-X', '-h', '127.0.0.1', '-U', 'bot', '-d', 'smdb', '-w', '-tAc', sql]);
+/** The tables of smdb_manager granted to the machine logins' group. */
+const GROUP_GRANTS = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a WHERE n.nspname = 'smdb_manager' AND a.grantee = to_regrole('smdb_copies')";
 const genOf = (container: string) => parseGenRow(ok(container, GEN_READ_SQL));
-const replDsn = (host: string) => `postgresql://replicator@${host}:5432/smdb?sslmode=verify-full&sslrootcert=/primary-ca.crt`;
+const replDsn = (host: string) => `postgresql://${LOGIN}@${host}:5432/smdb?sslmode=verify-full&sslrootcert=/primary-ca.crt`;
 
 describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and move against a real Postgres 16 (Linux with docker)', () => {
   let certFile = '';
   let pem = '';
-  let gateway = '';
 
   /** A cluster as the compose makes it, provisioned; its volume is `<name>-data`. */
   const startPg = (name: string, ip: string, extra: string[] = []) =>
     provisionedCluster({ name, user: 'smdb', db: 'smdb', password: APP_PW, network: NET, dockerArgs: ['--ip', ip, ...extra] });
-  const tls = (name: string) => {
-    for (const f of ['server.crt', 'server.key']) expect(run(['cp', path.join(h.dir, f), `${name}:/var/lib/postgresql/data/${f}`]).status).toBe(0);
+  /** A self-signed certificate `<base>.crt` with its key, for these names. */
+  const makeCert = (base: string, names: string[]) => {
+    const gen = spawnSync('openssl', ['req', '-new', '-x509', '-days', '30', '-nodes', '-newkey', 'rsa:2048', '-subj', `/CN=${base}`,
+      '-addext', `subjectAltName=${names.join(',')}`, '-keyout', path.join(h.dir, `${base}.key`), '-out', path.join(h.dir, `${base}.crt`)], { encoding: 'utf-8' });
+    expect(gen.status, gen.stderr).toBe(0);
+    return fs.readFileSync(path.join(h.dir, `${base}.crt`), 'utf-8');
+  };
+  const tls = (name: string, base = 'server') => {
+    for (const ext of ['crt', 'key']) {
+      const put = run(['cp', path.join(h.dir, `${base}.${ext}`), `${name}:/var/lib/postgresql/data/server.${ext}`]);
+      expect(put.status, put.err).toBe(0);
+    }
     expect(run(['exec', '-u', 'root', name, 'sh', '-c', 'chown postgres:postgres /var/lib/postgresql/data/server.* && chmod 600 /var/lib/postgresql/data/server.key && printf "hostssl replication all 0.0.0.0/0 scram-sha-256\\nhostssl all all 0.0.0.0/0 scram-sha-256\\n" >> /var/lib/postgresql/data/pg_hba.conf']).status).toBe(0);
     ok(name, 'ALTER SYSTEM SET ssl = on;');
     ok(name, 'SELECT pg_reload_conf();');
   };
-  const code = () => ({
-    v: 1 as const, host: gateway, port: PORT, db: 'smdb', fp: certFingerprint(pem), machine: 'main',
-    repl: { user: 'replicator', password: REPL_PW }, app: { user: 'smdb', password: APP_PW },
-  });
-  const publishOf = (port: number) => process.env.SMDB_PG_PUBLISH === 'all' ? `${port}:5432` : `${gateway}:${port}:5432`;
+  /**
+   * The database on the default bridge, where the manager's own clients run (they name no network), reached at its own
+   * address there under a certificate that names it. A port published by a container on another network does not answer
+   * from the default bridge on Docker Desktop.
+   */
+  const onBridge = (name: string, machine: string) => {
+    const ipOf = () => run(['inspect', '--format', '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}', name]).out;
+    if (!ipOf()) {
+      const joined = run(['network', 'connect', 'bridge', name]);
+      expect(joined.status, joined.err).toBe(0);
+    }
+    const ip = ipOf();
+    expect(ip, `${name} has no address on the default bridge`).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+    const own = makeCert(`bridge-${machine}`, [`IP:${ip}`]);
+    tls(name, `bridge-${machine}`);
+    pause(2000);
+    return {
+      pem: own,
+      code: {
+        v: 1 as const, host: ip, port: 5432, db: 'smdb', fp: certFingerprint(own), machine,
+        repl: { user: JOIN_LOGIN, password: JOIN_PW }, app: { user: 'smdb', password: APP_PW },
+      },
+    };
+  };
+  /** Enable's role step: the join login, the group, the minter and the machine's own login. */
+  const enableRoles = async (name: string, ownId: string, ownPassword: string) => {
+    const r = await enableRoleStep(name, { joinPassword: JOIN_PW, ownId, ownPassword });
+    expect(r.ok, r.stderr).toBe(true);
+  };
   /** Whether a TCP login over loopback inside MAIN is accepted: the fence's reject lines come before the trust line. */
   const loopbackOpen = () => run(['exec', MAIN, 'psql', '-X', '-h', '127.0.0.1', '-U', 'smdb', '-d', 'smdb', '-tAc', 'SELECT 1']).status === 0;
   const hbaFacts = () => {
@@ -127,28 +170,22 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
   const untilHba = (what: string, cond: () => boolean, tries: number) => {
     try { until(what, cond, tries); } catch (e) { throw new Error(`${(e as Error).message}${hbaFacts()}`); }
   };
-  const instance = () => ({ id: BOT, sanitizedName: ID, displayName: 'NM5', sourceUrl: 'https://example.invalid/x', status: 'stopped', createdAt: 'x', updatedAt: 'x' }) as any;
+  const instance = () => ({ id: BOT_ID, sanitizedName: ID, displayName: 'NM5', fleetLogin: { password: OWN_PW }, sourceUrl: 'https://example.invalid/x', status: 'stopped', createdAt: 'x', updatedAt: 'x' }) as any;
 
   beforeAll(async () => {
-    gateway = run(['network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}']).out;
-    expect(gateway).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
     certFile = path.join(h.dir, 'server.crt');
-    const gen = spawnSync('openssl', ['req', '-new', '-x509', '-days', '30', '-nodes', '-newkey', 'rsa:2048', '-subj', `/CN=${MAIN}`,
-      '-addext', `subjectAltName=DNS:${MAIN},DNS:${COPY},DNS:${RECV},IP:${MAIN_IP},IP:${COPY_IP},IP:${RECV_IP},IP:${gateway}`,
-      '-keyout', path.join(h.dir, 'server.key'), '-out', certFile], { encoding: 'utf-8' });
-    expect(gen.status, gen.stderr).toBe(0);
-    pem = fs.readFileSync(certFile, 'utf-8');
+    pem = makeCert('server', [`DNS:${MAIN}`, `DNS:${COPY}`, `DNS:${RECV}`, `IP:${MAIN_IP}`, `IP:${COPY_IP}`, `IP:${RECV_IP}`]);
     expect(run(['network', 'create', '--subnet', SUBNET, NET]).status).toBe(0);
-    await startPg(MAIN, MAIN_IP, ['-p', publishOf(PORT)]);
+    await startPg(MAIN, MAIN_IP);
     tls(MAIN);
-    ok(MAIN, `CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '${REPL_PW}'; CREATE ROLE bot LOGIN PASSWORD '${BOT_PW}'; GRANT CONNECT ON DATABASE smdb TO bot;`);
-    ok(MAIN, copyGroupEnsureSql(), 'postgres');
+    ok(MAIN, `CREATE ROLE bot LOGIN PASSWORD '${BOT_PW}'; GRANT CONNECT ON DATABASE smdb TO bot;`);
+    await enableRoles(MAIN, BOT_ID, OWN_PW);
     ok(MAIN, addressTableSql(MAIN_IP, 5432, pem.trim(), 'main'));
     ok(MAIN, ensureGenerationSql('main'));
     ok(MAIN, 'CREATE TABLE public.t (id int PRIMARY KEY, v text); ALTER TABLE public.t OWNER TO smdb; INSERT INTO public.t SELECT g, md5(g::text) FROM generate_series(1, 50) g;');
     ok(MAIN, `SELECT pg_create_physical_replication_slot('${SLOT}');`);
     const seed = run(['run', '--rm', '--network', NET, '-e', 'PGPASSWORD', '-v', `${COPY_VOL}:/var/lib/postgresql/data`, '-v', `${certFile}:/primary-ca.crt:ro`,
-      '--entrypoint', 'pg_basebackup', 'postgres:16-alpine', '-d', replDsn(MAIN), '-D', '/var/lib/postgresql/data', '-X', 'stream', '-R', '-S', SLOT, '--checkpoint=fast'], undefined, { PGPASSWORD: REPL_PW });
+      '--entrypoint', 'pg_basebackup', 'postgres:16-alpine', '-d', replDsn(MAIN), '-D', '/var/lib/postgresql/data', '-X', 'stream', '-R', '-S', SLOT, '--checkpoint=fast'], undefined, { PGPASSWORD: OWN_PW });
     expect(seed.status, seed.err).toBe(0);
     expect(run(['run', '--rm', '-v', `${COPY_VOL}:/d`, 'postgres:16-alpine', 'chown', '-R', 'postgres:postgres', '/d']).status).toBe(0);
     const copy = run(['run', '-d', '--name', COPY, '--network', NET, '--ip', COPY_IP, '-v', `${COPY_VOL}:/var/lib/postgresql/data`, '-v', `${certFile}:/primary-ca.crt:ro`, 'postgres:16-alpine']);
@@ -158,22 +195,25 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
   }, 900000);
 
   afterAll(() => {
-    for (const c of [MAIN, COPY, RECV, R13]) run(['rm', '-f', '-v', c]);
-    for (const v of [MAIN_VOL, COPY_VOL, RECV_VOL, R13_VOL]) run(['volume', 'rm', '-f', v]);
+    for (const c of CLIENTS) run(['rm', '-f', c]);
+    for (const c of [MAIN, COPY, RECV, R13, PUSHR]) run(['rm', '-f', '-v', c]);
+    for (const v of [MAIN_VOL, COPY_VOL, RECV_VOL, R13_VOL, PUSHR_VOL]) run(['volume', 'rm', '-f', v]);
     run(['network', 'rm', NET]);
     fs.rmSync(h.dir, { recursive: true, force: true });
   }, 300000);
 
-  it('PG2 the raise twice gives g + 1 once; every role reads the row, replicator cannot write it; the row reaches the copy', () => {
+  it('PG2 the raise twice gives g + 1 once; every role reads the row, a machine login cannot write it; the row reaches the copy', () => {
     expect(genOf(MAIN)!.generation).toBe(1);
     ok(MAIN, raiseSql('main', 2));
     ok(MAIN, raiseSql('main', 2));
     expect(genOf(MAIN)).toMatchObject({ generation: 2, machine: 'main' });
-    expect(psql(MAIN, 'SELECT generation FROM smdb_manager.generation', 'smdb', 'bot').out).toBe('2');
-    const repl = run(['exec', '-i', '-e', `PGPASSWORD=${REPL_PW}`, MAIN, 'psql', '-X', '-h', '127.0.0.1', '-U', 'replicator', '-d', 'smdb', '-tA', '-v', 'ON_ERROR_STOP=1'], 'SELECT generation FROM smdb_manager.generation;');
-    expect(repl.out).toBe('2');
-    const write = run(['exec', '-i', '-e', `PGPASSWORD=${REPL_PW}`, MAIN, 'psql', '-X', '-h', '127.0.0.1', '-U', 'replicator', '-d', 'smdb', '-tA', '-v', 'ON_ERROR_STOP=1'], 'UPDATE smdb_manager.generation SET generation = 99;');
+    const asBot = psql(MAIN, 'SELECT generation FROM smdb_manager.generation', 'smdb', 'bot');
+    expect(asBot.out, asBot.err).toBe('2');
+    const repl = run(['exec', '-i', '-e', `PGPASSWORD=${OWN_PW}`, MAIN, 'psql', '-X', '-h', '127.0.0.1', '-U', LOGIN, '-d', 'smdb', '-tA', '-v', 'ON_ERROR_STOP=1'], 'SELECT generation FROM smdb_manager.generation;');
+    expect(repl.out, repl.err).toBe('2');
+    const write = run(['exec', '-i', '-e', `PGPASSWORD=${OWN_PW}`, MAIN, 'psql', '-X', '-h', '127.0.0.1', '-U', LOGIN, '-d', 'smdb', '-tA', '-v', 'ON_ERROR_STOP=1'], 'UPDATE smdb_manager.generation SET generation = 99;');
     expect(write.status).not.toBe(0);
+    expect(write.err).toMatch(/permission denied for table generation/);
     until('the row reaches the copy', () => psql(COPY, GEN_READ_SQL).out.startsWith('2|'));
   }, 300000);
 
@@ -249,7 +289,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     ok(MAIN, `DELETE FROM smdb_manager.addresses WHERE slot = '${SLOT}';`);
   }, 300000);
 
-  it('PG14 the receive mark: written on the main\'s postgres database, replicated, readable by the replication login on both, left by a drop of the bot database, replaced in place, removed only by its own id, and a removal before the hand-over row covered by the slot\'s replay proof', () => {
+  it('PG14 the receive mark: written on the main\'s postgres database, replicated, readable by the machine login on both, left by a drop of the bot database, replaced in place, removed only by its own id, and a removal before the hand-over row covered by the slot\'s replay proof', () => {
     // A database of its own stands for the bot database, so the rows after this one keep smdb.
     const BOTDB = 'nm5pg14';
     const BARE = 'nm5pg14bare';
@@ -268,7 +308,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     until('the mark reaches the copy', () => psql(COPY, RECEIVE_MARK_READ_SQL, 'postgres').out === `${id}|${id}|${oid}`);
     expect(parseReceiveMark(psql(COPY, RECEIVE_MARK_READ_SQL, 'postgres').out)).toEqual({ markId: id, pushIds: [id], dbOid: oid });
     const replCount = (ip: string) => run(['run', '--rm', '--network', NET, '-e', 'PGPASSWORD', '-v', `${certFile}:/primary-ca.crt:ro`, '--entrypoint', 'psql', 'postgres:16-alpine',
-      `postgresql://replicator@${ip}:5432/postgres?sslmode=verify-full&sslrootcert=/primary-ca.crt`, '-X', '-v', 'ON_ERROR_STOP=1', '-Atc', RECEIVE_MARK_COUNT_SQL], undefined, { PGPASSWORD: REPL_PW });
+      `postgresql://${LOGIN}@${ip}:5432/postgres?sslmode=verify-full&sslrootcert=/primary-ca.crt`, '-X', '-v', 'ON_ERROR_STOP=1', '-Atc', RECEIVE_MARK_COUNT_SQL], undefined, { PGPASSWORD: OWN_PW });
     for (const ip of [MAIN_IP, COPY_IP]) {
       const r = replCount(ip);
       expect(r.status, `${ip}: ${r.err}`).toBe(0);
@@ -335,42 +375,43 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     expect(run(['exec', '-u', 'root', COPY, 'sh', '-c', takeoverLiftScript()]).status).toBe(0);
     expect(run(['exec', '-u', 'root', COPY, 'sh', '-c', takeoverLiftScript()]).status).toBe(0);
     ok(COPY, 'SELECT pg_reload_conf();');
-    expect(botTcp(COPY, 'SELECT generation FROM smdb_manager.generation').out).toBe('3');
+    const lifted = botTcp(COPY, 'SELECT generation FROM smdb_manager.generation');
+    expect(lifted.out, lifted.err).toBe('3');
   }, 600000);
 
   it('PG3 the old main started again is writable at its old generation, and the peer read from it sees the new main higher with the same system id', async () => {
     expect(run(['start', MAIN]).status).toBe(0);
     waitReady(MAIN);
     expect(genOf(MAIN)!.generation).toBeLessThan(3);
-    ok(COPY, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'replicator') THEN CREATE ROLE replicator REPLICATION LOGIN PASSWORD '${REPL_PW}'; END IF; END $$;`);
-    tls(COPY);
-    // The probe runs on the default bridge, which reaches another network's container only on a published port (as MAIN's).
+    // The machine login came with the copy's own data. Its container is made again, as Update makes it.
     expect(run(['rm', '-f', COPY]).status).toBe(0);
-    const copy = run(['run', '-d', '--name', COPY, '--network', NET, '--ip', COPY_IP, '-p', publishOf(PORT + 1), '-v', `${COPY_VOL}:/var/lib/postgresql/data`, '-v', `${certFile}:/primary-ca.crt:ro`, 'postgres:16-alpine']);
+    const copy = run(['run', '-d', '--name', COPY, '--network', NET, '--ip', COPY_IP, '-v', `${COPY_VOL}:/var/lib/postgresql/data`, '-v', `${certFile}:/primary-ca.crt:ro`, 'postgres:16-alpine']);
     expect(copy.status, copy.err).toBe(0);
     waitReady(COPY);
-    const probe = await peerProbe(instance(), { ...code(), host: COPY_IP, port: 5432 }, pem, 'pg3');
+    const there = onBridge(COPY, 'copy');
+    const probe = await peerProbe(instance(), there.code, there.pem, 'pg3');
     expect(probe, JSON.stringify(probe)).toMatchObject({ kind: 'writable', gen: { generation: 3 } });
-    expect((probe as any).systemId).toBe(ok(MAIN, 'SELECT system_identifier FROM pg_control_system();'));
+    expect((probe as any).systemId, JSON.stringify(probe)).toBe(ok(MAIN, 'SELECT system_identifier FROM pg_control_system();'));
     ok(MAIN, 'ALTER ROLE bot NOLOGIN;');
     expect(botTcp(MAIN).status).not.toBe(0);
   }, 600000);
 
   it('PG10 the fenced probe: the restore fence lines on a main answer replication and refuse the SQL session; after the lift, writable', async () => {
+    const there = onBridge(MAIN, 'main');
     const hba = run(['exec', '-u', 'root', MAIN, 'sh', '-c', `cp /var/lib/postgresql/data/pg_hba.conf /tmp/hba.keep && ${fenceHbaScript(true, 'nm5-pg')}`]);
     expect(hba.status, hba.err).toBe(0);
     ok(MAIN, 'SELECT pg_reload_conf();');
     untilHba('the fence lines are loaded', () => !loopbackOpen(), 30);
-    const probe = await peerProbe(instance(), { ...code(), host: MAIN_IP, port: 5432 }, pem, 'pg10');
+    const probe = await peerProbe(instance(), there.code, there.pem, 'pg10');
     expect(probe.kind, JSON.stringify(probe)).toBe('fenced');
     expect(run(['exec', '-u', 'root', MAIN, 'sh', '-c', 'cp /tmp/hba.keep /var/lib/postgresql/data/pg_hba.conf && chown postgres:postgres /var/lib/postgresql/data/pg_hba.conf && chmod 600 /var/lib/postgresql/data/pg_hba.conf']).status).toBe(0);
     ok(MAIN, 'SELECT pg_reload_conf();');
     untilHba('the kept lines are loaded', () => loopbackOpen(), 30);
-    const lifted = await peerProbe(instance(), { ...code(), host: MAIN_IP, port: 5432 }, pem, 'pg10b');
+    const lifted = await peerProbe(instance(), there.code, there.pem, 'pg10b');
     expect(lifted.kind, JSON.stringify(lifted)).toBe('writable');
   }, 300000);
 
-  it('PG4 and PG5 the push: the replication role ensured NOLOGIN, a receive login over verify-full, drop, create and restore, counts and checksums equal, the commit as the manager role and its received rows; an expired login refused; the receive login ended and dropped', async () => {
+  it('PG4 and PG5 the push: the group of the machine logins ensured NOLOGIN, a receive login over verify-full, drop, create and restore, counts and checksums equal, the commit as the manager role and its received rows; an expired login refused; the receive login ended and dropped', async () => {
     await startPg(RECV, RECV_IP);
     tls(RECV);
     // PG-2 (D59, NM22 3.10): the receiver never had smdb_copies; Receive makes it NOLOGIN before the push.
@@ -383,7 +424,8 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     ok(RECV, ensureGenerationSql('recv'));
     const oidBefore = ok(RECV, DB_OID_SQL('smdb'), 'postgres');
     expect(oidBefore).toMatch(/^\d+$/);
-    expect(ok(COPY, "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'replicator'")).not.toBe('0');
+    // The dump grants to the group, so it restores only where the group exists.
+    expect(ok(COPY, GROUP_GRANTS)).toBe('1');
     expect(run(['exec', COPY, 'pg_dump', '-U', MANAGER_DB_ROLE, '-Fc', '-f', '/tmp/push.dump', 'smdb']).status).toBe(0);
     expect(run(['cp', `${COPY}:/tmp/push.dump`, path.join(h.dir, 'push.dump')]).status).toBe(0);
     const dsn = (db: string) => `postgresql://smdb_receive@${RECV_IP}:5432/${db}?sslmode=verify-full&sslrootcert=/primary-ca.crt`;
@@ -441,11 +483,11 @@ INSERT INTO smdb_manager.received (push_id, from_system_id, from_machine, genera
     expect(ok(RECV, "SELECT count(*) FROM pg_roles WHERE rolname = 'smdb_receive'", 'postgres')).toBe('0');
   }, 900000);
 
-  it('PG13 a restore into a cluster that never had the replication role: step 7 ensures it NOLOGIN in the exempt session, the dump restores, the role logs in only after Enable', async () => {
+  it('PG13 a restore into a cluster that never had the group of the machine logins: step 7 ensures it NOLOGIN in the exempt session, the dump restores, and a machine login exists and logs in only after Enable', async () => {
     await startPg(R13, R13_IP);
-    expect(ok(R13, "SELECT count(*) FROM pg_roles WHERE rolname = 'replicator'", 'postgres')).toBe('0');
+    expect(ok(R13, `SELECT count(*) FROM pg_roles WHERE rolname IN ('smdb_copies', '${LOGIN}')`, 'postgres')).toBe('0');
     expect(run(['exec', '-u', 'root', R13, 'sh', '-c', 'printf "host replication all 127.0.0.1/32 trust\\n" >> /var/lib/postgresql/data/pg_hba.conf']).status).toBe(0);
-    expect(ok(MAIN, "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'replicator'")).not.toBe('0');
+    expect(ok(MAIN, GROUP_GRANTS)).toBe('1');
     expect(run(['exec', MAIN, 'pg_dump', '-U', MANAGER_DB_ROLE, '-Fc', '-f', '/tmp/pg13.dump', 'smdb']).status).toBe(0);
     expect(run(['cp', `${MAIN}:/tmp/pg13.dump`, path.join(h.dir, 'pg13.dump')]).status).toBe(0);
     ok(R13, 'ALTER SYSTEM SET default_transaction_read_only = on;', 'postgres');
@@ -458,17 +500,109 @@ INSERT INTO smdb_manager.received (push_id, from_system_id, from_machine, genera
     const restored = run(['exec', '-i', ...EXEMPT, R13, 'pg_restore', '-U', MANAGER_DB_ROLE, '--exit-on-error', '-d', 'smdb'], fs.readFileSync(path.join(h.dir, 'pg13.dump')));
     expect(restored.status, restored.err).toBe(0);
     expect(ok(R13, "SELECT rolcanlogin::text FROM pg_roles WHERE rolname = 'smdb_copies'", 'postgres')).toBe('false');
-    const tcp = () => run(['exec', '-e', 'PGPASSWORD=r13pw', R13, 'psql', '-X', '-h', '127.0.0.1', '-U', 'replicator', '-d', 'smdb', '-tAc', 'SELECT 1']);
-    const replication = () => run(['exec', '-e', 'PGPASSWORD=r13pw', R13, 'psql', '-X', '-d', 'host=127.0.0.1 user=replicator dbname=smdb replication=database', '-c', 'IDENTIFY_SYSTEM']);
-    for (const r of [tcp(), replication()]) {
+    const tcp = (role: string) => run(['exec', '-e', `PGPASSWORD=${OWN_PW}`, R13, 'psql', '-X', '-h', '127.0.0.1', '-U', role, '-d', 'smdb', '-tAc', 'SELECT 1']);
+    const replication = (role: string) => run(['exec', '-e', `PGPASSWORD=${OWN_PW}`, R13, 'psql', '-X', '-d', `host=127.0.0.1 user=${role} dbname=smdb replication=database`, '-c', 'IDENTIFY_SYSTEM']);
+    for (const r of [tcp('smdb_copies'), replication('smdb_copies')]) {
       expect(r.status).not.toBe(0);
       expect(r.err).toMatch(/is not permitted to log in/);
     }
-    const enable = run(['exec', ...EXEMPT, R13, 'psql', '-X', '-U', MANAGER_DB_ROLE, '-d', 'postgres', '-tA', '-v', 'ON_ERROR_STOP=1', '-c', "ALTER ROLE replicator WITH REPLICATION LOGIN PASSWORD 'r13pw'"]);
-    expect(enable.status, enable.err).toBe(0);
-    const after = tcp();
-    expect(after.status, after.err).toBe(0);
+    for (const r of [tcp(LOGIN), replication(LOGIN)]) {
+      expect(r.status).not.toBe(0);
+      expect(r.err).toMatch(/role "smdb_copy_[0-9a-f]{32}" does not exist/);
+    }
+    ok(R13, 'ALTER SYSTEM RESET default_transaction_read_only;', 'postgres');
+    ok(R13, 'SELECT pg_reload_conf();', 'postgres');
+    until('the read-only setting is lifted', () => ok(R13, 'SHOW default_transaction_read_only', 'postgres') === 'off', 30);
+    await enableRoles(R13, BOT_ID, OWN_PW);
+    for (const r of [tcp(LOGIN), replication(LOGIN)]) expect(r.status, r.err).toBe(0);
+    const group = tcp('smdb_copies');
+    expect(group.status).not.toBe(0);
+    expect(group.err).toMatch(/is not permitted to log in/);
   }, 600000);
+
+  // Its own receiver, so a failed row above leaves it running: the manager's tables are dbm_meta's, as a push writes them.
+  it('PG15 (NM45) the receiver of a push as the pushing manager reads it: below before the commit, the record and the generation after it, another push id absent, the record gone after a restore of an older dump', async () => {
+    const PUSH = 'a'.repeat(24);
+    const PUSH2 = 'b'.repeat(24);
+    const RID = 'a1b2c3d4-0000-4000-8000-000000000045';
+    const me = { ...instance(), id: RID, sanitizedName: `${ID}-nm45`, fleetLogin: { password: 'nm5pg-nm45' } } as any;
+    // Its own network is the default bridge, as a client run without a network.
+    await provisionedCluster({ name: PUSHR, user: 'smdb', db: 'smdb', password: APP_PW });
+    const there = onBridge(PUSHR, 'pushr');
+    const mint = async () => {
+      const r = await ensureCopyLogin(me, there.code, there.pem);
+      return r.ok ? { user: r.login.user, ...r.minted } : { error: r.error };
+    };
+    const meta = (sql: string) => {
+      const r = psql(PUSHR, sql, 'smdb', META_LOGIN);
+      expect(r.status, r.err).toBe(0);
+      return r.out;
+    };
+    const recreate = () => {
+      for (const sql of ['DROP DATABASE IF EXISTS "smdb" WITH (FORCE)', 'CREATE DATABASE "smdb" OWNER "smdb"', `GRANT CONNECT, CREATE ON DATABASE "smdb" TO ${META_LOGIN}`, `GRANT CONNECT ON DATABASE "smdb" TO ${WORK_LOGIN}`]) ok(PUSHR, sql, 'postgres');
+    };
+    const read = async (id: string) => {
+      const p = await peerProbe(me, there.code, there.pem, 'pg15', id);
+      expect(p.kind, JSON.stringify(p)).toBe('writable');
+      const w = p as Extract<typeof p, { kind: 'writable' | 'in-recovery' }>;
+      return { generation: w.gen?.generation ?? 0, received: w.received };
+    };
+    await enableRoles(PUSHR, 'f1b2c3d4-0000-4000-8000-000000000045', 'nm5pg-recv');
+    meta(ensureGenerationSql('pushr'));
+    meta(raiseSql('pushr', 2));
+    ok(PUSHR, 'CREATE TABLE public.old (id int); ALTER TABLE public.old OWNER TO smdb;');
+    expect(run(['exec', PUSHR, 'pg_dump', '-U', MANAGER_DB_ROLE, '-Fc', '-f', '/tmp/pg15.dump', 'smdb']).status).toBe(0);
+
+    // The code's own mint, then the same login on the second press.
+    const first = await mint();
+    expect(first, JSON.stringify(first)).toEqual({ user: copyLogin(RID), kind: 'created' });
+    const second = await mint();
+    expect(second, JSON.stringify(second)).toEqual({ user: copyLogin(RID), kind: 'exists' });
+    expect(await read(PUSH)).toEqual({ generation: 2, received: false });
+    // The push from 3 to 4: the database made again and empty, then the pushing main's rows, then the commit.
+    recreate();
+    expect(await read(PUSH)).toEqual({ generation: 0, received: false });
+    meta(`BEGIN;\n${metaTransactionSql("INSERT INTO smdb_manager.generation (machine, generation) VALUES ('pusher', 3);\n")}COMMIT;\n`);
+    expect(await read(PUSH)).toEqual({ generation: 3, received: false });
+
+    // A synchronous standby that is not there: the commit does not wait for it.
+    ok(PUSHR, "ALTER SYSTEM SET synchronous_standby_names = 'nm5pg_absent';", 'postgres');
+    try {
+      ok(PUSHR, 'SELECT pg_reload_conf();', 'postgres');
+      until('the synchronous standby setting is loaded', () => ok(PUSHR, 'SHOW synchronous_standby_names', 'postgres') === 'nm5pg_absent', 30);
+      pause(2000);
+      const commit = raiseSql('pushr', 4, `INSERT INTO smdb_manager.received (push_id, from_system_id, from_machine, generation) VALUES ('${PUSH}', '1', 'pusher', 4) ON CONFLICT (push_id) DO NOTHING;\n`, LOCAL_COMMIT_SQL);
+      const c = run(['exec', '-i', '-e', 'PGOPTIONS=-c synchronous_commit=on', PUSHR, 'timeout', '60', 'psql', '-X', '-U', META_LOGIN, '-d', 'smdb', '-tAq', '-v', 'ON_ERROR_STOP=1'], commit);
+      expect(c.status, c.err).toBe(0);
+    } finally {
+      ok(PUSHR, 'ALTER SYSTEM RESET synchronous_standby_names;', 'postgres');
+      ok(PUSHR, 'SELECT pg_reload_conf();', 'postgres');
+    }
+    until('the setting is gone', () => ok(PUSHR, 'SHOW synchronous_standby_names', 'postgres') === '', 30);
+    expect(await read(PUSH)).toEqual({ generation: 4, received: true });
+    expect(await read(PUSH2)).toEqual({ generation: 4, received: false });
+
+    // The PUBLIC grant: a role with CONNECT alone reads the record and cannot write it.
+    ok(PUSHR, "CREATE ROLE nm5pg_plain LOGIN; GRANT CONNECT ON DATABASE smdb TO nm5pg_plain;", 'postgres');
+    const plain = (sql: string) => psql(PUSHR, sql, 'smdb', 'nm5pg_plain');
+    const shown = plain('SELECT push_id FROM smdb_manager.received');
+    expect(shown.out, shown.err).toBe(PUSH);
+    for (const sql of [`INSERT INTO smdb_manager.received VALUES ('${PUSH2}', '1', 'x', 4, now())`, "UPDATE smdb_manager.received SET from_machine = 'x'", 'DELETE FROM smdb_manager.received', 'TRUNCATE smdb_manager.received']) {
+      const r = plain(sql);
+      expect(r.status, sql).not.toBe(0);
+      expect(r.err).toMatch(/permission denied for table received/);
+    }
+
+    // A restore of the dump taken before the push: one generation above both, and no record of the push.
+    const before = parseGenRow(ok(PUSHR, GEN_READ_SQL)) ?? null;
+    recreate();
+    const restored = run(['exec', PUSHR, 'pg_restore', '-U', MANAGER_DB_ROLE, '--exit-on-error', '-d', 'smdb', '/tmp/pg15.dump']);
+    expect(restored.status, restored.err).toBe(0);
+    const after = generationAfterRestore(before, parseGenRow(ok(PUSHR, GEN_READ_SQL)) ?? null, 'pushr', 'x');
+    expect(after.generation).toBe(5);
+    meta(raiseSql('pushr', after.generation));
+    expect(await read(PUSH)).toEqual({ generation: 5, received: false });
+  }, 900000);
 
   // PG1, PG6 and PG7 on a second main and its copy, so the rows above keep their own: the planned move, the old main
   // rebuilt as a copy of the new one, then the unplanned take-over when that new main is killed.

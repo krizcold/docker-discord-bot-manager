@@ -83,7 +83,7 @@ export function freshDb(over: Partial<FakeDb> = {}): FakeDb {
   };
 }
 
-export const fake = ((globalThis as { __switchFake?: { dbs: Record<string, FakeDb>; calls: Array<{ args: string[]; input: string }>; run: RunHandler | null; onEvent: ((e: string) => void) | null } }).__switchFake ??= { dbs: {}, calls: [], run: null, onEvent: null });
+export const fake = ((globalThis as { __switchFake?: { dbs: Record<string, FakeDb>; calls: Array<{ args: string[]; input: string }>; run: RunHandler | null; onEvent: ((e: string) => void) | null; containers: string[] | null; stuck: boolean } }).__switchFake ??= { dbs: {}, calls: [], run: null, onEvent: null, containers: [], stuck: false });
 const emit = (e: string) => fake.onEvent?.(e);
 
 export type RunHandler = (args: string[], env: Record<string, string | undefined>, input: string) => { code: number; stdout: string; stderr: string };
@@ -93,6 +93,8 @@ export function resetFake(): void {
   fake.calls = [];
   fake.run = null;
   fake.onEvent = null;
+  fake.containers = [];
+  fake.stuck = false;
 }
 
 const MACHINE_SLOT = /^fleet_standby_([0-9a-f]{32})$/;
@@ -460,7 +462,11 @@ export function switchSpawn(cmd: string, args: string[], opts?: { env?: Record<s
   const entry = { args, input: '' };
   fake.calls.push(entry);
   if (cmd !== 'docker') return child(() => ok());
-  if (args[0] === 'rm') return child(() => ok());
+  if (args[0] === 'rm') {
+    if (fake.containers && !fake.stuck) fake.containers = fake.containers.filter(n => n !== args[args.length - 1]);
+    return child(() => ok());
+  }
+  if (args[0] === 'ps') return child(() => (fake.containers ? ok(fake.containers.map(n => `${n}\n`).join('')) : err('Cannot connect to the Docker daemon')));
   if (args[0] === 'exec' && args[1] === '-u' && args[2] === 'root') {
     const d = fake.dbs[args[3]];
     const script = args[args.length - 1];

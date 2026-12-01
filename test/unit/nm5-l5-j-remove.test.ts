@@ -83,6 +83,6 @@ describe('the list offer after Remove replica', () => {
 
   it('the bot answer follows the address warning', async () => {
     docker.unregisterFail = 'ERROR:  boom';
-    expect(await removeFleetReplica(bot())).toEqual({ success: true, warning: "; its address could not be taken off the main's list (ERROR:  boom), and the main stops listing it once the slot is dropped there. The running bot took the new database list." });
+    expect(await removeFleetReplica(bot())).toEqual({ success: true, warning: "Its address could not be taken off the main's list (ERROR:  boom), and the main stops listing it once the slot is dropped there. The running bot took the new database list." });
   });
 });

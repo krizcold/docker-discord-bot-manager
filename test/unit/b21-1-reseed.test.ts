@@ -15,6 +15,8 @@ const pg = vi.hoisted(() => ({
   events: [] as string[],
   local: '7001|2',
   primary: '7001|3|0/3000000|',
+  gen: '',
+  genArgs: [] as string[],
 }));
 
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => {
@@ -80,8 +82,10 @@ vi.mock('child_process', async (importOriginal) => {
     if (isDump) pg.events.push('dump');
     const identify = args.includes('IDENTIFY_SYSTEM');
     if (identify) pg.events.push('identify');
+    const gen = !identify && args.includes('-At') && args.some(a => a.includes('smdb_manager.generation'));
+    if (gen) { pg.events.push('generation'); pg.genArgs = args; }
     setTimeout(() => {
-      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? `${pg.primary}\n` : '');
+      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? `${pg.primary}\n` : gen ? pg.gen : '');
       child.stderr.end('');
       setTimeout(() => child.emit('close', 0), 5);
     }, 5);
@@ -102,6 +106,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import { reseedStalePrimary } from '../../src/instance/fleetReplica';
 import { certSource } from '../../src/instance/fleetJoin';
 import { codeFor, fixtureCert } from './join-fake';
+import { decodeJoinCode, encodeJoinCode } from '../../src/config/joinCode';
 
 beforeEach(() => { certSource.fetch = fixtureCert; });
 
@@ -112,6 +117,7 @@ beforeEach(() => {
   pg.events.length = 0;
   pg.local = '7001|2';
   pg.primary = '7001|3|0/3000000|';
+  pg.gen = '';
   fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {
     a: { id: 'a', displayName: 'a', status: 'stopped', sourceUrl: 'https://example.invalid/fake/app', fleetDb: primary, fleetBackup: { enabled: false, hour: 4, keep: 7 } },
   } }, null, 2));
@@ -123,6 +129,72 @@ const settled = async () => {
   for (let i = 0; i < 300 && !containerManager.getBot('a')?.fleetDbReplicaSeed?.parked; i++) await new Promise(r => setTimeout(r, 10));
   return containerManager.getBot('a')!;
 };
+const pushedTo = (host = 'primary.invalid', over: Record<string, unknown> = {}) => containerManager.updateInstanceFleetDbSwitch('a', { handover: { mode: 'push', phase: 'pushing', machine: 'srv', host, port: 5433, generation: 4, pushId: 'p1', at: 'x', ...over } });
+
+const codeOf = (over: Record<string, unknown>) => {
+  const d = decodeJoinCode(codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'));
+  if (!d.ok) throw new Error(d.why);
+  return encodeJoinCode({ ...d.code, app: { user: 'app', password: 'apppw' }, ...over });
+};
+const startPushed = (over: Record<string, unknown> = {}) => reseedStalePrimary(containerManager.getBot('a')!, codeOf(over), 'standby.invalid', 5440, true);
+
+describe('NM45: the receiver of a recorded push is another cluster, so its generation is compared before the delete', () => {
+  it('a main at the push generation is retired over, after the dump', async () => {
+    pg.primary = '9009|1|0/3000000|';
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n1\n';
+    pushedTo();
+    expect(await startPushed()).toMatchObject({ success: true });
+    await settled();
+    expect(pg.events.indexOf('dump')).toBeLessThan(pg.events.indexOf('generation'));
+    expect(pg.events.indexOf('generation')).toBeLessThan(pg.events.indexOf('retire'));
+    expect(pg.genArgs.join(' ')).toContain('pg_is_in_recovery');
+    expect(pg.genArgs.join(' ')).toContain("FROM smdb_manager.received WHERE push_id = 'p1'");
+  });
+  it.each([
+    ['below the push', 'false\n3|srv|2026-12-01T00:00:00Z\n0\n', /holds generation 3, below the 4 the push writes, so it did not take over as the main; nothing was destroyed/],
+    ['in recovery', 'true\n5|srv|2026-12-01T00:00:00Z\n1\n', /follows another database now, so it is not the main; nothing was destroyed/],
+    ['at the generation with no record of the push (a restore there)', 'false\n4|srv|2026-12-01T00:00:00Z\n0\n', /holds generation 4, but no record that the push finished there, so the manager can't confirm that it holds this machine's data; nothing was destroyed/],
+    ['the record not read', 'false\n4|srv|2026-12-01T00:00:00Z\n', /could not be read in the database this machine pushed to \(no answer\)/],
+    ['no answer', '', /could not be read in the database this machine pushed to \(no answer\), so the manager can't confirm that it took over as the main; nothing was destroyed/],
+  ])('%s: refused, nothing retired, the fence lifted', async (_n, gen, text) => {
+    pg.gen = gen;
+    pushedTo();
+    expect(await startPushed()).toMatchObject({ success: true });
+    const bot = await settled();
+    expect(pg.events).not.toContain('retire');
+    expect(pg.events).toContain('lift');
+    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(text);
+  });
+  it.each([
+    ['another database', { db: 'other' }, /names the database other and the role app, and this bot's are app and app; nothing was destroyed/],
+    ['another role', { app: { user: 'stranger', password: 'apppw' } }, /names the database app and the role stranger, and this bot's are app and app; nothing was destroyed/],
+  ])('a code that names %s is refused', async (_n, over, text) => {
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n1\n';
+    pushedTo();
+    expect(await startPushed(over)).toMatchObject({ success: true });
+    const bot = await settled();
+    expect(pg.events).not.toContain('retire');
+    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(text);
+  });
+  it.each([['no push id', { pushId: undefined }], ['no generation', { generation: undefined }]])('a record with %s is refused', async (_n, over) => {
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n1\n';
+    pushedTo('primary.invalid', over);
+    expect(await startPushed()).toMatchObject({ success: true });
+    const bot = await settled();
+    expect(pg.events).not.toContain('retire');
+    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/holds no generation or no push id/);
+  });
+  it('a push recorded to another address keeps the system id check', async () => {
+    pg.primary = '9009|3|0/3000000|';
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n';
+    pushedTo('elsewhere.invalid');
+    expect(await startPushed()).toMatchObject({ success: true });
+    const bot = await settled();
+    expect(pg.events).not.toContain('retire');
+    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/is not a copy of this one/);
+  });
+});
+
 const start = () => reseedStalePrimary(containerManager.getBot('a')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'), 'standby.invalid', 5440, true);
 
 describe('R23-J3: the stale-primary re-seed compares the pasted primary with this database before the delete', () => {

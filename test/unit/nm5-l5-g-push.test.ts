@@ -213,31 +213,31 @@ describe('pushLocked clients', () => {
   });
   it('the push fails with two stderr lines: the ERROR line is named, and the mark keeps it as lastError', async () => {
     answers.push = bad(TWO_LINES);
-    const text = "The push to win.example failed (ERROR:  first). This machine's database is unchanged; win.example's database is incomplete, and its bot stays Off. Press Push again with the same code, or Cancel the push.";
+    const text = "The push to win.example failed (ERROR:  first). The bot's data in this machine's database is unchanged; win.example's database is incomplete, and its bot stays Off. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.";
     expect((await push('a', CODE)).text).toBe(text);
     expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'push', phase: 'pushing', lastError: text });
   });
   it('the dump meta file is gone: the counts could not be read', async () => {
     fs.rmSync(path.join(DIR, `${FILE}.json`));
-    expect((await push('a', CODE)).text).toMatch(/^The pushed copy on win\.example does not match this database \(the counts could not be read \(ENOENT.+\)\), so win\.example was not made the main\. Press Push again, or Cancel the push\.$/);
+    expect((await push('a', CODE)).text).toMatch(/^The pushed copy on win\.example does not match this database \(the counts could not be read \(ENOENT.+\)\), so win\.example was not made the main\. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main\. Otherwise press Cancel the move here, then Stop receiving on win\.example, before you choose Running here\.$/);
     expect(steps).toEqual(['probe', 'create', 'meta', 'push']);
   });
   it('the counts read fails: its ERROR line is named', async () => {
     answers.counts = bad(TWO_LINES);
-    expect((await push('a', CODE)).text).toBe('The pushed copy on win.example does not match this database (the counts could not be read (ERROR:  first)), so win.example was not made the main. Press Push again, or Cancel the push.');
+    expect((await push('a', CODE)).text).toBe('The pushed copy on win.example does not match this database (the counts could not be read (ERROR:  first)), so win.example was not made the main. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
   });
   it('the counts answer cannot be parsed', async () => {
     answers.counts = ok('count|"public"."t"|many\n');
-    expect((await push('a', CODE)).text).toBe('The pushed copy on win.example does not match this database (the counts could not be read (a table count read back as count|"public"."t"|many)), so win.example was not made the main. Press Push again, or Cancel the push.');
+    expect((await push('a', CODE)).text).toBe('The pushed copy on win.example does not match this database (the counts could not be read (a table count read back as count|"public"."t"|many)), so win.example was not made the main. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
     expect(steps).not.toContain('sums');
   });
   it('the checksum read there fails: its ERROR line is named', async () => {
     answers.sums = bad(TWO_LINES);
-    expect((await push('a', CODE)).text).toBe('The pushed copy on win.example does not match this database (the checksums could not be read (ERROR:  first)), so win.example was not made the main. Press Push again, or Cancel the push.');
+    expect((await push('a', CODE)).text).toBe('The pushed copy on win.example does not match this database (the checksums could not be read (ERROR:  first)), so win.example was not made the main. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
   });
   it('the commit fails with two stderr lines: the ERROR line is named', async () => {
     answers.commit = bad(TWO_LINES);
-    expect((await push('a', CODE)).text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  first). Press Push again.');
+    expect((await push('a', CODE)).text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  first). To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
   });
 });
 

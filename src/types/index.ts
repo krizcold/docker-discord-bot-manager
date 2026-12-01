@@ -89,6 +89,12 @@ export interface FleetDbHandover {
   host?: string;
   port?: number;
   cert?: string;
+  /** A push: the receiver's join code, from its move code (encrypted at rest). */
+  code?: string;
+  /** In answers only, in place of the code: whether it reads. */
+  hasCode?: boolean;
+  /** A push: the id of its move code, which the push's received row names. */
+  pushId?: string;
   generation?: number;
   file?: string;
   lastError?: string;

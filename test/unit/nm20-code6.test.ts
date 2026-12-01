@@ -76,7 +76,7 @@ const CODE = encodeMoveCode({ ...fakeJoin({ host: 'win.example', port: 5440, mac
 const DIR = path.join(tmp.dir, 'backups', 'a', 'fleet-postgres');
 const PINS = `PGOPTIONS=${MANAGER_SESSION_OPTIONS}`;
 const PINS_EXEMPT = `PGOPTIONS=${MANAGER_SESSION_OPTIONS} -c default_transaction_read_only=off`;
-const RECVLOGIN = "The push to win.example stopped: win.example refused the move code's login after the data was sent (code in the pushed database may have changed its password, or the code expired, or receiving was stopped or restarted there). win.example's database is incomplete, and its bot stays Off. On win.example, press Receive for a new move code and push with it, or Cancel the push.";
+const RECVLOGIN = "The push to win.example stopped: win.example refused the move code's login after the data was sent (code in the pushed database may have changed its password, or the code expired, or receiving was stopped or restarted there). win.example's database is incomplete, and its bot stays Off. To push again, press Receive a main on win.example for a new move code; here, press Cancel the move, then Push the main with that code.";
 const REFUSED = (login: string) => `psql: error: connection to server at "win.example" (10.0.0.9), port 5440 failed: FATAL:  password authentication failed for user "${login}"`;
 
 // The meta text in pg_restore 16's form (linux-pg-part2.txt): the entry headers, then each table's COPY block.
@@ -328,12 +328,12 @@ describe('NM20 part 6: the push (R3.6, X1, Y1, Y6, Z5, U2, U7)', () => {
   it('U7: a login refused before the pg_restore keeps the push failure text', async () => {
     answers.create = bad(REFUSED('smdb_receive_meta'));
     const r = await push('a', CODE);
-    expect(r.text).toMatch(/^The push to win\.example failed \(.*\)\. This machine's database is unchanged; win\.example's database is incomplete, and its bot stays Off\. Press Push again with the same code, or Cancel the push\.$/);
+    expect(r.text).toMatch(/^The push to win\.example failed \(.*\)\. The bot's data in this machine's database is unchanged; win\.example's database is incomplete, and its bot stays Off\. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main\. Otherwise press Cancel the move here, then Stop receiving on win\.example, before you choose Running here\.$/);
   });
-  it('P4: the cap runs as smdb_receive before the raise; a failed raise answers Press Push again', async () => {
+  it('P4: the cap runs as smdb_receive before the raise; a failed raise says how to push again', async () => {
     answers.commit = bad('ERROR:  could not serialize access');
     const r = await push('a', CODE);
-    expect(r.text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  could not serialize access). Press Push again.');
+    expect(r.text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  could not serialize access). To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
     expect(runs.map(x => x.step).slice(-2)).toEqual(['cap', 'commit']);
     expect(run('cap').args).toContain(SHARD_CAP_DO_SQL);
     expect(run('commit').args).toContain('-i');

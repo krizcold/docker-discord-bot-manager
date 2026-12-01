@@ -160,7 +160,25 @@ describe('W5: the Database window buttons and confirms', () => {
     expect(seen.calls[0].slice(0, 2)).toEqual(['POST', '/bots/b1/fleet-receive']);
   });
   it('a push or file mark: Cancel the move', () => {
-    expect(panel({ fleetDb: { handover: { mode: 'push', phase: 'pushing', machine: 'srv' } } })).toEqual(['Cancel the move', 'Upload a backup']);
+    expect(panel({ fleetDb: { handover: { mode: 'push', phase: 'pushing', machine: 'srv' } } })).toEqual(['Cancel the move', 'Upload a backup', 'Rejoin as a copy']);
+    expect(panel({ fleetDb: { handover: { mode: 'file', phase: 'done' } } })).toEqual(['Cancel the move', 'Upload a backup']);
+    const { ctx } = load(['escapeHtml', 'jsArg', 'switchPanelHtml'], () => null);
+    const press = (over: object) => (ctx.switchPanelHtml('b1', { fleetDb: { handover: { mode: 'push', phase: 'pushing', machine: 'srv', host: 'srv', ...over } } }, { lines: [], copies: [] }) as string).replace(/&#39;/g, "'").replace(/&quot;/g, '"');
+    expect(press({ hasCode: true })).toContain('rejoinFleet("b1", "srv", true)');
+    expect(press({ hasCode: false })).toContain('rejoinFleet("b1", "srv", false)');
+    expect(press({})).toContain('rejoinFleet("b1", "srv", false)');
+  });
+  it('NM45: the badge of a push that did not finish names the button the window shows', () => {
+    const { ctx } = load(['escapeHtml', 'switchDate', 'switchBadges'], () => null);
+    expect(ctx.switchBadges({ fleetDb: { handover: { mode: 'push', phase: 'pushing', machine: 'srv' } } })).toContain('Press Cancel the move; to push again, press Push the main after it');
+  });
+  it('NM45: a question bound to what was read is sent back with it, and a changed one is asked again', async () => {
+    const answers = [{ success: false, needsConfirm: true, error: 'Below?', confirmRead: 'below' }, { success: false, needsConfirm: true, error: 'Unread?', confirmRead: 'unread' }, { success: true, text: 'ok' }];
+    const { ctx, seen } = load(['cancelFleetMove', 'switchRequest'], () => answers.shift(), { bots: [], renderFleetSwitch: () => {} });
+    ctx.cancelFleetMove('b1');
+    await new Promise(r => setTimeout(r, 10));
+    expect(seen.calls.map((c: unknown[]) => c[1])).toEqual(['/bots/b1/fleet-handover', '/bots/b1/fleet-handover?confirm=1&confirmRead=below', '/bots/b1/fleet-handover?confirm=1&confirmRead=unread']);
+    expect(seen.confirm).toEqual(['Below?', 'The question changed; read it again:\n\nUnread?']);
   });
   it('receiving: Stop receiving', () => {
     expect(panel({ fleetDb: { receive: { expiresAt: 'x' } } })).toEqual(['Stop receiving', 'Upload a backup']);

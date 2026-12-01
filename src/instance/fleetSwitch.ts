@@ -497,6 +497,8 @@ export type LaneOutcome = {
   success: boolean; text: string; status?: number; needsConfirm?: boolean; confirmFlag?: 'confirmUnchecked'; moveCode?: string; file?: string;
   /** Run the main here again's question names this dump ('' for none); a confirm must send it back. */
   confirmDump?: string;
+  /** Cancel of a push: what the question says was read there; a confirm must send it back. */
+  confirmRead?: string;
   /** The steps that run once the op lock is released (a Running order, a rejoin): their outcome replaces this one. */
   after?: () => Promise<LaneOutcome>;
 };
@@ -1009,7 +1011,7 @@ SELECT pg_current_wal_lsn();`);
 
 // ─── O2 Cancel ───
 
-export async function cancelMove(botId: string, confirm: boolean): Promise<LaneOutcome> {
+export async function cancelMove(botId: string, confirm: boolean, confirmRead = ''): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
   if (!inst) return refusal('Bot not found', 404);
   const h = inst.fleetDb?.handover;
@@ -1017,10 +1019,7 @@ export async function cancelMove(botId: string, confirm: boolean): Promise<LaneO
   const machine = h.machine || 'another machine';
   if (h.mode === 'push') {
     if (h.phase === 'done') return refusal(`The push finished: ${machine} is the main. Rejoin this machine as a copy instead.`);
-    if (!confirm) return { success: false, needsConfirm: true, status: 409, text: `The push to ${machine} did not finish here. Cancel only if ${machine}'s manager does not show the database as received: cancelling keeps this machine's database as the main. Cancel the push?` };
-    const e = saveSwitch(botId, { handover: null });
-    if (e) return refusal(`The push could not be cancelled: ${e}; try again.`, 500);
-    return { success: true, text: `The push is cancelled; this database was never changed by it. ${ucFirst(await startHere(botId))}, and Stop receiving on ${machine}.` };
+    return cancelPush(inst, h, confirm, confirmRead);
   }
   if (h.mode === 'file') {
     if (!confirm) return { success: false, needsConfirm: true, status: 409, text: `Cancel the move only if the backup ${h.file || ''} was not restored on another machine: if it was, two machines would each run the bot as the main. Cancel the move?` };
@@ -1135,16 +1134,143 @@ async function cancelByReplay(botId: string): Promise<LaneOutcome> {
   }
 }
 
-/** The hand-over target read with a code composed from its registered address. */
-async function probeTarget(inst: InstanceConfig, h: { host?: string; port?: number; cert?: string; machine?: string }): Promise<{ verdict: fleetJoin.PeerProbe | null; reason: string; fpError?: string }> {
-  const composed = peerCode(inst, { host: h.host!, port: h.port!, cert: h.cert!, machine: h.machine || h.host! });
-  if (!composed.ok) return { verdict: null, reason: composed.error };
-  const cert = await fleetJoin.mainCertificate(composed.code);
+/** The steps of a push, each a throwaway client container of its own name. */
+export const PUSH_STEPS = ['probe', 'create', 'meta', 'push', 'counts', 'sums', 'cap', 'commit', 'last', 'last-meta'] as const;
+export type PushStep = (typeof PUSH_STEPS)[number];
+export const pushStepContainer = (inst: InstanceConfig, step: PushStep): string => `${inst.sanitizedName}-fleet-move-${step}`;
+
+/**
+ * The step containers of this bot's push removed: one outlives a manager that died, with its whole script, and could
+ * still commit. The caller holds the bot's op lock, so no push runs. Why they may still stand, or null.
+ */
+async function stopPushSteps(inst: InstanceConfig): Promise<string | null> {
+  const names = PUSH_STEPS.map(step => pushStepContainer(inst, step));
+  const standing = async (): Promise<string[] | string> => {
+    const r = await runGuarded('docker', ['ps', '-a', '--format', '{{.Names}}'], { timeoutMs: SWITCH_TIMING.readMs });
+    if (!r.ok) return `docker did not list the containers: ${failText(r)}`;
+    const all = r.stdout.split(/[\s,]+/);
+    return names.filter(n => all.includes(n));
+  };
+  const found = await standing();
+  if (typeof found === 'string') return found;
+  if (found.length === 0) return null;
+  for (const name of found) await runGuarded('docker', ['rm', '-f', name], { timeoutMs: SWITCH_TIMING.readMs });
+  const left = await standing();
+  if (typeof left === 'string') return left;
+  return left.length ? `${left.join(', ')} could not be removed` : null;
+}
+
+/** `login`: this machine's own login stands on the database that was read. */
+type TargetRead = { verdict: fleetJoin.PeerProbe | null; reason: string; fpError?: string; login?: boolean };
+
+type PushRead = { login: boolean } & (
+  | { state: 'main'; generation: number; since: string | null }
+  | { state: 'follows'; generation: number }
+  | { state: 'unproven'; generation: number }
+  | { state: 'below'; generation: number; receiveMark: boolean | null }
+  | { state: 'unread'; reason: string });
+
+/**
+ * The receiver of a push, read with the join code its record keeps. The receive logins end with the Receive, so this
+ * reads as this machine's own login, which the code's join login mints when the receiver does not have it yet. The
+ * receiver took over only with the push's generation or a later one and the push's received row: a restore there
+ * reaches that generation without the push.
+ */
+async function readPushReceiver(inst: InstanceConfig, h: FleetDbHandover): Promise<PushRead> {
+  const unread = (reason: string, login = false): PushRead => ({ state: 'unread', reason, login });
+  const decoded = h.code ? decodeJoinCode(h.code) : null;
+  if (!decoded?.ok) return unread('the record of the push holds no join code of that machine that this manager can read');
+  if (h.generation === undefined) return unread('the record of the push holds no generation');
+  if (!h.pushId) return unread('the record of the push holds no push id');
+  const read = await readPeer(inst, decoded.code, true, h.pushId);
+  const p = read.verdict;
+  if (!p || (p.kind !== 'writable' && p.kind !== 'in-recovery')) return unread(read.reason, !!read.login);
+  const generation = p.gen?.generation ?? 0;
+  if (generation < h.generation) {
+    return p.received ? unread(`it holds the record of this push, but generation ${generation}`, true) : { state: 'below', generation, receiveMark: p.receiveMark, login: true };
+  }
+  if (p.received === false) return { state: 'unproven', generation, login: true };
+  if (!p.received) return unread(`it answered with generation ${generation}, but whether this push finished there could not be read`, true);
+  return p.kind === 'writable' ? { state: 'main', generation, since: p.gen?.since ?? null, login: true } : { state: 'follows', generation, login: true };
+}
+
+const loginTail = (inst: InstanceConfig, h: FleetDbHandover, r: PushRead): string =>
+  (r.login ? ` This machine's login ${copyLogin(inst.id)} stands on ${h.machine || 'another machine'}'s database until it is removed in the Database window there.` : '');
+
+const FOLLOW_INSTEAD = "decommission this database and add a live copy with that main's join code.";
+
+/** Why a push that the receiver took is not cancelled, and what to do. */
+function pushTakenText(inst: InstanceConfig, h: FleetDbHandover, r: Extract<PushRead, { state: 'main' | 'follows' }>): string {
+  const machine = h.machine || 'another machine';
+  if (r.state === 'main') {
+    return `${machine} took over as the main: it answers as a main with generation ${r.generation}${r.since ? ` (since ${whenText(r.since)})` : ''} and holds the record of this push, which writes generation ${h.generation}. The push can no longer be cancelled. Stop the bot here if it runs, then press Rejoin as a copy: it dumps this database, then replaces it with a copy of ${machine}'s.${loginTail(inst, h, r)}`;
+  }
+  return `${machine}'s database follows another database now and holds generation ${r.generation} and the record of this push, so another database is the main. The push can no longer be cancelled. To follow that main, ${FOLLOW_INSTEAD}${loginTail(inst, h, r)}`;
+}
+
+/** The question of a push's Cancel, bound to what was read. */
+function cancelPushQuestion(inst: InstanceConfig, h: FleetDbHandover, r: Extract<PushRead, { state: 'below' | 'unproven' | 'unread' }>): LaneOutcome {
+  const machine = h.machine || 'another machine';
+  const lead = `The push to ${machine} did not finish here`;
+  const twoMains = 'two machines would each run the bot as the main';
+  const read = r.state === 'below'
+    ? `${lead}. ${machine}'s database answers with generation ${r.generation}, below the ${h.generation} this push writes${r.receiveMark ? ', and it still waits for a push or holds one that did not finish' : ''}, so ${machine} has not taken over as the main with this push.`
+    : r.state === 'unproven'
+    ? `${lead}. ${machine}'s database answers with generation ${r.generation}, and this push writes ${h.generation}, but it holds no record that this push finished there. A restore on ${machine} or another push into it leaves it so, also after this push finished, so the manager can't confirm whether ${machine} holds this machine's data. Cancel only if the bot will not run on ${machine}: otherwise ${twoMains}.`
+    : `${lead}, and the manager can't confirm whether ${machine} took over as the main: it could not read ${machine}'s database (${r.reason}). Cancel only if ${machine}'s manager does not show the database as received: if it does, ${twoMains}.`;
+  return { success: false, needsConfirm: true, status: 409, confirmRead: r.state, text: `${read}${loginTail(inst, h, r)} Cancelling keeps this machine's database as the main. Cancel the push?` };
+}
+
+/** Cancel of a push that is not recorded as finished: refused when the receiver took the main over. */
+async function cancelPush(inst: InstanceConfig, h: FleetDbHandover, confirm: boolean, confirmRead: string): Promise<LaneOutcome> {
+  const botId = inst.id;
+  const machine = h.machine || 'another machine';
+  const steps = await stopPushSteps(inst);
+  if (steps) return refusal(`The manager can't confirm that the push to ${machine} stopped (${steps}), so the push was not cancelled; press Cancel the move again.`);
+  const r = await readPushReceiver(inst, h);
+  if (r.state === 'main' || r.state === 'follows') return refusal(pushTakenText(inst, h, r));
+  if (!confirm || confirmRead !== r.state) return cancelPushQuestion(inst, h, r);
+  const now = containerManager.getBot(botId)?.fleetDb?.handover;
+  if (now?.mode !== 'push' || now.phase !== h.phase || now.at !== h.at) return refusal(`The record of the push to ${machine} changed while the manager read that machine, so the push was not cancelled; press Cancel the move again.`);
+  const e = saveSwitch(botId, { handover: null });
+  if (e) return refusal(`The push could not be cancelled: ${e}; try again.`, 500);
+  const start = await startHere(botId);
+  const then = `press Stop receiving on ${machine}; then ${start}.`;
+  const kept = "The push changed none of the bot's data in this database.";
+  const tail = loginTail(inst, h, r);
+  if (r.state === 'below') {
+    return { success: true, text: `The push is cancelled. To push again with the same code, leave Receive on there and press Push the main. Otherwise first ${then} ${machine}'s database answered with generation ${r.generation}, below the ${h.generation} this push writes. ${kept}${tail}` };
+  }
+  if (r.state === 'unproven') {
+    return { success: true, text: `The push is cancelled. If the bot will not run on ${machine}, first ${then} The manager can't confirm whether ${machine} holds this machine's data: its database answered with generation ${r.generation}, and this push writes ${h.generation}, with no record that this push finished there. A push from here to ${machine} is refused while its generation is above this database's. ${kept}${tail}` };
+  }
+  return { success: true, text: `The push is cancelled. If ${machine}'s manager does not show the database as received, first ${then} The manager can't confirm whether ${machine} took over as the main: it could not read ${machine}'s database (${r.reason}). ${kept}${tail}` };
+}
+
+/** Another database of this bot read as this machine's login; `mint` makes that login there first when it is missing. */
+async function readPeer(inst: InstanceConfig, code: JoinCode, mint = false, pushId?: string): Promise<TargetRead> {
+  const cert = await fleetJoin.mainCertificate(code);
   if (!cert.ok) return { verdict: null, reason: cert.reason, ...(cert.kind === 'fingerprint' ? { fpError: cert.reason } : {}) };
   const pulled = await fleetJoin.ensureClientImage();
   if (pulled) return { verdict: null, reason: pulled };
-  const verdict = await fleetJoin.peerProbe(inst, composed.code, cert.pem, 'switch');
-  return { verdict, reason: 'reason' in verdict ? verdict.reason : verdict.kind };
+  let reader = inst;
+  let minted: fleetJoin.MintAnswer | null = null;
+  if (mint) {
+    const own = await fleetJoin.ensureCopyLogin(inst, code, cert.pem);
+    if (!own.ok) return { verdict: null, reason: withoutNothing(own.error).replace(/\.$/, '') };
+    reader = { ...inst, fleetLogin: { password: own.login.password } };
+    minted = own.minted;
+  }
+  const verdict = await fleetJoin.peerProbe(reader, code, cert.pem, 'switch', pushId);
+  const reason = 'reason' in verdict ? verdict.reason : verdict.kind;
+  if (verdict.kind === 'login-refused' && minted && 'reason' in minted) return { verdict, reason: `${reason}; making this machine's login there failed: ${minted.reason}` };
+  return { verdict, reason, ...(minted && !('reason' in minted) ? { login: true } : {}) };
+}
+
+/** The hand-over target read with a code composed from its registered address. */
+async function probeTarget(inst: InstanceConfig, h: { host?: string; port?: number; cert?: string; machine?: string }): Promise<TargetRead> {
+  const composed = peerCode(inst, { host: h.host!, port: h.port!, cert: h.cert!, machine: h.machine || h.host! });
+  return composed.ok ? readPeer(inst, composed.code) : { verdict: null, reason: composed.error };
 }
 
 // ─── Run the main here again ───
@@ -1404,7 +1530,7 @@ export async function takeOver(botId: string, opts: { confirm?: boolean; confirm
 
 /** The lanes as one call each, under the op lock (the routes use startLane for the same functions). */
 export const handOver = (botId: string, slot: string, confirm = false) => runLane(botId, 'handover', admit => handOverMain(botId, slot, confirm, admit));
-export const cancelHandOver = (botId: string, confirm = false) => runLane(botId, 'handover', () => cancelMove(botId, confirm));
+export const cancelHandOver = (botId: string, confirm = false, confirmRead = '') => runLane(botId, 'handover', () => cancelMove(botId, confirm, confirmRead));
 export const takeOverMain = (botId: string, opts: { confirm?: boolean; confirmUnchecked?: boolean; start?: boolean } = {}) => runLane(botId, 'takeover', admit => takeOver(botId, opts, admit));
 export const keepThisMain = (botId: string) => runLane(botId, 'keep-main', () => keepMain(botId));
 export const runAgain = (botId: string, confirm = false, confirmDump = '') => runLane(botId, RUN_AGAIN_OP, admit => runAgainMain(botId, confirm, admit, confirmDump));
@@ -2219,10 +2345,33 @@ async function rejoinNow(inst: InstanceConfig, h: FleetDbHandover, now: number):
   return r;
 }
 
-/** The operator's Rejoin of a replaced main or a handed-over one: the code composed from the recorded target. */
+/**
+ * The operator's Rejoin of a replaced main or a handed-over one, with the code composed from the recorded target; after
+ * a push, with the code its record keeps, and only while the receiver answers as a main that holds the push.
+ */
 export async function rejoinComposed(botId: string): Promise<{ success: boolean; error?: string; started?: boolean }> {
   const inst = containerManager.getBot(botId);
   if (!inst?.fleetDb) return { success: false, error: 'This instance holds no main database to rebuild' };
+  const h = inst.fleetDb.handover;
+  if (h?.mode === 'push' && h.code && !inst.fleetDb.replacedBy && !inst.fleetDb.mainConflict) {
+    const machine = h.machine || 'another machine';
+    const untouched = 'and the database here was not touched';
+    const read = await runLane(botId, 'rejoin', async () => {
+      const steps = await stopPushSteps(inst);
+      if (steps) return refusal(`The manager can't confirm that the push to ${machine} stopped (${steps}), ${untouched}; press Rejoin as a copy again`);
+      const r = await readPushReceiver(inst, h);
+      const tail = loginTail(inst, h, r);
+      if (r.state === 'main') return { success: true, text: '' };
+      if (r.state === 'follows') return refusal(pushTakenText(inst, h, r));
+      if (r.state === 'below') return refusal(`${machine}'s database answers with generation ${r.generation}, below the ${h.generation} this push writes, so ${machine} has not taken over as the main with this push, ${untouched}.${tail}`);
+      if (r.state === 'unproven') return refusal(`${machine}'s database answers with generation ${r.generation}, and this push writes ${h.generation}, but it holds no record that this push finished there (a restore on ${machine} or another push into it leaves it so), so the manager can't confirm that it holds this machine's data, ${untouched}. If ${machine} is to be the main all the same, ${FOLLOW_INSTEAD}${tail}`);
+      return refusal(`The manager could not read ${machine}'s database (${r.reason}), so it can't confirm whether ${machine} took over as the main, ${untouched}.${tail}`);
+    });
+    if (!read.success) return { success: false, error: read.text };
+    const fresh = containerManager.getBot(botId);
+    if (!fresh?.fleetDb?.handover || fresh.fleetDb.handover.at !== h.at) return { success: false, error: `The record of the push to ${machine} changed while the manager read that machine, ${untouched}` };
+    return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, false);
+  }
   const t = inst.fleetDb.replacedBy ?? inst.fleetDb.mainConflict ?? (inst.fleetDb.handover?.mode === 'stream' ? inst.fleetDb.handover : null);
   if (!t || !t.host || !t.port || !t.cert) return { success: false, error: 'No main is recorded to rejoin; paste its join code instead' };
   const composed = peerCode(inst, { host: t.host, port: t.port, cert: t.cert, machine: t.machine || t.host });
@@ -2500,7 +2649,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
     badges.push({ text: 'Take-over not finished', title: 'Press Take over again', danger: true });
   }
   return {
-    lines, badges, handover: h ? { ...h, cert: undefined } as FleetDbHandover : null,
+    lines, badges, handover: h ? { ...h, cert: undefined, code: undefined } as FleetDbHandover : null,
     receive: db?.receive ?? null,
     replacedBy: db?.replacedBy ? { machine: db.replacedBy.machine, generation: db.replacedBy.generation } : null,
     mainConflict: db?.mainConflict ? { machine: db.mainConflict.machine, host: db.mainConflict.host, port: db.mainConflict.port, generation: db.mainConflict.generation } : null,

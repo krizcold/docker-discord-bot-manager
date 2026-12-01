@@ -134,13 +134,13 @@ describe('O6 Push', () => {
   });
   it('P10: the push fails: the mark stays pushing', async () => {
     answers.push = { code: 1, stdout: '', stderr: 'pg_restore: error: could not execute query' };
-    expect((await push('a', CODE)).text).toBe("The push to win.example failed (pg_restore: error: could not execute query). This machine's database is unchanged; win.example's database is incomplete, and its bot stays Off. Press Push again with the same code, or Cancel the push.");
+    expect((await push('a', CODE)).text).toBe("The push to win.example failed (pg_restore: error: could not execute query). The bot's data in this machine's database is unchanged; win.example's database is incomplete, and its bot stays Off. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.");
     expect(stored('a').fleetDb.handover.phase).toBe('pushing');
     expect(steps).not.toContain('commit');
   });
   it('P11: counts differ', async () => {
     answers.counts = ok('count|"public"."t"|2\n');
-    expect((await push('a', CODE)).text).toMatch(/^The pushed copy on win\.example does not match this database \(counts: .*\), so win\.example was not made the main\. Press Push again, or Cancel the push\.$/);
+    expect((await push('a', CODE)).text).toMatch(/^The pushed copy on win\.example does not match this database \(counts: .*\), so win\.example was not made the main\. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main\. Otherwise press Cancel the move here, then Stop receiving on win\.example, before you choose Running here\.$/);
     expect(steps).not.toContain('commit');
   });
   it('P12: checksums differ', async () => {
@@ -155,7 +155,7 @@ describe('O6 Push', () => {
   });
   it('P14: the commit fails', async () => {
     answers.commit = { code: 1, stdout: '', stderr: 'ERROR:  could not serialize access' };
-    expect((await push('a', CODE)).text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  could not serialize access). Press Push again.');
+    expect((await push('a', CODE)).text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  could not serialize access). To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
     expect(stored('a').fleetDb.handover.phase).toBe('pushing');
   });
   it('P16: the app stop fails: S-PUSH + MV-STOPFAIL, and no rejoin', async () => {
@@ -197,7 +197,7 @@ describe('P15, P18: a push cut after the intent', () => {
       return r;
     };
     const r = await push('a', CODE);
-    expect(r.text).toBe(`${S_PUSH} The manager could not record this (EACCES: permission denied); press the same button again to finish recording it.`);
+    expect(r.text).toBe(`${S_PUSH} The manager could not record this (EACCES: permission denied); if the rebuild does not start, press Rejoin as a copy.`);
     expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'push', phase: 'pushing' });
     h.failSwitchWrite = null;
     steps.length = 0;

@@ -153,7 +153,7 @@ describe('NM44: each lane that promises the start', () => {
 
   it('a push that did not finish never stopped the bot: Cancel, and Running leaves maintenance without a start', async () => {
     patchDb({ handover: { mode: 'push', machine: 'srv', host: 'srv', port: 5432, generation: 5, file: 'p.dump', phase: 'pushing', at: 'x' } });
-    expect((await cancelHandOver('a', true)).text).toBe(`The push is cancelled; this database was never changed by it. C${HERE}, and Stop receiving on srv.`);
+    expect((await cancelHandOver('a', true, 'unread')).text).toContain(`first press Stop receiving on srv; then c${HERE}.`);
     const r = await running();
     expect(r.settled).toBe(true);
     expect(starts()).toEqual([]);
@@ -417,7 +417,7 @@ describe('NM44: a push ends an earlier mark before it sends anything', () => {
   });
   const notStarted = async () => {
     expect(mark()).toBeUndefined();
-    expect((await cancelHandOver('a', true)).text).toContain(`C${OR_START}, and Stop receiving on win.example.`);
+    expect((await cancelHandOver('a', true, 'below')).text).toContain(`Otherwise first press Stop receiving on win.example; then c${OR_START}.`);
     expect((await running()).settled).toBe(true);
     expect(starts()).toEqual([]);
   };

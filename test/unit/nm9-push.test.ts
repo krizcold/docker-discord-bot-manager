@@ -88,7 +88,7 @@ describe('NM9 the push caps the receiver\'s shard claims in its commit (D14, D17
   it('H4: the commit fails: NM5\'s text, no done phase', async () => {
     answers.commit = { code: 1, stdout: '', stderr: 'ERROR:  permission denied for table shard_claims' };
     const r = await push('a', CODE);
-    expect(r.text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  permission denied for table shard_claims). Press Push again.');
+    expect(r.text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  permission denied for table shard_claims). To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
     expect(stored('a').fleetDb.handover.phase).toBe('pushing');
     expect(caps()).toEqual([CAP]);
     expect(count(commits()[0], CAP)).toBe(0);

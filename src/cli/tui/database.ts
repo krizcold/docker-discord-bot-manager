@@ -626,9 +626,9 @@ export class DatabaseScreen {
           this.changed();
         },
       });
-      if (r.kind === 'question' && (!confirmed || op === 'run-again')) {
+      if (r.kind === 'question' && (!confirmed || op === 'run-again' || r.confirmRead !== undefined)) {
         const again = method === 'DELETE'
-          ? { route: `${route}${route.includes('?') ? '&' : '?'}confirm=1`, body: undefined }
+          ? { route: `${route.split('?')[0]}?confirm=1${r.confirmRead !== undefined ? `&confirmRead=${encodeURIComponent(r.confirmRead)}` : ''}`, body: undefined }
           : { route, body: { ...(body ?? {}), confirm: true, ...(r.confirmFlag ? { [r.confirmFlag]: true } : {}), ...(r.confirmDump !== undefined ? { confirmDump: r.confirmDump } : {}) } };
         return {
           ask: () => this.ask(confirmed ? ['The question changed; read it again:', r.text] : [r.text], 'Y Confirm', () => this.lane(op, method, again.route, again.body, true, waitText, finish), LANE_NOT_CONFIRMED[op]),

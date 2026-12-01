@@ -113,7 +113,7 @@ export function switchBadges(bot: Bot): Badge[] {
          ? `Its database runs to receive the main back; the hand-over stays recorded until a push from ${machine}'s manager finishes, or until you press Stop receiving and then Run the main here again if ${machine} is lost for good.`
          : `Its database stays stopped. To move the main back, press Receive a main here, then Push the main in ${machine}'s manager.${db.pushBroken ? '' : ` Cancel the hand-over only if ${machine} never took over.`} If ${machine} is lost for good, press Run the main here again.`}`, false);
     } else if (h.phase === 'done') b('Handed over', h.mode === 'push' ? `a push to ${machine}` : 'a backup made for a move', false);
-    else b('Hand-over not finished', 'Press Push again, or Cancel the push', true);
+    else b('Hand-over not finished', 'Press Cancel the move; to push again, press Push the main after it', true);
   }
   if (db.receive) b('Receiving', `Waiting for a push until ${switchDate(db.receive.expiresAt)}`, false);
   if (db.replacedBy) b(`Replaced by ${db.replacedBy.machine}`, `${db.replacedBy.machine} replaced this database as the main (generation ${db.replacedBy.generation}). Rejoin this machine as a copy.`, true);

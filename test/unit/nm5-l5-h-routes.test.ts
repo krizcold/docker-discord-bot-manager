@@ -26,7 +26,7 @@ vi.mock('../../src/instance/fleetSwitch', async (o) => {
   return {
     ...real,
     handOverMain: (_id: string, slot: string, c: boolean, admit: () => void) => { r.calls.push(['handover', slot, c]); return r.lane!(admit); },
-    cancelMove: (_id: string, c: boolean) => { r.calls.push(['cancel', c]); return r.lane!(() => undefined); },
+    cancelMove: (_id: string, c: boolean, read: string) => { r.calls.push(read ? ['cancel', c, read] : ['cancel', c]); return r.lane!(() => undefined); },
     takeOver: (_id: string, o: unknown, admit: () => void) => { r.calls.push(['takeover', o]); return r.lane!(admit); },
     keepMain: () => { r.calls.push(['keep']); return r.lane!(() => undefined); },
     rejoinComposed: () => ({ success: true, rejoined: true }),
@@ -149,6 +149,8 @@ describe('H5: each lane route passes its op name and its confirm', () => {
     await call('post', '/:id/fleet-handover', { slot: 's1', confirm: true });
     await call('post', '/:id/fleet-handover', { slot: 's1', confirm: 'true' });
     await call('delete', '/:id/fleet-handover', {}, { confirm: '1' });
+    await call('delete', '/:id/fleet-handover', {}, { confirm: '1', confirmRead: 'below' });
+    await call('delete', '/:id/fleet-handover', {}, { confirm: '1', confirmRead: ['below'] });
     await call('delete', '/:id/fleet-handover', {}, { confirm: 'yes' });
     await call('delete', '/:id/fleet-handover', {}, {});
     await call('post', '/:id/fleet-takeover', {});
@@ -159,7 +161,7 @@ describe('H5: each lane route passes its op name and its confirm', () => {
     await call('post', '/:id/fleet-move-out', { confirm: 'true' });
     expect(r.calls).toEqual([
       ['handover', 's1', true], ['handover', 's1', false],
-      ['cancel', true], ['cancel', false], ['cancel', false],
+      ['cancel', true], ['cancel', true, 'below'], ['cancel', true], ['cancel', false], ['cancel', false],
       ['takeover', { confirm: false, start: true, confirmUnchecked: false }],
       ['takeover', { confirm: true, start: false, confirmUnchecked: false }],
       ['push', 'm', true], ['push', 'm', false],

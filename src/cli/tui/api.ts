@@ -111,7 +111,7 @@ export interface FleetBackupStatus {
 /** The switch records of a bot's fleetDb as the list route sends them (src/types/index.ts:61 to 66). */
 export interface FleetDbView {
   replication?: { publicHost?: string; hostPort?: number } | null;
-  handover?: { mode?: string; phase?: string; machine?: string; host?: string; at?: string; lastCheck?: string; file?: string } | null;
+  handover?: { mode?: string; phase?: string; machine?: string; host?: string; hasCode?: boolean; at?: string; lastCheck?: string; file?: string } | null;
   receive?: { expiresAt?: string; safetyDump?: string } | null;
   replacedBy?: { machine?: string; generation?: number } | null;
   mainConflict?: { machine?: string; blockError?: string } | null;
@@ -1313,7 +1313,7 @@ export type LaneResult =
   | { kind: 'no-stream'; text: string }
   | { kind: 'lost'; text: string }
   | { kind: 'refused'; text: string }
-  | { kind: 'question'; text: string; confirmFlag?: string; confirmDump?: string }
+  | { kind: 'question'; text: string; confirmFlag?: string; confirmDump?: string; confirmRead?: string }
   | { kind: 'done'; text: string; moveCode?: string; file?: string }
   | { kind: 'ended'; ok: boolean; text: string; file?: string }
   | { kind: 'unconfirmed'; text: string };
@@ -1390,7 +1390,7 @@ export async function laneCall(
       if (b.needsConfirm === true) {
         return {
           kind: 'question', text: str(b.error), ...(str(b.confirmFlag) ? { confirmFlag: str(b.confirmFlag) } : {}),
-          ...(typeof b.confirmDump === 'string' ? { confirmDump: b.confirmDump } : {}),
+          ...(typeof b.confirmDump === 'string' ? { confirmDump: b.confirmDump } : {}), ...(str(b.confirmRead) ? { confirmRead: str(b.confirmRead) } : {}),
         };
       }
       return { kind: 'refused', text: str(b.error) };

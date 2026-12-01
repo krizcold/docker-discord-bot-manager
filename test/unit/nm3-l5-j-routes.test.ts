@@ -163,7 +163,15 @@ describe('NM3 L5 j: fleet-reseed', () => {
 
 describe('NM3 L5 j: fleet-replica DELETE and reseed', () => {
   it('a removal with no warning ends the slot text at the sentence', async () => {
-    expect((await call('delete', '/:id/fleet-replica')).body).toEqual({ success: true, warning: 'The primary keeps replication slot slot_a, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it' });
+    expect((await call('delete', '/:id/fleet-replica')).body).toEqual({ success: true, warning: 'The primary keeps replication slot slot_a, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it.' });
+  });
+
+  it.each([
+    ['the list note alone', 'The running bot took the new database list.'],
+    ['two notes', "Its address could not be taken off the main's list (x). The running bot took the new database list."],
+  ])('NM45: a removal with %s starts a new sentence after the slot text', async (_n, warning) => {
+    s.result = { success: true, warning };
+    expect((await call('delete', '/:id/fleet-replica')).body.warning).toBe(`The primary keeps replication slot slot_a, which retains WAL until it is dropped there: its Database modal lists the slot with a Drop action once nothing streams on it. ${warning}`);
   });
 
   it('a blank joinCode does not join before reseeding', async () => {

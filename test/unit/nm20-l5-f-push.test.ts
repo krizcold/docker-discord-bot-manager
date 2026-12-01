@@ -125,12 +125,12 @@ describe('L5 f (NM20): the sender reads its own dump', () => {
 describe('L5 f (NM20): the receiver steps', () => {
   it('the meta transaction fails: the push fails there', async () => {
     answers.meta = bad(TWO_LINES);
-    expect((await push('a', CODE)).text).toBe("The push to win.example failed (ERROR:  first). This machine's database is unchanged; win.example's database is incomplete, and its bot stays Off. Press Push again with the same code, or Cancel the push.");
+    expect((await push('a', CODE)).text).toBe("The push to win.example failed (ERROR:  first). The bot's data in this machine's database is unchanged; win.example's database is incomplete, and its bot stays Off. To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.");
     expect(steps).toEqual(['probe', 'create', 'meta']);
   });
   it('the cap fails: the receiver is not made the main', async () => {
     answers.cap = bad(TWO_LINES);
-    expect((await push('a', CODE)).text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  first). Press Push again.');
+    expect((await push('a', CODE)).text).toBe('The data reached win.example and matched, but win.example could not be made the main (ERROR:  first). To push again with the same code, leave Receive on there: press Cancel the move here, then Push the main. Otherwise press Cancel the move here, then Stop receiving on win.example, before you choose Running here.');
     expect(steps).toEqual(['probe', 'create', 'meta', 'push', 'counts', 'sums', 'cap']);
   });
 });

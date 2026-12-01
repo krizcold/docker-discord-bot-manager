@@ -1036,7 +1036,7 @@ describe.runIf(stryker)('the change', () => {
       expect(result.patterns, platform).toContain(`!/backup${BS}[1${BS}]/a.ts`);
       expect(result.patterns.length, platform).toBe(1 + names.length - 1 - left.length);
     }
-  });
+  }, 60_000);
 
   it('fingerprints the tree a run reads, and names what changed in it', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-tree-'));

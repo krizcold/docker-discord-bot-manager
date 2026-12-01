@@ -123,6 +123,15 @@ describe('O3 Take over', () => {
     expect(r.text).toContain(U_FOLLOW);
   });
 
+  it('NM46: a copy whose join is owed takes over, and a stopped one that does not start refuses', async () => {
+    writeRegistry({ c: copyFixture({ fleetJoin: { ...(copyFixture() as any).fleetJoin, pending: { since: 'x' } } }) });
+    h.owedCopy = 'compose up failed';
+    expect((await takeOverMain('c')).text).toBe(`The copy's container is stopped and did not start (compose up failed)${NOTHING}. Once docker can start it, press Take over again.`);
+    expect(fake.dbs['c-pg'].recovery).toBe(true);
+    h.owedCopy = null;
+    expect((await takeOverMain('c')).text).toMatch(P_LEAD);
+  });
+
   it('T10: no stored join code: the old main is not checked; the planned proof still counts', async () => {
     writeRegistry({ c: copyFixture({ fleetJoin: undefined }) });
     expect((await takeOverMain('c')).text).toMatch(P_LEAD);

@@ -993,10 +993,47 @@ export function moveModeText(h: Handover): string {
   return h.mode === 'stream' ? `a hand-over to ${handoverMachine(h)}` : h.mode === 'push' ? `a push to ${handoverMachine(h)}` : 'a backup made for a move';
 }
 
-/** R15: the state order a switch mark refuses; null when none does. */
+/** A database list the bot is owed: 'pending' after a rebuild that has not joined, 'none' for a live copy with no join code at all. */
+export function joinOwed(instance: InstanceConfig): 'pending' | 'none' | null {
+  if (instance.fleetDb) return null;
+  if (instance.fleetJoin) return instance.fleetJoin.pending ? 'pending' : null;
+  return instance.fleetDbReplica ? 'none' : null;
+}
+
+/** Whether the watcher looks after this instance's join: joined, not the main itself, and no migration, new-start or put-back record open. */
+export function joinWatched(instance: InstanceConfig): boolean {
+  return !!instance.fleetJoin && !instance.fleetDb && !instance.migrate && !(instance.keptOp && instance.keptOp.op !== 'delete');
+}
+
+/** The bot is or was Off when the next order is given, so Maintenance and Running start it. */
+export function startsFromOff(record: InstanceConfig['maintenance']): boolean {
+  return record?.state === 'off' || (!!record && !record.settled && record.prior?.state === 'off');
+}
+
+/** Why the bot does not start while its database list is owed, and what ends it; null when none is owed. */
+export function joinOwedText(instance: InstanceConfig): string | null {
+  const owed = joinOwed(instance);
+  if (owed === 'none') {
+    const rec = instance.fleetDbReplica!;
+    return `This machine holds a live copy of ${rec.primaryHost}:${rec.primaryPort}'s database and no join code, so the manager has no database list for the bot and does not start it; press Join with the current main's join code in the Database window`;
+  }
+  if (owed !== 'pending') return null;
+  const join = instance.fleetJoin!;
+  const why = (join.pending?.error ?? '').replace(/\.$/, '');
+  return `This machine's own database was replaced by the one on ${join.machine} (${join.host}:${join.port}), and the bot's database list is not written yet${why ? ` (${why})` : ''}, so the bot does not start; `
+    + (join.code && joinWatched(instance) ? "the manager tries again every 5 minutes, and Join with the current main's join code in the Database window tries now"
+      : "press Join with the current main's join code in the Database window");
+}
+
+/** R15: the state order a switch mark or an owed database list refuses; null when none does. */
 export function switchStateRefusal(instance: InstanceConfig, to: 'running' | 'maintenance' | 'off'): string | null {
   const db = instance.fleetDb;
-  if (!db) return null;
+  if (!db) {
+    // Maintenance starts a bot only from Off.
+    const starts = to === 'running' || (to === 'maintenance' && startsFromOff(instance.maintenance));
+    const owed = starts ? joinOwedText(instance) : null;
+    return owed && `${owed}; nothing was changed`;
+  }
   if (handedOverNoAddress(db.handover)) {
     const h = db.handover!;
     return `${NO_ADDRESS(h)}, so its state cannot change while the hand-over is recorded: ${ENDS(h, db)}; nothing was changed`;
@@ -1013,7 +1050,7 @@ export function switchStateRefusal(instance: InstanceConfig, to: 'running' | 'ma
   return null;
 }
 
-/** G4, G5, G17, G19: a start of the bot refused under a switch mark; null when none. */
+/** G4, G5, G17, G19: a start of the bot refused under a switch mark or an owed database list; null when none. */
 export function switchStartRefusal(instance: InstanceConfig): string | null {
   const db = instance.fleetDb;
   if (db && handedOverNoAddress(db.handover)) {
@@ -1025,7 +1062,7 @@ export function switchStartRefusal(instance: InstanceConfig): string | null {
   if (db?.replacedBy) return `${db.replacedBy.machine} replaced this database as the main, so the bot does not start here; rejoin it as a copy`;
   if (db?.mainConflict) return 'Two databases of this bot are mains with the same generation, so the bot does not start here; keep this machine as the main, or rejoin it as a copy';
   if (db?.pushBroken) return `A push replaced this database and did not finish, so the bot does not start here; restore the dump ${db.pushBroken.safetyDump}, or receive a push again`;
-  return null;
+  return joinOwedText(instance);
 }
 
 /** G6: a start of the database alone refused on a handed-over main; null when none. */

@@ -170,14 +170,13 @@ const finished = async () => {
 };
 
 describe('F8 (NM5 J9): the stale-primary re-seed joins the main it was rebuilt from', () => {
-  it('a join that fails after the copy runs keeps no join code, and the note names the rebuild, its dump and the failed join', async () => {
+  it('a join that fails after the copy runs is named in the note with the rebuild, its dump and what ends it', async () => {
     const started = await reseedStalePrimary(containerManager.getBot('a')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'), 'standby.invalid', 5440, true);
     expect(started).toMatchObject({ success: true });
     const bot = await finished();
     expect(bot.fleetDbReplicaSeed).toBeUndefined();
-    expect(bot.fleetJoin).toBeUndefined();
     const note = (await getFleetReplicaStatus(bot)).seedNote ?? '';
-    expect(note).toMatch(/^This machine's database was rebuilt as a copy of primary\.invalid\. A dump of the old database is kept with the backups \(pre-reseed-[^)]+\.dump\)\. The copy runs, but the join code could not be saved \(.+\), so the bot's database list was not written; press Join with primary\.invalid's code\.$/);
+    expect(note).toMatch(/^This machine's database was rebuilt as a copy of primary\.invalid\. A dump of the old database is kept with the backups \(pre-reseed-[^)]+\.dump\)\. The copy runs, but joining primary\.invalid did not finish \(.+\), so the bot's database list is not written and the bot does not start\. The manager tries again every 5 minutes; Join with the current main's join code in the Database window tries now\.$/);
   });
 });
 

@@ -288,7 +288,7 @@ describe('nm31 l5 aa: the reverse before the swap (U-a)', () => {
       containerName: COPY_CONTAINER, volume: COPY_VOLUME, user: 'smdb', db: 'smdb', slot: 's1', primaryHost: 'main.invalid', primaryPort: 15432,
       publicHost: 'copy.example', hostPort: 25432, certHost: COPY_CONTAINER, seededAt: 1,
     };
-    patchRegistry('a', { fleetDbReplica: replica });
+    patchRegistry('a', { fleetDbReplica: replica, fleetJoin: { code: '', host: 'main.invalid', port: 15432, db: 'smdb', fp: '', machine: 'main.invalid', joinedAt: '2026-11-01T00:00:00.000Z' } });
     vi.spyOn(containerManager, 'swapKeptData').mockImplementationOnce(() => { throw new Error('the manager stopped here'); });
     expect(await pressBack()).toMatchObject({ success: false, open: true });
     expect(stored().keptOp.step).toBe('recorded');

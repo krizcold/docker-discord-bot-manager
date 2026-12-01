@@ -22,7 +22,7 @@ import { CHECKSUM_SQL, COUNTS_SQL, compareChecksums, compareCounts, parseChecksu
 import { MANAGER_DB_ROLE } from '../../src/instance/dbLogin';
 import { addressTableSql } from '../../src/instance/fleetReplication';
 import { fenceHbaScript, metaTransactionSql } from '../../src/instance/fleetBackup';
-import { ensureCopyLogin, peerProbe } from '../../src/instance/fleetJoin';
+import { ensureCopyLogin, peerProbe, readCopyFacts, readCopyFactsWhenUp } from '../../src/instance/fleetJoin';
 import {
   COPIES_READ_SQL, COPIES_SYNC_SQL, DB_OID_SQL, ensureGenerationSql, GEN_READ_SQL, pushBrokenOf, GENERATION_SCHEMA_SQL, generationAfterRestore, generationBefore, parseGenRow, parseRestoreState, parseRestoreStateBefore, raiseSql,
   missingTable, parseReceiveMark, RECEIVE_DROP_SQL, RECEIVE_END_SQL, RECEIVE_MARK_COUNT_SQL, RECEIVE_MARK_READ_SQL, RECEIVE_NOLOGIN_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkSql,
@@ -666,7 +666,7 @@ INSERT INTO smdb_manager.received (push_id, from_system_id, from_machine, genera
       expect(ok(C2, 'SELECT count(*) FROM public.t')).toBe('50');
     }, 600000);
 
-    it('PG6 the old main reads the same system id and a lower timeline than the new main, and a seed from the new main streams', () => {
+    it('PG6 the old main reads the same system id and a lower timeline than the new main, and a seed from the new main streams', async () => {
       expect(run(['start', M2]).status).toBe(0);
       waitReady(M2);
       const identity = 'SELECT (SELECT system_identifier FROM pg_control_system()), (SELECT timeline_id FROM pg_control_checkpoint())';
@@ -682,6 +682,14 @@ INSERT INTO smdb_manager.received (push_id, from_system_id, from_machine, genera
       startCopy(M2B, M2B_IP, M2B_VOL);
       until('the rebuilt old main streams from the new main', () => streaming(C2) === '1');
       until('the raised row reaches it', () => genOf(M2B)?.generation === g + 1);
+      // NM46: the rejoin joins right after the copy's container starts, before its database answers.
+      const copy = { containerName: M2B, user: 'smdb', db: 'smdb' };
+      expect(run(['stop', M2B]).status).toBe(0);
+      expect((await readCopyFacts(copy)).ok).toBe(false);
+      expect(run(['start', M2B]).status).toBe(0);
+      const facts = await readCopyFactsWhenUp(copy);
+      expect(facts).toMatchObject({ ok: true, facts: { inRecovery: true, systemId: oldId } });
+      until('it streams again', () => streaming(C2) === '1');
     }, 900000);
 
     it('PG7 the unplanned take-over: the main killed, the last replay time read on the copy, then promote and raise', () => {

@@ -64,7 +64,6 @@ export interface FleetDbRecord {
   mainConflict?: FleetDbConflict;      // another database accepts writes as the main with the same generation
   switchNotice?: FleetDbSwitchNotice;  // the switch-notice sent to the bot for the generation this main holds
   pushBroken?: { at: string; safetyDump: string; copies?: JoinAddress[] }; // a push replaced this database and did not finish; cleared by a finished push or a restore
-  laneStoppedAt?: string;              // when a hand-over, a move by file or Receive stopped the running bot; Running starts it while this stands
   formerMain?: FleetDbFormerMain;      // the main this database took over from, with its join code (encrypted at rest)
 }
 
@@ -300,6 +299,8 @@ export interface FleetJoinRecord {
   addresses?: JoinAddress[];
   addressesReadAt?: number;
   addressesError?: string;
+  /** This machine's own database was retired for this main, and the bot's mode key and database list are not written yet: the bot does not start. */
+  pending?: { since: string; error?: string };
 }
 
 // Backups of each database the manager holds for the instance. Absent means the defaults (enabled, 04:00):
@@ -397,6 +398,7 @@ export interface InstanceConfig {
   fleetBackupAlerts?: Record<string, FleetBackupAlert>; // standing backup alerts by <family>:<dumps|test>
   fleetBackupStarts?: Partial<Record<BackupFamily, number>>; // when the scheduler first found each family to back up
   fleetJoin?: FleetJoinRecord;         // the main this instance joined with a join code
+  laneStoppedAt?: string;              // when a hand-over, a move by file or Receive stopped the running bot; Running starts it while this stands
   fleetLogin?: { password: string };   // this machine's own login (smdb_copy_<id>) on every database of its lineage; never leaves this manager
   fleetCopyAlerts?: Record<string, FleetBackupAlert>; // the owner's messages about this machine's copy, by held|stopped|rebuilt
 

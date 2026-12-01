@@ -339,6 +339,7 @@ export function seedBannerLines(r: Outcome<ReplicaAnswer> | null): DbLine[] {
 // joinStateHtml (:3294).
 export function joinStateLines(join: ReplicaAnswer['join']): DbLine[] {
   if (!join) return [];
+  if (join.owed) return [err(join.owed), ...(join.addressesError ? [err(join.addressesError)] : [])];
   return [
     tip(`Joined the main at ${join.host}:${Number(join.port)} (${join.machine}).`),
     ...(join.codeUnreadable ? [err('The stored join code no longer decrypts (the manager encryption key changed or was lost); paste the join code again.')] : []),
@@ -414,7 +415,7 @@ export function replicaLines(r: Outcome<ReplicaAnswer> | null, when: When): DbLi
     ...state,
     ...rebuildLines(res.rebuild),
     ...copyDumpLines(res.copyBackup, when),
-    tip('The bot on this instance learns its copy when its container is next recreated: Apply on the card (in place) or Restart.'),
+    ...(res.join && res.join.owed ? [] : [tip('The bot on this instance learns its copy when its container is next recreated: Apply on the card (in place) or Restart.')]),
   ];
 }
 

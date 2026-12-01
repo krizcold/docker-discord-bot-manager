@@ -1280,7 +1280,7 @@ export interface ReplicaStatus {
 export interface ReplicaAnswer {
   replica?: ReplicaStatus | null;
   copyBackup?: BackupFamilyStatus | null;
-  join?: { host?: string; port?: number; machine?: string; codeUnreadable?: boolean; addressesError?: string | null } | null;
+  join?: { host?: string; port?: number; machine?: string; codeUnreadable?: boolean; addressesError?: string | null; owed?: string } | null;
   rebuild?: { kind?: string | null; text?: string | null; alerts?: Record<string, { outcome?: string | null }>; rebuilt?: string | null } | null;
 }
 

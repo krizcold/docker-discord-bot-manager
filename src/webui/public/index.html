@@ -3497,7 +3497,7 @@
         ${stateHtml}
         ${rebuildLineHtml(res.rebuild)}
         ${copyDumpHtml(res.copyBackup)}
-        <div class="env-tip">The bot on this instance learns its copy when its container is next recreated: Apply on the card (in place) or Restart.</div>
+        ${res.join && res.join.owed ? '' : '<div class="env-tip">The bot on this instance learns its copy when its container is next recreated: Apply on the card (in place) or Restart.</div>'}
         <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn btn-danger btn-small" onclick="removeFleetReplica('${botId}')">Remove replica</button>
           ${reseedHtml}
@@ -3568,6 +3568,7 @@
       if (!join) return '';
       const unread = join.codeUnreadable ? `<div class="error-message">The stored join code no longer decrypts (the manager encryption key changed or was lost); paste the join code again.</div>` : '';
       const listErr = join.addressesError ? `<div class="error-message">${escapeHtml(join.addressesError)}</div>` : '';
+      if (join.owed) return `<div class="error-message">${escapeHtml(join.owed)}</div>${listErr}`;
       return `<div class="env-tip">Joined the main at <b>${escapeHtml(join.host)}:${Number(join.port)}</b> (${escapeHtml(join.machine)}).</div>${unread}${listErr}`;
     }
 

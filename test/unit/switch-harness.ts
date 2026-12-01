@@ -30,6 +30,8 @@ export interface Harness {
   cert: { ok: true; pem: string } | { ok: false; kind: 'unreachable' | 'fingerprint'; reason: string; text: string };
   peer: (host: string, port: number) => Peer;
   copyFacts: CopyFacts | CopyFacts[];
+  /** Why a stopped copy of a half state did not start; null when it runs. */
+  owedCopy: string | null;
   adopt: { success: boolean; error?: string; alone?: boolean; flipped?: boolean } | null;
   reseed: { success: boolean; error?: string; started?: boolean };
   hook: (action: string, body: unknown) => { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown };
@@ -64,6 +66,7 @@ export function freshHarness(): Harness {
     cert: { ok: true, pem: FIXTURE_PEM },
     peer: () => ({ kind: 'unreachable', reason: 'connection refused' }),
     copyFacts: { ok: true, facts: { inRecovery: true, streaming: true, systemId: '7001', timeline: 1, lsn: 1n } },
+    owedCopy: null,
     adopt: null, reseed: { success: true, started: true },
     hook: () => ({ ok: true, status: 200 }), dump: { success: true, file: 'pre-x-2026-10-28T12-00-00-000Z.dump' },
     notified: [], hookCalls: [], reseedCalls: [], adoptCalls: [], failSwitchWrite: null, failTakeoverWrite: null, endSessions: { ok: true }, onOrder: null,
@@ -201,6 +204,8 @@ export function fleetJoinMock(real: typeof import('../../src/instance/fleetJoin'
     peerProbe: async (_inst: unknown, code: { host: string; port: number }, _pem: string, _suffix?: string, pushId?: string) => { h.events.push(`probe:${code.host}${pushId ? `:${pushId}` : ''}`); return h.peer(code.host, code.port); },
     readCopyFacts: async () => (Array.isArray(h.copyFacts) ? (h.copyFacts.length > 1 ? h.copyFacts.shift() : h.copyFacts[0]) : h.copyFacts),
     ensureProbeCert: () => '/host/probe.crt',
+    startOwedCopy: async () => h.owedCopy,
+    readCopyFactsWhenUp: async () => (Array.isArray(h.copyFacts) ? h.copyFacts[0] : h.copyFacts),
     readCopyCert: async () => COPY_PEM,
     registerAddress: async (_inst: unknown, code: { host: string; port: number }, _pem: string, row: unknown) => {
       h.registerCalls.push({ host: code.host, port: code.port, row });

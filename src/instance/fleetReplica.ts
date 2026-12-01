@@ -23,16 +23,16 @@ import * as dbLogin from './dbLogin';
 import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
-import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, JOIN_LOGIN, parseGenRow, pushReceivedSql } from './switchSql';
+import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, JOIN_LOGIN, joinOwed, parseGenRow, pushReceivedSql } from './switchSql';
 import { findAppCapabilities, CompanionDbSpec } from '../config/appCapabilities';
 import { capabilityRefusal } from './appHookClient';
 import { probeErrorTail, urlPassword, verifierAccepts } from '../config/secretText';
-import { InstanceConfig, FleetBackupAlert, FleetDbReplicaRecord, FleetReplicaSeedPhase, FleetReplicaSeedPurpose, FleetReplicaSeedRecord } from '../types';
-import { decodeJoinCode, HOST_RE, JoinCode, lsnText, splitBackendUrls } from '../config/joinCode';
+import { InstanceConfig, FleetBackupAlert, FleetDbReplicaRecord, FleetJoinRecord, FleetReplicaSeedPhase, FleetReplicaSeedPurpose, FleetReplicaSeedRecord } from '../types';
+import { decodeJoinCode, formatBackendUrlList, HOST_RE, JoinCode, lsnText, splitBackendUrls } from '../config/joinCode';
 import { hasHostParam, readDatabaseUrl } from '../config/databaseUrl';
 import { alertStep, dmOutcomeText, ownerMessageKey, stampOf, utcText } from './backupFiles';
 import {
-  AddressesOutcome, addressesText, clientReason, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sendAddresses, inRecoveryText, machineNameOf,
+  AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sendAddresses, inRecoveryText, machineNameOf,
   mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PEER_RECOVERY_SQL, PrimaryLogin, probeFailureText, readCopyFacts, registerOwnCopy, runPrimaryClient, seedDsnFor,
   storedJoin, writeEnvList, joinFleet,
 } from './fleetJoin';
@@ -572,7 +572,7 @@ function validateIntake(
 
 /** The stored join, decoded, or the refusal for its absence. */
 function joinedSource(instance: InstanceConfig): { ok: true; join: JoinCode } | { ok: false; error: string } {
-  if (!instance.fleetJoin) return { ok: false, error: 'This instance has not joined a main yet: paste the main\'s join code first.' };
+  if (!instance.fleetJoin || (instance.fleetJoin.pending && !instance.fleetJoin.code)) return { ok: false, error: 'This instance has not joined a main yet: paste the main\'s join code first.' };
   const join = storedJoin(instance);
   if (!join) return { ok: false, error: 'The stored join code no longer decrypts (the manager encryption key changed or was lost); paste the join code again.' };
   return { ok: true, join };
@@ -693,7 +693,7 @@ function startProvisioning(
         const back = await containerManager.applyFleetDbReplicaService(instance.id)
           .catch((e: unknown) => ({ success: false, error: errorText(e) }));
         if (!back.success && err instanceof Error && !(err instanceof SeedCancelled)) {
-          err.message += `; starting the copy again also failed (${back.error}), so press Build on the card, then Apply (or Start if the instance is stopped)`;
+          err.message += `; starting the copy again also failed (${back.error}), so press ${joinOwed(containerManager.getBot(instance.id) ?? instance) ? "Join with the current main's join code in the Database window, which starts it" : 'Build on the card, then Apply (or Start if the instance is stopped)'}`;
         }
       }
       throw err;
@@ -1161,10 +1161,10 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
     if (ctx.noticeFile) note += ` The restore notice of ${ctx.noticeFile} was about the old database and went with it; that dump holds the old database as it was.`;
     const joined = await joinFleet(containerManager.getBot(instance.id) ?? instance, ctx.joinText, { inLock: true });
     if (!joined.success) {
-      ctx.notes.push(`${note} The copy runs, but the join code could not be saved (${joined.error}), so the bot's database list was not written; press Join with ${target}'s code.`);
+      ctx.notes.push(`${note} The copy runs, but joining ${target} did not finish (${joined.error.replace(/\.$/, '')}), so the bot's database list is not written and the bot does not start. The manager tries again every 5 minutes; Join with the current main's join code in the Database window tries now.`);
       return;
     }
-    ctx.notes.push(note);
+    ctx.notes.push(`${note} ${joined.message}`);
   }
   const fresh = containerManager.getBot(instance.id) ?? instance;
   if (!storedJoin(fresh)) {
@@ -1227,7 +1227,7 @@ function unreadCopyRefusal(instance: InstanceConfig, rec: FleetDbReplicaRecord, 
     : `${subject} is running but its database did not answer`;
   const stop = instance.status === 'running'
     ? "stop the instance (its copy's container stops with it)"
-    : `stop the copy's container with docker stop ${rec.containerName} (Stop refuses an instance that is not running), or Start the instance and then Stop it`;
+    : `stop the copy's container with docker stop ${rec.containerName} (Stop refuses an instance that is not running)${joinOwed(instance) ? '' : ', or Start the instance and then Stop it'}`;
   const lead = state === 'no-identity' ? `To remove it, ${stop}` : `If it keeps not answering, ${stop}`;
   return `${why}, so the manager can't confirm whether it was promoted and now holds the fleet's writes; nothing was removed. ${lead}, then ${after}`;
 }
@@ -1268,6 +1268,7 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
     if (!removed.success) return { success: false, error: `${removed.error}; the standby record was kept, so Remove can be retried` };
     let recordCleared = false;
     try {
+      if (joinOwed(containerManager.getBot(instance.id) ?? instance) === 'none') markOwedWithoutCode(instance.id, rec);
       containerManager.updateInstanceFleetDbReplicaKept(instance.id, { volume: rec.volume, removedAt: new Date().toISOString(), held: copyState });
       containerManager.updateInstanceFleetDbReplica(instance.id, null);
       recordCleared = true;
@@ -1286,6 +1287,14 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
       const reason = shown.ok ? await deleteAddress(after, join, shown.pem) : shown.reason;
       if (reason) notes.push(`Its address could not be taken off the main's list (${reason}), and the main stops listing it once the slot is dropped there.`);
     }
+    if (after.fleetJoin?.pending) {
+      try {
+        markOwedWithoutCode(instance.id, rec);
+        notes.push("The bot does not start until this machine joins a main: paste the current main's join code into Join in the Database window.");
+      } catch (err) {
+        notes.push(`The kept join code could not be removed (${errorText(err)}), so the manager still tries to join with it every 5 minutes.`);
+      }
+    }
     try {
       const written = await writeEnvList(instance.id);
       const offered = addressesText(written.addresses).trim();
@@ -1294,6 +1303,19 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
       notes.push(`The join code is saved, but the Database URL could not be written (${errorText(err)}). The manager writes it again within 5 minutes; press Join again to try now.`);
     }
     return notes.length ? { success: true, warning: notes.join(' ') } : { success: true };
+  });
+}
+
+/**
+ * Remove replica ends the automatic retry of an owed join: the kept code goes, and a copy that never had one gets the
+ * mark, so the bot still does not start on files until a Join. Throws when the registry refuses.
+ */
+function markOwedWithoutCode(botId: string, rec: FleetDbReplicaRecord): void {
+  const join = containerManager.getBot(botId)?.fleetJoin;
+  const at = new Date().toISOString();
+  containerManager.updateInstanceFleetJoin(botId, {
+    ...(join ?? { host: rec.primaryHost, port: rec.primaryPort, db: rec.db ?? '', fp: '', machine: rec.primaryHost, joinedAt: at }),
+    code: '', pending: { since: join?.pending?.since ?? at },
   });
 }
 
@@ -1354,14 +1376,16 @@ export async function instanceRemovalRefusal(
  * keeps its own database URL in its own env file. Leaving the old values in
  * the manager env would pin them into the container, where they outrank the
  * app's own store, and this node could never pair-promote later (its own promote refuses on exactly that
- * pin). The mode key goes too, otherwise the next rebuild reads it with no URL
- * beside it and mints a fresh sidecar for a node that just stopped having one.
+ * pin). A decommission takes the mode key too, otherwise the next rebuild reads
+ * it with no URL beside it and mints a fresh sidecar for a node that just
+ * stopped having one. A rejoin keeps it: the join record saved with the retire
+ * is what keeps a rebuild from minting one, and the bot stays on the database.
  */
-function retireFleetDbEnvPins(botId: string): { unedited: string[]; unretired: { key: string; error: string }[]; removed: string[]; allGone: boolean } {
+function retireFleetDbEnvPins(botId: string, rejoin = false): { unedited: string[]; unretired: { key: string; error: string }[]; removed: string[]; allGone: boolean } {
   const unedited = new Set<string>();
   const uneditedKeys = new Set<string>();
   const unretired: { key: string; error: string }[] = [];
-  const keys = companionEnvKeys(botId);
+  const keys = rejoin ? rejoinEnvKeys(botId) : companionEnvKeys(botId);
   const recorded = containerManager.getBot(botId)?.envVars ?? {};
   let inStore: envManager.StoredKeys | null = null;
   try { inStore = envManager.snapshotStoredKeys(botId, keys); } catch { inStore = null; }
@@ -1370,8 +1394,10 @@ function retireFleetDbEnvPins(botId: string): { unedited: string[]; unretired: {
   // Every key is tried: one refused write must not leave the others pinned.
   for (const key of keys) {
     try {
-      envManager.deleteEnvVar(botId, key);
-      containerManager.removeBotEnvVars(botId, [key]);
+      if (!rejoin || !holdsJoinedList(botId, key)) {
+        envManager.deleteEnvVar(botId, key);
+        containerManager.removeBotEnvVars(botId, [key]);
+      }
       for (const file of containerManager.removeEnvKeyFromDeployedCompose(botId, key)) {
         unedited.add(file);
         uneditedKeys.add(key);
@@ -1415,7 +1441,7 @@ export async function finishPinsRetire(instance: InstanceConfig): Promise<{ succ
   if (!seed?.parked || !seed.pinsUnretired?.length) return { success: false, error: 'No re-seed on this instance is waiting for its env pins to be removed (nothing was changed)' };
   const busyOp = containerManager.isBotBusy(instance.id);
   if (busyOp) return { success: false, error: `Operation '${busyOp}' is running on this instance; wait for it to finish (nothing was changed)` };
-  const pins = retireFleetDbEnvPins(instance.id);
+  const pins = retireFleetDbEnvPins(instance.id, true);
   const warning = pins.unedited.length > 0 ? uneditedPinsWarning(pins.unedited) : undefined;
   if (pins.unretired.length > 0) {
     const left = pins.unretired.map(p => p.key);
@@ -1461,6 +1487,18 @@ function companionEnvKeys(botId: string): string[] {
   if (!db) return [];
   const keys = [db.env.url, db.env.mode?.key];
   return Array.from(new Set(keys.filter((k): k is string => !!k)));
+}
+
+function rejoinEnvKeys(botId: string): string[] {
+  const url = findAppCapabilities(containerManager.getBot(botId)?.sourceUrl)?.companionDb?.env.url;
+  return url ? [url] : [];
+}
+
+/** The stored value is already the joined main's list, which no retire of the old database's pins may delete. */
+function holdsJoinedList(botId: string, key: string): boolean {
+  const bot = containerManager.getBot(botId);
+  const list = bot ? computeEnvList(bot) : null;
+  return !!list?.length && (envManager.getEnvVars(botId)[key] || '').trim() === formatBackendUrlList(list);
 }
 
 /**
@@ -1543,6 +1581,10 @@ export async function reseedStalePrimary(
   }
 
   const record = replicaRecordFor(instance, validated.intake);
+  const at = new Date().toISOString();
+  const rejoin: FleetJoinRecord = {
+    code: joinCode.replace(/\s+/g, ''), host: main.host, port: main.port, db: main.db, fp: main.fp, machine: main.machine, joinedAt: at, pending: { since: at },
+  };
   const confirmVolume = opts.confirmVolume;
   const volumeRefusal = provisionVolumeRefusal(instance, record.volume, confirmVolume);
   if (volumeRefusal) return { success: false, ...volumeRefusal };
@@ -1617,7 +1659,7 @@ export async function reseedStalePrimary(
       // here, with the sidecar running and the record intact.
       throwIfCancelled(instance.id);
       const noticeFile = fleetBackup.shownRestoreNoticeFile(instance.id);
-      const retired = await containerManager.retireFleetDbSidecar(instance.id);
+      const retired = await containerManager.retireFleetDbSidecar(instance.id, rejoin);
       if (retired.success) {
         fleetBackup.forgetRestoreNotice(instance.id);
         if (noticeFile) ctx.noticeFile = noticeFile;
@@ -1643,7 +1685,7 @@ export async function reseedStalePrimary(
     // BEFORE the seed: if the seed then fails, the instance has no database
     // until the operator acts, which beats staying pinned to a database that
     // was just deleted.
-    const pins = retireFleetDbEnvPins(instance.id);
+    const pins = retireFleetDbEnvPins(instance.id, true);
     if (pins.unedited.length > 0) console.error(`[FleetReplica] ${instance.id}: ${uneditedPinsWarning(pins.unedited)}`);
     if (pins.unretired.length > 0) {
       saveSeedOrHold(instance.id, { pinsUnretired: pins.unretired.map(p => p.key) });
@@ -2295,7 +2337,7 @@ async function seedCancelQuestion(botId: string, seed: FleetReplicaSeedRecord): 
   const whole = parked && seedBuiltRecord(rec, seed) && !clearHeld;
   let tail = '';
   if (whole && rec) {
-    const next = 'pressing Build on its card, then Apply (or Start if the instance is stopped), starts its container';
+    const next = instance && joinOwed(instance) ? "pressing Join with the current main's join code in the Database window starts its container" : 'pressing Build on its card, then Apply (or Start if the instance is stopped), starts its container';
     const running = await containerRunning(rec.containerName);
     tail = running === true
       ? 'Its standby container is running. Dismissing this note keeps the copy.'
@@ -2438,6 +2480,7 @@ export async function reseedStandby(instance: InstanceConfig, opts: { confirm?: 
   // itself already cleared it: there is then nothing left to protect.
   if (rec.copyCleared !== true && !status.live?.running) {
     if (!status.live) return refuse(`Could not read the standby container (${status.probeError || 'no output'}), so it cannot be verified as an unpromoted copy; try again`);
+    if (joinOwed(instance)) return refuse("The standby container is not running, so it cannot be verified as an unpromoted copy; press Join with the current main's join code in the Database window, which starts it");
     return refuse('The standby container is not running, so it cannot be verified as an unpromoted copy; start the instance if it is stopped, and press Build on its card, then Apply (or Start if the instance is stopped), if a stopped re-seed took the standby service out of its compose');
   }
   const shown = await mainCertificate(join);
@@ -2451,7 +2494,7 @@ export async function reseedStandby(instance: InstanceConfig, opts: { confirm?: 
   if (main.facts.inRecovery) return refuse(inRecoveryText(join.host, join.port));
   if (rec.copyCleared !== true) {
     const copy = await readCopyFacts(rec);
-    if (!copy.ok) return refuse("The copy on this machine did not answer, so the manager can't confirm it belongs to the database in this join code; nothing was changed. Start the instance and try again.");
+    if (!copy.ok) return refuse(`The copy on this machine did not answer, so the manager can't confirm it belongs to the database in this join code; nothing was changed. ${joinOwed(instance) ? "Join with the current main's join code starts a copy that is stopped." : 'Start the instance and try again.'}`);
     if (copy.facts.systemId !== main.facts.systemId) {
       return refuse(`The main in the join code (system id ${main.facts.systemId}) is not the database this copy was made from (system id ${copy.facts.systemId}), so nothing was changed. To follow that database, remove this copy and add a new one.`);
     }

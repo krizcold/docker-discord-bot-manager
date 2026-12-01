@@ -152,6 +152,8 @@ describe('the rebuild on the panel', () => {
 
   it('shows the joined main and the list\'s last error', () => {
     expect(p.ctx.joinStateHtml(null)).toBe('');
+    expect(p.ctx.joinStateHtml({ owed: 'No list <yet>.' })).toBe('<div class="error-message">No list &lt;yet&gt;.</div>');
+    expect(p.ctx.joinStateHtml({ host: 'main.invalid', port: 15432, machine: 'm', owed: 'No list yet.' })).not.toContain('Joined the main');
     const html = p.ctx.joinStateHtml({ host: 'main.invalid', port: 15432, machine: 'main.invalid', addressesError: 'boom', codeUnreadable: true });
     expect(html).toContain('Joined the main at <b>main.invalid:15432</b> (main.invalid).');
     expect(html).toContain('The stored join code no longer decrypts (the manager encryption key changed or was lost); paste the join code again.');

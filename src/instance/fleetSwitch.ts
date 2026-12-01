@@ -23,7 +23,7 @@ import { machineLoginsTickRuns, managedDbPassword } from './fleetReplication';
 import { certFingerprint, decodeJoinCode, encodeJoinCode, JoinCode, lsnToBigInt, machineText, sqlLiteral } from '../config/joinCode';
 import { backupDir, DM_RETRY_MS, utcText } from './backupFiles';
 import {
-  BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, machineNameOf, missingTable, moveModeText,
+  BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveModeText,
   parseGenRow, parseReceiveMark, parseRestoreState, raiseSql, RECEIVE_MARK_READ_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkVerdict, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, RestoreState, TAKEOVER_ROLE_RE,
   SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript,
 } from './switchSql';
@@ -694,7 +694,7 @@ const NOTREC_TAIL = (e: string) => ` The manager could not record this (${e}); p
  */
 export async function stopBotForLane(botId: string, op: string): Promise<{ success: boolean; error?: string; notSent?: boolean }> {
   const inst = containerManager.getBot(botId);
-  const kept = !inst || inst.fleetDb?.laneStoppedAt !== undefined || maintenance.maintenanceOf(inst).state === 'off';
+  const kept = !inst || inst.laneStoppedAt !== undefined || maintenance.maintenanceOf(inst).state === 'off';
   const unsaved = kept ? null : saveSwitch(botId, { laneStoppedAt: new Date().toISOString() });
   if (unsaved) return { success: false, notSent: true, error: `the manager could not record that it stops the bot: ${unsaved}` };
   const r = await containerManager.stopBotInOp(botId, op);
@@ -709,7 +709,7 @@ export async function stopBotForLane(botId: string, op: string): Promise<{ succe
 /** What starts the bot here once the main serves again: Running alone, or Start too when no lane stopped the bot. */
 async function startHere(botId: string): Promise<string> {
   const inst = containerManager.getBot(botId);
-  const starts = !!inst && (maintenance.maintenanceOf(inst).state === 'off' || inst.fleetDb?.laneStoppedAt !== undefined
+  const starts = !!inst && (maintenance.maintenanceOf(inst).state === 'off' || inst.laneStoppedAt !== undefined
     || await containerManager.appContainerRunning(botId) === true);
   return starts ? 'choose Running in the State window to start the bot here' : 'choose Running in the State window, then press Start if the bot is still stopped';
 }
@@ -1552,15 +1552,23 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
   const rec = inst.fleetDbReplica as FleetDbReplicaRecord & { user: string; db: string };
   const t = { container: rec.containerName, user: rec.user };
 
+  // Start is refused while the bot's database list is owed, and the main may be gone: the copy is started here.
+  if (joinOwed(inst)) {
+    const down = await fleetJoin.startOwedCopy(inst);
+    if (down) return refusal(`The copy's container is stopped and did not start (${down})${NOTHING}. Once docker can start it, press Take over again.`);
+    await fleetJoin.readCopyFactsWhenUp(rec);
+  }
+  const again = joinOwed(inst) ? 'press Take over again' : 'start the instance and try again';
+
   const rs = await readRestoreState(t);
   const restore = rs.ok ? rs.state : null;
   const restoreClause = restore?.pending ? `: the main was restoring the dump ${restore.file} (started ${whenText(restore.at)}) when this copy last received a change` : '';
   const exists = await clusterSql(t, `SELECT count(*) FROM pg_database WHERE datname = ${sqlLiteral(rec.db)};`);
-  if (!exists.ok) return refusal(`The copy's database did not answer (${failText(exists)}); start the instance and try again${NOTHING}`);
+  if (!exists.ok) return refusal(`The copy's database did not answer (${failText(exists)}); ${again}${NOTHING}`);
   if (lastLine(exists.stdout) === '0') return refusal(`The bot's database is missing on this copy (it replayed the drop of a restore), so there is nothing to take over${restoreClause}${NOTHING}`);
   const facts = await fleetJoin.readCopyFacts(rec);
-  if (!facts.ok) return refusal(`The copy's database did not answer (${facts.reason}); start the instance and try again${NOTHING}`);
-  if (!rs.ok) return refusal(`The copy's database did not answer (${rs.error}); start the instance and try again${NOTHING}`);
+  if (!facts.ok) return refusal(`The copy's database did not answer (${facts.reason}); ${again}${NOTHING}`);
+  if (!rs.ok) return refusal(`The copy's database did not answer (${rs.error}); ${again}${NOTHING}`);
   const inRecovery = facts.facts.inRecovery;
   let lastAt: string | null = null;
   if (inRecovery) {
@@ -1577,7 +1585,7 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
     }
   }
   const gen = await readGeneration(t, rec.db);
-  if (!gen.ok) return refusal(`The copy's database did not answer (${gen.error}); start the instance and try again${NOTHING}`);
+  if (!gen.ok) return refusal(`The copy's database did not answer (${gen.error}); ${again}${NOTHING}`);
   const copyGen = generationBefore(gen.row, restore?.floor ?? null);
   const code = fleetJoin.storedJoin(inst);
   const intent = rec.takeover ?? null;
@@ -1597,7 +1605,7 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
   let markWarn = false;
   let unchecked = false;
   if (inRecovery || !intent) {
-    const copyDown = (error: string) => refusal(`The copy's database did not answer (${error}); start the instance and try again${NOTHING}`);
+    const copyDown = (error: string) => refusal(`The copy's database did not answer (${error}); ${again}${NOTHING}`);
     const read = await clusterSql(t, RECEIVE_MARK_READ_SQL);
     if (!read.ok && !missingTable(read.stderr)) return copyDown(failText(read));
     const mark = read.ok ? parseReceiveMark(read.stdout) : null;
@@ -1619,7 +1627,7 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
     markWarn = v === 'untouched';
   }
   const ho = await metaSql(t, rec.db, HANDOVER_READ_SQL);
-  if (!ho.ok && !missingTable(ho.stderr)) return refusal(`The copy's database did not answer (${failText(ho)}); start the instance and try again${NOTHING}`);
+  if (!ho.ok && !missingTable(ho.stderr)) return refusal(`The copy's database did not answer (${failText(ho)}); ${again}${NOTHING}`);
   const [hSlot, hGen, hMachine] = ho.ok ? lastLine(ho.stdout).split('|') : [];
   const handover = hSlot && /^\d+$/.test(hGen || '') ? { slot: hSlot, generation: Number(hGen), machine: hMachine || hSlot } : null;
 

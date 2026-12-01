@@ -2,8 +2,8 @@ import path from 'path';
 import { describe, expect, it } from 'vitest';
 import type { BackupFamilyStatus, Bot, Outcome } from '../../src/cli/tui/api';
 import {
-  backupAlertLines, backupStatusLines, connectionLineText, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, layoutOf, memoryLineText,
-  replicationLines, seedBannerLines, seedPurposeText, stateLineText, switchLines, timeIn,
+  backupAlertLines, backupStatusLines, connectionLineText, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText,
+  replicaLines, replicationLines, seedBannerLines, seedPurposeText, stateLineText, switchLines, timeIn,
 } from '../../src/cli/tui/dbtext';
 import { family, HOUR, T0 } from './m4-fake';
 
@@ -18,6 +18,15 @@ describe('m4 dbtext: times, sizes and the layout rule', () => {
     expect(timeIn('Europe/Madrid')(T0)).toBe('2026-11-14 11:00 Europe/Madrid');
     expect(timeIn('America/New_York')(Date.UTC(2026, 10, 14, 3, 5))).toBe('2026-11-13 22:05 America/New_York');
     expect(timeIn('UTC')(NaN)).toBe('an unknown time');
+  });
+
+  it('an owed join replaces the joined line (NM46)', () => {
+    expect(texts(joinStateLines({ host: 'main.invalid', port: 15432, machine: 'm' }))).toEqual(['Joined the main at main.invalid:15432 (m).']);
+    expect(texts(joinStateLines({ host: 'main.invalid', port: 15432, machine: 'm', owed: 'No list yet.', addressesError: 'boom' }))).toEqual(['No list yet.', 'boom']);
+    expect(texts(joinStateLines({ owed: 'No list yet.' }))).toEqual(['No list yet.']);
+    const answer = (join: Record<string, unknown>) => texts(replicaLines(good({ replica: { present: true, record: { primaryHost: 'm', primaryPort: 1 }, live: { running: true, inRecovery: true, receiverStatus: 'streaming' } }, join } as any), when)).join('\n');
+    expect(answer({ host: 'm', port: 1, machine: 'm' })).toContain('Apply on the card (in place) or Restart');
+    expect(answer({ host: 'm', port: 1, machine: 'm', owed: 'No list yet.' })).not.toContain('Apply on the card');
   });
 
   it('formatBackupSize and seedPurposeText use the page\'s words', () => {

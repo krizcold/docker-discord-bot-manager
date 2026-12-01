@@ -23,7 +23,7 @@ import {
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
-import { copyLogin, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
+import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
 import { stampOf } from '../instance/backupFiles';
 import type { AppMemory } from '../instance/memoryRoom';
 import * as dockerClient from './dockerClient';
@@ -346,7 +346,7 @@ export function recordSecrets(inst: InstanceConfig): string[] {
  */
 function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
   const has = typeof inst.fleetDbReplicaSeed?.lastError === 'string' && inst.fleetDbReplicaSeed.lastError !== '';
-  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text) return inst;
+  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.fleetJoin?.pending?.error && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text) return inst;
   const secrets = recordSecrets(inst);
   const scrub = <T extends { lastError?: string }>(r: T | undefined): T | undefined =>
     r && typeof r.lastError === 'string' ? { ...r, lastError: redactSecrets(r.lastError, secrets) } : r;
@@ -378,6 +378,7 @@ function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
     out.fleetCopyAlerts = alerts;
   }
   if (out.fleetJoin?.addressesError) out.fleetJoin = { ...out.fleetJoin, addressesError: redactSecrets(out.fleetJoin.addressesError, secrets) };
+  if (out.fleetJoin?.pending?.error) out.fleetJoin = { ...out.fleetJoin, pending: { ...out.fleetJoin.pending, error: redactSecrets(out.fleetJoin.pending.error, secrets) } };
   if (out.migrate?.text) out.migrate = { ...out.migrate, text: redactSecrets(out.migrate.text, secrets) };
   if (out.migrateLast?.text) out.migrateLast = { ...out.migrateLast, text: redactSecrets(out.migrateLast.text, secrets) };
   if (out.keptOp) out.keptOp = scrub(out.keptOp);
@@ -898,7 +899,7 @@ export function updateInstanceMaintenance(botId: string, record: MaintenanceReco
   if (!instance) throw new Error('the bot is no longer in the registry');
   if (record) instance.maintenance = record;
   else delete instance.maintenance;
-  if (botRuns || record?.state === 'off') delete instance.fleetDb?.laneStoppedAt;
+  if (botRuns || record?.state === 'off') delete instance.laneStoppedAt;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
 }
@@ -1520,9 +1521,9 @@ export function updateInstanceFleetBackupStart(botId: string, family: BackupFami
   saveRegistry(registry);
 }
 
-type SwitchFields = Pick<FleetDbRecord, 'handover' | 'receive' | 'replacedBy' | 'mainConflict' | 'switchNotice' | 'pushBroken' | 'formerMain' | 'laneStoppedAt'>;
+type SwitchFields = Pick<FleetDbRecord, 'handover' | 'receive' | 'replacedBy' | 'mainConflict' | 'switchNotice' | 'pushBroken' | 'formerMain'> & Pick<InstanceConfig, 'laneStoppedAt'>;
 
-/** Set (a value) or clear (null) the switch fields of the main's record. Throws when the registry cannot be saved. */
+/** Set (a value) or clear (null) the switch fields of the main's record, and the instance's lane-stop mark with them. Throws when the registry cannot be saved. */
 export function updateInstanceFleetDbSwitch(botId: string, patch: { [K in keyof SwitchFields]?: SwitchFields[K] | null }): void {
   const registry = loadRegistry();
   refuseBrokenRegistry(registry);
@@ -1530,16 +1531,24 @@ export function updateInstanceFleetDbSwitch(botId: string, patch: { [K in keyof 
   if (!instance?.fleetDb) throw new Error('the bot holds no main database record any more');
   const db: Record<string, unknown> = instance.fleetDb as unknown as Record<string, unknown>;
   for (const [key, value] of Object.entries(patch)) {
-    if (value === null || value === undefined) delete db[key];
-    else db[key] = value;
+    const home = key === 'laneStoppedAt' ? instance as unknown as Record<string, unknown> : db;
+    if (value === null || value === undefined) delete home[key];
+    else home[key] = value;
   }
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
 }
 
-/** Ends the mark of a lane's stop. Throws when the registry cannot be saved. */
+/** Ends the mark of a lane's stop, on a main and on a copy alike. Throws when the registry cannot be saved. */
 export function clearLaneStop(botId: string): void {
-  if (getBot(botId)?.fleetDb?.laneStoppedAt !== undefined) updateInstanceFleetDbSwitch(botId, { laneStoppedAt: null });
+  if (getBot(botId)?.laneStoppedAt === undefined) return;
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
+  const instance = registry.instances[botId];
+  if (!instance) throw new Error('the bot is no longer in the registry');
+  delete instance.laneStoppedAt;
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
 }
 
 /** Set or clear the database list offer owed to the running bot. Throws when the registry cannot be saved. */
@@ -1972,9 +1981,12 @@ export async function databaseReady(fleetDb: { containerName: string; user: stri
  * new primary instead. Service, container, volume and record all go, because
  * a kept volume with no record naming it is debris no UI could ever clear.
  * The caller has already dumped whatever it wanted to keep. volumeRemoved is
- * set once the volume is gone, also on a failure after that point.
+ * set once the volume is gone, also on a failure after that point. rejoin: the
+ * join record of the main this machine is rebuilt from; it lands in the save
+ * that drops the database record, so no state between the two reads as a bot
+ * with no database. Without it (a decommission) the lane-stop mark goes too.
  */
-export async function retireFleetDbSidecar(botId: string): Promise<LaneResult & { volumeRemoved?: boolean }> {
+export async function retireFleetDbSidecar(botId: string, rejoin?: FleetJoinRecord): Promise<LaneResult & { volumeRemoved?: boolean }> {
   const instance = getBot(botId);
   const fleetDb = instance?.fleetDb;
   if (!instance || !fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
@@ -2036,6 +2048,8 @@ export async function retireFleetDbSidecar(botId: string): Promise<LaneResult & 
     if (stored) {
       delete stored.fleetDb;
       delete stored.fleetRestoreError;
+      if (rejoin) stored.fleetJoin = rejoin;
+      else delete stored.laneStoppedAt;
       stored.updatedAt = new Date().toISOString();
       saveRegistry(registry);
     }
@@ -5232,6 +5246,13 @@ async function pullAndRebuildImpl(botId: string): Promise<LaneResult> {
   return pullAndRebuildAfterPreflight(botId, instance);
 }
 
+/** An Update or Build of a bot whose database list is owed would author a deployment it must not start on. */
+function joinOwedRefusal(botId: string): { success: false; error: string } | null {
+  const instance = getBot(botId);
+  const owed = instance && joinOwedText(instance);
+  return owed ? { success: false, error: `${owed}; nothing was changed` } : null;
+}
+
 /** The synchronous store checks an update refuses on, before anything destructive; null when it may proceed. */
 export function updatePreflightRefusal(botId: string): { success: false; error: string } | null {
   // Preflight before anything destructive: the rebuild's env assembly refuses
@@ -5255,7 +5276,7 @@ export function updatePreflightRefusal(botId: string): { success: false; error: 
   if (cfgBroken.length > 0) {
     return { success: false, error: `Stored config file bodies no longer decrypt (${cfgBroken.join(', ')}); re-enter them in the config editor or restore the encryption key before updating` };
   }
-  return migrateRefusal(botId, 'build') ?? keptOpRefusal(botId, 'build') ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Update') ?? databaseHoldRefusal(botId, 'Update') ?? deleteLaneRefusal(botId, 'Update');
+  return migrateRefusal(botId, 'build') ?? keptOpRefusal(botId, 'build') ?? joinOwedRefusal(botId) ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Update') ?? databaseHoldRefusal(botId, 'Update') ?? deleteLaneRefusal(botId, 'Update');
 }
 
 /** Fetches a git instance's source and checks its clone before an update stops anything; the refusal text, or null. */
@@ -5430,7 +5451,7 @@ async function modeMismatchRefusal(instance: InstanceConfig, emit?: EmitFn): Pro
 /** The synchronous refusal a Build answers before touching anything; null when it may proceed. */
 export function buildPreflightRefusal(botId: string): { success: false; error: string } | null {
   const own = getBot(botId)?.migrate?.phase === 'waiting' ? null : migrateRefusal(botId, 'build');
-  return own ?? keptOpRefusal(botId, 'build') ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Build') ?? databaseHoldRefusal(botId, 'Build') ?? deleteLaneRefusal(botId, 'Build');
+  return own ?? keptOpRefusal(botId, 'build') ?? joinOwedRefusal(botId) ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Build') ?? databaseHoldRefusal(botId, 'Build') ?? deleteLaneRefusal(botId, 'Build');
 }
 
 export async function buildBot(botId: string): Promise<LaneResult> {
@@ -5701,7 +5722,7 @@ export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigr
   const plainVolume = `${instance.sanitizedName}-fleet-postgres-data`;
   const volume = instance.fleetDb?.volume || (keptVolumeReason(plainVolume) ? `${plainVolume}-${stampOf(Date.now())}` : plainVolume);
   const url = (stored[spec.env.url] || '').trim();
-  if (!instance.fleetDb && (instance.fleetJoin || isJoinCode(url) || isBackendUrlList(url))) return null;
+  if (!instance.fleetDb && (instance.fleetJoin || joinOwed(instance) || isJoinCode(url) || isBackendUrlList(url))) return null;
 
   if (url === '') {
     // Postgres keeps the password a volume was initialized with, so a new one

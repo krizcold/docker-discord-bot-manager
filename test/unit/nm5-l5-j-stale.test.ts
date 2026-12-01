@@ -67,7 +67,7 @@ vi.mock('../../src/instance/fleetReplication', async (importOriginal) => {
 // The join after the rebuild succeeds and leaves a readable join code; the bot takes the new list.
 vi.mock('../../src/instance/fleetJoin', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetJoin')>()),
-  joinFleet: async (_i: unknown, _code: string, opts: unknown) => { tmp.joinOpts.push(opts); return { success: true }; },
+  joinFleet: async (_i: unknown, _code: string, opts: unknown) => { tmp.joinOpts.push(opts); return { success: true, message: 'Joined.', addressCount: 1 }; },
   storedJoin: () => ({ host: 'primary.invalid' }),
   registerOwnCopy: async () => null,
   writeEnvList: async () => ({ addresses: { state: 'applied' } }),
@@ -176,7 +176,7 @@ const noteOf = async () => (await getFleetReplicaStatus(await finished())).seedN
 describe('the stale-primary re-seed, its join and its dump', () => {
   it('a dump taken before the run is named, the join holds the lock, and the bot answer follows', async () => {
     expect(await reseedStalePrimary(containerManager.getBot('a')!, CODE, 'standby.invalid', 5440, true, { dumpDone: true, safetyDump: 'pre-reseed-given.dump' })).toMatchObject({ success: true });
-    expect(await noteOf()).toBe("This machine's database was rebuilt as a copy of primary.invalid. A dump of the old database is kept with the backups (pre-reseed-given.dump). The running bot took the new database list.");
+    expect(await noteOf()).toBe("This machine's database was rebuilt as a copy of primary.invalid. A dump of the old database is kept with the backups (pre-reseed-given.dump). Joined. The running bot took the new database list.");
     expect(tmp.joinOpts).toEqual([{ inLock: true }]);
     expect(tmp.seenDump).toEqual(['pre-reseed-given.dump']);
     expect(tmp.sidecarOpts).toEqual([]);
@@ -185,7 +185,7 @@ describe('the stale-primary re-seed, its join and its dump', () => {
   it('a dump name without the done mark is not claimed when no dump was taken', async () => {
     tmp.mainVolumeAbsent = true;
     expect(await reseedStalePrimary(containerManager.getBot('a')!, CODE, 'standby.invalid', 5440, true, { safetyDump: 'pre-reseed-given.dump' })).toMatchObject({ success: true });
-    expect(await noteOf()).toBe("This machine's database was rebuilt as a copy of primary.invalid. The running bot took the new database list.");
+    expect(await noteOf()).toBe("This machine's database was rebuilt as a copy of primary.invalid. Joined. The running bot took the new database list.");
   });
 
   it('the database comes up handed over for the safety dump, and the notice goes with it', async () => {

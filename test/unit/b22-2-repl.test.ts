@@ -175,27 +175,27 @@ describe('R43-J1: a re-seed whose pins retire was refused offers Finish retire',
     ...extra,
   });
 
-  it('removes every pin still stored and says what the node is now', async () => {
+  it('removes the URL pin, keeps the mode key and says what the node is now', async () => {
     writeRegistry({ fleetDbReplicaSeed: seed() });
     envManager.setEnvVars('b1b1b1b1-0000-4000-8000-000000000001', { DATA_BACKEND_URL: dbUrl, DATA_BACKEND: 'postgres', OTHER: 'kept' });
     const res = await fleetReplica.finishPinsRetire(bot());
     expect(res.success).toBe(true);
     const stored = envManager.getEnvVars('b1b1b1b1-0000-4000-8000-000000000001');
     expect(stored.DATA_BACKEND_URL).toBeUndefined();
-    expect(stored.DATA_BACKEND).toBeUndefined();
+    expect(stored.DATA_BACKEND).toBe('postgres');
     expect(stored.OTHER).toBe('kept');
     expect(bot().fleetDbReplicaSeed?.pinsUnretired).toBeUndefined();
     expect(bot().fleetDbReplicaSeed?.lastError).toMatch(/env pins are removed/);
   });
 
-  it('tries every key and names the ones it could not retire', async () => {
+  it('names the pin it could not retire', async () => {
     writeRegistry({ fleetDbReplicaSeed: seed() });
     envManager.setEnvVars('b1b1b1b1-0000-4000-8000-000000000001', { DATA_BACKEND_URL: dbUrl, DATA_BACKEND: 'postgres' });
     h.refuseDelete = 'DATA_BACKEND_URL';
     const res = await fleetReplica.finishPinsRetire(bot());
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/DATA_BACKEND_URL/);
-    expect(envManager.getEnvVars('b1b1b1b1-0000-4000-8000-000000000001').DATA_BACKEND).toBeUndefined();
+    expect(envManager.getEnvVars('b1b1b1b1-0000-4000-8000-000000000001').DATA_BACKEND).toBe('postgres');
     expect(bot().fleetDbReplicaSeed?.pinsUnretired).toEqual(['DATA_BACKEND_URL']);
   });
 });

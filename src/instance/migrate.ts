@@ -14,7 +14,7 @@ import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
 import * as fleetReplica from './fleetReplica';
 import * as maintenance from './maintenance';
-import { moveModeText, switchStartRefusal } from './switchSql';
+import { joinOwedText, moveModeText, switchStartRefusal } from './switchSql';
 import { switchTickOn } from './fleetSwitch';
 import { InstanceConfig, MigrateLast, MigratePhase, MigrateRecord, MigrateTo } from '../types';
 
@@ -618,6 +618,8 @@ function admitSync(botId: string, toRaw: unknown, held: boolean): Admission | { 
   if (db?.pushBroken) return refuse(409, T.switchP(db.pushBroken.safetyDump));
   const seed = fleetReplica.seedView(inst);
   if (seed && seed.parked !== true) return refuse(409, T.seed);
+  const owed = joinOwedText(inst);
+  if (owed) return refuse(409, `${owed}; nothing was changed`);
   if (inst.fleetJoin) return refuse(409, T.fleetJoin);
   if (db?.replication) return refuse(409, to === 'file' && sourceManaged ? T.fleetRepl : T.fleetReplOn);
   return { facts: { inst, env: read.env, urlKey: read.urlKey, from, plan, sourceManaged } };

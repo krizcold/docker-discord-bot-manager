@@ -73,4 +73,15 @@ describe('the replica panel re-reads while a record is shown', () => {
     await new Promise((r) => setImmediate(r));
     expect(p.body.innerHTML).toContain('Cancel</button>');
   });
+
+  it('an owed join hides the tip about Apply and Restart, which are refused then (NM46)', async () => {
+    const shown = { success: true, replica: { present: true, record, live: liveCopy }, join: { host: 'm', port: 1, machine: 'm' } };
+    const joined = page('renderFleetReplica', [shown]);
+    await joined.ctx.renderFleetReplica('b1');
+    expect(joined.body.innerHTML).toContain('learns its copy when its container is next recreated');
+    const owed = page('renderFleetReplica', [{ ...shown, join: { ...shown.join, owed: 'No list yet.' } }]);
+    await owed.ctx.renderFleetReplica('b1');
+    expect(owed.body.innerHTML).toContain('No list yet.');
+    expect(owed.body.innerHTML).not.toContain('learns its copy');
+  });
 });

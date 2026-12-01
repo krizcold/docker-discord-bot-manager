@@ -69,7 +69,7 @@ import { fake, fakeJoin, h, MAIN, mainFixture, registryFile, resetHarness, seedD
 const HERE = 'hoose Running in the State window to start the bot here';
 const OR_START = 'hoose Running in the State window, then press Start if the bot is still stopped';
 const DB_OPEN = { inRecovery: false, canLogin: true, sessions: 0 };
-const mark = () => stored('a').fleetDb.laneStoppedAt;
+const mark = () => stored('a').laneStoppedAt;
 const running = () => runMaintenanceOrder('a', 'running', '');
 const starts = () => h.events.filter(e => e.startsWith('start-bot'));
 const patchDb = (patch: Record<string, unknown>) => containerManager.updateInstanceFleetDbSwitch('a', patch as any);

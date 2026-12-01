@@ -8,12 +8,13 @@ import * as containerManager from '../docker/containerManager';
 import * as fleetBackupGuards from './fleetBackupGuards';
 import * as fleetReplica from './fleetReplica';
 import {
-  AddressesOutcome, addressesLogText, mainCertificate, mainProbe, machineNameOf, readCopyFacts, refreshDue, refreshJoin, SlotState, storedJoin, writeEnvList,
+  AddressesOutcome, addressesLogText, joinFleet, mainCertificate, mainProbe, machineNameOf, readCopyFacts, refreshDue, refreshJoin, SlotState, storedJoin, writeEnvList,
 } from './fleetJoin';
 import { alertStep, dmOutcomeText, ownerMessageKey, utcText } from './backupFiles';
 import { notifyOwner, withOutcome } from './backupCheck';
 import { FleetBackupAlert, InstanceConfig } from '../types';
 import { lsnText } from '../config/joinCode';
+import { joinOwed, joinOwedText, joinWatched } from './switchSql';
 
 export const watchTiming = { firstTickMs: 60_000, everyMs: 5 * 60_000 };
 /** A failed automatic run is tried again after this long, keyed on the parked record's updatedAt. */
@@ -283,8 +284,7 @@ export { dmOutcomeText };
 /** The instance as the registry holds it now, when the watcher still looks after it: joined, not the main itself, free, and with no new-start or put-back record open. */
 function watched(id: string): InstanceConfig | null {
   const instance = containerManager.getBot(id);
-  if (!instance?.fleetJoin || instance.fleetDb || instance.migrate || containerManager.keptOpOpen(instance) || containerManager.isBotBusy(id)) return null;
-  return instance;
+  return instance && joinWatched(instance) && !containerManager.isBotBusy(id) ? instance : null;
 }
 
 const offerLogged = new Map<string, string>();
@@ -299,17 +299,41 @@ function logOffer(instance: InstanceConfig, written: { addresses?: AddressesOutc
   if (o.state !== 'applied') console.warn(line);
 }
 
+const joinLogged = new Map<string, string>();
+
+/** An owed join tried again with the code the rebuild used. True while it is still owed. */
+async function retryOwedJoin(id: string): Promise<boolean> {
+  const instance = watched(id);
+  if (!instance?.fleetJoin?.pending) return false;
+  const join = instance.fleetJoin;
+  if (!join.code) return true;
+  const r = await joinFleet(instance, join.code, { auto: true });
+  const line = r.success ? `joined ${join.machine} at ${join.host}:${join.port}; its database list is written` : `joining ${join.machine} at ${join.host}:${join.port} did not finish: ${r.error}`;
+  if (r.success) {
+    joinLogged.delete(id);
+    console.log(`[FleetCopy] ${instance.displayName}: ${line}`);
+    containerManager.broadcastBotUpdated(id);
+    return false;
+  }
+  if (joinLogged.get(id) !== line) console.warn(`[FleetCopy] ${instance.displayName}: ${line}`);
+  joinLogged.set(id, line);
+  return true;
+}
+
 /** Each env write reads the instance in the same synchronous step, so a join saved while the tick ran is never overwritten. */
 async function tickOne(id: string, now: number): Promise<void> {
   const instance = watched(id);
   if (!instance) return;
-  try {
-    logOffer(instance, await writeEnvList(id));
-  } catch (err) {
-    console.warn(`[FleetCopy] ${instance.displayName}: the Database URL could not be written: ${err instanceof Error ? err.message : String(err)}`);
+  const owed = await retryOwedJoin(id);
+  if (!owed) {
+    try {
+      logOffer(instance, await writeEnvList(id));
+    } catch (err) {
+      console.warn(`[FleetCopy] ${instance.displayName}: the Database URL could not be written: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   const before = watched(id);
-  if (before?.fleetJoin && refreshDue(before.fleetJoin, now)) {
+  if (!owed && before?.fleetJoin && refreshDue(before.fleetJoin, now)) {
     try {
       await refreshJoin(before);
       if (watched(id)) logOffer(instance, await writeEnvList(id));
@@ -380,8 +404,10 @@ export function stopFleetCopyWatch(): void {
 /** The Database window's data about the join. */
 export function joinView(instance: InstanceConfig): Record<string, unknown> | null {
   const j = instance.fleetJoin;
-  if (!j) return null;
+  const owed = joinOwedText(instance);
+  if (!j) return owed ? { owed: `${owed}.` } : null;
   return {
+    ...(owed ? { owed: `${owed}.` } : {}),
     host: j.host,
     port: j.port,
     machine: j.machine,
@@ -389,7 +415,7 @@ export function joinView(instance: InstanceConfig): Record<string, unknown> | nu
     addressCount: (j.addresses ?? []).length,
     addressesReadAt: j.addressesReadAt ?? null,
     addressesError: j.addressesError ?? null,
-    codeUnreadable: storedJoin(instance) === null,
+    codeUnreadable: storedJoin(instance) === null && joinOwed(instance) === null,
   };
 }
 

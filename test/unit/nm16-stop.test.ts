@@ -291,7 +291,7 @@ afterAll(() => fs.rmSync(d.dir, { recursive: true, force: true }));
 
 describe('NM44: the real lanes and the mark of a lane\'s stop', () => {
   const setMark = () => containerManager.updateInstanceFleetDbSwitch('b1', { laneStoppedAt: '2026-12-01T00:00:00.000Z' });
-  const mark = () => stored('b1').fleetDb.laneStoppedAt;
+  const mark = () => stored('b1').laneStoppedAt;
   const stoppedByLane = async () => {
     await companionBot();
     expect((await containerManager.stopBot('b1')).success).toBe(true);

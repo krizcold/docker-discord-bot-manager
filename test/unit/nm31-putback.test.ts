@@ -249,6 +249,7 @@ describe('nm31 put back: admission (P0) refuses and changes nothing', () => {
     await keptAfterStart('main');
     const reg = JSON.parse(regText());
     reg.instances.a.fleetDbReplica = { containerName: COPY_CONTAINER, volume: COPY_VOLUME, user: 'smdb', db: 'smdb', slot: 's1', primaryHost: 'main.invalid', primaryPort: 15432, publicHost: 'copy.example', hostPort: 25432, certHost: COPY_CONTAINER, seededAt: 1 };
+    reg.instances.a.fleetJoin = { code: '', host: 'main.invalid', port: 15432, db: 'smdb', fp: '', machine: 'main.invalid', joinedAt: '2026-11-01T00:00:00.000Z' };
     delete reg.instances.a.fleetDb;
     fs.writeFileSync(registryPath(), JSON.stringify(reg, null, 2));
     await refusedWith(KEPT_TEXT.pCross('db'));

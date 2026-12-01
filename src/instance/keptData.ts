@@ -22,7 +22,7 @@ import * as dbLogin from './dbLogin';
 import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import { checkDumpInThrowaway, THROWAWAY_LABEL, Verdict } from './backupCheck';
 import { backupDir, parseDfFreeKb, stampOf, validateDumpMeta } from './backupFiles';
-import { generationBefore, GenRow, parseRestoreState, RESTORE_STATE_READ, RestoreState } from './switchSql';
+import { generationBefore, GenRow, joinOwedText, parseRestoreState, RESTORE_STATE_READ, RestoreState } from './switchSql';
 import { InstanceConfig, KeptDataSet, KeptOpRecord, KeptStep } from '../types';
 
 const NOTHING = '; nothing was changed';
@@ -595,6 +595,8 @@ async function admitFresh(botId: string, inst: InstanceConfig, variant: NewStart
   if (inst.fleetDb?.retiringAt) return no(409, containerManager.unfinishedRetireRefusal(inst.fleetDb.retiringAt));
   const word = variant === 'main' ? switchWord(inst) : inst.fleetDbReplica?.takeover ? 'take-over' : null;
   if (word) return no(409, KEPT_TEXT.aSwitch(word));
+  const owed = joinOwedText(inst);
+  if (owed) return no(409, `${owed}; nothing was changed`);
   if (inst.fleetDb && inst.fleetDbReplica) return no(409, KEPT_TEXT.aBoth);
   const db = inst.fleetDb;
   if (variant === 'main' && db) {
@@ -711,7 +713,10 @@ async function admitClaimed(botId: string, inst: InstanceConfig, open: KeptOpRec
     if (!open) return no(409, KEPT_TEXT.aRuns);
     return { ok: false, answer: { success: false, status: 409, open: true, error: KEPT_TEXT.nOpen(await appRunsText(inst), newStartDone(open)) } };
   }
-  if ('error' in off) return no(off.status, off.error);
+  if ('error' in off) {
+    const first = open ? null : joinOwedText(inst);
+    return no(off.status, first ? `${first}; nothing was changed` : off.error);
+  }
   if (open) {
     console.log(`[KeptData] ${inst.displayName}: ${NEW_START} goes on from step ${open.step}`);
     return { ok: true, record: open, resumed: true, slot: false };
@@ -1675,7 +1680,10 @@ async function admitPutBackClaimed(botId: string, inst: InstanceConfig, open: Ke
     if (!open) return noPut(409, KEPT_TEXT.aRuns);
     return { ok: false, answer: { success: false, status: 409, open: true, error: recordOpenText(open, await appRunsText(inst)) } };
   }
-  if ('error' in off) return noPut(off.status, off.error);
+  if ('error' in off) {
+    const first = open ? null : joinOwedText(inst);
+    return noPut(off.status, first ? `${first}; nothing was changed` : off.error);
+  }
 
   if (open && mode === 'resume') {
     console.log(`[KeptData] ${inst.displayName}: ${PUT_BACK} goes on from step ${open.step}`);
@@ -1703,6 +1711,8 @@ async function admitPutBackClaimed(botId: string, inst: InstanceConfig, open: Ke
   const fresh = containerManager.getBot(botId) ?? inst;
   const lane = laneRefusal(botId, fresh, PUT_BACK);
   if (lane) return noPut(409, lane);
+  const owed = joinOwedText(fresh);
+  if (owed) return noPut(409, `${owed}; nothing was changed`);
   const kept = set!;
   if ((kept.db && fresh.fleetDbReplica) || (kept.copy && fresh.fleetDb)) return noPut(409, KEPT_TEXT.pCross(kept.db ? 'db' : 'copy'));
   let url = '';

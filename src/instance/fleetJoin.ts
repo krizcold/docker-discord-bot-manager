@@ -23,7 +23,7 @@ import {
   JoinCode, lsnToBigInt, machineText, sqlLiteral,
 } from '../config/joinCode';
 import { FleetJoinRecord, InstanceConfig, JoinAddress } from '../types';
-import { COPY_LOGIN_RE, copyLogin, GEN_READ_SQL, GenRow, loginOfSlot, machineNameOf, parseGenRow, pushReceivedSql, RECEIVE_MARK_COUNT_SQL } from './switchSql';
+import { COPY_LOGIN_RE, copyLogin, GEN_READ_SQL, GenRow, joinOwed, loginOfSlot, machineNameOf, parseGenRow, pushReceivedSql, RECEIVE_MARK_COUNT_SQL } from './switchSql';
 
 const PGDATA = '/var/lib/postgresql/data';
 export const CERT_TIMEOUT_MS = 10_000;
@@ -695,6 +695,29 @@ export async function readCopyFacts(rec: { containerName: string; user?: string;
   return { ok: true, facts: { inRecovery: rec_ === 'true', streaming: status === 'streaming', systemId, timeline: Number(timeline), lsn } };
 }
 
+/** How long a step that just started the copy's container waits for its database. */
+export const COPY_WAIT = { ms: 60_000, pauseMs: 2_000 };
+
+/** readCopyFacts tried again until COPY_WAIT's end. */
+export async function readCopyFactsWhenUp(rec: Parameters<typeof readCopyFacts>[0]): ReturnType<typeof readCopyFacts> {
+  const deadline = Date.now() + COPY_WAIT.ms;
+  for (;;) {
+    const read = await readCopyFacts(rec);
+    if (read.ok || Date.now() + COPY_WAIT.pauseMs > deadline) return read;
+    await new Promise(resolve => setTimeout(resolve, COPY_WAIT.pauseMs));
+  }
+}
+
+/** Start is refused while the database list is owed, so the steps that end that start a stopped copy themselves. Why it did not start, or null. */
+export async function startOwedCopy(instance: InstanceConfig): Promise<string | null> {
+  const rec = instance.fleetDbReplica;
+  if (!rec || rec.copyCleared === true || joinOwed(instance) === null) return null;
+  if (await containerManager.containerRunningExact(rec.containerName) !== false) return null;
+  const up = await containerManager.applyFleetDbReplicaService(instance.id)
+    .catch((err: unknown) => ({ success: false, error: errorText(err) }));
+  return up.success ? null : up.error || 'no reason given';
+}
+
 /** The copy's own server certificate, read from its running container. */
 export function readCopyCert(containerName: string): Promise<string | null> {
   return new Promise(resolve => {
@@ -772,6 +795,8 @@ export interface JoinOpts {
   inBuild?: boolean;
   /** The caller holds the instance's op lock already: the join runs in it and marks the bot for an Apply as a normal join does. */
   inLock?: boolean;
+  /** The watcher's retry of an owed join: it mints no login and starts no container. */
+  auto?: boolean;
   emit?: (msg: string) => void;
 }
 
@@ -786,7 +811,8 @@ function joinAdmission(instance: InstanceConfig, code: JoinCode): string | null 
   if (instance.fleetDb) return 'This instance holds the main database itself, so it cannot join another one.';
   const store = envManager.getEnvVarsWithStatus(instance.id);
   if (store.corrupt) return 'The env store for this instance cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read); restore it before joining';
-  if (spec.env.mode) {
+  // An instance whose own database a rebuild retired is no files bot, whatever its mode key says: the join writes the key.
+  if (spec.env.mode && joinOwed(instance) === null) {
     const merged = { ...(instance.envVars ?? {}), ...store.vars };
     if ((merged[spec.env.mode.key] || '').trim().toLowerCase() !== spec.env.mode.value) {
       return 'This bot keeps its data in JSON files (Data Backend is file). Set Data Backend to postgres in the env editor first; a bot that already holds data in JSON files moves it with the JSON-to-Postgres migration instead.';
@@ -798,14 +824,76 @@ function joinAdmission(instance: InstanceConfig, code: JoinCode): string | null 
 }
 
 async function joinRun(found: InstanceConfig, code: JoinCode, text: string, opts: JoinOpts): Promise<JoinResult> {
+  const result = await joinSteps(found, code, text, opts);
+  if (!result.success) notePendingError(found.id, text, result.error);
+  return result;
+}
+
+/** The last reason an owed join with the stored code did not finish, for the refusals and the Database window. */
+function notePendingError(botId: string, tried: string, error: string): void {
+  const join = containerManager.getBot(botId)?.fleetJoin;
+  if (!join?.pending || join.code !== tried || join.pending.error === error) return;
+  try {
+    containerManager.updateInstanceFleetJoin(botId, { ...join, pending: { ...join.pending, error } });
+  } catch (err) {
+    console.error(`[FleetCopy] ${botId}: the reason the join did not finish could not be recorded (${errorText(err)}): ${error}`);
+  }
+}
+
+/** The app's mode key at its companion value, in the env store and on the record; the error, or null. */
+async function writeCompanionMode(botId: string): Promise<string | null> {
+  const instance = containerManager.getBot(botId);
+  const mode = findAppCapabilities(instance?.sourceUrl)?.companionDb?.env.mode;
+  if (!instance || !mode) return null;
+  const is = (value: string | undefined) => (value || '').trim().toLowerCase() === mode.value;
+  try {
+    if (is(instance.envVars?.[mode.key]) && is(envManager.getEnvVars(botId)[mode.key])) return null;
+    await containerManager.updateBot(botId, { envVars: { [mode.key]: mode.value } });
+    return null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+/** Ends an owed join: the list is read back as written, then the record's mark goes. The error, or null. */
+async function endPending(botId: string, spec: { env: { url: string } }): Promise<string | null> {
+  const instance = containerManager.getBot(botId);
+  if (!instance?.fleetJoin) return 'the join record is gone';
+  const list = computeEnvList(instance);
+  if (!list?.length || (envManager.getEnvVars(botId)[spec.env.url] || '').trim() !== formatBackendUrlList(list)) {
+    return 'the Database URL does not hold the database list';
+  }
+  const { pending: _owed, ...done } = instance.fleetJoin;
+  try {
+    containerManager.updateInstanceFleetJoin(botId, done);
+    return null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+/** What starts the bot of an instance whose owed join just finished. */
+function startWords(instance: InstanceConfig): string {
+  const state = instance.maintenance?.state ?? 'running';
+  if (state === 'off' || instance.laneStoppedAt !== undefined) return 'choose Running in the State window to start it';
+  return state === 'running' ? 'press Start to start it' : 'choose Running in the State window, then press Start if it is still stopped';
+}
+
+async function joinSteps(found: InstanceConfig, code: JoinCode, text: string, opts: JoinOpts): Promise<JoinResult> {
   let instance = found;
   const refusal = joinAdmission(instance, code);
   if (refusal) return { success: false, error: refusal };
+  const owed = joinOwed(instance);
+  const down = owed && !opts.auto ? await startOwedCopy(instance) : null;
+  if (down) return { success: false, error: `The copy on this machine is stopped and did not start (${down}), so the manager can't confirm it belongs to the database in this join code; the bot's database list was not written. Once docker can start it, press Join with the current main's join code again.` };
   const cert = await mainCertificate(code);
   if (!cert.ok) return { success: false, error: cert.text };
   const pulled = await ensureClientImage();
   if (pulled) return { success: false, error: pulled };
-  const own = await ensureCopyLogin(instance, code, cert.pem);
+  const stored = opts.auto ? copyLoginOf(instance, code) : null;
+  const own = opts.auto
+    ? stored ? { ok: true as const, login: stored, minted: { kind: 'skipped' as const } } : { ok: false as const, error: "This machine's own login to the main is not stored, and the automatic try makes none; Join with the current main's join code makes one." }
+    : await ensureCopyLogin(instance, code, cert.pem);
   if (!own.ok) return { success: false, error: own.error };
   instance = { ...instance, fleetLogin: { password: own.login.password } };
   const probe = await mainProbe(instance, code, cert.pem);
@@ -813,8 +901,8 @@ async function joinRun(found: InstanceConfig, code: JoinCode, text: string, opts
   if (probe.facts.inRecovery) return { success: false, error: inRecoveryText(code.host, code.port) };
   const rec = instance.fleetDbReplica;
   if (rec && rec.copyCleared !== true) {
-    const copy = await readCopyFacts(rec);
-    if (!copy.ok) return { success: false, error: "The copy on this machine did not answer, so the manager can't confirm it belongs to the database in this join code; nothing was changed. Start the instance and try again." };
+    const copy = owed && !opts.auto ? await readCopyFactsWhenUp(rec) : await readCopyFacts(rec);
+    if (!copy.ok) return { success: false, error: `The copy on this machine did not answer, so the manager can't confirm it belongs to the database in this join code; nothing was changed. ${owed ? "Join with the current main's join code starts a copy that is stopped." : 'Start the instance and try again.'}` };
     if (copy.facts.systemId !== probe.facts.systemId) {
       return { success: false, error: `This join code is for a different database (system id ${probe.facts.systemId}) from the copy on this machine (system id ${copy.facts.systemId}); nothing was changed. Remove the copy first to follow that database.` };
     }
@@ -841,6 +929,7 @@ async function joinRun(found: InstanceConfig, code: JoinCode, text: string, opts
     addresses,
     ...(typeof readAt === 'number' ? { addressesReadAt: readAt } : {}),
     ...(listed.ok ? {} : { addressesError: `The list of the other databases could not be read from the main (${listed.reason}); the manager tries again every hour.` }),
+    ...(owed ? { pending: { since: prior?.pending?.since ?? new Date().toISOString() } } : {}),
   };
   try {
     containerManager.updateInstanceFleetJoin(instance.id, same && prior ? { ...record, joinedAt: prior.joinedAt } : record);
@@ -854,18 +943,28 @@ async function joinRun(found: InstanceConfig, code: JoinCode, text: string, opts
     if (registered) console.warn(`[FleetCopy] ${instance.displayName}: the copy's address could not be added to the main's list: ${registered}`);
   }
   const count = computeEnvList(containerManager.getBot(instance.id) ?? instance)?.length ?? 1;
+  const companion = findAppCapabilities(instance.sourceUrl)?.companionDb;
+  if (owed && companion?.env.mode) {
+    const modeError = await writeCompanionMode(instance.id);
+    if (modeError) return { success: false, error: `The join code is saved, but ${companion.env.mode.key} could not be set to ${companion.env.mode.value} (${modeError}), so the bot's database list was not written. The manager tries again within 5 minutes; Join with the current main's join code tries now.` };
+  }
   let written: { changed: boolean; markError?: string; addresses?: AddressesOutcome };
   try {
     written = await writeEnvList(instance.id, { mark: !opts.inBuild });
   } catch (err) {
-    return { success: false, error: `The join code is saved, but the Database URL could not be written (${errorText(err)}). The manager writes it again within 5 minutes; press Join again to try now.` };
+    const again = owed ? "The manager tries again within 5 minutes; Join with the current main's join code tries now." : 'The manager writes it again within 5 minutes; press Join again to try now.';
+    return { success: false, error: `The join code is saved, but the Database URL could not be written (${errorText(err)}). ${again}` };
+  }
+  if (owed && companion) {
+    const left = await endPending(instance.id, companion);
+    if (left) return { success: false, error: `The join code is saved, but the manager could not record that the join finished (${left}), so the bot does not start yet. The manager tries again within 5 minutes; Join with the current main's join code tries now.` };
   }
   const filesOnly = written.addresses?.state === 'files' && written.addresses.next !== true;
   let message = filesOnly
     ? `Joined the main at ${code.host}:${code.port}.${addressesText(written.addresses)}`
     : written.addresses?.state === 'applied'
     ? `Joined the main at ${code.host}:${code.port}. The bot uses the ${count} database address(es) now.${addressesText(written.addresses)}`
-    : `Joined the main at ${code.host}:${code.port}. The bot uses the ${count} database address(es) from its next start (Apply on the card, or Restart).${addressesText(written.addresses)}`;
+    : `Joined the main at ${code.host}:${code.port}. The bot uses the ${count} database address(es) from its next start${owed && written.addresses?.state === 'not-running' && instance.status !== 'running' ? `; ${startWords(containerManager.getBot(instance.id) ?? instance)}` : ' (Apply on the card, or Restart)'}.${addressesText(written.addresses)}`;
   if (rec && (rec.primaryHost !== code.host || rec.primaryPort !== code.port)) {
     message += ` The copy on this machine still follows ${rec.primaryHost}:${rec.primaryPort}; press Re-seed to rebuild it from ${code.host}:${code.port}.`;
   }

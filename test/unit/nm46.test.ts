@@ -1,0 +1,968 @@
+// NM46: an old main that is rebuilt as a copy ends joined to the new main, with the mode key at postgres and the list
+// written, and no state between the two lets a lane start its bot on files or mint a database. The real registry, env
+// store, join admission, rejoin, watcher, switch and maintenance run here; docker, psql and the bot's hook are faked.
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const h = vi.hoisted(() => {
+  const os = require('os') as typeof import('os');
+  const nodeFs = require('fs') as typeof import('fs');
+  const nodePath = require('path') as typeof import('path');
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm46-'));
+  process.env.DATA_DIR = dir;
+  process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
+  return {
+    dir, app: false as boolean | null, starts: [] as string[], peerLines: [] as string[], upFail: '', execs: [] as string[], sync: [] as string[][],
+    /** Runs before each file write of a store; a throw is the write's failure. */
+    onWrite: null as ((file: string, data: string) => void) | null,
+    /** Runs after each docker client call with its join-fake event name. */
+    onEvent: null as ((event: string) => void) | null,
+    snapshots: [] as Array<{ reg: string; env: string }>,
+    modeFail: '',
+    /** The real start lane runs; only docker's compose up and the check after it are faked. */
+    copyMute: false, realStart: false, ups: [] as Array<{ compose: string; dotenv: string }>,
+  };
+});
+
+vi.mock('../../src/config/storeFile', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/config/storeFile')>();
+  const nodeFs = await import('fs');
+  const nodePath = await import('path');
+  return {
+    ...real,
+    writeFileAtomic: (file: string, data: string, mode?: number) => {
+      h.onWrite?.(file, data);
+      real.writeFileAtomic(file, data, mode);
+      const read = (p: string) => { try { return nodeFs.readFileSync(p, 'utf-8'); } catch { return ''; } };
+      if (file.endsWith('instances.json') || file.endsWith('storage.json')) {
+        h.snapshots.push({ reg: read(nodePath.join(h.dir, 'instances.json')), env: read(file.endsWith('storage.json') ? file : envFileOf()) });
+      }
+    },
+  };
+  function envFileOf() { return nodePath.join(h.dir, 'bots', 'a', 'env', 'storage.json'); }
+});
+vi.mock('child_process', async (importOriginal) => {
+  const real = await importOriginal<typeof import('child_process')>();
+  const jf = await import('./join-fake');
+  const base = jf.childProcessMock(real) as any;
+  const execFile = (cmd: string, args: string[], optsOrCb: unknown, maybeCb?: unknown) => {
+    const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as ((err: Error | null, stdout: string, stderr: string) => void) | undefined;
+    const text = args.join(' ');
+    if (cmd === 'docker' && text.includes('pg_control_system()') && !text.includes('pg_stat_wal_receiver')) { setTimeout(() => cb?.(null, '7001|1\n', ''), 1); return {}; }
+    if (h.copyMute && text.includes('SELECT pg_is_in_recovery();')) { setTimeout(() => cb?.(new Error('mute'), '', 'psql: error: no answer'), 1); return {}; }
+    const before = jf.docker.events.length;
+    const r = base.execFile(cmd, args, optsOrCb, maybeCb);
+    for (const e of jf.docker.events.slice(before)) h.onEvent?.(e);
+    return r;
+  };
+  const spawn = (cmd: string, args: string[], opts?: any) => {
+    if (args.some(a => a.includes('-fleet-switch-probe'))) {
+      const { EventEmitter } = require('events') as typeof import('events');
+      const { PassThrough } = require('stream') as typeof import('stream');
+      const c: any = new EventEmitter();
+      c.stdout = new PassThrough(); c.stderr = new PassThrough(); c.stdin = new PassThrough(); c.kill = () => true;
+      setTimeout(() => { c.stdout.end(`${h.peerLines.join('\n')}\n`); c.stderr.end(''); setTimeout(() => c.emit('close', 0), 2); }, 2);
+      return c;
+    }
+    const before = jf.docker.events.length;
+    const c = base.spawn(cmd, args, opts);
+    c.on('close', () => { for (const e of jf.docker.events.slice(before)) h.onEvent?.(e); });
+    return c;
+  };
+  const exec = (cmd: string, opts: any, cb?: any) => {
+    const done = typeof opts === 'function' ? opts : cb;
+    h.execs.push(cmd);
+    if (h.upFail && cmd.includes('up -d fleet-postgres-replica')) return done(new Error(h.upFail));
+    if (cmd.includes('up -d fleet-postgres-replica')) h.onEvent?.('copy-up');
+    if (cmd.startsWith('docker ps -q')) return done(null, { stdout: h.app ? 'appid\n' : '', stderr: '' });
+    done(null, { stdout: '', stderr: '' });
+  };
+  const execFileSync = (cmd: string, args: string[]) => {
+    h.sync.push(args);
+    if (cmd !== 'docker') return '';
+    if (args[0] === 'volume' && args[1] === 'inspect') throw Object.assign(new Error('x'), { stderr: 'Error: No such volume' });
+    return '';
+  };
+  const mock = { ...base, execFile, spawn, exec, execFileSync };
+  return { ...mock, default: mock };
+});
+vi.mock('../../src/casaos/detector', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/casaos/detector')>()),
+  getDeploymentMode: async () => 'docker',
+}));
+vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
+  const nodeFs = await import('fs');
+  const nodePath = await import('path');
+  return {
+    ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
+    composeUp: async (file: string) => {
+      let dotenv = '';
+      try { dotenv = nodeFs.readFileSync(nodePath.join(nodePath.dirname(file), '.env'), 'utf-8'); } catch { /* none */ }
+      h.ups.push({ compose: nodeFs.readFileSync(file, 'utf-8'), dotenv });
+      h.app = true;
+    },
+    verifyComposeProjectRunning: async () => ({ allRunning: true, problems: [] }),
+  };
+});
+vi.mock('../../src/instance/fleetBackup', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/instance/fleetBackup')>()),
+  dumpCopyForRebuild: async () => ({ success: true, file: 'copy-pre-rebuild-x.dump' }),
+}));
+vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
+vi.mock('../../src/instance/appHookClient', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/instance/appHookClient')>()),
+  callAppHook: async (_i: unknown, action: string) => (action === 'maintenance' ? { ok: true, body: { restarting: true } } : { ok: false, error: 'no hook' }),
+}));
+vi.mock('../../src/docker/containerManager', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/docker/containerManager')>();
+  return {
+    ...real,
+    // The real lane's refusals, then the start docker answers.
+    startBotInOp: async (id: string, op: string) => {
+      if (h.realStart) return real.startBotInOp(id, op);
+      const refused = real.startPreflightRefusal(id);
+      if (refused) return refused;
+      h.starts.push(op);
+      h.app = true;
+      return { success: true };
+    },
+    updateBot: (id: string, u: any) => {
+      if (h.modeFail) throw new Error(h.modeFail);
+      return real.updateBot(id, u);
+    },
+  };
+});
+
+import * as fs from 'fs';
+import * as path from 'path';
+import YAML from 'yaml';
+import * as containerManager from '../../src/docker/containerManager';
+import * as envManager from '../../src/env/manager';
+import * as fleetReplica from '../../src/instance/fleetReplica';
+import { certSource, COPY_WAIT, joinFleet } from '../../src/instance/fleetJoin';
+import { joinView, runFleetCopyTick } from '../../src/instance/fleetCopyWatch';
+import { rejoinComposed, resetSwitchState, switchTick, takeOverMain } from '../../src/instance/fleetSwitch';
+import { MAINTENANCE_TIMING, readKind, resetMaintenanceState, runMaintenanceOrder } from '../../src/instance/maintenance';
+import { runMigration } from '../../src/instance/migrate';
+import { admitNewStart, putBack } from '../../src/instance/keptData';
+import { joinOwed, joinOwedText, startsFromOff } from '../../src/instance/switchSql';
+import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
+import { docker, fakeJoin, fakeJoinCode, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
+
+const REGISTRY = path.join(h.dir, 'instances.json');
+const STORE = path.join(h.dir, 'bots', 'a', 'env', 'storage.json');
+const COMPOSE = path.join(h.dir, 'bots', 'a', 'docker-compose.yml');
+const ID = 'a';
+const SMDB = 'https://example.invalid/fake/super-modular-discord-bot';
+const OLD_URL = 'postgresql://smdb:old-db-pw@a-fleet-postgres:5432/smdb';
+const MARK = '2026-12-01T02:00:00.000Z';
+const LIST = /^postgresql:\/\/smdb:[^@]+@a-fleet-postgres-replica:5432\/smdb\?[^,]*,postgresql:\/\/smdb:[^@]+@main\.invalid:15432\/smdb\?/;
+const HANDOVER = { mode: 'stream', phase: 'stopped', at: '2026-12-01T02:00:00.000Z', slot: 'fleet_standby_x', machine: 'yundera', host: 'main.invalid', port: 15432, cert: FIXTURE_PEM, generation: 2 };
+const main = (over: Record<string, unknown> = {}, db: Record<string, unknown> = {}) => ({
+  id: ID, sanitizedName: 'a', displayName: 'Contabo', titleName: 'Contabo', status: 'stopped', containerIds: [], sourceType: 'git', sourceId: null, sourceUrl: SMDB,
+  envVars: { DATA_BACKEND: 'postgres', OTHER: 'kept' }, createdAt: '2026-10-24T00:00:00.000Z', updatedAt: '2026-10-24T00:00:00.000Z', lastBuiltCommit: null,
+  fleetBackup: { enabled: false, hour: 4 }, fleetLogin: { password: 'Own-Machine-Secret-01' }, laneStoppedAt: MARK,
+  maintenance: { state: 'maintenance', message: '', orderedAt: '2026-12-01T01:00:00.000Z', settled: true, hook: 'confirmed', login: 'blocked', savedByBot: 'maintenance' },
+  fleetDb: {
+    containerName: 'a-fleet-postgres', user: 'smdb', db: 'smdb', volume: 'a-fleet-postgres-data', password: 'old-db-pw',
+    replication: { role: 'smdb_join', password: 'x', hostPort: 15433, publicHost: 'old.invalid', certHost: 'old.invalid' }, handover: HANDOVER, ...db,
+  },
+  ...over,
+});
+
+const bot = () => containerManager.getBot(ID)!;
+const rawReg = () => JSON.parse(fs.readFileSync(REGISTRY, 'utf-8')).instances[ID];
+const env = () => envManager.getEnvVars(ID);
+function writeState(inst: Record<string, unknown>, vars: Record<string, string>): void {
+  fs.mkdirSync(path.dirname(STORE), { recursive: true });
+  fs.rmSync(STORE, { force: true });
+  fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: inst } }, null, 2));
+  envManager.setEnvVars(ID, vars);
+  h.snapshots.length = 0;
+}
+const compose = () => fs.writeFileSync(COMPOSE, YAML.stringify({
+  name: 'a',
+  services: {
+    bot: { image: 'bot:latest', container_name: 'a-bot', environment: { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL }, labels: { 'bot-id': ID } },
+    'fleet-postgres': { image: 'postgres:16-alpine', container_name: 'a-fleet-postgres', volumes: ['a-fleet-postgres-data:/var/lib/postgresql/data'] },
+  },
+  volumes: { 'a-fleet-postgres-data': { name: 'a-fleet-postgres-data' } },
+}));
+
+async function settled(): Promise<void> {
+  for (let i = 0; i < 800; i++) {
+    const seed = containerManager.getBot(ID)?.fleetDbReplicaSeed;
+    if ((!seed || seed.parked) && containerManager.isBotBusy(ID) === null) return;
+    await new Promise(r => setTimeout(r, 5));
+  }
+  throw new Error(`the rejoin did not settle: ${JSON.stringify(bot().fleetDbReplicaSeed)}`);
+}
+const pasted = () => fleetReplica.reseedStalePrimary(bot(), fakeJoinCode(), 'old.invalid', 15433, true);
+const note = async () => (await fleetReplica.getFleetReplicaStatus(bot())).seedNote ?? '';
+
+/** The end R1 asks for: the join saved and not pending, both stores at postgres, the list written, nothing minted. */
+function expectJoined(): void {
+  const inst = bot();
+  expect(inst.fleetDb).toBeUndefined();
+  expect(inst.fleetDbReplica).toMatchObject({ containerName: 'a-fleet-postgres-replica' });
+  expect(inst.fleetJoin).toMatchObject({ host: 'main.invalid', port: 15432, systemId: '7001' });
+  expect(inst.fleetJoin?.pending).toBeUndefined();
+  expect(inst.envVars?.DATA_BACKEND).toBe('postgres');
+  expect(env().DATA_BACKEND).toBe('postgres');
+  expect(env().DATA_BACKEND_URL).toMatch(LIST);
+  expect(env().OTHER).toBe('kept');
+  expect(readKind(inst)).toEqual({ kind: 'copy' });
+  expect(containerManager.startPreflightRefusal(ID)).toBeNull();
+  expect(containerManager.buildPreflightRefusal(ID)).toBeNull();
+  expect(containerManager.updatePreflightRefusal(ID)).toBeNull();
+}
+
+/** Every lane that could run the bot or rebuild its deployment refuses, and none of them mints a database. */
+async function expectHeld(text: RegExp): Promise<void> {
+  const before = { reg: JSON.stringify(rawReg()), env: JSON.stringify(env()) };
+  h.starts.length = 0;
+  const refused = async (p: Promise<{ success: boolean; error?: string }>) => {
+    const r = await p;
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(text);
+  };
+  await refused(containerManager.startBot(ID));
+  await refused(containerManager.restartBot(ID));
+  await refused(containerManager.pullAndRebuild(ID));
+  await refused(containerManager.buildBot(ID));
+  fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...rawReg(), status: 'running', pendingApply: true } } }, null, 2));
+  expect(containerManager.startPreflightRefusal(ID)?.error).toMatch(text);
+  fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: JSON.parse(before.reg) } }, null, 2));
+  const order = await runMaintenanceOrder(ID, 'running', '');
+  expect(order).toMatchObject({ settled: false, text: expect.stringMatching(text) });
+  expect(await admitNewStart(ID)).toMatchObject({ ok: false });
+  expect(containerManager.ensureFleetDataBackend(bot())).toBeNull();
+  expect(h.starts).toEqual([]);
+  expect(JSON.stringify(env())).toBe(before.env);
+  expect(rawReg().fleetDb).toEqual(JSON.parse(before.reg).fleetDb);
+}
+const PENDING = /^This machine's own database was replaced by the one on .* \(main\.invalid:15432\), and the bot's database list is not written yet/;
+
+beforeEach(() => {
+  resetDocker();
+  resetSwitchState();
+  resetMaintenanceState();
+  releaseFleetBackupBusy(ID);
+  certSource.fetch = fixtureCert;
+  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, modeFail: '', copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
+  for (const list of [h.starts, h.execs, h.sync, h.snapshots, h.ups]) list.length = 0;
+  Object.assign(COPY_WAIT, { ms: 30, pauseMs: 5 });
+  Object.assign(MAINTENANCE_TIMING, { hookWaitMs: 20, hookWaitPauseMs: 1, hookWaitTryMs: 10, sessionPauseMs: 0 });
+  docker.mint.out = 'exists';
+  fs.rmSync(path.join(h.dir, 'bots', ID), { recursive: true, force: true });
+  fs.mkdirSync(path.join(h.dir, 'bots', ID, 'data'), { recursive: true });
+  compose();
+  writeState(main(), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+});
+afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
+
+describe('R1: each lane that rebuilds an old main ends joined', () => {
+  it('Rejoin as a copy with a pasted code', async () => {
+    expect(await pasted()).toEqual({ success: true, started: true });
+    await settled();
+    expect(await note()).toContain('Joined the main at main.invalid:15432. The bot uses the 2 database address(es) from its next start; choose Running in the State window to start it.');
+    expectJoined();
+    expect(bot().fleetJoin?.code).toBe(fakeJoinCode());
+  });
+
+  it('Rejoin as a copy of the recorded hand-over', async () => {
+    expect(await rejoinComposed(ID)).toEqual({ success: true, started: true });
+    await settled();
+    expectJoined();
+  });
+
+  it('the automatic rejoin of a hand-over', async () => {
+    await switchTick(Date.now());
+    await settled();
+    expectJoined();
+  });
+
+  it('the rejoin of a push', async () => {
+    const code = fakeJoinCode();
+    writeState(main({}, { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code, pushId: 'p1', generation: 2, at: 'x' } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    h.peerLines = ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0', '1'];
+    expect(await rejoinComposed(ID)).toEqual({ success: true, started: true });
+    await settled();
+    expectJoined();
+  });
+
+  it('a main whose mode key is only in the env store, as a take-over leaves it', async () => {
+    writeState(main({ envVars: { OTHER: 'kept' } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    await pasted();
+    await settled();
+    expectJoined();
+  });
+
+  it('a copy that answers only after its container started', async () => {
+    docker.copy = null;
+    let up = false;
+    h.onEvent = e => { if (e === 'copy-up') up = true; else if (e === 'copy-facts' && up) docker.copy = 'true|streaming|7001|1|0/4000000'; };
+    await pasted();
+    await settled();
+    expectJoined();
+  });
+
+  it('a join code with line breaks in it is saved as one line', async () => {
+    const c = fakeJoinCode();
+    await fleetReplica.reseedStalePrimary(bot(), `${c.slice(0, 30)}\n ${c.slice(30)}`, 'old.invalid', 15433, true);
+    await settled();
+    expectJoined();
+    expect(bot().fleetJoin?.code).toBe(c);
+  });
+});
+
+describe('R1: a manager restart at each write between the retire and the join', () => {
+  it('each state holds every lane, reads as a database bot and ends joined by the retry', async () => {
+    await pasted();
+    await settled();
+    expectJoined();
+    const states = h.snapshots.map(s => ({ ...s })).filter((s, i, all) => i === 0 || s.reg !== all[i - 1].reg || s.env !== all[i - 1].env);
+    const after = states.filter(s => !JSON.parse(s.reg).instances[ID].fleetDb);
+    const retiring = states.filter(s => JSON.parse(s.reg).instances[ID].fleetDb?.retiringAt);
+    expect(retiring.length).toBeGreaterThan(0);
+    const pending = after.filter(s => JSON.parse(s.reg).instances[ID].fleetJoin?.pending);
+    expect(pending.length).toBeGreaterThanOrEqual(6);
+    expect(after.slice(0, pending.length)).toEqual(pending);
+    for (const s of retiring) {
+      fs.writeFileSync(REGISTRY, s.reg);
+      fs.writeFileSync(STORE, s.env);
+      expect(containerManager.startPreflightRefusal(ID)?.error).toContain('was being removed');
+      expect((await containerManager.startBot(ID)).success).toBe(false);
+    }
+    h.onWrite = null;
+    for (const s of pending) {
+      fs.writeFileSync(REGISTRY, s.reg);
+      fs.writeFileSync(STORE, s.env);
+      const kind = readKind(bot());
+      expect(['copy', 'external']).toContain((kind as { kind: string }).kind);
+      await expectHeld(PENDING);
+      await fleetReplica.parkInterruptedReplicaSeeds();
+      await expectHeld(PENDING);
+      await runFleetCopyTick();
+      expect(bot().fleetJoin?.pending).toBeUndefined();
+      expect(env().DATA_BACKEND).toBe('postgres');
+      expect(env().DATA_BACKEND_URL).toContain('@main.invalid:15432/smdb');
+      expect(env().DATA_BACKEND_URL).not.toContain('a-fleet-postgres:5432');
+      expect(containerManager.startPreflightRefusal(ID)).toBeNull();
+      expect(bot().fleetDb).toBeUndefined();
+    }
+    const done = after[after.length - 1];
+    expect(JSON.parse(done.reg).instances[ID].fleetJoin.pending).toBeUndefined();
+  }, 60_000);
+
+  it('the join record lands in the save that drops the database record, its code encrypted', async () => {
+    await pasted();
+    await settled();
+    const first = h.snapshots.map(s => JSON.parse(s.reg).instances[ID]).find(i => !i.fleetDb)!;
+    expect(first.fleetJoin).toMatchObject({ host: 'main.invalid', port: 15432, db: 'smdb', fp: FIXTURE_FP, machine: 'main.invalid', pending: { since: expect.any(String) } });
+    expect(first.fleetJoin.code).toMatch(/^v2:/);
+    for (const s of h.snapshots) expect(s.reg).not.toContain(fakeJoinCode());
+    const answer = containerManager.withoutRecordSecrets(bot())!;
+    expect(answer.fleetJoin?.code).toBe('');
+  });
+
+  it('a build in the half state, with the mode key at postgres and no URL, mints no database', async () => {
+    let seen: unknown = 'not read';
+    h.onEvent = e => {
+      if (e !== 'wipe') return;
+      h.onEvent = null;
+      seen = [env().DATA_BACKEND, env().DATA_BACKEND_URL, containerManager.ensureFleetDataBackend(bot()), bot().fleetDb];
+    };
+    await pasted();
+    await settled();
+    expect(seen).toEqual(['postgres', undefined, null, undefined]);
+  });
+
+  it('a seed that fails leaves no copy, and the retry joins this machine without one', async () => {
+    docker.basebackupFail = 'pg_basebackup: error: cut';
+    await pasted();
+    await settled();
+    expect(bot().fleetDbReplica).toBeUndefined();
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, committed: true });
+    await expectHeld(PENDING);
+    await runFleetCopyTick();
+    expect(bot().fleetJoin).toMatchObject({ host: 'main.invalid' });
+    expect(bot().fleetJoin?.pending).toBeUndefined();
+    expect(env().DATA_BACKEND_URL).toMatch(/^postgresql:\/\/smdb:[^@]+@main\.invalid:15432\/smdb\?[^,]*$/);
+    expect(containerManager.startPreflightRefusal(ID)).toBeNull();
+  });
+
+  it('a URL pin that cannot be removed parks the seed, holds the lanes, and Finish retire keeps the mode key and the list', async () => {
+    // The env store's first write after the retire is the removal of the URL.
+    h.onWrite = f => { if (f.endsWith('storage.json') && !bot().fleetDb) throw new Error('EROFS'); };
+    await pasted();
+    await settled();
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, pinsUnretired: ['DATA_BACKEND_URL'] });
+    expect(env().DATA_BACKEND_URL).toBe(OLD_URL);
+    await expectHeld(PENDING);
+    h.onWrite = null;
+    await runFleetCopyTick();
+    const list = env().DATA_BACKEND_URL;
+    expect(list).toContain('@main.invalid:15432/');
+    expect(await fleetReplica.finishPinsRetire(bot())).toMatchObject({ success: true });
+    expect(env().DATA_BACKEND_URL).toBe(list);
+    expect(env().DATA_BACKEND).toBe('postgres');
+  });
+
+  it('Finish retire before any retry removes the old URL, and the lanes stay held', async () => {
+    h.onWrite = f => { if (f.endsWith('storage.json') && !bot().fleetDb) throw new Error('EROFS'); };
+    await pasted();
+    await settled();
+    h.onWrite = null;
+    expect(await fleetReplica.finishPinsRetire(bot())).toMatchObject({ success: true });
+    expect(env().DATA_BACKEND_URL).toBeUndefined();
+    expect(env().DATA_BACKEND).toBe('postgres');
+    await expectHeld(PENDING);
+  });
+});
+
+describe('R2: each failed step of the join', () => {
+  const afterSeed = (fn: () => void) => { h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; fn(); } }; };
+  const row = (name: string, arrange: () => void, heal: () => void, why: RegExp) => ({ name, arrange, heal, why });
+  it.each([
+    row('the main does not answer', () => afterSeed(() => { certSource.fetch = async () => ({ ok: false, reason: 'timeout' }); }), () => { certSource.fetch = fixtureCert; }, /Can't reach the main at main\.invalid:15432 \(timeout\)/),
+    row('the client image is gone', () => afterSeed(() => { docker.imagePresent = false; docker.pullFail = 'denied'; }), () => { docker.imagePresent = true; }, /could not pull postgres:16-alpine: denied/),
+    row('the main refuses the login', () => afterSeed(() => { docker.main.fail = 'psql: error: FATAL:  password authentication failed for user "smdb_copy_a"'; }), () => { docker.main.fail = ''; }, /password authentication failed/),
+    row('the main blocked this machine', () => afterSeed(() => { docker.mint.out = 'blocked'; docker.main.fail = 'psql: error: FATAL:  role "smdb_copy_a" is not permitted to log in'; }), () => { docker.mint.out = 'exists'; docker.main.fail = ''; }, /the main blocked it|is not permitted to log in/),
+    row('the main follows another', () => afterSeed(() => { docker.main.inRecovery = true; }), () => { docker.main.inRecovery = false; }, /follows another database itself/),
+    row('the copy does not answer', () => afterSeed(() => { docker.copy = null; }), () => { docker.copy = 'true|streaming|7001|1|0/4000000'; }, /The copy on this machine did not answer/),
+    row('the certificate files cannot be written', () => afterSeed(() => { fs.writeFileSync(path.join(h.dir, 'bots', ID, 'data', 'db-certs'), 'x'); }), () => { fs.rmSync(path.join(h.dir, 'bots', ID, 'data', 'db-certs'), { force: true }); }, /certificate files could not be written/),
+    row('the join record cannot be saved', () => { h.onWrite = (f, d) => { if (f.endsWith('instances.json') && d.includes('"systemId"')) throw new Error('ENOSPC'); }; }, () => { h.onWrite = null; }, /The join code could not be saved \(ENOSPC\)/),
+    row('the mode key cannot be written', () => { h.modeFail = 'ENOSPC'; writeState(main({ envVars: { OTHER: 'kept' } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' }); }, () => { h.modeFail = ''; }, /DATA_BACKEND could not be set to postgres \(ENOSPC\)/),
+    row('the list cannot be written', () => { h.onWrite = (f, d) => { if (f.endsWith('storage.json') && d.includes('DATA_BACKEND_URL') && !bot().fleetDb) throw new Error('EROFS'); }; }, () => { h.onWrite = null; }, /the Database URL could not be written \(EROFS\)/),
+    row('the end of the join cannot be recorded', () => { h.onWrite = (f, d) => { if (f.endsWith('instances.json') && d.includes('"systemId"') && !d.includes('"pending"')) throw new Error('ENOSPC'); }; }, () => { h.onWrite = null; }, /could not record that the join finished \(ENOSPC\)/),
+    row('the env store is corrupt', () => afterSeed(() => { fs.writeFileSync(STORE, '{"vars": {'); }), () => { fs.rmSync(STORE); envManager.setEnvVars(ID, { DATA_BACKEND: 'postgres', OTHER: 'kept' }); }, /The env store for this instance cannot be read/),
+  ])('$name: held with the reason, retried by the watcher, and joined once it passes', async ({ arrange, heal, why }) => {
+    arrange();
+    await pasted();
+    await settled();
+    expect(bot().fleetDbReplica).toMatchObject({ containerName: 'a-fleet-postgres-replica' });
+    expect(bot().fleetJoin?.pending).toBeDefined();
+    expect(bot().fleetDb).toBeUndefined();
+    expect(await note()).toMatch(/The copy runs, but joining main\.invalid did not finish \(.*\), so the bot's database list is not written and the bot does not start\. The manager tries again every 5 minutes; Join with the current main's join code in the Database window tries now\.$/);
+    expect(await note()).toMatch(why);
+    if (!why.source.includes('join finished') && !why.source.includes('could not be saved')) expect(bot().fleetJoin?.pending?.error).toMatch(why);
+    if (!why.source.includes('env store')) {
+      await expectHeld(PENDING);
+      await runFleetCopyTick();
+      expect(bot().fleetJoin?.pending).toBeDefined();
+    } else {
+      expect((await containerManager.startBot(ID)).error).toMatch(PENDING);
+    }
+    heal();
+    await runFleetCopyTick();
+    expectJoined();
+  });
+
+  it('the rejoin with the note ended keeps the reason in the Database window and in the refusal', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    const text = joinOwedText(bot())!;
+    expect(text).toMatch(/is not written yet \(Can't reach the main at main\.invalid:15432 \(connection refused\); .*\), so the bot does not start; the manager tries again every 5 minutes, and Join with the current main's join code in the Database window tries now$/);
+    expect(joinView(bot())).toMatchObject({ owed: `${text}.`, host: 'main.invalid' });
+  });
+
+  it('the pasted Join works at once, without the env editor', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    docker.main.fail = '';
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expectJoined();
+  });
+
+  it('a pasted Join of another database is refused, and the kept code stays for the retry', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    docker.main.fail = '';
+    docker.main.systemId = '9999';
+    expect(await joinFleet(bot(), fakeJoinCode({ host: 'other.invalid' }))).toMatchObject({ success: false, error: expect.stringContaining('This join code is for a different database') });
+    expect(bot().fleetJoin?.code).toBe(fakeJoinCode());
+    expect(bot().fleetJoin?.pending?.error).toContain('connection refused');
+    expect(joinOwedText(bot())).not.toContain('Remove the copy first');
+    docker.main.systemId = '7001';
+    await runFleetCopyTick();
+    expectJoined();
+  });
+
+  it('Join and the retry put a mode key the operator set to file back to postgres', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    await containerManager.updateBot(ID, { envVars: { DATA_BACKEND: 'file' } });
+    await expectHeld(PENDING);
+    docker.main.fail = '';
+    await runFleetCopyTick();
+    expectJoined();
+  });
+
+  it('the retry mints no login and starts no container; Join starts a stopped copy', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.copy = null; } };
+    await pasted();
+    await settled();
+    docker.running = 'false';
+    docker.events.length = 0;
+    h.execs.length = 0;
+    await runFleetCopyTick();
+    expect(docker.events).not.toContain('mint');
+    expect(h.execs.filter(c => c.includes('up -d'))).toEqual([]);
+    expect(bot().fleetJoin?.pending?.error).toContain("Join with the current main's join code starts a copy that is stopped");
+    h.onEvent = e => { if (e === 'copy-up') docker.copy = 'true|streaming|7001|1|0/4000000'; };
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expect(h.execs.some(c => c.includes('up -d fleet-postgres-replica'))).toBe(true);
+    expectJoined();
+  });
+
+  it('a retry without the stored login says so and mints none', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    docker.main.fail = '';
+    containerManager.updateInstanceFleetLogin(ID, null);
+    docker.events.length = 0;
+    await runFleetCopyTick();
+    expect(docker.events).not.toContain('mint');
+    expect(bot().fleetLogin).toBeUndefined();
+    expect(bot().fleetJoin?.pending?.error).toContain("This machine's own login to the main is not stored, and the automatic try makes none; Join with the current main's join code makes one");
+  });
+
+  it('a copy whose service did not start is held; Join starts it', async () => {
+    h.upFail = 'compose up failed';
+    await pasted();
+    await settled();
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: expect.stringContaining('standby service start failed') });
+    await expectHeld(PENDING);
+    h.upFail = '';
+    docker.running = 'false';
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expectJoined();
+  });
+
+  it('a Join that cannot start the stopped copy says so', async () => {
+    h.upFail = 'compose up failed';
+    await pasted();
+    await settled();
+    docker.running = 'false';
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: false, error: expect.stringMatching(/^The copy on this machine is stopped and did not start \(.*Once docker can start it, press Join with the current main's join code again\.$/) });
+    expect(bot().fleetJoin?.pending).toBeDefined();
+  });
+
+  it('Remove replica ends the retry and drops the kept code; the bot still does not start, and a pasted Join ends it', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    docker.main.fail = '';
+    const r = await fleetReplica.removeFleetReplica(bot());
+    expect(r).toMatchObject({ success: true, warning: expect.stringContaining("The bot does not start until this machine joins a main: paste the current main's join code into Join in the Database window.") });
+    expect(rawReg().fleetJoin.code).toBe('');
+    expect(bot().fleetJoin?.pending).toBeDefined();
+    await expectHeld(/press Join with the current main's join code in the Database window/);
+    expect(joinOwedText(bot())).not.toContain('5 minutes');
+    expect(joinView(bot())).toMatchObject({ codeUnreadable: false });
+    await runFleetCopyTick();
+    expect(bot().fleetJoin?.pending).toBeDefined();
+    expect(fleetReplica.provisionFleetReplica(bot(), undefined)).toMatchObject({ success: false, error: expect.stringContaining('paste the main\'s join code first') });
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expect(bot().fleetJoin?.pending).toBeUndefined();
+    expect(containerManager.startPreflightRefusal(ID)).toBeNull();
+  });
+
+  it('Migrate is refused in the half state', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    expect(await runMigration(ID, 'file', 'press')).toMatchObject({ accepted: false, error: expect.stringMatching(PENDING) });
+  });
+
+  it('Maintenance from Off, which would start the bot, and Start on a new database are refused; Off is not', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    expect(await runMaintenanceOrder(ID, 'off', '')).toMatchObject({ settled: true });
+    expect((await runMaintenanceOrder(ID, 'maintenance', '')).text).toMatch(PENDING);
+    expect(await admitNewStart(ID)).toMatchObject({ ok: false, answer: { error: expect.stringMatching(PENDING) } });
+    expect(h.starts).toEqual([]);
+  });
+});
+
+describe('R1: the bot that starts uses the list', () => {
+  const PLAIN = (v: string) => v.replace(/\$\$/g, '$');
+  const expectDeployed = () => {
+    expect(h.ups).toHaveLength(1);
+    const { compose: text, dotenv } = h.ups[0];
+    const services = YAML.parse(text).services;
+    expect(services.bot.environment).toMatchObject({ DATA_BACKEND: 'postgres', OTHER: 'kept' });
+    expect(PLAIN(services.bot.environment.DATA_BACKEND_URL)).toBe(env().DATA_BACKEND_URL);
+    expect(env().DATA_BACKEND_URL).toMatch(LIST);
+    expect(services['fleet-postgres']).toBeUndefined();
+    expect(services['fleet-postgres-replica']).toMatchObject({ container_name: 'a-fleet-postgres-replica' });
+    const line = (key: string) => dotenv.split('\n').find(l => l.startsWith(`${key}=`)) ?? '';
+    expect(line('DATA_BACKEND')).toMatch(/^DATA_BACKEND=["']?postgres["']?$/);
+    expect(PLAIN(line('DATA_BACKEND_URL'))).toContain(env().DATA_BACKEND_URL);
+    for (const t of [text, dotenv]) {
+      expect(t).not.toContain('a-fleet-postgres:5432');
+      expect(t).not.toContain('old-db-pw');
+    }
+  };
+
+  // The old sidecar's password differs from the new main's, so any trace of the old URL shows in what the bot gets.
+  it('Start, through the real start lane', async () => {
+    h.realStart = true;
+    writeState(main({ maintenance: { ...main().maintenance, state: 'running' } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    expect(fs.readFileSync(COMPOSE, 'utf-8')).toContain('old-db-pw');
+    await pasted();
+    await settled();
+    expectJoined();
+    expect(await containerManager.startBot(ID)).toMatchObject({ success: true });
+    expectDeployed();
+    expect(rawReg().laneStoppedAt).toBeUndefined();
+  });
+
+  it('Running after a hand-over, through the real start lane', async () => {
+    h.realStart = true;
+    await pasted();
+    await settled();
+    expectJoined();
+    expect((await runMaintenanceOrder(ID, 'running', '')).settled).toBe(true);
+    expectDeployed();
+    expect(rawReg().laneStoppedAt).toBeUndefined();
+  });
+
+  it('a copy repaired by a pasted Join (R4), through the real start lane', async () => {
+    h.realStart = true;
+    writeState(main({
+      fleetDb: undefined, laneStoppedAt: undefined, envVars: { OTHER: 'kept' },
+      fleetDbReplica: { containerName: 'a-fleet-postgres-replica', volume: 'a-fleet-postgres-replica-data', slot: 's', primaryHost: 'main.invalid', primaryPort: 15432, publicHost: 'old.invalid', hostPort: 15433, certHost: 'old.invalid', user: 'smdb', db: 'smdb', seededAt: 1, seededBy: 1 },
+      maintenance: { ...main().maintenance, state: 'running' },
+    }), { OTHER: 'kept' });
+    const c = YAML.parse(fs.readFileSync(COMPOSE, 'utf-8'));
+    c.services['fleet-postgres-replica'] = { image: 'postgres:16-alpine', container_name: 'a-fleet-postgres-replica' };
+    delete c.services['fleet-postgres'];
+    c.services.bot.environment = { OTHER: 'kept' };
+    fs.writeFileSync(COMPOSE, YAML.stringify(c));
+    expect((await containerManager.startBot(ID)).success).toBe(false);
+    expect(h.ups).toEqual([]);
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expect(await containerManager.startBot(ID)).toMatchObject({ success: true });
+    expectDeployed();
+  });
+});
+
+describe('review 1: what the half state holds and says', () => {
+  const pending = async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+  };
+  const OFF = { state: 'off', message: '', orderedAt: 'x', settled: true, hook: 'confirmed', login: 'not-managed', savedByBot: 'maintenance', held: { state: 'not-running' } };
+  const SET = { id: 'set-1', keptAt: '2026-11-01T00:00:00.000Z', by: 'new-start' };
+  const OLD_JOIN = () => ({ code: fakeJoinCode({ host: 'm0.invalid' }), host: 'm0.invalid', port: 15432, db: 'smdb', fp: FIXTURE_FP, machine: 'm0', joinedAt: 'x', addresses: [] });
+  const KEPT_COPY = { containerName: 'a-fleet-postgres-replica', volume: 'a-fleet-postgres-replica-data-kept', slot: 's', primaryHost: 'm0.invalid', primaryPort: 15432, certHost: 'x', user: 'smdb', db: 'smdb', seededAt: 1, seededBy: 1 };
+  const KEPT_DB = { containerName: 'a-fleet-postgres', user: 'smdb', db: 'smdb', volume: 'a-fleet-postgres-data-kept', password: 'kept-pw' };
+  const save = (over: Record<string, unknown>) => fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...rawReg(), ...over } } }, null, 2));
+  const sets = (): Array<[string, Record<string, unknown>]> => [
+    ['a copy', { ...SET, folder: null, copy: KEPT_COPY, join: OLD_JOIN() }],
+    ['a main', { ...SET, folder: null, db: KEPT_DB }],
+    ['a folder', { ...SET, folder: path.join(h.dir, 'bots', ID, 'data.kept-x') }],
+  ];
+  const refusedPutBack = async (text: RegExp) => {
+    for (const [name, set] of sets()) {
+      save({ keptSets: [set], maintenance: OFF, keptOp: undefined });
+      if (typeof set.folder === 'string') fs.mkdirSync(set.folder, { recursive: true });
+      const before = JSON.stringify(rawReg());
+      expect(await putBack(ID, 'set-1'), name).toMatchObject({ success: false, status: 409, error: expect.stringMatching(text) });
+      expect(JSON.stringify(rawReg()), name).toBe(before);
+    }
+  };
+
+  it('Put back of a copy, a main and a folder is refused while the join is pending', async () => {
+    await pending();
+    await refusedPutBack(PENDING);
+    docker.main.fail = '';
+    await runFleetCopyTick();
+    expect(bot().fleetJoin).toMatchObject({ host: 'main.invalid' });
+    expect(joinOwed(bot())).toBeNull();
+    expect(env().DATA_BACKEND_URL).toMatch(LIST);
+  });
+
+  it('Put back and Start on a new database name the owed join before they ask for Off', async () => {
+    await pending();
+    for (const state of ['running', 'maintenance']) {
+      save({ keptSets: [sets()[0][1]], maintenance: { ...OFF, state }, keptOp: undefined });
+      expect(await putBack(ID, 'set-1'), state).toMatchObject({ success: false, status: 409, error: expect.stringMatching(PENDING) });
+      expect(await admitNewStart(ID), state).toMatchObject({ ok: false, answer: { error: expect.stringMatching(PENDING) } });
+    }
+  });
+
+  it('Put back is refused where the URL pin could not be removed, so the old URL is still stored', async () => {
+    h.onWrite = f => { if (f.endsWith('storage.json') && !bot().fleetDb) throw new Error('EROFS'); };
+    await pasted();
+    await settled();
+    h.onWrite = null;
+    save({ fleetDbReplicaSeed: undefined });
+    expect(env().DATA_BACKEND_URL).toBe(OLD_URL);
+    await refusedPutBack(PENDING);
+  });
+
+  it('Put back is refused on a copy with no join code', async () => {
+    writeState(main({ fleetDb: undefined, laneStoppedAt: undefined, envVars: { OTHER: 'kept' }, fleetDbReplica: KEPT_COPY }), { OTHER: 'kept' });
+    await refusedPutBack(/no join code, so the manager has no database list/);
+  });
+
+  it('Maintenance from an unsettled order that began at Off is refused before its record is written', async () => {
+    await pending();
+    const m = { ...OFF, state: 'maintenance', settled: false, prior: { state: 'off', message: '' }, orderedAt: 'before' };
+    save({ maintenance: m });
+    expect((await runMaintenanceOrder(ID, 'maintenance', 'again')).text).toMatch(PENDING);
+    expect(rawReg().maintenance).toEqual(m);
+    expect(startsFromOff(undefined)).toBe(false);
+    expect(startsFromOff({ ...m, settled: true } as any)).toBe(false);
+    expect(startsFromOff({ ...m, prior: { state: 'running', message: '' } } as any)).toBe(false);
+  });
+
+  it('the text promises the 5-minute try only while the watcher makes it', async () => {
+    await pending();
+    expect(joinOwedText(bot())).toContain('the manager tries again every 5 minutes, and Join');
+    const op = { op: 'put-back', set: 's', stamp: 's', startedAt: 'x', parts: ['folder'], dataDir: 'd', outDir: 'o', inDir: 'i', offMessage: '', sharers: [], step: 'recorded' };
+    const reg = rawReg();
+    for (const over of [{ keptOp: op }, { migrate: { to: 'file', phase: 'waiting', jobIds: [] } }]) {
+      fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...reg, ...over } } }, null, 2));
+      docker.events.length = 0;
+      await runFleetCopyTick();
+      expect(docker.events).not.toContain('main-probe');
+      expect(joinOwedText(bot())).toMatch(/so the bot does not start; press Join with the current main's join code in the Database window$/);
+    }
+    fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...reg, keptOp: { ...op, op: 'delete' } } } }, null, 2));
+    expect(joinOwedText(bot())).toContain('every 5 minutes');
+    docker.events.length = 0;
+    await runFleetCopyTick();
+    expect(docker.events).toContain('main-probe');
+  });
+
+  it('while the join is owed, a tick tries the join once and neither writes the list nor reads the address list', async () => {
+    await pending();
+    docker.events.length = 0;
+    await runFleetCopyTick();
+    expect(docker.events.filter(e => e === 'main-probe')).toHaveLength(1);
+    expect(docker.events).not.toContain('address-read');
+    expect(env().DATA_BACKEND_URL).toBeUndefined();
+  });
+
+  it('a secret in the reason is stored and answered as ***', async () => {
+    await pending();
+    const join = bot().fleetJoin!;
+    containerManager.updateInstanceFleetJoin(ID, { ...join, pending: { ...join.pending!, error: 'refused with Own-Machine-Secret-01 in it' } });
+    expect(rawReg().fleetJoin.pending.error).toBe('refused with *** in it');
+    expect(JSON.stringify(joinView(bot()))).not.toContain('Own-Machine-Secret-01');
+  });
+
+  it('an unreadable code of a joined copy still reads unreadable', async () => {
+    await pasted();
+    await settled();
+    save({ fleetJoin: { ...rawReg().fleetJoin, code: '' } });
+    expect(joinView(bot())).toMatchObject({ codeUnreadable: true });
+  });
+
+  it('Re-seed of a stopped copy names Join', async () => {
+    await pending();
+    docker.main.fail = '';
+    docker.statusProbe = null;
+    docker.running = 'false';
+    expect(await fleetReplica.reseedStandby(bot())).toEqual({ success: false, error: "The standby container is not running, so it cannot be verified as an unpromoted copy; press Join with the current main's join code in the Database window, which starts it" });
+  });
+
+  it('Re-seed of a copy that does not answer names Join', async () => {
+    await pending();
+    docker.main.fail = '';
+    docker.copy = null;
+    expect((await fleetReplica.reseedStandby(bot())).error).toMatch(/nothing was changed\. Join with the current main's join code starts a copy that is stopped\.$/);
+  });
+
+  it('the Dismiss question of a copy whose service did not start names Join', async () => {
+    h.upFail = 'compose up failed';
+    await pasted();
+    await settled();
+    docker.running = 'false';
+    expect((await fleetReplica.cancelReplicaSeed(bot())).error).toContain("Dismissing this note keeps the copy, and pressing Join with the current main's join code in the Database window starts its container.");
+  });
+
+  it('a Re-seed that stopped and could not start the copy again names Join', async () => {
+    await pending();
+    docker.main.fail = '';
+    docker.running = 'false';
+    docker.slotFail = 'ERROR:  no slot';
+    h.upFail = 'compose up failed';
+    expect(await fleetReplica.reseedStandby(bot())).toEqual({ success: true, started: true });
+    await settled();
+    expect(bot().fleetDbReplicaSeed?.lastError).toMatch(/starting the copy again also failed \(.*\), so press Join with the current main's join code in the Database window, which starts it$/);
+  });
+
+  it('Remove of a copy that does not answer does not send the operator to Start', async () => {
+    await pending();
+    h.copyMute = true;
+    const r = await fleetReplica.removeFleetReplica(bot());
+    expect(r.error).toContain("If it keeps not answering, stop the copy's container with docker stop a-fleet-postgres-replica (Stop refuses an instance that is not running), then Remove replica");
+  });
+
+  it('Take over starts the stopped copy through the real start, and says what to press when docker cannot', async () => {
+    await pending();
+    docker.running = 'false';
+    h.execs.length = 0;
+    h.upFail = 'compose up failed';
+    expect((await takeOverMain(ID)).text).toMatch(/^The copy's container is stopped and did not start \(.*compose up failed.*\); nothing was changed\. Once docker can start it, press Take over again\.$/);
+    h.upFail = '';
+    h.execs.length = 0;
+    docker.copy = null;
+    const r = await takeOverMain(ID);
+    expect(h.execs.filter(c => c.includes('up -d fleet-postgres-replica'))).toHaveLength(1);
+    expect(r.text).toMatch(/press Take over again; nothing was changed$/);
+    expect(r.text).not.toContain('start the instance');
+    expect(bot().fleetDbReplica).toBeDefined();
+  });
+});
+
+describe('R3: the mark that a lane stopped the running bot', () => {
+  it('survives the rejoin, and Running starts the bot once it is joined', async () => {
+    await switchTick(Date.now());
+    await settled();
+    expectJoined();
+    expect(rawReg().laneStoppedAt).toBe(MARK);
+    const r = await runMaintenanceOrder(ID, 'running', '');
+    expect(h.starts).toEqual(['maintenance']);
+    expect(r.settled).toBe(true);
+    expect(bot().maintenance).toMatchObject({ state: 'running', settled: true });
+    expect(rawReg().laneStoppedAt).toBeUndefined();
+  });
+
+  it('a Running refused in the half state keeps it', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    expect((await runMaintenanceOrder(ID, 'running', '')).text).toMatch(PENDING);
+    expect(rawReg().laneStoppedAt).toBe(MARK);
+    docker.main.fail = '';
+    await runFleetCopyTick();
+    await runMaintenanceOrder(ID, 'running', '');
+    expect(h.starts).toEqual(['maintenance']);
+  });
+
+  it('Off ends it on the copy', async () => {
+    await pasted();
+    await settled();
+    await runMaintenanceOrder(ID, 'off', '');
+    expect(rawReg().laneStoppedAt).toBeUndefined();
+  });
+
+  it('Stop ends it on the copy', async () => {
+    await pasted();
+    await settled();
+    await containerManager.stopBot(ID);
+    expect(rawReg().laneStoppedAt).toBeUndefined();
+  });
+
+  it('a copy whose bot no lane stopped is not started by Running', async () => {
+    writeState(main({ laneStoppedAt: undefined }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    await pasted();
+    await settled();
+    expect(await note()).toContain('choose Running in the State window, then press Start if it is still stopped');
+    await runMaintenanceOrder(ID, 'running', '');
+    expect(h.starts).toEqual([]);
+  });
+});
+
+describe('R4: the copy with no join code and no mode key, as the live fleet holds it', () => {
+  const REPLICA = {
+    containerName: 'a-fleet-postgres-replica', volume: 'a-fleet-postgres-replica-data', slot: 'fleet_standby_a', primaryHost: 'main.invalid', primaryPort: 15432,
+    publicHost: 'old.invalid', hostPort: 15433, certHost: 'old.invalid', user: 'smdb', db: 'smdb', seededAt: 1_700_000_000_000, seededBy: 1,
+  };
+  const OWED = /^This machine holds a live copy of main\.invalid:15432's database and no join code, so the manager has no database list for the bot and does not start it; press Join with the current main's join code in the Database window/;
+  const broken = (over: Record<string, unknown> = {}) => writeState(main({
+    fleetDb: undefined, laneStoppedAt: undefined, envVars: { OTHER: 'kept' }, fleetDbReplica: REPLICA,
+    maintenance: { state: 'running', message: '', orderedAt: 'x', settled: true, hook: 'none', login: 'not-managed', savedByBot: 'maintenance' }, ...over,
+  }), { OTHER: 'kept' });
+  beforeEach(() => { broken(); });
+
+  it('every lane refuses and points at Join', async () => {
+    await expectHeld(OWED);
+    expect(joinView(bot())).toEqual({ owed: expect.stringMatching(OWED) });
+  });
+
+  it('a pasted Join repairs it, and then Start is open', async () => {
+    const r = await joinFleet(bot(), fakeJoinCode());
+    expect(r).toMatchObject({ success: true, message: expect.stringContaining('from its next start; press Start to start it.') });
+    expectJoined();
+  });
+
+  it('a Join cut after its record is saved stays held and is retried', async () => {
+    h.modeFail = 'killed';
+    expect((await joinFleet(bot(), fakeJoinCode())).success).toBe(false);
+    expect(bot().fleetJoin?.pending).toBeDefined();
+    expect(env().DATA_BACKEND).toBeUndefined();
+    await expectHeld(PENDING);
+    h.modeFail = '';
+    await runFleetCopyTick();
+    expectJoined();
+  });
+
+  it('with the mode key set by hand, a build mints no database', async () => {
+    broken({ envVars: { OTHER: 'kept', DATA_BACKEND: 'postgres' } });
+    envManager.setEnvVars(ID, { DATA_BACKEND: 'postgres' });
+    expect(containerManager.ensureFleetDataBackend(bot())).toBeNull();
+    await expectHeld(OWED);
+    expect(env().DATA_BACKEND_URL).toBeUndefined();
+  });
+
+  it('Remove replica keeps the bot from starting on files', async () => {
+    expect(await fleetReplica.removeFleetReplica(bot())).toMatchObject({ success: true });
+    expect(bot().fleetDbReplica).toBeUndefined();
+    await expectHeld(PENDING);
+  });
+
+  it('a files bot with no copy still cannot join', async () => {
+    broken({ fleetDbReplica: undefined });
+    expect(joinOwed(bot())).toBeNull();
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: false, error: expect.stringContaining('This bot keeps its data in JSON files') });
+  });
+
+  it('a joined copy whose operator set the mode key to file is refused as before', async () => {
+    const j = fakeJoin();
+    broken({ fleetJoin: { code: fakeJoinCode(), host: j.host, port: j.port, db: j.db, fp: j.fp, machine: j.machine, joinedAt: 'x' } });
+    expect(joinOwed(bot())).toBeNull();
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: false, error: expect.stringContaining('This bot keeps its data in JSON files') });
+  });
+});
+
+describe('a decommission is no rebuild', () => {
+  it('removes both keys, saves no join, holds no lane and ends the mark', async () => {
+    writeState(main({}, { handover: undefined }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    const r = await fleetReplica.decommissionFleetDb(ID);
+    expect(r).toMatchObject({ success: true, envNote: expect.stringContaining('DATA_BACKEND_URL and DATA_BACKEND were removed from this instance\'s env vars, so the manager now reads it as a files bot and passes it no database') });
+    expect(env().DATA_BACKEND).toBeUndefined();
+    expect(env().DATA_BACKEND_URL).toBeUndefined();
+    expect(rawReg().envVars).toEqual({ OTHER: 'kept' });
+    expect(rawReg().fleetJoin).toBeUndefined();
+    expect(rawReg().laneStoppedAt).toBeUndefined();
+    expect(readKind(bot())).toEqual({ kind: 'json' });
+    expect(containerManager.startPreflightRefusal(ID)).toBeNull();
+    expect(containerManager.buildPreflightRefusal(ID)).toBeNull();
+  });
+});
+
+describe('a copy in the half state becomes the main', () => {
+  it('the adopt ends the half state and keeps the kept code as the old main', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    await pasted();
+    await settled();
+    expect(containerManager.adoptFleetDbReplicaAsPrimary(ID, undefined, undefined, { machine: 'yundera', generation: 2 }, 'pw')).toEqual({ success: true });
+    expect(joinOwed(bot())).toBeNull();
+    expect(bot().fleetJoin).toBeUndefined();
+    expect(bot().fleetDb).toMatchObject({ containerName: 'a-fleet-postgres-replica', formerMain: { code: fakeJoinCode(), host: 'main.invalid', generation: 2 } });
+    expect(rawReg().laneStoppedAt).toBe(MARK);
+  });
+});

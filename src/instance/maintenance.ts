@@ -16,7 +16,7 @@ import { fenceOwnerLane, fenceOwnerText } from './fleetBackupGuards';
 import { randomBytes } from 'crypto';
 import {
   CLAIM_CLOCK_READ_SQL, hasSwitchMark, parseClaimClock, parseSaveOrderWritten, parseSaveRows, runningOpenSql, SAVE_READ_SQL, saveOrderSql, SaveOrderWritten,
-  SaveRows, switchStateRefusal,
+  SaveRows, startsFromOff, switchStateRefusal,
 } from './switchSql';
 import { BotRunState, InstanceConfig, MaintenanceHeld, MaintenanceRecord, MaintenanceSaveOrder, MigrateTo, SaveVerdictKind } from '../types';
 
@@ -676,8 +676,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   const app = await containerManager.appContainerRunning(botId);
   if (app === null) return refuse(409, R11);
 
-  const fromOff = current.state === 'off' || (!current.settled && current.prior?.state === 'off');
-  const laneStopped = !inOp && inst.fleetDb?.laneStoppedAt !== undefined;
+  const fromOff = startsFromOff(current);
+  const laneStopped = !inOp && inst.laneStoppedAt !== undefined;
   const planned = orderPlan({ kind, to, fromOff, app, savedByBot: current.savedByBot, hooks, saveOrder, laneStopped });
   if ('refusal' in planned && mode === 'order') return refuse(409, planned.refusal === 'R7' ? R7 : planned.refusal === 'R9' ? R9 : R10);
   const fullPlan = 'steps' in planned ? planned.steps : [];
@@ -1208,7 +1208,7 @@ async function reconcileBot(listed: InstanceConfig, first: boolean): Promise<voi
   if (!inst) return;
   if (containerManager.isBotBusy(inst.id) || containerManager.databaseHoldRefusal(inst.id, 'the maintenance check')) return;
   if (inst.migrate || containerManager.keptOpOpen(inst)) return;
-  if (inst.fleetDb?.laneStoppedAt !== undefined && maintenanceOf(inst).settled && await containerManager.appContainerRunning(inst.id) === true) {
+  if (inst.laneStoppedAt !== undefined && maintenanceOf(inst).settled && await containerManager.appContainerRunning(inst.id) === true) {
     await containerManager.withExternalBotOp(inst.id, OP, async () => {
       const now = containerManager.getBot(inst.id);
       if (now && maintenanceOf(now).settled && await containerManager.appContainerRunning(inst.id) === true) containerManager.clearLaneStop(inst.id);

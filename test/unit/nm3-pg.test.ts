@@ -63,9 +63,8 @@ const COPY2_VOL = `${ID}-copy2-data`;
 const SUBNET_OCTET = 100 + (process.pid % 100);
 const SUBNET = `10.213.${SUBNET_OCTET}.0/24`;
 const MAIN_IP = `10.213.${SUBNET_OCTET}.10`;
-// The main's port published on the default bridge's gateway, where the manager's own clients (run without a network)
-// reach it.
-const PORT = 20000 + (process.pid % 20000);
+// The main is reached at its own address on the default bridge, where the manager's own clients run (they name no network).
+const PORT = 5432;
 // The copy's own login on the main (minted with the join code), the join login, and the main's own login from Enable.
 const BOT = '3a3a3a3a-3a3a-43a3-83a3-3a3a3a3a3a3a';
 const LOGIN = copyLogin(BOT);
@@ -100,9 +99,9 @@ const replDsn = (host: string) => `postgresql://${LOGIN}@${host}:5432/smdb?sslmo
 describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code against a real Postgres 16 (Linux with docker)', () => {
   let certFile = '';
   let pem = '';
-  let gateway = '';
+  let bridge = '';
   const code = () => ({
-    v: 1 as const, host: gateway, port: PORT, db: 'smdb', fp: certFingerprint(pem), machine: 'main',
+    v: 1 as const, host: bridge, port: PORT, db: 'smdb', fp: certFingerprint(pem), machine: 'main',
     repl: { user: JOIN_LOGIN, password: JOIN_PW }, app: { user: 'smdb', password: APP_PW },
   });
   const copyRecord = { containerName: COPY, volume: COPY_VOL, slot: SLOT, primaryHost: MAIN, primaryPort: 5432, certHost: COPY, user: 'smdb', db: 'smdb', seededAt: 1 };
@@ -113,19 +112,19 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code 
   };
 
   beforeAll(async () => {
-    gateway = run(['network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}']).out;
-    expect(gateway).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+    expect(run(['network', 'create', '--subnet', SUBNET, NET]).status).toBe(0);
+    await provisionedCluster({ name: MAIN, user: 'smdb', db: 'smdb', password: APP_PW, network: NET, dockerArgs: ['--ip', MAIN_IP],
+      serverArgs: ['-c', 'reserved_connections=4', '-c', 'max_slot_wal_keep_size=64MB', '-c', 'max_wal_size=64MB', '-c', 'min_wal_size=32MB'] });
+    const joined = run(['network', 'connect', 'bridge', MAIN]);
+    expect(joined.status, joined.err).toBe(0);
+    bridge = run(['inspect', '--format', '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}', MAIN]).out;
+    expect(bridge).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
     certFile = path.join(h.dir, 'server.crt');
     const keyFile = path.join(h.dir, 'server.key');
     const gen = spawnSync('openssl', ['req', '-new', '-x509', '-days', '30', '-nodes', '-newkey', 'rsa:2048', '-subj', `/CN=${MAIN}`,
-      '-addext', `subjectAltName=DNS:${MAIN},IP:${MAIN_IP},IP:${gateway}`, '-keyout', keyFile, '-out', certFile], { encoding: 'utf-8' });
+      '-addext', `subjectAltName=DNS:${MAIN},IP:${MAIN_IP},IP:${bridge}`, '-keyout', keyFile, '-out', certFile], { encoding: 'utf-8' });
     expect(gen.status, gen.stderr).toBe(0);
     pem = fs.readFileSync(certFile, 'utf-8');
-    expect(run(['network', 'create', '--subnet', SUBNET, NET]).status).toBe(0);
-    // Docker Desktop cannot bind a published port on the bridge gateway; all interfaces still reach it there.
-    const publish = process.env.SMDB_PG_PUBLISH === 'all' ? `${PORT}:5432` : `${gateway}:${PORT}:5432`;
-    await provisionedCluster({ name: MAIN, user: 'smdb', db: 'smdb', password: APP_PW, network: NET, dockerArgs: ['--ip', MAIN_IP, '-p', publish],
-      serverArgs: ['-c', 'reserved_connections=4', '-c', 'max_slot_wal_keep_size=64MB', '-c', 'max_wal_size=64MB', '-c', 'min_wal_size=32MB'] });
     for (const f of ['server.crt', 'server.key']) expect(run(['cp', path.join(h.dir, f), `${MAIN}:/var/lib/postgresql/data/${f}`]).status).toBe(0);
     expect(run(['exec', '-u', 'root', MAIN, 'sh', '-c', 'chown postgres:postgres /var/lib/postgresql/data/server.* && chmod 600 /var/lib/postgresql/data/server.key && printf "hostssl replication all 0.0.0.0/0 scram-sha-256\\nhostssl all all 0.0.0.0/0 scram-sha-256\\n" >> /var/lib/postgresql/data/pg_hba.conf']).status).toBe(0);
     expect(psql(MAIN, 'ALTER SYSTEM SET ssl = on;').status).toBe(0);
@@ -139,7 +138,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code 
       id: BOT, sanitizedName: `${ID}b`, displayName: 'PGB', titleName: 'PGB', status: 'stopped', sourceType: 'git',
       sourceUrl: 'https://example.invalid/fake/super-modular-discord-bot', envVars: { DATA_BACKEND: 'postgres' },
       createdAt: '2026-10-27T00:00:00.000Z', updatedAt: '2026-10-27T00:00:00.000Z',
-      fleetJoin: { code: encodeJoinCode(code()), host: gateway, port: PORT, db: 'smdb', fp: certFingerprint(pem), machine: 'main', joinedAt: '2026-10-27T00:00:00.000Z', addresses: [], addressesReadAt: Date.now() },
+      fleetJoin: { code: encodeJoinCode(code()), host: bridge, port: PORT, db: 'smdb', fp: certFingerprint(pem), machine: 'main', joinedAt: '2026-10-27T00:00:00.000Z', addresses: [], addressesReadAt: Date.now() },
       fleetDbReplica: copyRecord, fleetLogin: { password: COPY_PW },
     } } }, null, 2));
     // The copy's own login, minted by the join login as a Join does.
@@ -159,7 +158,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code 
   }, 300000);
 
   it('L4-1 the copy\'s own login runs IDENTIFY_SYSTEM and reads the slots over verify-full, and the handshake fingerprint is server.crt\'s', async () => {
-    const shown = await fetchMainCertificate(MAIN_IP, 5432);
+    const shown = await fetchMainCertificate(bridge, PORT);
     expect(shown).toMatchObject({ ok: true, fp: certFingerprint(pem) });
     const r = client(certFile, 'psql "$1&replication=true" -Atc IDENTIFY_SYSTEM && psql "$1" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_replication_slots"', replDsn(MAIN));
     expect(r.status, r.err).toBe(0);
@@ -196,7 +195,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code 
     expect(psql(MAIN, "SELECT count(*) FROM smdb_manager.addresses a WHERE a.slot IS NULL OR EXISTS (SELECT 1 FROM pg_replication_slots s WHERE s.slot_name = a.slot);").out).toBe('2');
   }, 600000);
 
-  it('L4-8 the manager\'s own readers: readCopyFacts as dbm_admin, mainProbe and readAddresses through the published port', async () => {
+  it('L4-8 the manager\'s own readers: readCopyFacts as dbm_admin, mainProbe and readAddresses over the default bridge', async () => {
     let copy: VerdictCopy = { answered: false, reason: 'not read' };
     for (let i = 0; i < 60; i++) {
       copy = await copyVerdict(COPY);
@@ -235,7 +234,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code 
     const probe = await mainProbe(instance(), code(), pem, SLOT);
     expect(probe).toMatchObject({ ok: true, facts: { inRecovery: false, slot: 'lost' } });
     const main: VerdictMain = probe.ok ? { answered: true, ...probe.facts } : { answered: false, reason: probe.reason };
-    const verdict = rebuildVerdict({ copyCleared: false, heldAt: null, busy: null, parked: null, joinedSystemId: null, host: gateway, port: PORT }, copy, main, Date.now());
+    const verdict = rebuildVerdict({ copyCleared: false, heldAt: null, busy: null, parked: null, joinedSystemId: null, host: bridge, port: PORT }, copy, main, Date.now());
     expect(verdict).toEqual({ kind: 'rebuild', slot: 'lost' });
   }, 900000);
 
@@ -252,7 +251,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM3 the join code 
       bot = containerManager.getBot(BOT)!;
     }
     expect(bot.fleetDbReplicaSeed).toBeUndefined();
-    expect(bot.fleetDbReplica).toMatchObject({ containerName: COPY, slot: SLOT, primaryHost: gateway, primaryPort: PORT });
+    expect(bot.fleetDbReplica).toMatchObject({ containerName: COPY, slot: SLOT, primaryHost: bridge, primaryPort: PORT });
     expect(bot.fleetDbReplica?.copyCleared).toBeUndefined();
     expect(bot.fleetDbReplica?.rebuildDumps).toHaveLength(1);
     expect(bot.fleetCopyAlerts?.rebuilt?.text).toMatch(/ A backup of the old copy is kept on that machine as copy-pre-rebuild-[0-9TZ-]+\.dump\.$/);

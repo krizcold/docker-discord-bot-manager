@@ -41,7 +41,8 @@ const RECV = `${ID}-recv`;
 const U = 'smdb';
 const DB = 'smdb';
 const PW = 'nm20-pg6-bot-password';
-const PORT = 20000 + ((process.pid + 7) % 20000);
+// The receiver is reached at its own address on the default bridge, where the manager's own clients run.
+const PORT = 5432;
 const PUSH_ID = '0123456789abcdef01234567';
 const PUSH_ID2 = '0123456789abcdef01234568';
 const SETTLED = { state: 'maintenance', message: 'Back soon', orderedAt: '2026-11-13T00:00:00.000Z', settled: true, hook: 'confirmed', login: 'blocked', savedByBot: 'maintenance', held: { state: 'yes' } };
@@ -99,11 +100,10 @@ DELETE FROM smdb_data.planted_log;`;
 describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM20 part 6: the push and the receiver\'s end against a real Postgres 16 (Linux with docker)', () => {
   let send: Cluster;
   let recv: Cluster;
-  let gateway = '';
+  let bridge = '';
   let pem = '';
   const certFile = path.join(h.dir, 'server.crt');
   const admin = (c: Cluster, sql: string, db = 'postgres') => ok(c.psql('dbm_admin', sql, db));
-  const publishOf = (port: number) => (process.env.SMDB_PG_PUBLISH === 'all' ? `${port}:5432` : `${gateway}:${port}:5432`);
   const record = (container: string, over: Record<string, unknown> = {}) => ({
     containerName: container, user: U, db: DB, volume: `${container}-data`, password: PW, image: 'postgres:16-alpine', ...over,
   });
@@ -127,15 +127,16 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM20 part 6: the p
   const logins = () => admin(recv, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname IN ('smdb_receive', 'smdb_receive_meta')");
 
   beforeAll(async () => {
-    gateway = docker(['network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}']).out;
-    expect(gateway).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
-    const gen = spawnSync('openssl', ['req', '-new', '-x509', '-days', '30', '-nodes', '-newkey', 'rsa:2048', '-subj', `/CN=${RECV}`,
-      '-addext', `subjectAltName=DNS:${RECV},IP:${gateway}`, '-keyout', path.join(h.dir, 'server.key'), '-out', certFile], { encoding: 'utf-8' });
-    expect(gen.status, gen.stderr).toBe(0);
-    pem = fs.readFileSync(certFile, 'utf-8');
     docker(['network', 'create', NET]);
     send = await provisionedCluster({ name: SEND, user: U, db: DB, password: PW, network: NET });
-    recv = await provisionedCluster({ name: RECV, user: U, db: DB, password: PW, network: NET, dockerArgs: ['-p', publishOf(PORT)] });
+    recv = await provisionedCluster({ name: RECV, user: U, db: DB, password: PW, network: NET });
+    ok(docker(['network', 'connect', 'bridge', RECV]));
+    bridge = docker(['inspect', '--format', '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}', RECV]).out;
+    expect(bridge).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+    const gen = spawnSync('openssl', ['req', '-new', '-x509', '-days', '30', '-nodes', '-newkey', 'rsa:2048', '-subj', `/CN=${RECV}`,
+      '-addext', `subjectAltName=DNS:${RECV},IP:${bridge}`, '-keyout', path.join(h.dir, 'server.key'), '-out', certFile], { encoding: 'utf-8' });
+    expect(gen.status, gen.stderr).toBe(0);
+    pem = fs.readFileSync(certFile, 'utf-8');
     for (const f of ['server.crt', 'server.key']) ok(docker(['cp', path.join(h.dir, f), `${RECV}:/var/lib/postgresql/data/${f}`]));
     ok(docker(['exec', '-u', 'root', RECV, 'sh', '-c', 'chown postgres:postgres /var/lib/postgresql/data/server.* && chmod 600 /var/lib/postgresql/data/server.key && printf "hostssl all all 0.0.0.0/0 scram-sha-256\\n" >> /var/lib/postgresql/data/pg_hba.conf']));
     admin(recv, 'ALTER SYSTEM SET ssl = on;');
@@ -177,7 +178,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM20 part 6: the p
     if (failLast) ok(send.psql('dbm_meta', raiseSql('snd.example', 3), DB));
     if (failLast) admin(recv, "ALTER ROLE smdb_receive SET smdb_test.fail_last = 'on'");
     const code = encodeMoveCode({
-      v: 1, host: gateway, port: PORT, db: DB, fp: certFingerprint(pem), machine: 'rcv.example',
+      v: 1, host: bridge, port: PORT, db: DB, fp: certFingerprint(pem), machine: 'rcv.example',
       repl: { user: 'replicator', password: 'unused' }, app: { user: U, password: PW },
       recv: { user: 'smdb_receive', password: `pg11-receive-pw-${pushId}`, id: pushId }, recvMeta: { user: 'smdb_receive_meta', password: `pg11-meta-pw-${pushId}` },
     });

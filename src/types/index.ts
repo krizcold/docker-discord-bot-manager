@@ -64,6 +64,7 @@ export interface FleetDbRecord {
   mainConflict?: FleetDbConflict;      // another database accepts writes as the main with the same generation
   switchNotice?: FleetDbSwitchNotice;  // the switch-notice sent to the bot for the generation this main holds
   pushBroken?: { at: string; safetyDump: string; copies?: JoinAddress[] }; // a push replaced this database and did not finish; cleared by a finished push or a restore
+  laneStoppedAt?: string;              // when a hand-over, a move by file or Receive stopped the running bot; Running starts it while this stands
   formerMain?: FleetDbFormerMain;      // the main this database took over from, with its join code (encrypted at rest)
 }
 

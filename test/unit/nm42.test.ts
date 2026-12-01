@@ -103,9 +103,8 @@ async function handedOver(opts: { registry?: Record<string, Record<string, unkno
 async function handedOverWaiting(): Promise<any> {
   writeRegistry({ a: mainFixture(), c: portlessCopy() });
   fake.dbs['a-pg'].addresses = [];
-  let writes = 0;
   const real = containerManager.updateInstanceFleetDbSwitch;
-  const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (++writes === 2) throw new Error('disk full'); return real(id, patch); }) as any);
+  const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (patch.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, patch); }) as any);
   const r = await handOver('a', 'slot_c');
   spy.mockRestore();
   h.app = false;

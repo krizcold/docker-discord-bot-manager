@@ -148,10 +148,10 @@ export function readKind(inst: InstanceConfig): { kind: MaintenanceKind } | { er
   return { kind: maintenanceKind(inst, env) };
 }
 
-export function orderPlan(p: { kind: MaintenanceKind; to: BotRunState; fromOff: boolean; app: boolean; savedByBot: 'running' | 'maintenance' | null; hooks: boolean; saveOrder?: boolean }):
+export function orderPlan(p: { kind: MaintenanceKind; to: BotRunState; fromOff: boolean; app: boolean; savedByBot: 'running' | 'maintenance' | null; hooks: boolean; saveOrder?: boolean; laneStopped?: boolean }):
   { steps: PlanStep[] } | { refusal: 'R7' | 'R9' | 'R10' } {
   const { kind, to, app } = p;
-  const fromOff = p.fromOff && !app;
+  const fromOff = (p.fromOff || to === 'running' && p.laneStopped === true) && !app;
   if (kind === 'database') {
     let steps: PlanStep[];
     if (p.saveOrder && to !== 'running') {
@@ -677,7 +677,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   if (app === null) return refuse(409, R11);
 
   const fromOff = current.state === 'off' || (!current.settled && current.prior?.state === 'off');
-  const planned = orderPlan({ kind, to, fromOff, app, savedByBot: current.savedByBot, hooks, saveOrder });
+  const laneStopped = !inOp && inst.fleetDb?.laneStoppedAt !== undefined;
+  const planned = orderPlan({ kind, to, fromOff, app, savedByBot: current.savedByBot, hooks, saveOrder, laneStopped });
   if ('refusal' in planned && mode === 'order') return refuse(409, planned.refusal === 'R7' ? R7 : planned.refusal === 'R9' ? R9 : R10);
   const fullPlan = 'steps' in planned ? planned.steps : [];
   const startOwed = fullPlan.includes('start');
@@ -720,9 +721,9 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   onAdmit();
 
   let notRecorded: string | undefined;
-  const save = (r: MaintenanceRecord | null): boolean => {
+  const save = (r: MaintenanceRecord | null, botRuns = false): boolean => {
     try {
-      containerManager.updateInstanceMaintenance(botId, r);
+      containerManager.updateInstanceMaintenance(botId, r, botRuns);
       return true;
     } catch (err) {
       notRecorded = errText(err);
@@ -938,7 +939,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     rec.settled = o.settled;
     if (reason) rec.lastError = reason;
     else delete rec.lastError;
-    if (save(rec)) {
+    if (save(rec, o.settled && o.app === true)) {
       drift.delete(botId);
       unsavedText.delete(botId);
       return { refused: false, result: { settled: o.settled, text }, notify: notify(rec) };
@@ -1207,6 +1208,12 @@ async function reconcileBot(listed: InstanceConfig, first: boolean): Promise<voi
   if (!inst) return;
   if (containerManager.isBotBusy(inst.id) || containerManager.databaseHoldRefusal(inst.id, 'the maintenance check')) return;
   if (inst.migrate || containerManager.keptOpOpen(inst)) return;
+  if (inst.fleetDb?.laneStoppedAt !== undefined && maintenanceOf(inst).settled && await containerManager.appContainerRunning(inst.id) === true) {
+    await containerManager.withExternalBotOp(inst.id, OP, async () => {
+      const now = containerManager.getBot(inst.id);
+      if (now && maintenanceOf(now).settled && await containerManager.appContainerRunning(inst.id) === true) containerManager.clearLaneStop(inst.id);
+    }).catch(err => console.error(`[Maintenance] ${inst.displayName}: the mark that a lane stopped the bot could not be removed while the bot runs: ${errText(err)}`));
+  }
   const kindRead = readKind(inst);
   if ('error' in kindRead) return;
   const kind = kindRead.kind;

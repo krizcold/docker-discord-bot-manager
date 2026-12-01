@@ -877,14 +877,18 @@ export function updateInstanceFleetDbReplicaKept(botId: string, kept: InstanceCo
   saveRegistry(registry);
 }
 
-/** Throws when the registry cannot be written; null removes the record (Running, settled). */
-export function updateInstanceMaintenance(botId: string, record: MaintenanceRecord | null): void {
+/**
+ * Throws when the registry cannot be written; null removes the record (Running, settled). Off, and a settled
+ * order whose bot docker shows running (botRuns), end the mark of a lane's stop in the same save.
+ */
+export function updateInstanceMaintenance(botId: string, record: MaintenanceRecord | null, botRuns = false): void {
   const registry = loadRegistry();
   refuseBrokenRegistry(registry);
   const instance = registry.instances[botId];
   if (!instance) throw new Error('the bot is no longer in the registry');
   if (record) instance.maintenance = record;
   else delete instance.maintenance;
+  if (botRuns || record?.state === 'off') delete instance.fleetDb?.laneStoppedAt;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
 }
@@ -1506,7 +1510,7 @@ export function updateInstanceFleetBackupStart(botId: string, family: BackupFami
   saveRegistry(registry);
 }
 
-type SwitchFields = Pick<FleetDbRecord, 'handover' | 'receive' | 'replacedBy' | 'mainConflict' | 'switchNotice' | 'pushBroken' | 'formerMain'>;
+type SwitchFields = Pick<FleetDbRecord, 'handover' | 'receive' | 'replacedBy' | 'mainConflict' | 'switchNotice' | 'pushBroken' | 'formerMain' | 'laneStoppedAt'>;
 
 /** Set (a value) or clear (null) the switch fields of the main's record. Throws when the registry cannot be saved. */
 export function updateInstanceFleetDbSwitch(botId: string, patch: { [K in keyof SwitchFields]?: SwitchFields[K] | null }): void {
@@ -1521,6 +1525,11 @@ export function updateInstanceFleetDbSwitch(botId: string, patch: { [K in keyof 
   }
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
+}
+
+/** Ends the mark of a lane's stop. Throws when the registry cannot be saved. */
+export function clearLaneStop(botId: string): void {
+  if (getBot(botId)?.fleetDb?.laneStoppedAt !== undefined) updateInstanceFleetDbSwitch(botId, { laneStoppedAt: null });
 }
 
 /** Set or clear the database list offer owed to the running bot. Throws when the registry cannot be saved. */
@@ -4577,6 +4586,14 @@ async function startBotImpl(botId: string, migrateLane = false): Promise<LaneRes
   // Any successful start deploys the current compose and image, whichever way
   // the project was reached (Restart, Stop then Start, Update).
   if (result.success) {
+    // An unsettled state order ends the mark itself, once it settles with the bot running.
+    if (getBot(botId)?.maintenance?.settled !== false) {
+      try {
+        clearLaneStop(botId);
+      } catch (err) {
+        console.error(`[ContainerManager] ${botId}: the mark that a lane stopped the bot could not be removed after the start; the maintenance check removes it at its next pass: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     try {
       setPendingApply(botId, !!result.notApplied);
     } catch (err) {
@@ -5019,6 +5036,11 @@ async function getContainerIdsForBot(botId: string): Promise<string[] | null> {
 /** Stop under the 'stop' op; a bot whose status is not running is stopped when docker runs its container. */
 export async function stopBot(botId: string): Promise<LaneResult> {
   return withBotOp(botId, 'stop', async () => {
+    try {
+      clearLaneStop(botId);
+    } catch (err) {
+      return { success: false, error: `The stop could not be recorded, so nothing was stopped: ${err instanceof Error ? err.message : String(err)}` };
+    }
     const result = await stopBotImpl(botId);
     return result.success ? withWarning(result, clearFinishedLane(botId)) : result;
   });

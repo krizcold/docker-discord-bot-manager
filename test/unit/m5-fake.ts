@@ -233,7 +233,7 @@ export const STOPPED_RECEIVING = 'Receiving stopped; the move code no longer wor
 export const NOT_RECEIVING = 'This database is not waiting to receive a main';
 
 // pushMain's success (fleetMove.ts:496 to :498; NM20 the same sentences), sent in the bot:switch frame.
-export const PUSHED = "The database was pushed to yundera and checked: 12 tables and 3400 rows, with the same counts and checksums on both. yundera is the main now (generation 5); choose Running in its State window to start the bot there. This machine now rebuilds itself as a copy of yundera; a dump of its database from before the push is kept with the backups (pre-push-2026-11-14T10-00-00-000Z.dump).";
+export const PUSHED = "The database was pushed to yundera and checked: 12 tables and 3400 rows, with the same counts and checksums on both. yundera is the main now (generation 5); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of yundera; a dump of its database from before the push is kept with the backups (pre-push-2026-11-14T10-00-00-000Z.dump).";
 // pushLocked's failure that names the next step (fleetMove.ts:454; NM20:661).
 export const PUSH_FAILED = "The push to yundera failed (connection reset by peer). This machine's database is unchanged; yundera's database is incomplete, and its bot stays Off. Press Push again with the same code, or Cancel the push.";
 // NM20:663, sent at NM20:689, :696, :706 and :713.

@@ -69,7 +69,7 @@ const destructive = () => steps.filter(s => s === 'push' || s === 'commit');
 describe('O6 Push', () => {
   it('P1: dump, intent, drop and restore, counts, checksums, commit, done, stop, rejoin', async () => {
     const r = await push('a', CODE);
-    expect(r.text).toBe(`The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running in its State window to start the bot there. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}).`);
+    expect(r.text).toBe(`The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}).`);
     expect(h.events.filter(e => e.startsWith('dump:') || e.startsWith('client:') || e === 'stop-bot:push' || e === 'reseed')).toEqual(['client:probe', 'dump:pre-push-', 'client:create', 'client:meta', 'client:push', 'client:counts', 'client:sums', 'client:cap', 'client:commit', 'client:last', 'client:last-meta', 'stop-bot:push', 'reseed']);
     expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'push', phase: 'done', generation: 4, file: FILE });
     expect(h.reseedCalls[0].opts).toEqual({ dumpDone: true, safetyDump: FILE });
@@ -188,7 +188,7 @@ describe('O6 Push', () => {
 });
 
 describe('P15, P18: a push cut after the intent', () => {
-  const S_PUSH = `The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running in its State window to start the bot there. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}).`;
+  const S_PUSH = `The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}).`;
   it('P15: the done write throws: S-PUSH + NOTREC-TAIL, the mark stays pushing, and Push again takes P7', async () => {
     const run = fake.run!;
     fake.run = (args, env, input) => {

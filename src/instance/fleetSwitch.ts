@@ -686,6 +686,32 @@ function saveSwitch(botId: string, patch: Parameters<typeof containerManager.upd
 
 const NOTREC_TAIL = (e: string) => ` The manager could not record this (${e}); press the same button again to finish recording it.`;
 
+/**
+ * Stops the bot for a lane whose end tells the operator that Running starts it: the mark is saved before the stop, and
+ * taken back when no stop ran. An Off bot takes no mark: Running starts it anyway. notSent: nothing was sent to the bot.
+ */
+export async function stopBotForLane(botId: string, op: string): Promise<{ success: boolean; error?: string; notSent?: boolean }> {
+  const inst = containerManager.getBot(botId);
+  const kept = !inst || inst.fleetDb?.laneStoppedAt !== undefined || maintenance.maintenanceOf(inst).state === 'off';
+  const unsaved = kept ? null : saveSwitch(botId, { laneStoppedAt: new Date().toISOString() });
+  if (unsaved) return { success: false, notSent: true, error: `the manager could not record that it stops the bot: ${unsaved}` };
+  const r = await containerManager.stopBotInOp(botId, op);
+  const notSent = !r.success && (r.error === 'Bot is not running' || r.error === containerManager.STOP_UNSEEN);
+  if (notSent && !kept) {
+    const left = saveSwitch(botId, { laneStoppedAt: null });
+    if (left) console.error(`[Switch] ${botId}: the mark that a lane stopped the bot could not be removed although no stop ran: ${left}`);
+  }
+  return { ...r, ...(notSent ? { notSent } : {}) };
+}
+
+/** What starts the bot here once the main serves again: Running alone, or Start too when no lane stopped the bot. */
+async function startHere(botId: string): Promise<string> {
+  const inst = containerManager.getBot(botId);
+  const starts = !!inst && (maintenance.maintenanceOf(inst).state === 'off' || inst.fleetDb?.laneStoppedAt !== undefined
+    || await containerManager.appContainerRunning(botId) === true);
+  return starts ? 'choose Running in the State window to start the bot here' : 'choose Running in the State window, then press Start if the bot is still stopped';
+}
+
 // ─── O1 Hand over ───
 
 const SLOT_READ = (slot: string) => `SELECT coalesce((SELECT s.active::text || '|' || coalesce(r.state, '') || '|' || coalesce(r.replay_lsn::text, '')
@@ -802,8 +828,10 @@ export async function finishUnconnectedHandover(botId: string, open: { db: boole
     const sent = `Receiving was refused: the hand-over to ${machine} did not finish${cause}, so the manager sent a stop to ${what} to finish it, but`;
     const kept = 'The hand-over stays recorded as not finished; press Receive a main again.';
     if (botSent) {
-      const r = await containerManager.stopBotInOp(botId, containerManager.isBotBusy(botId) || 'receive');
-      if (!r.success && r.error === containerManager.STOP_UNSEEN) return no(`${lead}${dbRan ? `${cause}, but` : ', and'} the stop of the bot did not run (${r.error}). Press Receive a main again.`);
+      const op = containerManager.isBotBusy(botId) || 'receive';
+      // Docker that did not say whether the bot runs leaves no mark: the lane cannot know that it stopped a running bot.
+      const r: { success: boolean; error?: string; notSent?: boolean } = open.app ? await stopBotForLane(botId, op) : await containerManager.stopBotInOp(botId, op);
+      if (!r.success && (r.error === containerManager.STOP_UNSEEN || r.notSent && r.error !== 'Bot is not running')) return no(`${lead}${dbRan ? `${cause}, but` : ', and'} the stop of the bot did not run (${r.error}). Press Receive a main again.`);
       if (!r.success && r.error !== 'Bot is not running') return no(`Receiving was refused: the hand-over to ${machine} did not finish${cause}, so the manager sent a stop to the bot to finish it, but that stop failed (${r.error || 'no reason given'}). ${kept}`);
     }
     if (dbRan) {
@@ -964,7 +992,7 @@ SELECT pg_current_wal_lsn();`);
   const app = await containerManager.appContainerRunning(botId);
   let stopError: string | null = null;
   if (app === true) {
-    const r = await containerManager.stopBotInOp(botId, 'handover');
+    const r = await stopBotForLane(botId, 'handover');
     if (!r.success && r.error !== 'Bot is not running') stopError = r.error || 'no reason given';
   }
   if (!stopError) stopError = await stopMainDb(botId, db.containerName);
@@ -992,13 +1020,13 @@ export async function cancelMove(botId: string, confirm: boolean): Promise<LaneO
     if (!confirm) return { success: false, needsConfirm: true, status: 409, text: `The push to ${machine} did not finish here. Cancel only if ${machine}'s manager does not show the database as received: cancelling keeps this machine's database as the main. Cancel the push?` };
     const e = saveSwitch(botId, { handover: null });
     if (e) return refusal(`The push could not be cancelled: ${e}; try again.`, 500);
-    return { success: true, text: `The push is cancelled; this database was never changed by it. Choose Running in the State window to start the bot here, and Stop receiving on ${machine}.` };
+    return { success: true, text: `The push is cancelled; this database was never changed by it. ${ucFirst(await startHere(botId))}, and Stop receiving on ${machine}.` };
   }
   if (h.mode === 'file') {
     if (!confirm) return { success: false, needsConfirm: true, status: 409, text: `Cancel the move only if the backup ${h.file || ''} was not restored on another machine: if it was, two machines would each run the bot as the main. Cancel the move?` };
     const e = saveSwitch(botId, { handover: null });
     if (e) return refusal(`The move could not be cancelled: ${e}; try again.`, 500);
-    return { success: true, text: 'The move is cancelled; choose Running in the State window to start the bot here.' };
+    return { success: true, text: `The move is cancelled; ${await startHere(botId)}.` };
   }
   if (handoverNoAddress(h)) return cancelNoAddress(botId);
   const probe = await probeTarget(inst, h);
@@ -1034,7 +1062,7 @@ export async function cancelMove(botId: string, confirm: boolean): Promise<LaneO
     raisedTail = ` The copy ${machine} had not received the cancel, so this database now holds generation ${g}, the one a take-over there would write: if ${machine} takes over, each manager blocks the bot's login on its side once it finds the other, until you choose one.`;
   }
   const clear = saveSwitch(botId, { handover: null });
-  return { success: true, text: `The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running in the State window to start the bot here.${raisedTail}${clear ? NOTREC_TAIL(clear) : ''}` };
+  return { success: true, text: `The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. ${ucFirst(await startHere(botId))}.${raisedTail}${clear ? NOTREC_TAIL(clear) : ''}` };
 }
 
 /**
@@ -1092,7 +1120,7 @@ async function cancelByReplay(botId: string): Promise<LaneOutcome> {
     const proof = del.lsn !== null ? await replayProof(t, db.db, h.slot, del.lsn) : null;
     if (proof?.seen) {
       const clear = saveSwitch(botId, { handover: null });
-      return { success: true, text: `The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. Choose Running in the State window to start the bot here.${clear ? NOTREC_TAIL(clear) : ''}` };
+      return { success: true, text: `The hand-over is cancelled: this database runs again as the main, with the bot's login still blocked. ${ucFirst(await startHere(botId))}.${clear ? NOTREC_TAIL(clear) : ''}` };
     }
     const sent = proof
       ? `, and its copy did not receive the cancel within ${Math.round(SWITCH_TIMING.catchUpMs / 1000)} seconds (${proof.behind} bytes behind, ${proof.state}).`
@@ -1320,7 +1348,7 @@ export async function runAgainMain(botId: string, confirm: boolean, admit: () =>
     const head = `This machine runs the main again: the hand-over to ${c} is ended, and this database holds generation ${g}, above the ${n} a take-over on ${c} writes.${restoredText()}`;
     let text = layers.hba
       ? `${head} ${lead} This database still refuses the bot's connections: the lines of a write fence stand in its pg_hba.conf. Until a restore lifts them, which the end of the hand-over now allows (restore a dump with the bot in Maintenance or Off), the bot cannot connect here, and ${c}'s manager cannot read this database's generation, so it does not stop the bot on ${c}. Once that fence is lifted: ${outcomes}`
-      : `${head} The bot's login stays blocked; choose Running in the State window to start the bot here. ${lead} ${outcomes}`;
+      : `${head} The bot's login stays blocked; ${await startHere(botId)}. ${lead} ${outcomes}`;
     if (restored?.warning) text += ` ${ucFirst(sentence(restored.warning))}`;
     return { success: true, text };
   } catch (err) {

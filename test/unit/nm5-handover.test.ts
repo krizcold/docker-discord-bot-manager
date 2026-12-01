@@ -266,9 +266,8 @@ describe('O1 Hand over', () => {
   });
 
   it('H21: the phase write throws after the stop', async () => {
-    let writes = 0;
     const real = containerManager.updateInstanceFleetDbSwitch;
-    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation((id, p) => { if (++writes === 2) throw new Error('disk full'); return real(id, p); });
+    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation((id, p) => { if (p.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, p); });
     const r = await go();
     spy.mockRestore();
     expect(r.text).toBe(`${S_HANDOVER} The manager could not record this (disk full); press the same button again to finish recording it.`);

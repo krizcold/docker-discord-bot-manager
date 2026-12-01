@@ -562,12 +562,12 @@ export const receiveQuestion = (safetyDump: string | null, takeBack?: string, un
 
 // cancelMove (fleetSwitch.ts NM20:740 to :800): what the cancel does for each kind of move, before the route's own question.
 export function cancelQuestion(mode: string, machine: string, file: string, phase = '', noAddress = false): { lines: string[]; yes: string } {
-  const after = 'Afterwards choose Running on the State screen to start the bot here.';
+  const after = 'Afterwards choose Running on the State screen, then press Start if the bot is still stopped.';
   if (mode === 'stream' && noAddress) {
     return {
       lines: [
         `Cancel the hand-over to ${machine}?`,
-        `${machine} registered no address, so the manager cannot read whether it took over. It deletes the hand-over in this machine's database, which it starts first when it is stopped, and waits a minute for ${machine}'s copy to receive that. If the copy receives it, this database is the main again, with the bot's login still blocked; then choose Running on the State screen to start the bot here. If it does not, the manager can't confirm what ${machine} did: it refuses the cancel, keeps the hand-over recorded, and stops the database again when it had started it.`,
+        `${machine} registered no address, so the manager cannot read whether it took over. It deletes the hand-over in this machine's database, which it starts first when it is stopped, and waits a minute for ${machine}'s copy to receive that. If the copy receives it, this database is the main again, with the bot's login still blocked; then choose Running on the State screen, then press Start if the bot is still stopped. If it does not, the manager can't confirm what ${machine} did: it refuses the cancel, keeps the hand-over recorded, and stops the database again when it had started it.`,
       ],
       yes: 'Y Cancel the hand-over',
     };

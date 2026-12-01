@@ -94,10 +94,13 @@ describe('m5 move rows', () => {
     expect(receiveQuestion(null, 'yundera')).toEqual(['Take the main back from yundera?', "This machine's database is started and waits for a push from yundera's manager; a dump of it is kept first."]);
     expect(receiveQuestion(BROKEN_DUMP, 'yundera')).toEqual(['Take the main back from yundera?', `This machine's database is started and waits for a push from yundera's manager. This database holds a push that did not finish, so no new dump is taken; the dump ${BROKEN_DUMP}, taken before that push, stays with the backups.`]);
     expect(cancelQuestion('stream', 'yundera', '', 'stopped', true)).toEqual({
-      lines: ['Cancel the hand-over to yundera?', "yundera registered no address, so the manager cannot read whether it took over. It deletes the hand-over in this machine's database, which it starts first when it is stopped, and waits a minute for yundera's copy to receive that. If the copy receives it, this database is the main again, with the bot's login still blocked; then choose Running on the State screen to start the bot here. If it does not, the manager can't confirm what yundera did: it refuses the cancel, keeps the hand-over recorded, and stops the database again when it had started it."],
+      lines: ['Cancel the hand-over to yundera?', "yundera registered no address, so the manager cannot read whether it took over. It deletes the hand-over in this machine's database, which it starts first when it is stopped, and waits a minute for yundera's copy to receive that. If the copy receives it, this database is the main again, with the bot's login still blocked; then choose Running on the State screen, then press Start if the bot is still stopped. If it does not, the manager can't confirm what yundera did: it refuses the cancel, keeps the hand-over recorded, and stops the database again when it had started it."],
       yes: 'Y Cancel the hand-over',
     });
     expect(cancelQuestion('stream', 'yundera', '', 'stopped').lines[1]).toContain('it asks again and says what follows');
+    for (const q of [cancelQuestion('stream', 'yundera', ''), cancelQuestion('push', 'yundera', ''), cancelQuestion('file', 'yundera', 'old.dump')]) {
+      expect(q.lines.join(' ')).toContain('Afterwards choose Running on the State screen, then press Start if the bot is still stopped.');
+    }
     // The card badge of such a record: stopped, while receiving, and beside a push that did not finish.
     const served = (fleetDb: Record<string, unknown>, takeBack: boolean): Bot => ({ ...botOf(fleetDb), takeBack }) as Bot;
     const lead = 'Handed over to yundera, which has no address for other machines, so this machine does not rejoin it as a copy by itself. ';

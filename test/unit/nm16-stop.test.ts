@@ -191,6 +191,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof imp
 import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
+import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
 import { runMaintenanceOrder } from '../../src/instance/maintenance';
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
@@ -287,6 +288,79 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 afterAll(() => fs.rmSync(d.dir, { recursive: true, force: true }));
+
+describe('NM44: the real lanes and the mark of a lane\'s stop', () => {
+  const setMark = () => containerManager.updateInstanceFleetDbSwitch('b1', { laneStoppedAt: '2026-12-01T00:00:00.000Z' });
+  const mark = () => stored('b1').fleetDb.laneStoppedAt;
+  const stoppedByLane = async () => {
+    await companionBot();
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    setMark();
+  };
+  it('a successful Start and Restart end it, a failed Start keeps it', async () => {
+    await stoppedByLane();
+    const ups = d.ups.length;
+    const verify = vi.spyOn(dockerClient, 'composeUp').mockRejectedValueOnce(new Error('compose up failed'));
+    expect((await containerManager.startBot('b1')).success).toBe(false);
+    verify.mockRestore();
+    expect(mark()).toEqual(expect.any(String));
+    expect((await containerManager.startBot('b1')).success).toBe(true);
+    expect(d.ups.length).toBeGreaterThan(ups);
+    expect(mark()).toBeUndefined();
+    setMark();
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(mark()).toBeUndefined();
+  });
+  it('Stop ends it, also on a bot that is already stopped', async () => {
+    await stoppedByLane();
+    expect((await call('post', '/:id/stop', { id: 'b1' })).body).toEqual({ success: false, error: 'Bot is not running' });
+    expect(mark()).toBeUndefined();
+  });
+  it('a Running whose bot is down right after its start keeps it, and Running again starts the bot', async () => {
+    await stoppedByLane();
+    const up = vi.spyOn(dockerClient, 'verifyComposeProjectRunning').mockImplementationOnce((async () => { d.running.b1 = ['fleet-postgres']; return { allRunning: true, problems: [] }; }) as any);
+    expect((await runMaintenanceOrder('b1', 'running', '')).settled).toBe(false);
+    up.mockRestore();
+    expect(mark()).toEqual(expect.any(String));
+    expect((await runMaintenanceOrder('b1', 'running', '')).settled).toBe(true);
+    expect(mark()).toBeUndefined();
+  });
+  it('an Update that starts the bot ends it; an Update of the stopped bot keeps it', async () => {
+    await stoppedByLane();
+    fs.mkdirSync(path.join(d.repo, '.git'), { recursive: true });
+    expect((await containerManager.pullAndRebuild('b1')).success).toBe(true);
+    expect(d.running.b1 ?? []).not.toContain('app');
+    expect(mark()).toEqual(expect.any(String));
+    expect((await containerManager.startBot('b1')).success).toBe(true);
+    setMark();
+    expect((await containerManager.pullAndRebuild('b1')).success).toBe(true);
+    expect(d.running.b1).toContain('app');
+    expect(mark()).toBeUndefined();
+  }, 20_000);
+  it('a Start while Running is unsettled leaves it to the order, which ends it once it settles', async () => {
+    await stoppedByLane();
+    vi.spyOn(dockerClient, 'composeUp').mockRejectedValueOnce(new Error('compose up failed'));
+    expect((await runMaintenanceOrder('b1', 'running', '')).settled).toBe(false);
+    expect((await containerManager.startBot('b1')).success).toBe(true);
+    expect(mark()).toEqual(expect.any(String));
+    expect((await runMaintenanceOrder('b1', 'running', '', { retry: true })).settled).toBe(true);
+    expect(mark()).toBeUndefined();
+  }, 20_000);
+  it('a rejoin as a copy removes it with the record of the main', async () => {
+    await stoppedByLane();
+    vi.spyOn(dockerClient, 'removeVolume').mockReturnValue(true);
+    expect(await containerManager.retireFleetDbSidecar('b1')).toMatchObject({ success: true });
+    expect(stored('b1').fleetDb).toBeUndefined();
+    expect(JSON.stringify(stored('b1'))).not.toContain('laneStoppedAt');
+  }, 20_000);
+  it("Running's own start ends it only in the order's last save", async () => {
+    await stoppedByLane();
+    const r = await runMaintenanceOrder('b1', 'running', '');
+    expect(r).toMatchObject({ settled: true });
+    expect(d.running.b1).toContain('app');
+    expect(mark()).toBeUndefined();
+  });
+});
 
 describe('NM16: Stop reads docker when the status is not running', () => {
   it('S1 (G2, C2) Stop on a bot stored stopped whose app docker runs stops it', async () => {

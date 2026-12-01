@@ -387,9 +387,8 @@ describe('NM41 fix 1: a waiting record with no address (R1, Q1)', () => {
   async function handedOverWaiting(): Promise<any> {
     writeRegistry({ a: mainFixture(), c: portlessCopy() });
     fake.dbs['a-pg'].addresses = [];
-    let writes = 0;
     const real = containerManager.updateInstanceFleetDbSwitch;
-    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (++writes === 2) throw new Error('disk full'); return real(id, patch); }) as any);
+    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (patch.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, patch); }) as any);
     const r = await handOver('a', 'slot_c');
     spy.mockRestore();
     h.app = false;
@@ -746,9 +745,8 @@ describe('NM41 fix 2: Receive finishes an unfinished hand-over whose copy is not
   async function waitingStopped(): Promise<any> {
     writeRegistry({ a: mainFixture(), c: portlessCopy() });
     fake.dbs['a-pg'].addresses = [];
-    let writes = 0;
     const real = containerManager.updateInstanceFleetDbSwitch;
-    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (++writes === 2) throw new Error('disk full'); return real(id, patch); }) as any);
+    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (patch.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, patch); }) as any);
     await handOver('a', 'slot_c');
     spy.mockRestore();
     h.app = false;
@@ -920,9 +918,8 @@ describe('NM41 text round: the general refusals under an unfinished hand-over wi
   it('the state order, the start and the database start say what finishes and what ends the hand-over', async () => {
     writeRegistry({ a: mainFixture(), c: portlessCopy() });
     fake.dbs['a-pg'].addresses = [];
-    let writes = 0;
     const real = containerManager.updateInstanceFleetDbSwitch;
-    const save = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (++writes === 2) throw new Error('disk full'); return real(id, patch); }) as any);
+    const save = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (patch.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, patch); }) as any);
     await handOver('a', 'slot_c');
     save.mockRestore();
     expect(stored('a').fleetDb.handover).toMatchObject({ phase: 'waiting' });
@@ -935,9 +932,8 @@ describe('NM41 text round: the general refusals under an unfinished hand-over wi
 
   it('a waiting record with an address keeps the general texts', async () => {
     writeRegistry({ a: mainFixture() });
-    let writes = 0;
     const real = containerManager.updateInstanceFleetDbSwitch;
-    const save = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (++writes === 2) throw new Error('disk full'); return real(id, patch); }) as any);
+    const save = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (patch.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, patch); }) as any);
     await handOver('a', 'slot_c');
     save.mockRestore();
     expect(stored('a').fleetDb.handover).toMatchObject({ phase: 'waiting', host: 'copy.example' });
@@ -1001,9 +997,8 @@ describe('NM41 fix 2: rows for branches that had none (F5)', () => {
   it('Cancel under a waiting record whose database ran before the press leaves it running', async () => {
     writeRegistry({ a: mainFixture(), c: portlessCopy() });
     fake.dbs['a-pg'].addresses = [];
-    let writes = 0;
     const real = containerManager.updateInstanceFleetDbSwitch;
-    const save = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (++writes === 2) throw new Error('disk full'); return real(id, patch); }) as any);
+    const save = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (patch.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, patch); }) as any);
     await handOver('a', 'slot_c');
     save.mockRestore();
     const record = stored('a').fleetDb.handover;
@@ -1081,9 +1076,8 @@ describe('NM41 fix 3', () => {
   async function waitingStopped(addresses = false): Promise<any> {
     writeRegistry({ a: mainFixture(), c: portlessCopy() });
     if (!addresses) fake.dbs['a-pg'].addresses = [];
-    let writes = 0;
     const real = containerManager.updateInstanceFleetDbSwitch;
-    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (++writes === 2) throw new Error('disk full'); return real(id, patch); }) as any);
+    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, patch: any) => { if (patch.handover?.phase === 'stopped') throw new Error('disk full'); return real(id, patch); }) as any);
     await handOver('a', 'slot_c');
     spy.mockRestore();
     h.app = false;

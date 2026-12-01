@@ -26,7 +26,7 @@ import {
 } from './switchSql';
 import {
   clusterSql, DbStop, ensureMainGeneration, finishUnconnectedHandover, finishWaitingHandover, handedOverNoAddress, handoverNoAddress, LaneOutcome, mainAdmission, metaSql, noticeRefusal, ownGeneration,
-  provenMaintenance, runGuarded, runLane, sentence, setReceiveStep, stopAndReadDb, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
+  provenMaintenance, runGuarded, runLane, sentence, setReceiveStep, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
 } from './fleetSwitch';
 import { FleetDbReceive, InstanceConfig, JoinAddress } from '../types';
 
@@ -761,7 +761,7 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
   const compared = meta ? withoutAddresses(meta.counts) : null;
   const checked = compared ? `${Object.keys(compared).length} tables and ${Object.values(compared).reduce((a, b) => a + b, 0)} rows` : 'every table';
   let text = `The database was pushed to ${machine} and checked: ${checked}, with the same counts and checksums on both.`;
-  text += ` ${machine} is the main now (generation ${target}); choose Running in its State window to start the bot there. This machine now rebuilds itself as a copy of ${machine}; a dump of its database from before the push is kept with the backups (${file || 'none'}).`;
+  text += ` ${machine} is the main now (generation ${target}); choose Running in its State window, then press Start there if the bot is still stopped. This machine now rebuilds itself as a copy of ${machine}; a dump of its database from before the push is kept with the backups (${file || 'none'}).`;
   if (doneError) text += ` The manager could not record this (${doneError}); press the same button again to finish recording it.`;
   let stopped = true;
   if (await containerManager.appContainerRunning(botId) === true) {
@@ -787,7 +787,7 @@ async function sendPush(inst: InstanceConfig, code: MoveCode, pem: string, p: Pu
   const botId = inst.id;
   const user = inst.fleetDb!.user;
   const machine = code.machine;
-  const marked = saveSwitch(botId, { handover: { mode: 'push', machine, host: code.host, port: code.port, generation: p.target, file: p.file, phase: 'pushing', at: new Date().toISOString() } });
+  const marked = saveSwitch(botId, { handover: { mode: 'push', machine, host: code.host, port: code.port, generation: p.target, file: p.file, phase: 'pushing', at: new Date().toISOString() }, laneStoppedAt: null });
   if (marked) return { outcome: refusal(`The push could not be recorded (${marked}); the dump ${p.file} was kept and nothing was pushed`, 500), safetyDump: p.file };
   p.admit();
   const fail = (text: string) => {
@@ -913,7 +913,7 @@ export async function moveOut(botId: string, confirm: boolean): Promise<LaneOutc
   if (marked) return refusal(`The move could not be recorded (${marked}); the dump ${file} was kept and nothing else was changed`, 500);
   let text = `The backup ${file} is ready and is downloading. Upload it in the other machine's manager (Upload a backup in the bot's Database window), then restore it there with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
   if (await containerManager.appContainerRunning(botId) === true) {
-    const stop = await containerManager.stopBotInOp(botId, 'move-out');
+    const stop = await stopBotForLane(botId, 'move-out');
     if (!stop.success && stop.error !== 'Bot is not running') text += ` The bot here did not stop (${stop.error}); stop it, then press Rejoin as a copy.`;
   }
   return { success: true, text, file };

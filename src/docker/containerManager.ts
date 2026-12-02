@@ -1856,10 +1856,21 @@ const DB_DATA_MOUNT = '/var/lib/postgresql/data';
  * dataVolume: the container is created first and started only when docker shows its data folder on this volume, and
  * nothing is written into it unless docker shows the same after the start. A stop at the read after the start answers
  * `ran`, whether the container ran before the start (null: docker did not say), and `started` true only when it did not.
+ * fence: the owner of the write fence a lane that dumps before it destroys starts the database under. The fence is
+ * written into the volume first, so a server that starts (or restarts) reads it before its first connection; a running
+ * container gets it only when it holds no fence layer or only this lane's (startFenceMayWrite), else nothing is written
+ * and no `fence` is answered, and it is not recreated (--no-recreate); a restarting container counts as stopped. Once
+ * the database answers, fenceLayers must show both layers naming this owner, and on a running one no TCP login may get
+ * in. A started database whose read-back fails and that runs from another volume has the fence stripped from the
+ * recorded volume (no `fence` when that worked, else 'volume'). `fence` answers what stands: 'held',
+ * both layers in force; 'volume', a stopped container's start failed after the write, so the layers stand in its volume
+ * unread; 'files', the layers are in the volume of a database that did not load them (a running one, or one that
+ * answered without them), so the lane lifts them. The start's role provisioning and generation write are skipped:
+ * they write, and the lane only dumps.
  */
 export async function startFleetDbSidecar(
-  botId: string, opts: { retireRetry?: boolean; handedOver?: boolean; dataVolume?: string } = {},
-): Promise<LaneResult & { mount?: DataMountStop; started?: boolean; ran?: boolean | null }> {
+  botId: string, opts: { retireRetry?: boolean; handedOver?: boolean; dataVolume?: string; fence?: string } = {},
+): Promise<LaneResult & { mount?: DataMountStop; started?: boolean; ran?: boolean | null; fence?: 'held' | 'files' | 'volume' }> {
   const instance = getBot(botId);
   const fleetDb = instance?.fleetDb;
   if (!instance || !fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
@@ -1886,6 +1897,29 @@ export async function startFleetDbSidecar(
     return mount && { success: false, error: `docker did not show the database container on the volume ${volume}`, mount };
   };
   let ran: boolean | null = null;
+  let keepRunning = false;
+  let fenceWritten = false;
+  // A stopped container that fails to come up holds the fence in its volume unread; a running one never loaded it.
+  const fenced = () => (fenceWritten ? { fence: keepRunning ? 'files' as const : 'volume' as const } : {});
+  if (opts.fence !== undefined) {
+    // Imported here: dbLogin reaches this module through fleetReplication.
+    const state = await (await import('../instance/dbLogin')).sidecarState(fleetDb.containerName);
+    if (state === null) return { success: false, error: 'docker did not say whether the database container runs, so the write fence was not written and nothing was started' };
+    // A restarting container answers no psql, and its server reads the files when it comes up, as a stopped one does.
+    const running = state === 'running';
+    keepRunning = running;
+    const volume = dockerClient.volumeState(fleetDb.volume);
+    if (volume !== 'exists') {
+      return { success: false, error: volume === 'absent' ? `the volume ${fleetDb.volume} does not exist, so nothing was started` : `docker did not say whether the volume ${fleetDb.volume} exists, so the write fence was not written and nothing was started` };
+    }
+    // Imported here: fleetBackup imports this module.
+    const fleetBackup = await import('../instance/fleetBackup');
+    if (!running || fleetBackup.startFenceMayWrite(await fleetBackup.fenceLayers(fleetDb), opts.fence)) {
+      const written = await fleetBackup.writeStartFence(botId, fleetDb, opts.fence);
+      if (written) return { success: false, error: written };
+      fenceWritten = true;
+    }
+  }
   try {
     if (expected !== undefined) {
       await execAsync(`docker compose -f "${composePath}" -p "${appName}" up --no-start ${service}`);
@@ -1893,9 +1927,9 @@ export async function startFleetDbSidecar(
       if (stop) return { ...stop, started: false };
       ran = await containerRunningExact(fleetDb.containerName);
     }
-    await execAsync(`docker compose -f "${composePath}" -p "${appName}" up -d ${service}`);
+    await execAsync(`docker compose -f "${composePath}" -p "${appName}" up -d${keepRunning ? ' --no-recreate' : ''} ${service}`);
   } catch (err) {
-    return { success: false, error: String(err) };
+    return { success: false, error: String(err), ...fenced() };
   }
   if (expected !== undefined) {
     const stop = mountStop(expected);
@@ -1913,10 +1947,27 @@ export async function startFleetDbSidecar(
     // Imported here: dbLogin reaches this module through fleetReplication.
     const role = await (await import('../instance/dbLogin')).ensureManagerDbRole({ container: fleetDb.containerName, user: fleetDb.user });
     if (!role.ok) console.warn(`[ContainerManager] ${botId}: the manager's database role dbm_admin could not be confirmed: ${role.error}`);
-    else if (await provisionAtStart(botId, deadline)) await (await import('../instance/fleetSwitch')).ensureMainGeneration(botId);
-    return { success: true };
+    else if (opts.fence === undefined && await provisionAtStart(botId, deadline)) await (await import('../instance/fleetSwitch')).ensureMainGeneration(botId);
+    if (opts.fence === undefined || !fenceWritten) return { success: true };
+    const fleetBackup = await import('../instance/fleetBackup');
+    const layers = await fleetBackup.fenceLayers(fleetDb);
+    const own = !!layers && layers.readOnly && layers.hba && layers.ownerFile === opts.fence && layers.hbaOwner === opts.fence;
+    // A running server reads pg_hba from the file only at a reload, and fenceLayers reads the file: a TCP login tells.
+    if (own && (!keepRunning || !await fleetBackup.tcpOpen(fleetDb))) return { success: true, fence: 'held' };
+    if (keepRunning) return { success: true, fence: 'files' };
+    const read = !layers ? 'its fence settings could not be read'
+      : `read-only ${layers.readOnly ? 'on' : 'off'}, owner file '${layers.ownerFile}', ${layers.hba ? `pg_hba fence lines of ${layers.hbaOwner ?? 'no single lane'}` : 'no pg_hba fence lines'}`;
+    const unread = `the database started, but the write fence written into the volume ${fleetDb.volume} did not read back in force (${read})`;
+    // A container on another volume: a lift through it never reaches the recorded volume's files.
+    const mount = dataMountStop(dockerClient.containerMounts(fleetDb.containerName, DB_DATA_MOUNT), fleetDb.volume);
+    if (mount && !('error' in mount)) {
+      const where = 'gone' in mount ? 'its container is gone' : `docker shows its data folder on ${mount.mounts.join(', ') || 'no mount'}, not the volume ${fleetDb.volume}`;
+      const strip = await fleetBackup.stripStartFenceFromVolume(fleetDb, opts.fence);
+      return { success: false, error: `${unread}, and ${where}; ${strip.text}, so it was not dumped`, ...(strip.removed ? {} : { fence: 'volume' as const }) };
+    }
+    return { success: false, error: `${unread}, so it was not dumped`, fence: 'files' };
   }
-  return { success: false, error: 'database did not become ready within 30 seconds' };
+  return { success: false, error: 'database did not become ready within 30 seconds', ...fenced() };
 }
 
 /** Stop only the managed database sidecar, by its compose service; the app service is left as it is. */

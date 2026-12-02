@@ -12,7 +12,7 @@ import { callAppHook, AppHookResult } from './appHookClient';
 import * as dbLogin from './dbLogin';
 import { postgresBackend } from './dataPlace';
 import * as fleetBackup from './fleetBackup';
-import { fenceOwnerLane, fenceOwnerText } from './fleetBackupGuards';
+import { destroyLaneWayOut, fenceOwnerLane, fenceOwnerText, keepWayOut } from './fleetBackupGuards';
 import { randomBytes } from 'crypto';
 import {
   CLAIM_CLOCK_READ_SQL, hasSwitchMark, parseClaimClock, parseSaveOrderWritten, parseSaveRows, runningOpenSql, SAVE_READ_SQL, saveOrderSql, SaveOrderWritten,
@@ -67,13 +67,12 @@ export function fenceWords(f: FenceFound): { owned: boolean; state: string; reme
   const lane = fenceOwnerLane(f.owner ?? null);
   const remedy = f.persisted === false ? "its read-only setting is not saved in the database's configuration, so restarting the instance clears it"
     : lane === 'restore' ? 'with the bot in Maintenance or Off, run a restore again to lift the fence'
-    : lane === 'reseed' ? 'retrying the re-seed retries the lift'
-    : lane === 'decommission' ? 'running the decommission again retries the lift'
+    : lane === 'reseed' || lane === 'decommission' ? destroyLaneWayOut(lane)
     : null;
+  const keep = keepWayOut();
   const retry = f.persisted === false ? 'Restart the instance'
     : lane === 'restore' ? 'With the bot in Maintenance or Off, run a restore again to lift the fence'
-    : lane === 'reseed' ? 'Retry the re-seed'
-    : lane === 'decommission' ? 'Run the decommission again'
+    : lane === 'reseed' || lane === 'decommission' ? `${keep.charAt(0).toUpperCase()}${keep.slice(1)}`
     : null;
   if (!lane) return { owned: false, state: 'this manager cannot tell which step left it so', remedy, retry };
   return { owned: true, state: `a write fence of ${fenceOwnerText(f.owner ?? null)}`, remedy, retry };

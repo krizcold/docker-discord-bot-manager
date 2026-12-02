@@ -70,7 +70,7 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
     runningNonSidecarContainers: async () => [],
     runningInstanceContainers: async (id: string) => (real.getBot(id)?.status === 'running' && !pg.events.includes(`stop:${id}`) ? [`${id}-app`] : []),
     deployedComposeExists: () => true,
-    startFleetDbSidecar: async () => { pg.events.push('sidecar-up'); return { success: true }; },
+    startFleetDbSidecar: async () => { pg.events.push('sidecar-up'); return { success: true, fence: 'held' as const }; },
     stopBot: async (id: string) => { pg.events.push(`stop:${id}`); return { success: true }; },
     startBot: async (id: string) => {
       pg.events.push(`start:${id}`);
@@ -264,12 +264,13 @@ describe('R8-J6: the decommission takes its safety dump under the write fence', 
     expect(pg.events).not.toContain('retire');
   });
 
-  it('a failed dump under the fence refuses and lifts the fence', async () => {
+  it('a failed dump under the fence refuses and leaves the fence on (NM50)', async () => {
     pg.dumpFails = true;
     const r = await decommissionFleetDb('a');
     expect(r.success).toBe(false);
     expect(r.error).toMatch(/nothing was destroyed/);
-    expect(at('lift')).toBeGreaterThan(at('dump'));
+    expect(r.error).toMatch(/the write fence of a decommission stays on/);
+    expect(pg.events).not.toContain('lift');
     expect(pg.events).not.toContain('retire');
   });
 
@@ -281,22 +282,21 @@ describe('R8-J6: the decommission takes its safety dump under the write fence', 
     expect(at('lift')).toBeGreaterThan(at('retire'));
   });
 
-  it('a fence stuck after a failed dump names a decommission, not a restore, as the retry', async () => {
+  it('a fence kept after a failed dump names a decommission, not a restore, as the retry', async () => {
     pg.dumpFails = true;
-    pg.liftFails = true;
     const r = await decommissionFleetDb('a');
-    expect(r.error).toMatch(/running the decommission again retries the lift/);
-    expect(r.error).not.toMatch(/restore/);
-    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/running the decommission again retries the lift/);
-    expect(fleetBackup.getFleetFenceStuck('a')).not.toMatch(/restore/);
+    expect(r.error).toMatch(/running the decommission again takes it over/);
+    expect(r.error).not.toMatch(/a restore again/);
+    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/running the decommission again takes it over/);
+    expect(fleetBackup.getFleetFenceStuck('a')).not.toMatch(/a restore again/);
   });
 
   it('a fence stuck after a failed teardown names a decommission as the retry', async () => {
     pg.retireFails = true;
     pg.liftFails = true;
     const r = await decommissionFleetDb('a');
-    expect(r.error).toMatch(/running the decommission again retries the lift/);
-    expect(r.error).not.toMatch(/restore/);
+    expect(r.error).toMatch(/running the decommission again takes it over and deletes this database once its dump is taken/);
+    expect(r.error).not.toMatch(/a restore again/);
   });
 });
 
@@ -322,7 +322,8 @@ describe('R1-J37 and R8-J6: a stale-primary re-seed destroys only after a fenced
     expect(await start()).toMatchObject({ success: true });
     const bot = await settled();
     expect(pg.events).not.toContain('retire');
-    expect(at('lift')).toBeGreaterThan(at('dump'));
+    expect(pg.events).not.toContain('lift');
+    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/the write fence of a re-seed stays on/);
     expect(bot.fleetDbReplicaSeed?.committed).not.toBe(true);
     expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/safety dump/);
     expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/nothing was destroyed/);
@@ -345,15 +346,14 @@ describe('R1-J37 and R8-J6: a stale-primary re-seed destroys only after a fenced
     expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/could not retire/);
   });
 
-  it('a fence stuck after a failed dump names a re-seed, not a restore, as the retry', async () => {
+  it('a fence kept after a failed dump names a re-seed, not a restore, as the retry', async () => {
     pg.dumpFails = true;
-    pg.liftFails = true;
     expect(await start()).toMatchObject({ success: true });
     const bot = await settled();
-    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/retrying the re-seed retries the lift/);
-    expect(bot.fleetDbReplicaSeed?.lastError).not.toMatch(/restore/);
-    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/retrying the re-seed retries the lift/);
-    expect(fleetBackup.getFleetFenceStuck('a')).not.toMatch(/restore/);
+    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/rejoining as a copy again takes it over/);
+    expect(bot.fleetDbReplicaSeed?.lastError).not.toMatch(/a restore again/);
+    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/rejoining as a copy again takes it over/);
+    expect(fleetBackup.getFleetFenceStuck('a')).not.toMatch(/a restore again/);
   });
 });
 

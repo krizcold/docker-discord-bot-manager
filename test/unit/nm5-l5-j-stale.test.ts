@@ -192,7 +192,7 @@ describe('the stale-primary re-seed, its join and its dump', () => {
     withNotice();
     expect(await reseedStalePrimary(containerManager.getBot('a')!, CODE, 'standby.invalid', 5440, true)).toMatchObject({ success: true });
     await finished();
-    expect(tmp.sidecarOpts).toEqual([{ retireRetry: true, handedOver: true }]);
+    expect(tmp.sidecarOpts).toEqual([{ retireRetry: true, handedOver: true, fence: expect.stringMatching(/^reseed:\d+$/) }]);
     expect(fleetBackup.shownRestoreNoticeFile('a')).toBeNull();
   });
 

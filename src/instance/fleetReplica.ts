@@ -1670,9 +1670,13 @@ export async function reseedStalePrimary(
         if (volState === 'exists') {
           const reminted = await remintedVolumeRefusal(fleetDb);
           if (reminted) throw new Error(`nothing was destroyed: ${reminted}`);
-          const started = await containerManager.startFleetDbSidecar(instance.id, { retireRetry: true, handedOver: true });
-          if (!started.success) throw new Error(`the database did not come up for the safety dump, so nothing was destroyed: ${started.error}`);
-          const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-reseed-', 'a re-seed', RESEED_LIFT_REMEDY, fenceOwner);
+          const started = await containerManager.startFleetDbSidecar(instance.id, { retireRetry: true, handedOver: true, fence: fenceOwner });
+          if (!started.success) {
+            const note = started.fence === 'volume' ? fleetBackup.keptLaneFence(instance.id, fleetDb, 'a re-seed', RESEED_LIFT_REMEDY, true)
+              : started.fence === 'files' ? await liftFenceLeftStanding(instance.id, fleetDb, fenceOwner, 'a re-seed', RESEED_LIFT_REMEDY) : '';
+            throw new Error(`the database did not come up for the safety dump, so nothing was destroyed: ${started.error}${note}`);
+          }
+          const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-reseed-', 'a re-seed', RESEED_LIFT_REMEDY, fenceOwner, started.fence);
           if (!dump.success) throw new Error(`the safety dump failed, so nothing was destroyed: ${dump.error}`);
           fenced = true;
           ctx.safetyDump = dump.file;
@@ -1807,9 +1811,10 @@ async function pushReceiverRefusal(instance: InstanceConfig, dsn: ParsedDsn, tar
   return Number(count) > 0 ? null : `the database this machine pushed to holds generation ${generation}, but no record that the push finished there, so the manager can't confirm that it holds this machine's data`;
 }
 
-const RESEED_LIFT_REMEDY = 'retrying the re-seed retries the lift';
+// A re-seed or a decommission run again takes a fence over and deletes the database; it never lifts the fence.
+const RESEED_LIFT_REMEDY = fleetBackupGuards.destroyLaneWayOut('reseed');
 const RESEED_BUSY_REFUSAL = "A dump, restore or replication change is running on this instance's database, so the re-seed was refused and nothing was changed; wait for it to finish, then re-seed again";
-const DECOMMISSION_LIFT_REMEDY = 'running the decommission again retries the lift';
+const DECOMMISSION_LIFT_REMEDY = fleetBackupGuards.destroyLaneWayOut('decommission');
 
 /**
  * Lift a lane's write fence after its destroy was refused. The volume is asked
@@ -1885,13 +1890,15 @@ export async function decommissionFleetDb(
           if (reminted) return { success: false, error: `Refused, nothing was destroyed: ${reminted}` };
           // The permit. Stopping the instance took the sidecar down with its
           // compose project, so it comes back up alone to be dumped at all.
-          const started = await containerManager.startFleetDbSidecar(instance.id, { retireRetry: true });
+          // Under the write fence from its first connection, so a writer this manager cannot see (another machine's
+          // worker) cannot land a row the dump misses.
+          const started = await containerManager.startFleetDbSidecar(instance.id, { retireRetry: true, fence: fenceOwner });
           if (!started.success) {
-            return { success: false, error: `Refused, nothing was destroyed: the database did not come up for the pre-decommission dump: ${started.error}. If its container started, it was left running alone for inspection` };
+            const note = started.fence === 'volume' ? fleetBackup.keptLaneFence(instance.id, instance.fleetDb, 'a decommission', DECOMMISSION_LIFT_REMEDY, true)
+              : started.fence === 'files' ? await liftFenceLeftStanding(instance.id, instance.fleetDb, fenceOwner, 'a decommission', DECOMMISSION_LIFT_REMEDY) : '';
+            return { success: false, error: `Refused, nothing was destroyed: the database did not come up for the pre-decommission dump: ${started.error}${note}. If its container started, it was left running alone for inspection` };
           }
-          // Under the write fence, so a writer this manager cannot see (another
-          // machine's worker) cannot land a row the dump misses.
-          const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-decommission-', 'a decommission', DECOMMISSION_LIFT_REMEDY, fenceOwner);
+          const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-decommission-', 'a decommission', DECOMMISSION_LIFT_REMEDY, fenceOwner, started.fence);
           if (!dump.success) {
             return { success: false, error: `Refused, nothing was destroyed: the pre-decommission dump failed: ${dump.error}. The database was left running alone for inspection` };
           }

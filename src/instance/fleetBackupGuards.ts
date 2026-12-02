@@ -69,6 +69,20 @@ const LANE_WORDS: Record<FenceLane, string> = {
   restore: 'a restore', reseed: 'a re-seed', decommission: 'a decommission', migrate: 'a migration',
 };
 
+/** How an operator lifts a write fence by hand, as a clause: from inside the container, since the fence refuses every TCP login. */
+export const HAND_LIFT = `lift it by hand from inside the database container, since the fence refuses every TCP connection: open psql as dbm_admin over the local socket (docker exec -it <database container> psql -U dbm_admin -d postgres) and run SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE, ALTER SYSTEM RESET default_transaction_read_only and SELECT pg_reload_conf(); then, as root in the container (docker exec -u root <database container> sh), remove the lines ending in ${WRITE_FENCE_MARK} from /var/lib/postgresql/data/pg_hba.conf and the file /var/lib/postgresql/data/${FENCE_OWNER_FILE}, and run SELECT pg_reload_conf() in psql again`;
+
+/** The ways out of a fence a re-seed or a decommission left on: neither lane lifts it when it finishes, it deletes the database. */
+export function destroyLaneWayOut(lane: 'reseed' | 'decommission'): string {
+  const again = lane === 'reseed' ? 'rejoining as a copy again' : 'running the decommission again';
+  return `${again} takes it over and deletes this database once its dump is taken; ${keepWayOut()}`;
+}
+
+/** The ways out that keep the database: the hand lift keeps its data; a restore also lifts the fence but replaces the data. */
+export function keepWayOut(): string {
+  return `to keep its data as it is, ${HAND_LIFT}; a restore of a dump with the bot in Maintenance or Off also lifts the fence when it ends, but replaces the data with the dump's`;
+}
+
 /** The owner as the operator reads it: the lane and when its run started; null names no lane of this manager. */
 export function fenceOwnerText(owner: string | null): string {
   const m = owner ? OWNER_RE.exec(owner) : null;

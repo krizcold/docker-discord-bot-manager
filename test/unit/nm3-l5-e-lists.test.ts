@@ -255,7 +255,7 @@ describe('computeEnvList', () => {
   });
 
   it('reaches a main on this manager by its container', () => {
-    writeRegistry({}, { m: base({ id: 'm', sanitizedName: 'm', fleetJoin: undefined, fleetDb: { containerName: 'm-fleet-postgres', replication: { publicHost: 'main.invalid', hostPort: 15432 } } }) });
+    writeRegistry({}, { m: base({ id: 'm', sanitizedName: 'm', fleetJoin: undefined, fleetDb: { containerName: 'm-fleet-postgres', db: 'smdb', replication: { publicHost: 'main.invalid', hostPort: 15432 } } }) });
     const list = computeEnvList(bot())!;
     expect(list).toHaveLength(1);
     expect(list[0]).toContain('@m-fleet-postgres:5432/');

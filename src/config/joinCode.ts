@@ -174,7 +174,8 @@ export interface AddressListInput {
   /** A database on this machine (this machine's copy): its container name, and the address other machines know it by. */
   local?: { container: string; host?: string; port?: number };
   main: ListAddress & { container?: string };
-  others: ListAddress[];
+  /** `container`: the database runs on this machine, and the bot reaches it there by that name. */
+  others: Array<ListAddress & { container?: string }>;
 }
 
 function localUrl(app: JoinLogin, container: string, db: string): string {
@@ -209,7 +210,12 @@ export function addressList(input: AddressListInput): string[] {
   for (const a of rest) {
     if (seen.has(key(a.host, a.port))) continue;
     seen.add(key(a.host, a.port));
-    out.push(remoteUrl(input.app, a, input.db, input.certDir));
+    if (a.container) {
+      seen.add(key(a.container, 5432));
+      out.push(localUrl(input.app, a.container, input.db));
+    } else {
+      out.push(remoteUrl(input.app, a, input.db, input.certDir));
+    }
   }
   return out;
 }

@@ -532,6 +532,32 @@ function rowFp(row: JoinAddress | undefined): string | null {
   try { return row ? certFingerprint(row.cert) : null; } catch { return null; }
 }
 
+/**
+ * The container of a database of the member's bot on this manager that other machines know by this address (the
+ * address its own row in the main's list carries), or null. A bot reaches it by that name on the shared Docker network:
+ * a container on the same host may not reach the host's own public address. The entry has no certificate check, so only
+ * a database of the same bot is taken: the same app (its capability record) and database name, and for a copy the system
+ * id its join recorded. A main's record holds no system id, so a main of another fleet of the same bot at a stale
+ * address is not told apart.
+ */
+export function localDatabaseAt(member: InstanceConfig, db: string, addr: { host: string; port: number }): string | null {
+  const app = findAppCapabilities(member.sourceUrl);
+  if (!app) return null;
+  for (const b of containerManager.getAllBots()) {
+    if (findAppCapabilities(b.sourceUrl) !== app) continue;
+    const m = b.fleetDb;
+    const r = m?.replication;
+    if (m && r && !m.retiringAt && m.db === db && sameAddress({ host: r.publicHost, port: r.hostPort }, addr)) return m.containerName;
+    const c = b.fleetDbReplica;
+    const sameSystem = !!b.fleetJoin?.systemId && b.fleetJoin.systemId === member.fleetJoin?.systemId;
+    if (c?.publicHost && c.hostPort && c.copyCleared !== true && typeof c.seededAt === 'number' && c.db === db && sameSystem
+      && sameAddress({ host: c.publicHost, port: c.hostPort }, addr)) {
+      return c.containerName;
+    }
+  }
+  return null;
+}
+
 /** The list the bot gets, from the registry alone; null when the stored code cannot be read or the instance holds the main itself. */
 export function computeEnvList(instance: InstanceConfig): string[] | null {
   if (instance.fleetDb) return null;
@@ -542,10 +568,13 @@ export function computeEnvList(instance: InstanceConfig): string[] | null {
   const local = rec && rec.copyCleared !== true && typeof rec.seededAt === 'number'
     ? { container: rec.containerName, ...(rec.publicHost && rec.hostPort ? { host: rec.publicHost, port: rec.hostPort } : {}) }
     : undefined;
-  const sameMain = sameManagerMain(code);
+  const mainHere = localDatabaseAt(instance, code.db, code);
   // A list read from another machine can name a newer certificate of the code's own host than the code does.
   const mainRow = join.readFrom ? (join.addresses ?? []).find(a => sameAddress(a, code)) : undefined;
   const others = (join.addresses ?? []).flatMap(a => {
+    // A database reached by its container needs no certificate, so its row stays when the certificate does not read.
+    const container = localDatabaseAt(instance, code.db, a);
+    if (container) return [{ host: a.host, port: a.port, fp: '', container }];
     try { return [{ host: a.host, port: a.port, fp: certFingerprint(a.cert) }]; } catch { return []; }
   });
   return addressList({
@@ -553,7 +582,7 @@ export function computeEnvList(instance: InstanceConfig): string[] | null {
     db: code.db,
     certDir: `${appDataPath(instance)}/db-certs`,
     local,
-    main: { host: code.host, port: code.port, fp: rowFp(mainRow) ?? code.fp, ...(sameMain?.fleetDb ? { container: sameMain.fleetDb.containerName } : {}) },
+    main: { host: code.host, port: code.port, fp: rowFp(mainRow) ?? code.fp, ...(mainHere ? { container: mainHere } : {}) },
     others,
   });
 }

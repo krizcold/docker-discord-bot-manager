@@ -1896,7 +1896,7 @@ export async function decommissionFleetDb(
           if (!started.success) {
             const note = started.fence === 'volume' ? fleetBackup.keptLaneFence(instance.id, instance.fleetDb, 'a decommission', DECOMMISSION_LIFT_REMEDY, true)
               : started.fence === 'files' ? await liftFenceLeftStanding(instance.id, instance.fleetDb, fenceOwner, 'a decommission', DECOMMISSION_LIFT_REMEDY) : '';
-            return { success: false, error: `Refused, nothing was destroyed: the database did not come up for the pre-decommission dump: ${started.error}${note}. If its container started, it was left running alone for inspection` };
+            return { success: false, error: `Refused, nothing was destroyed: the database did not come up for the pre-decommission dump: ${started.error}${note}${started.containerTold ? '' : '. If its container started, it was left running alone for inspection'}` };
           }
           const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-decommission-', 'a decommission', DECOMMISSION_LIFT_REMEDY, fenceOwner, started.fence);
           if (!dump.success) {

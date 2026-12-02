@@ -147,6 +147,12 @@ vi.mock('child_process', async (importOriginal) => {
         if (line.includes('{{.State.Restarting}}')) return done(true, `${st.running} ${st.running && st.restarting}\n`);
         return done(true, st.running ? 'true\n' : 'false\n');
       }
+      if (args[0] === 'stop' && args[args.length - 1] === 'bot-a-postgres') {
+        st.log.push('stop');
+        st.running = false;
+        st.live = { readOnly: false, hba: false };
+        return done(true, 'bot-a-postgres\n');
+      }
       if (args[0] === 'volume' && args[1] === 'inspect') {
         if (args[args.length - 1].endsWith('-replica-data')) return done(false, '', 'Error: No such volume');
         return st.volume === 'exists' ? done(true, '[]') : done(false, '', st.volume === 'absent' ? 'Error: No such volume' : 'daemon down');
@@ -361,7 +367,7 @@ describe('NM50 review 2: the way-out texts', () => {
   it('W1: to keep the data the hand lift, run inside the container over the socket; a restore also lifts the fence but replaces the data', async () => {
     const { keepWayOut, destroyLaneWayOut, HAND_LIFT } = await import('../../src/instance/fleetBackupGuards');
     const { fenceWords } = await import('../../src/instance/maintenance');
-    expect(HAND_LIFT).toMatch(/^lift it by hand from inside the database container, since the fence refuses every TCP connection: open psql as dbm_admin over the local socket \(docker exec -it <database container> psql -U dbm_admin -d postgres\)/);
+    expect(HAND_LIFT).toMatch(/^lift it by hand from inside the database container \(the fence's pg_hba lines, while they stand, refuse every TCP login except a copy's replication; its read-only layer refuses writes until a session sets READ WRITE\): open psql as dbm_admin over the local socket \(docker exec -it <database container> psql -U dbm_admin -d postgres\)/);
     expect(HAND_LIFT).toContain('as root in the container (docker exec -u root <database container> sh), remove the lines ending in # smdb-write-fence from /var/lib/postgresql/data/pg_hba.conf');
     expect(keepWayOut()).toBe(`to keep its data as it is, ${HAND_LIFT}; a restore of a dump with the bot in Maintenance or Off also lifts the fence when it ends, but replaces the data with the dump's`);
     expect(destroyLaneWayOut('decommission')).toBe(`running the decommission again takes it over and deletes this database once its dump is taken; ${keepWayOut()}`);
@@ -468,7 +474,8 @@ describe('NM50 startFleetDbSidecar with a fence', () => {
     st.mounts = ['volume bot-a-other'];
     expect(await containerManager.startFleetDbSidecar('a', { fence: OWNER })).toEqual({
       success: false,
-      error: "the database started, but the write fence written into the volume bot-a-pgdata did not read back in force (read-only off, owner file 'decommission:1796000000000', pg_hba fence lines of decommission:1796000000000), and docker shows its data folder on volume bot-a-other, not the volume bot-a-pgdata; the write fence written into the volume bot-a-pgdata was removed from it again, so it was not dumped",
+      error: "the database started, but the write fence written into the volume bot-a-pgdata did not read back in force (read-only off, owner file 'decommission:1796000000000', pg_hba fence lines of decommission:1796000000000), and docker shows its data folder on volume bot-a-other, not the volume bot-a-pgdata, so it was not dumped; the container bot-a-postgres, which this start brought up, was stopped again; the write fence written into the volume bot-a-pgdata was removed from it again",
+      containerTold: true,
     });
     expect(st.files['pg_hba.conf']).toBe(MANAGED_HBA);
     expect(st.files['smdb-fence-owner']).toBeUndefined();
@@ -609,7 +616,7 @@ describe('NM50 decommission starts the database under the fence', () => {
     st.mounts = ['volume bot-a-other'];
     const r = await decommissionFleetDb('a');
     expect(r.success).toBe(false);
-    expect(r.error).toMatch(/did not read back in force .*, and docker shows its data folder on volume bot-a-other, not the volume bot-a-pgdata; the write fence written into the volume bot-a-pgdata was removed from it again, so it was not dumped\. If its container started/);
+    expect(r.error).toMatch(/did not read back in force .*, and docker shows its data folder on volume bot-a-other, not the volume bot-a-pgdata, so it was not dumped; the container bot-a-postgres, which this start brought up, was stopped again; the write fence written into the volume bot-a-pgdata was removed from it again$/);
     expect(r.error).not.toMatch(/stays (on|written)/);
     expect(st.log.some(e => e.startsWith('dump:'))).toBe(false);
     expect(st.files['pg_hba.conf']).toBe(MANAGED_HBA);

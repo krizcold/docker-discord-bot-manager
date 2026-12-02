@@ -758,22 +758,30 @@ async function liftAndTrack(botId: string, fleetDb: RestoreFleetDb, owner: strin
 
 const fenceSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-/** One TCP login from inside the container: 'open' when it logs in, 'refused' by the loaded pg_hba, else 'unknown'. */
-async function tcpProbe(db: RestoreFleetDb): Promise<'open' | 'refused' | 'unknown'> {
+// Refusals that prove the fence's catch-all reject line is not loaded: pg_hba matched no line, or one that admits.
+const UNFENCED_REFUSAL = /FATAL:\s+.*(authentication failed|does not exist|no pg_hba\.conf entry|not permitted to log in|permission denied for database)|fe_sendauth: no password supplied/;
+
+/**
+ * One TCP login from inside the container: 'open' when it logs in, 'refused' by the fence's pg_hba reject line,
+ * 'denied' when refused for another definite reason (so that line is not loaded), else 'unknown'.
+ */
+async function tcpProbe(db: RestoreFleetDb): Promise<'open' | 'refused' | 'denied' | 'unknown'> {
   const probe = await readDocker(['exec', db.containerName, 'psql', '-X', '-h', '127.0.0.1', '-U', MANAGER_DB_ROLE, '-d', 'postgres', '-w', '-tAc', 'SELECT 1']);
   if (probe.ok) return 'open';
-  return probe.stderr.includes('pg_hba.conf rejects connection') ? 'refused' : 'unknown';
+  if (probe.stderr.includes('pg_hba.conf rejects connection')) return 'refused';
+  return UNFENCED_REFUSAL.test(probe.stderr) ? 'denied' : 'unknown';
 }
 
 /**
- * Whether a TCP login from inside the container is open: true only when one logs in. A probe that neither logs in nor
- * is refused (a timeout, docker, too many clients) is tried again until deadlineMs, then counts as not open.
+ * Whether a TCP login from inside the container is open: true when one logs in or is refused for a reason other than
+ * the fence's pg_hba line. A probe that answers neither way (a timeout, docker, too many clients) is tried again until
+ * deadlineMs, then counts as not open.
  */
 export async function tcpOpen(db: RestoreFleetDb, deadlineMs = fenceTiming.startProbeDeadlineMs): Promise<boolean> {
   const until = Date.now() + deadlineMs;
   for (;;) {
     const probe = await tcpProbe(db);
-    if (probe !== 'unknown') return probe === 'open';
+    if (probe !== 'unknown') return probe !== 'refused';
     if (Date.now() >= until) return false;
     await fenceSleep(fenceTiming.probeGapMs);
   }

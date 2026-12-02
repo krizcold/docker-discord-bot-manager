@@ -1860,9 +1860,10 @@ const DB_DATA_MOUNT = '/var/lib/postgresql/data';
  * written into the volume first, so a server that starts (or restarts) reads it before its first connection; a running
  * container gets it only when it holds no fence layer or only this lane's (startFenceMayWrite), else nothing is written
  * and no `fence` is answered, and it is not recreated (--no-recreate); a restarting container counts as stopped. Once
- * the database answers, fenceLayers must show both layers naming this owner, and on a running one no TCP login may get
- * in. A started database whose read-back fails and that runs from another volume has the fence stripped from the
- * recorded volume (no `fence` when that worked, else 'volume'). `fence` answers what stands: 'held',
+ * the database answers, fenceLayers must show both layers naming this owner, and on one that was not stopped no TCP
+ * login may get in. A started database whose read-back fails and that runs from another volume has the fence stripped
+ * from the recorded volume (no `fence` when that worked, else 'volume'), its container is stopped again unless it was
+ * running before, and the reply says what became of it (`containerTold`). `fence` answers what stands: 'held',
  * both layers in force; 'volume', a stopped container's start failed after the write, so the layers stand in its volume
  * unread; 'files', the layers are in the volume of a database that did not load them (a running one, or one that
  * answered without them), so the lane lifts them. The start's role provisioning and generation write are skipped:
@@ -1870,7 +1871,7 @@ const DB_DATA_MOUNT = '/var/lib/postgresql/data';
  */
 export async function startFleetDbSidecar(
   botId: string, opts: { retireRetry?: boolean; handedOver?: boolean; dataVolume?: string; fence?: string } = {},
-): Promise<LaneResult & { mount?: DataMountStop; started?: boolean; ran?: boolean | null; fence?: 'held' | 'files' | 'volume' }> {
+): Promise<LaneResult & { mount?: DataMountStop; started?: boolean; ran?: boolean | null; fence?: 'held' | 'files' | 'volume'; containerTold?: boolean }> {
   const instance = getBot(botId);
   const fleetDb = instance?.fleetDb;
   if (!instance || !fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
@@ -1899,6 +1900,7 @@ export async function startFleetDbSidecar(
   let ran: boolean | null = null;
   let keepRunning = false;
   let fenceWritten = false;
+  let stateBefore: 'running' | 'restarting' | 'stopped' | null = null;
   // A stopped container that fails to come up holds the fence in its volume unread; a running one never loaded it.
   const fenced = () => (fenceWritten ? { fence: keepRunning ? 'files' as const : 'volume' as const } : {});
   if (opts.fence !== undefined) {
@@ -1908,6 +1910,7 @@ export async function startFleetDbSidecar(
     // A restarting container answers no psql, and its server reads the files when it comes up, as a stopped one does.
     const running = state === 'running';
     keepRunning = running;
+    stateBefore = state;
     const volume = dockerClient.volumeState(fleetDb.volume);
     if (volume !== 'exists') {
       return { success: false, error: volume === 'absent' ? `the volume ${fleetDb.volume} does not exist, so nothing was started` : `docker did not say whether the volume ${fleetDb.volume} exists, so the write fence was not written and nothing was started` };
@@ -1952,18 +1955,29 @@ export async function startFleetDbSidecar(
     const fleetBackup = await import('../instance/fleetBackup');
     const layers = await fleetBackup.fenceLayers(fleetDb);
     const own = !!layers && layers.readOnly && layers.hba && layers.ownerFile === opts.fence && layers.hbaOwner === opts.fence;
-    // A running server reads pg_hba from the file only at a reload, and fenceLayers reads the file: a TCP login tells.
-    if (own && (!keepRunning || !await fleetBackup.tcpOpen(fleetDb))) return { success: true, fence: 'held' };
+    // A server that ran before the start may have read pg_hba before its lines were written, and fenceLayers reads the file: a TCP login tells.
+    if (own && (stateBefore === 'stopped' || !await fleetBackup.tcpOpen(fleetDb))) return { success: true, fence: 'held' };
     if (keepRunning) return { success: true, fence: 'files' };
     const read = !layers ? 'its fence settings could not be read'
-      : `read-only ${layers.readOnly ? 'on' : 'off'}, owner file '${layers.ownerFile}', ${layers.hba ? `pg_hba fence lines of ${layers.hbaOwner ?? 'no single lane'}` : 'no pg_hba fence lines'}`;
+      : `read-only ${layers.readOnly ? 'on' : 'off'}, owner file '${layers.ownerFile}', ${layers.hba ? `pg_hba fence lines of ${layers.hbaOwner ?? 'no single lane'}` : 'no pg_hba fence lines'}${own ? ', but a TCP login was not refused by them' : ''}`;
     const unread = `the database started, but the write fence written into the volume ${fleetDb.volume} did not read back in force (${read})`;
     // A container on another volume: a lift through it never reaches the recorded volume's files.
     const mount = dataMountStop(dockerClient.containerMounts(fleetDb.containerName, DB_DATA_MOUNT), fleetDb.volume);
     if (mount && !('error' in mount)) {
-      const where = 'gone' in mount ? 'its container is gone' : `docker shows its data folder on ${mount.mounts.join(', ') || 'no mount'}, not the volume ${fleetDb.volume}`;
+      const gone = 'gone' in mount;
+      const where = gone ? 'its container is gone' : `docker shows its data folder on ${mount.mounts.join(', ') || 'no mount'}, not the volume ${fleetDb.volume}`;
+      const name = fleetDb.containerName;
+      let left = '';
+      // A restarting container that compose recreated on another volume was brought up by this start too.
+      if (!gone && stateBefore !== 'running') {
+        const stop = await stopContainerOutcome(name, 60);
+        left = stop.ok ? `; the container ${name}, which this start brought up, was stopped again`
+          : `; stopping the container ${name}, which this start brought up, failed (${stop.error}), so it ${stop.stillRuns ? 'still runs' : 'may still run'} without the write fence`;
+      } else if (!gone) {
+        left = `; the container ${name} was running before this start and still runs, without the write fence`;
+      }
       const strip = await fleetBackup.stripStartFenceFromVolume(fleetDb, opts.fence);
-      return { success: false, error: `${unread}, and ${where}; ${strip.text}, so it was not dumped`, ...(strip.removed ? {} : { fence: 'volume' as const }) };
+      return { success: false, error: `${unread}, and ${where}, so it was not dumped${left}; ${strip.text}`, containerTold: true, ...(strip.removed ? {} : { fence: 'volume' as const }) };
     }
     return { success: false, error: `${unread}, so it was not dumped`, fence: 'files' };
   }

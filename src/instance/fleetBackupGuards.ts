@@ -69,8 +69,8 @@ const LANE_WORDS: Record<FenceLane, string> = {
   restore: 'a restore', reseed: 'a re-seed', decommission: 'a decommission', migrate: 'a migration',
 };
 
-/** How an operator lifts a write fence by hand, as a clause: from inside the container, since the fence refuses every TCP login. */
-export const HAND_LIFT = `lift it by hand from inside the database container, since the fence refuses every TCP connection: open psql as dbm_admin over the local socket (docker exec -it <database container> psql -U dbm_admin -d postgres) and run SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE, ALTER SYSTEM RESET default_transaction_read_only and SELECT pg_reload_conf(); then, as root in the container (docker exec -u root <database container> sh), remove the lines ending in ${WRITE_FENCE_MARK} from /var/lib/postgresql/data/pg_hba.conf and the file /var/lib/postgresql/data/${FENCE_OWNER_FILE}, and run SELECT pg_reload_conf() in psql again`;
+/** How an operator lifts a write fence by hand, as a clause, true of either layer alone: from inside the container, over its socket. */
+export const HAND_LIFT = `lift it by hand from inside the database container (the fence's pg_hba lines, while they stand, refuse every TCP login except a copy's replication; its read-only layer refuses writes until a session sets READ WRITE): open psql as dbm_admin over the local socket (docker exec -it <database container> psql -U dbm_admin -d postgres) and run SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE, ALTER SYSTEM RESET default_transaction_read_only and SELECT pg_reload_conf(); then, as root in the container (docker exec -u root <database container> sh), remove the lines ending in ${WRITE_FENCE_MARK} from /var/lib/postgresql/data/pg_hba.conf and the file /var/lib/postgresql/data/${FENCE_OWNER_FILE}, and run SELECT pg_reload_conf() in psql again`;
 
 /** The ways out of a fence a re-seed or a decommission left on: neither lane lifts it when it finishes, it deletes the database. */
 export function destroyLaneWayOut(lane: 'reseed' | 'decommission'): string {

@@ -34,7 +34,7 @@ import { alertStep, dmOutcomeText, ownerMessageKey, stampOf, utcText } from './b
 import {
   AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sendAddresses, inRecoveryText, machineNameOf,
   mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PEER_RECOVERY_SQL, PrimaryLogin, probeFailureText, readCopyFacts, registerOwnCopy, runPrimaryClient, seedDsnFor,
-  storedJoin, writeEnvList, joinFleet,
+  storedJoin, currentMainCode, movedMain, writeEnvList, joinFleet,
 } from './fleetJoin';
 import { notifyOwner, withOutcome, type OwnerMessageOutcome } from './backupCheck';
 import { feedStdin } from '../docker/childStdin';
@@ -592,6 +592,8 @@ function joinedSource(instance: InstanceConfig): { ok: true; join: JoinCode } | 
   if (!instance.fleetJoin || (instance.fleetJoin.pending && !instance.fleetJoin.code)) return { ok: false, error: 'This instance has not joined a main yet: paste the main\'s join code first.' };
   const join = storedJoin(instance);
   if (!join) return { ok: false, error: 'The stored join code no longer decrypts (the manager encryption key changed or was lost); paste the join code again.' };
+  const moved = movedMain(instance.fleetJoin);
+  if (moved) return { ok: false, error: `The main was last read at ${moved.machine} (${moved.host}:${moved.port}), not at ${join.host}:${join.port}, which the join code here names, so nothing was changed. Join with the current main's join code first; when ${join.host}:${join.port} is the main again, Join with its join code records that.` };
   return { ok: true, join };
 }
 
@@ -1313,7 +1315,7 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
     }
     const notes: string[] = [];
     const after = containerManager.getBot(instance.id) ?? instance;
-    const join = storedJoin(after);
+    const join = currentMainCode(after);
     if (rec.publicHost && rec.hostPort && join) {
       const shown = await mainCertificate(join);
       const reason = shown.ok ? await deleteAddress(after, join, shown.pem) : shown.reason;
@@ -2031,7 +2033,7 @@ function fleetUrlFromBotEnv(dataDir: string, db: CompanionDbSpec): string | null
  */
 export async function adoptPromotedReplica(
   instance: InstanceConfig,
-  opts: { op?: string; alone?: boolean; restoreNotice?: InstanceConfig['fleetRestoreError']; formerMain?: { machine: string; generation: number } } = {},
+  opts: { op?: string; alone?: boolean; restoreNotice?: InstanceConfig['fleetRestoreError']; formerMain?: { machine: string; generation: number; code?: string } } = {},
 ): Promise<{ success: boolean; error?: string; restartRequired?: boolean; alone?: boolean; flipped?: boolean; addresses?: AddressesOutcome }> {
   const rec = instance.fleetDbReplica;
   if (!rec) return { success: false, error: 'This instance has no standby to adopt' };

@@ -175,6 +175,8 @@ export interface FleetDbTakeover {
   inherit?: { file: string; at: string };
   /** Confirmed over an unchecked receive mark, so the raise expires the copy's shard claims (D18). */
   unchecked?: boolean;
+  /** The machine that was the main when it was last known, when the join code does not name it. */
+  former?: { machine: string; host: string; port: number; cert?: string };
 }
 
 // Replication posture for the managed sidecar (PLAN_REPLICATION.md Stage 1).

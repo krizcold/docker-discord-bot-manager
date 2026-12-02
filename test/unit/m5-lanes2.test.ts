@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CHECKING_REFUSAL, NO_CODE_TEXT, NO_SEED_TEXT, STALE_QUESTION, STALE_RUNNING, STALE_TIP } from '../../src/cli/tui/actions';
 import { innerWidth } from '../../src/cli/tui/app';
 import { wrap } from '../../src/cli/tui/install';
-import { noAnswer, ok, Reply } from './m2-fake';
+import { noAnswer, ok, refused, Reply } from './m2-fake';
 import { copyBot } from './m4-fake';
 import {
   JOIN_CODE, laneAccepted, laneQuestion, laneRefused, MAIN_UP, NO_MAIN_RECORDED, OWN_CODE, rejoinStarted, SAME_HOST, SHARD_CAP, staleSameHost, staleVolume,
@@ -91,6 +91,23 @@ describe('m5 Take over', () => {
     await v.press('y');
     await v.until('Working on mybot');
     expect(calls(f, 'POST', TAKEOVER).map((c) => c.body)).toEqual([{ start: true }, { start: true }, { start: true, confirm: true }]);
+  });
+
+  it('NM48: a question bound to its reads goes back with them, and a changed one is asked again', async () => {
+    const bound = (error: string, confirmRead: string): Reply => refused(409, { success: false, error, needsConfirm: true, confirmRead });
+    const answers: Reply[] = [bound('Take over now? (first read)', 'a'), bound('Take over now? (second read)', 'b'), laneAccepted('op-9')];
+    const f = copyRoutes().on('POST', TAKEOVER, () => answers.shift()!);
+    const v = await toDb(f);
+    await take(v, 'Take over');
+    await v.until('Y Take over');
+    await v.press('y');
+    await v.until('Take over now? (first read)');
+    await v.press('y');
+    await v.until('The question changed; read it again:');
+    await v.until('Take over now? (second read)');
+    await v.press('y');
+    await v.until('Working on mybot');
+    expect(calls(f, 'POST', TAKEOVER).map((c) => c.body)).toEqual([{ start: true }, { start: true, confirm: true, confirmRead: 'a' }, { start: true, confirm: true, confirmRead: 'b' }]);
   });
 
   it('the shard cap refusal comes in the frame; a refusal before admit; no answer', async () => {

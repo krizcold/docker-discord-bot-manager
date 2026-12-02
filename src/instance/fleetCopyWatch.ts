@@ -8,7 +8,7 @@ import * as containerManager from '../docker/containerManager';
 import * as fleetBackupGuards from './fleetBackupGuards';
 import * as fleetReplica from './fleetReplica';
 import {
-  AddressesOutcome, addressesLogText, joinFleet, listSourceText, mainCertificate, mainProbe, machineNameOf, readCopyFacts, refreshDue, refreshJoin, SlotState, storedJoin, writeEnvList,
+  AddressesOutcome, addressesLogText, joinFleet, listSourceText, mainCertificate, mainProbe, machineNameOf, movedMain, readCopyFacts, refreshDue, refreshJoin, SlotState, storedJoin, writeEnvList,
 } from './fleetJoin';
 import { alertStep, dmOutcomeText, ownerMessageKey, utcText } from './backupFiles';
 import { notifyOwner, withOutcome } from './backupCheck';
@@ -33,6 +33,8 @@ export interface VerdictAdmission {
   /** The main's address, for the texts. */
   host: string;
   port: number;
+  /** Where the main was last read, when that is not the join code's address. */
+  moved?: { machine: string; host: string; port: number };
   /** When the copy's last automatic safety dumps were taken. */
   rebuildDumps?: number[];
   /** The stored error of the stopped seed on record, for the three-dump hold's text. */
@@ -58,7 +60,7 @@ export type VerdictMain = { answered: false; reason: string }
 export type Verdict =
   | { kind: 'ok' }
   | { kind: 'unknown'; reason: string }
-  | { kind: 'held'; reason: string; cleared?: true }
+  | { kind: 'held'; reason: string; cleared?: true; join?: true }
   | { kind: 'wait'; reason: string }
   | { kind: 'rebuild'; slot: 'absent' | 'lost' | 'kept' };
 
@@ -67,19 +69,24 @@ export type Verdict =
  * does not stream, the main answers, is not in recovery, has this copy's system id and timeline, is at or past the
  * copy's position, and keeps no slot for it (absent, or lost and inactive), with nothing else running and no
  * operator hold. A copy the manager already cleared holds nothing to protect, so it is rebuilt whatever its slot
- * reads, unless the slot is in use. Any unread fact is `unknown`; any unsafe one is `held` or `wait`.
+ * reads, unless the slot is in use. No copy is rebuilt from an address the main moved away from. Any unread fact is `unknown`; any unsafe one is `held` or `wait`.
  */
 export function rebuildVerdict(admission: VerdictAdmission, copy: VerdictCopy | null, main: VerdictMain | null, now: number): Verdict {
   const where = `${admission.host}:${admission.port}`;
-  const held = (reason: string): Verdict => admission.copyCleared ? { kind: 'held', reason, cleared: true } : { kind: 'held', reason };
+  const held = (reason: string, join = false): Verdict => ({ kind: 'held', reason, ...(admission.copyCleared ? { cleared: true } : {}), ...(join ? { join: true } : {}) });
   if (!admission.copyCleared) {
     if (!copy || !copy.answered) return { kind: 'unknown', reason: copy?.reason ?? "the copy's database did not answer" };
     if (!copy.inRecovery || copy.streaming) return { kind: 'ok' };
   }
-  if (!main || !main.answered) return { kind: 'unknown', reason: main?.reason ?? 'the main was not read' };
+  const lastRead = admission.moved ? `${admission.moved.machine} (${admission.moved.host}:${admission.moved.port})` : '';
+  if (!main || !main.answered) {
+    const reason = main?.reason ?? 'the main was not read';
+    return { kind: 'unknown', reason: lastRead ? `${reason}; the main was last read at ${lastRead}, not at ${where}: Join with the current main's join code, then press Re-seed` : reason };
+  }
   if (main.slot === 'active') return admission.copyCleared ? { kind: 'wait', reason: "the main shows this copy's slot in use" } : { kind: 'ok' };
   if (main.slot === 'kept' && !admission.copyCleared) return { kind: 'ok' };
-  if (main.inRecovery) return held(`the database at ${where} follows another database itself`);
+  if (main.inRecovery) return held(`the database at ${where} follows another database itself${lastRead ? `; the main was last read at ${lastRead}` : ''}`, true);
+  if (lastRead) return held(`the main was last read at ${lastRead}, not at ${where}, which the join code names`, true);
   const ownId = admission.copyCleared ? admission.joinedSystemId : (copy as Extract<VerdictCopy, { answered: true }>).systemId;
   if (!ownId) return { kind: 'unknown', reason: 'the system id the copy was made from is not on record' };
   if (main.systemId !== ownId) {
@@ -114,7 +121,9 @@ export function rebuildVerdict(admission: VerdictAdmission, copy: VerdictCopy | 
  * T-33. A whole copy is held only while its slot reads gone (absent) or invalidated (lost); a copy the manager cleared
  * is held whatever its slot reads, so its line names the deletion instead.
  */
-export function heldText(reason: string, cleared = false): string {
+export function heldText(reason: string, cleared = false, join = false): string {
+  if (join && cleared) return `This copy was deleted by a rebuild or Re-seed that stopped, and it was not rebuilt automatically: ${reason}. Join with the current main's join code, then press Re-seed.`;
+  if (join) return `The database in the join code does not keep this copy's place (its slot is gone or was invalidated), so the copy cannot catch up. It was not rebuilt automatically: ${reason}. Join with the current main's join code, then press Re-seed to rebuild it.`;
   if (cleared) return `This copy was deleted by a rebuild or Re-seed that stopped, and it was not rebuilt automatically: ${reason}. The manager waits for a Re-seed here: press Re-seed to rebuild it.`;
   return `The main no longer keeps this copy's place (its slot is gone or was invalidated), so the copy cannot catch up. It was not rebuilt automatically: ${reason}. Press Re-seed to rebuild it.`;
 }
@@ -125,7 +134,7 @@ export function unknownText(reason: string): string {
 
 /** The panel line of a verdict; null for one that shows nothing. */
 export function verdictText(v: Verdict): string | null {
-  if (v.kind === 'held') return heldText(v.reason, v.cleared === true);
+  if (v.kind === 'held') return heldText(v.reason, v.cleared === true, v.join === true);
   if (v.kind === 'unknown') return unknownText(v.reason);
   return null;
 }
@@ -147,6 +156,7 @@ export async function computeVerdict(instance: InstanceConfig, now: number, opts
   const join = storedJoin(instance);
   if (!join) return { kind: 'wait', reason: 'the stored join code cannot be read' };
   const seed = fleetReplica.seedView(instance);
+  const moved = movedMain(instance.fleetJoin);
   const admission: VerdictAdmission = {
     copyCleared: rec.copyCleared === true,
     heldAt: rec.autoRebuildHeldAt ?? null,
@@ -155,6 +165,7 @@ export async function computeVerdict(instance: InstanceConfig, now: number, opts
     joinedSystemId: instance.fleetJoin?.systemId ?? null,
     host: join.host,
     port: join.port,
+    ...(moved ? { moved } : {}),
     rebuildDumps: rec.rebuildDumps,
     lastRunError: !opts.inLock && seed?.parked ? seed.lastError ?? null : null,
   };
@@ -195,8 +206,10 @@ function noteVerdict(instance: InstanceConfig, v: Verdict): void {
   else if (v.kind === 'unknown') console.warn(`[FleetCopy] ${instance.displayName}: ${text}`);
 }
 
-export function heldMessage(instance: InstanceConfig, reason: string, cleared = false): string {
-  if (cleared) return `The live database copy on ${machineNameOf(instance)} was deleted by a rebuild or Re-seed that stopped, and it was not rebuilt automatically: ${reason}. Its manager waits for a Re-seed: open that machine's manager to press Re-seed.`;
+export function heldMessage(instance: InstanceConfig, reason: string, cleared = false, join = false): string {
+  const open = "Open that machine's manager to Join with the current main's join code, then press Re-seed.";
+  if (cleared) return `The live database copy on ${machineNameOf(instance)} was deleted by a rebuild or Re-seed that stopped, and it was not rebuilt automatically: ${reason}. ${join ? open : "Its manager waits for a Re-seed: open that machine's manager to press Re-seed."}`;
+  if (join) return `The live database copy on ${machineNameOf(instance)} needs a rebuild from the main, and it was not rebuilt automatically: ${reason}. ${open}`;
   return `The live database copy on ${machineNameOf(instance)} needs a rebuild from the main, and it was not rebuilt automatically: ${reason}. Open that machine's manager to press Re-seed.`;
 }
 
@@ -216,7 +229,7 @@ type CaseState = { on: true; text: string } | { on: false } | null;
 function heldCase(v: Verdict | null, hasRecord: boolean, instance: InstanceConfig): CaseState {
   if (!hasRecord) return { on: false };
   if (!v) return null;
-  if (v.kind === 'held') return { on: true, text: heldMessage(instance, v.reason, v.cleared === true) };
+  if (v.kind === 'held') return { on: true, text: heldMessage(instance, v.reason, v.cleared === true, v.join === true) };
   if (v.kind === 'ok' || v.kind === 'rebuild') return { on: false };
   return null;
 }

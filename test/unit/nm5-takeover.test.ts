@@ -51,7 +51,7 @@ beforeEach(() => {
 });
 afterAll(() => fs.rmSync(tmp.dir, { recursive: true, force: true }));
 
-const U_FOLLOW = " This manager checks the old main every 5 minutes; if it runs again as a main, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first.";
+const U_FOLLOW = " This manager checks the old main every 5 minutes; if it runs again as a main below generation 4, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first. If it holds a higher generation (a restore or a switch there that this machine never read), this manager blocks the bot's login here instead. At the same generation, both managers block the bot's login and ask you to choose. While this manager cannot reach the old main, no manager reports two mains: if it still runs, stop its bot there.";
 const P_LEAD = /^This machine is the main now \(generation 4, \d{4}-\d\d-\d\d \d\d:\d\d UTC\): the copy held every change of the old main and was promoted\./;
 
 describe('O3 Take over', () => {
@@ -107,9 +107,12 @@ describe('O3 Take over', () => {
     expect(stored('c').fleetDbReplica.takeover).toBeUndefined();
   });
 
-  it('T7: the handover row names another slot', async () => {
+  it('T7: the handover row names another slot whose machine has no address in the list: asked, not refused (NM48)', async () => {
     fake.dbs['c-pg'].handover = { slot: 'slot_t', machine: 'third.example', generation: 4 };
-    expect((await takeOverMain('c')).text).toBe(`The main was handed over to third.example, not to this copy; take over on third.example's manager${NOTHING}`);
+    const asked = await takeOverMain('c');
+    expect(asked).toMatchObject({ success: false, needsConfirm: true });
+    expect(asked.text).toContain(" The main was being handed over to third.example when this copy last received a change; that machine has no address here, so the manager can't read it; if it took over, taking over here makes two mains.");
+    expect(fake.dbs['c-pg'].recovery).toBe(true);
   });
 
   it('T8 and T9: no handover row asks W-UNPLANNED, and confirm takes over with the copy\'s own generation + 1', async () => {
@@ -815,7 +818,6 @@ describe('T29, T46 to T54: the promoted path, the copies list and the old main k
     ['TK-MAINUP', () => { fake.dbs['c-pg'].handover = null; h.peer = peer('writable', 3); }, 'The main at main.invalid:15432 still answers as the main, so this copy was not promoted.'],
     ['TK-MAINFENCED', () => { fake.dbs['c-pg'].handover = null; h.peer = peer('fenced'); }, 'The main at main.invalid:15432 answers, but refuses every session except replication ('],
     ['TK-MAINCOPY', () => { fake.dbs['c-pg'].handover = null; h.peer = peer('in-recovery'); }, 'The database at main.invalid:15432 now follows another database, so the main moved somewhere else;'],
-    ['TK-OTHER', () => { fake.dbs['c-pg'].handover = { slot: 'slot_t', machine: 'third.example', generation: 4 }; }, 'The main was handed over to third.example, not to this copy;'],
     ['TK-MAINUP-P', () => { promotedCopy(); h.peer = peer('writable', 3); }, 'The main at main.invalid:15432 still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now.'],
     ['TK-MAINFENCED-P', () => { promotedCopy(); h.peer = peer('fenced'); }, 'The main at main.invalid:15432 answers, but refuses every session except replication ('],
   ] as [string, () => void, string | null][])('T70 (D67): confirmUnchecked changes nothing where the take-over is %s: the refusal\'s text, then TK-PUSHED', async (_n, set, first) => {

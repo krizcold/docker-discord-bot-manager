@@ -147,7 +147,7 @@ describe('L5 c: Take over', () => {
 
   it('a withdrawal whose intent write throws keeps the intent and says so', async () => {
     fake.dbs['c-pg'].handover = null;
-    h.peer = peer('writable');
+    h.peer = () => ({ ...peer('writable')(), gen: { generation: 3, machine: 'main.invalid', since: null } });
     withTakeover({ startedAt: 'x', planned: false, generation: 4 });
     h.failTakeoverWrite = 'disk full';
     const r = await takeOverMain('c');
@@ -198,8 +198,9 @@ describe('L5 c: Take over', () => {
   it.each([['4x'], ['x4'], ['45']])('a hand-over row naming another slot with generation %s', async (gen) => {
     fake.dbs['c-pg'].handover = { slot: 'slot_t', machine: 'third.example', generation: gen as unknown as number };
     const r = await takeOverMain('c');
-    if (gen === '45') expect(r.text).toBe(`The main was handed over to third.example, not to this copy; take over on third.example's manager${NOTHING}`);
-    else expect(r).toMatchObject({ success: false, needsConfirm: true });
+    expect(r).toMatchObject({ success: false, needsConfirm: true });
+    // NM48: third.example has no address in the list, so a well-formed row asks and names it instead of refusing.
+    if (gen === '45') expect(r.text).toContain(" The main was being handed over to third.example when this copy last received a change; that machine has no address here, so the manager can't read it");
   });
 
   it('no join code: the warning names the recorded main address', async () => {

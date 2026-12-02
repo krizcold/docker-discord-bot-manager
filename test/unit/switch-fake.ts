@@ -71,6 +71,8 @@ export interface FakeDb {
   members: string[] | null;
   /** When set, a raise that ran answers this line in place of the row (NM42 RA13b). */
   raiseAnswer?: string;
+  /** The whole smdb_manager.addresses as a copy replicated it (NM48); unset: the table does not exist. */
+  replicated?: AddressFake[];
 }
 
 export function freshDb(over: Partial<FakeDb> = {}): FakeDb {
@@ -391,6 +393,13 @@ export function answerSql(container: string, dbName: string, sql: string): Answe
   }
   if (sql.includes('s.slot_type = \'physical\'')) {
     return ok(Object.entries(d.slots).map(([slot, s]) => `${slot}|${s.active && s.state === 'streaming'}|${d.addresses.find(a => a.slot === slot)?.machine ?? slot}`).join('\n') + '\n');
+  }
+  if (sql.startsWith("SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('host', host") && sql.trimEnd().endsWith('FROM smdb_manager.addresses;')) {
+    emit('replicated-read');
+    const f = failing('replicated-read');
+    if (f) return f;
+    if (!d.replicated) return err(NO_TABLE('addresses'));
+    return ok(`[${d.replicated.map(r => JSON.stringify(r)).join(', \n ')}]\n`);
   }
   if (sql.includes('pg_control_system()')) return ok(`${d.systemId}\n`);
   if (sql.includes('IS_TEMPLATE false') && !sql.includes('smdb_receive')) {

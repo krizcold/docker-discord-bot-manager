@@ -2215,11 +2215,11 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** POST /api/bots/:id/fleet-takeover { confirm?, confirmUnchecked?, start? } - Make this machine's copy the main. */
+  /** POST /api/bots/:id/fleet-takeover { confirm?, confirmUnchecked?, start?, confirmRead? } - Make this machine's copy the main. */
   router.post('/:id/fleet-takeover', async (req: Request, res: Response) => {
     try {
-      const { confirm, confirmUnchecked, start } = (req.body ?? {}) as { confirm?: unknown; confirmUnchecked?: unknown; start?: unknown };
-      await laneRoute(req, res, 'takeover', admit => fleetSwitch.takeOver(req.params.id, { confirm: confirm === true, start: start !== false, confirmUnchecked: confirmUnchecked === true }, admit));
+      const { confirm, confirmUnchecked, start, confirmRead } = (req.body ?? {}) as { confirm?: unknown; confirmUnchecked?: unknown; start?: unknown; confirmRead?: unknown };
+      await laneRoute(req, res, 'takeover', admit => fleetSwitch.takeOver(req.params.id, { confirm: confirm === true, start: start !== false, confirmUnchecked: confirmUnchecked === true, ...(typeof confirmRead === 'string' ? { confirmRead } : {}) }, admit));
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

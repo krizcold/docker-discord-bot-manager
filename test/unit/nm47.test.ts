@@ -130,7 +130,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import { certSource, COPY_WAIT, computeEnvList, joinFleet, listSourceText, refreshDue, refreshJoin } from '../../src/instance/fleetJoin';
-import { joinView, runFleetCopyTick } from '../../src/instance/fleetCopyWatch';
+import { heldMessage, heldText, joinView, lastVerdict, runFleetCopyTick } from '../../src/instance/fleetCopyWatch';
 import { rejoinComposed, resetSwitchState, switchTick } from '../../src/instance/fleetSwitch';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { joinStateLines } from '../../src/cli/tui/dbtext';
@@ -864,6 +864,87 @@ describe('F2: the address list is read where the main moved', () => {
     expect((await joinFleet(bot(), fakeJoinCode(CODE))).success).toBe(true);
     expect(join()).toMatchObject({ addresses: [cRow], readFrom: { ...C, machine: 'yundera' }, generation: 3 });
     expect(computeEnvList(bot())![0]).toContain(name16(MAIN.cert));
+  });
+});
+
+describe('NM48: the lanes that read the main of a copy whose main moved', () => {
+  const MOVED = { addresses: [cRow, dRow], readFrom: { ...C, machine: 'yundera' }, generation: 3 };
+  const NOT_THERE = 'The main was last read at yundera (c.invalid:15435), not at main.invalid:15432, which the join code here names, so nothing was changed. Join with the current main\'s join code first; when main.invalid:15432 is the main again, Join with its join code records that.';
+  const AT = 'the main was last read at yundera (c.invalid:15435)';
+  beforeEach(() => {
+    Object.assign(certs, { 'main.invalid:15432': MAIN, 'c.invalid:15435': CPAIR });
+    certSource.fetch = async (host: string, port: number) => {
+      const p = certs[`${host}:${port}`];
+      return p ? { ok: true, pem: p.cert, fp: fpOf(p.cert) } : { ok: false, reason: 'connect ECONNREFUSED' };
+    };
+    put(VOL, selfSigned(COPY_HOST));
+    docker.copy = 'true||7001|1|0/4000000';
+    write(copy({}, MOVED));
+  });
+
+  it('an old main that accepts writes at the code\'s host is not rebuilt from, and the window says what to do', async () => {
+    await runFleetCopyTick(Date.now());
+    const reason = `${AT}, not at main.invalid:15432, which the join code names`;
+    expect(lastVerdict(ID)?.verdict).toEqual({ kind: 'held', reason, join: true });
+    expect(lastVerdict(ID)?.text).toBe(`The database in the join code does not keep this copy's place (its slot is gone or was invalidated), so the copy cannot catch up. It was not rebuilt automatically: ${reason}. Join with the current main's join code, then press Re-seed to rebuild it.`);
+    expect(bot().fleetDbReplicaSeed).toBeUndefined();
+    expect(docker.events).not.toContain('basebackup');
+    expect(bot().fleetCopyAlerts?.held?.text).toBe(`The live database copy on ${COPY_HOST} needs a rebuild from the main, and it was not rebuilt automatically: ${reason}. Open that machine's manager to Join with the current main's join code, then press Re-seed.`);
+  });
+
+  it('a copy the manager cleared waits too, with its own words', async () => {
+    write(copy({ fleetDbReplica: { ...REPLICA, copyCleared: true } }, MOVED));
+    await runFleetCopyTick(Date.now());
+    expect(docker.events).not.toContain('basebackup');
+    const reason = `${AT}, not at main.invalid:15432, which the join code names`;
+    expect(lastVerdict(ID)?.text).toBe(heldText(reason, true, true));
+    expect(heldText('why', true, true)).toBe("This copy was deleted by a rebuild or Re-seed that stopped, and it was not rebuilt automatically: why. Join with the current main's join code, then press Re-seed.");
+    expect(heldMessage(bot(), 'why', true, true)).toBe(`The live database copy on ${COPY_HOST} was deleted by a rebuild or Re-seed that stopped, and it was not rebuilt automatically: why. Open that machine's manager to Join with the current main's join code, then press Re-seed.`);
+  });
+
+  it('the code\'s host follows another database: the reason names where the main was last read, when that is known', async () => {
+    docker.main.inRecovery = true;
+    await runFleetCopyTick(Date.now());
+    expect(lastVerdict(ID)?.text).toContain(`the database at main.invalid:15432 follows another database itself; ${AT}. Join with the current main's join code, then press Re-seed to rebuild it.`);
+    write(copy());
+    await runFleetCopyTick(Date.now());
+    expect(lastVerdict(ID)?.text).toContain("the database at main.invalid:15432 follows another database itself. Join with the current main's join code");
+  });
+
+  it('the code\'s host not read: the unknown line names where the main was last read and says to Join first', async () => {
+    delete certs['main.invalid:15432'];
+    await runFleetCopyTick(Date.now());
+    expect(lastVerdict(ID)?.verdict.kind).toBe('unknown');
+    expect(lastVerdict(ID)?.text).toBe(`Can't confirm whether the main still keeps this copy's place: connect ECONNREFUSED; ${AT}, not at main.invalid:15432: Join with the current main's join code, then press Re-seed.`);
+    expect(docker.events).not.toContain('basebackup');
+  });
+
+  it('a list read from the code\'s own address with another certificate holds nothing', async () => {
+    write(copy({}, { addresses: [], readFrom: { host: 'main.invalid', port: 15432, machine: 'contabo' } }));
+    await runFleetCopyTick(Date.now());
+    await seeded();
+    expect(docker.events).toContain('basebackup');
+  });
+
+  it('Re-seed is refused, and Join with the code of the current main ends that', async () => {
+    expect(await reseed()).toEqual({ success: false, error: NOT_THERE });
+    expect(bot().fleetDbReplicaSeed).toBeUndefined();
+    h.lists['main.invalid:15432'] = { rows: [], gen: '4|contabo|2026-12-01T23:00:00Z' };
+    expect((await joinFleet(bot(), fakeJoinCode(CODE))).success).toBe(true);
+    expect(await reseed()).toEqual({ success: true, started: true });
+    await seeded();
+  });
+
+  it('Add a live copy is refused', () => {
+    write(member(MOVED));
+    expect(fleetReplica.provisionFleetReplica(bot(), COPY_HOST, 15433, true)).toEqual({ success: false, error: NOT_THERE });
+  });
+
+  it('Remove replica takes the own row off the moved main\'s list', async () => {
+    const r = await fleetReplica.removeFleetReplica(bot());
+    expect(r).toEqual({ success: true });
+    const drops = docker.spawns.filter(s => s.args.join(' ').includes('drop_copy_address()')).map(s => /@([^/]+)\//.exec(s.args.join(' '))?.[1]);
+    expect(drops).toEqual(['c.invalid:15435']);
   });
 });
 

@@ -67,7 +67,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import { copyLogin } from '../../src/instance/switchSql';
-import { fakeJoinCode, fakeJoinRecord } from './join-fake';
+import { COPY_PEM, fakeJoinCode, fakeJoinRecord } from './join-fake';
 
 const ID = '7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d';
 const LOGIN = copyLogin(ID);
@@ -141,6 +141,13 @@ describe('O9 deleteBot on a machine that joined (R10, R24, R37, R46, R48)', () =
     seed(extra);
     expect(await run()).toEqual([text]);
     expect(h.events).toEqual([]);
+  });
+
+  it('NM48: the list was last read at a moved main: the row is taken off there, and each database that holds the login is named', async () => {
+    const moved = { host: 'moved.example', port: 15441, slot: null, cert: COPY_PEM.trim(), machine: 'moved' };
+    seed({ fleetDbReplica: REPLICA, fleetLogin: { password: 'own-pw' }, fleetJoin: fakeJoinRecord({ addresses: [moved], readFrom: { host: 'moved.example', port: 15441, machine: 'moved' } }) });
+    expect(await run()).toEqual([DEL_LOGIN('main.invalid', 15432), DEL_LOGIN('moved.example', 15441)]);
+    expect(h.events).toEqual(['cert:moved.example', 'delete-address:moved.example:15441:PEM:own-pw']);
   });
 
   it('D5: an instance that never joined: no note', async () => {

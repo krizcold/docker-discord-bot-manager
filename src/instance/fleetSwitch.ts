@@ -27,7 +27,7 @@ import {
   parseGenRow, parseReceiveMark, parseRestoreState, raiseSql, RECEIVE_MARK_READ_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkVerdict, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, RestoreState, TAKEOVER_ROLE_RE,
   SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript,
 } from './switchSql';
-import { FleetDbConflict, FleetDbFormerMain, FleetDbHandover, FleetDbReplaced, FleetDbReplicaRecord, FleetDbSwitchNotice, InstanceConfig, MaintenanceHeld, MaintenanceRecord, OwnerDm } from '../types';
+import { FleetDbConflict, FleetDbFormerMain, FleetDbHandover, FleetDbReplaced, FleetDbReplicaRecord, FleetDbSwitchNotice, InstanceConfig, JoinAddress, MaintenanceHeld, MaintenanceRecord, OwnerDm } from '../types';
 
 export const SWITCH_TIMING = {
   readMs: 30_000,
@@ -369,6 +369,10 @@ export interface ModeInput {
   slot: string;
   restore: { pending: boolean; file: string; at: string } | null;
   confirm: boolean;
+  /** The highest generation this machine knows of elsewhere: read from the main before, or from a copy that answered. */
+  known?: number;
+  /** The machine a hand-over row of another slot names was read and did not answer. */
+  otherDown?: boolean;
 }
 
 export type ModeVerdict =
@@ -377,20 +381,56 @@ export type ModeVerdict =
 
 export function takeoverMode(p: ModeInput): ModeVerdict {
   const next = (p.gen ?? 0) + 1;
+  // Above every generation this machine knows: a returning old main then reads lower and is reached.
+  const above = Math.max(p.gen ?? 0, p.known ?? 0) + 1;
   const inherit = p.restore?.pending ? { file: p.restore.file, at: p.restore.at } : undefined;
   if (!p.inRecovery) {
     if (p.intent) return { mode: 'resume', target: p.intent.generation, ...(p.intent.inherit ? { inherit: p.intent.inherit } : {}) };
     if (p.oldMain === 'writable') return { refusal: 'TK-MAINUP-P' };
     if (p.oldMain === 'fenced') return { refusal: 'TK-MAINFENCED-P' };
     if (p.oldMain === 'in-recovery') return { refusal: 'TK-MAINCOPY' };
-    return { mode: 'promoted', target: next, ...(inherit ? { inherit } : {}), ...(p.confirm ? {} : { ask: 'W-PROMOTED' as const }) };
+    return { mode: 'promoted', target: above, ...(inherit ? { inherit } : {}), ...(p.confirm ? {} : { ask: 'W-PROMOTED' as const }) };
   }
   if (p.oldMain === 'writable') return { refusal: 'TK-MAINUP' };
   if (p.oldMain === 'fenced') return { refusal: 'TK-MAINFENCED' };
   if (p.oldMain === 'in-recovery') return { refusal: 'TK-MAINCOPY' };
-  if (p.handover && p.handover.slot === p.slot && p.handover.generation === next) return { mode: 'planned', target: p.handover.generation };
-  if (p.handover && p.handover.slot !== p.slot) return { refusal: 'TK-OTHER' };
-  return { mode: 'unplanned', target: next, ...(inherit ? { inherit } : {}), ...(p.confirm ? {} : { ask: 'W-UNPLANNED' as const }) };
+  if (p.handover && p.handover.slot === p.slot && p.handover.generation === next && (p.known ?? 0) < next) return { mode: 'planned', target: p.handover.generation };
+  if (p.handover && p.handover.slot !== p.slot && (p.known ?? 0) < p.handover.generation && !p.otherDown) return { refusal: 'TK-OTHER' };
+  return { mode: 'unplanned', target: above, ...(inherit ? { inherit } : {}), ...(p.confirm ? {} : { ask: 'W-UNPLANNED' as const }) };
+}
+
+/** A database that answered a take-over's search; `own`: the one at the join code's own address. */
+export type SeenDb = fleetJoin.ListRead & { own: boolean };
+
+export interface MainPlace {
+  /** The database that is the main, or the ones tied for it; none when nothing at or above the floor accepts writes. */
+  mains: SeenDb[];
+  fenced: SeenDb | null;
+  /** They accept writes below the floor, or below the main that was found. */
+  old: SeenDb[];
+  /** Copies that hold a generation above this copy's. */
+  newer: SeenDb[];
+  unread: SeenDb[];
+}
+
+export const genOf = (s: fleetJoin.ListRead) => ('gen' in s ? s.gen?.generation ?? 0 : 0);
+
+/**
+ * Where the main is among the databases that answered. The floor is the higher of this copy's own generation and the
+ * one read from the main before: a switch and a restore both raise it, so a database below it is an old main.
+ */
+export function placeMain(seen: SeenDb[], own: number, readBefore: number): MainPlace {
+  const floor = Math.max(own, readBefore);
+  const writable = seen.filter(s => s.kind === 'writable');
+  const top = Math.max(...writable.map(genOf));
+  const mains = writable.filter(s => genOf(s) === top && top >= floor);
+  return {
+    mains,
+    fenced: seen.find(s => s.kind === 'fenced') ?? null,
+    old: writable.filter(s => !mains.includes(s)),
+    newer: seen.filter(s => s.kind === 'in-recovery' && genOf(s) > own),
+    unread: seen.filter(s => s.kind === 'unread'),
+  };
 }
 
 export type PeerVerdict = 'none' | 'replaced' | 'tie' | 'unknown';
@@ -1511,7 +1551,7 @@ function copyAdmission(inst: InstanceConfig): string | null {
 
 const whenText = (iso: string | null | undefined) => (iso && Number.isFinite(Date.parse(iso)) ? utcText(Date.parse(iso)) : 'an unknown time');
 
-export async function takeOver(botId: string, opts: { confirm?: boolean; confirmUnchecked?: boolean; start?: boolean } = {}, admit: () => void = () => undefined): Promise<LaneOutcome> {
+export async function takeOver(botId: string, opts: { confirm?: boolean; confirmUnchecked?: boolean; start?: boolean; confirmRead?: string } = {}, admit: () => void = () => undefined): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
   if (!inst) return refusal('Bot not found', 404);
   const admission = copyAdmission(inst);
@@ -1519,7 +1559,7 @@ export async function takeOver(botId: string, opts: { confirm?: boolean; confirm
   if (!claimFleetBackupBusy(botId)) return refusal(containerManager.isShuttingDown() ? containerManager.SHUTDOWN_REFUSAL : SLOT_BUSY, containerManager.isShuttingDown() ? 503 : 409);
   let tail: TakeoverTail | LaneOutcome;
   try {
-    tail = await takeOverLocked(botId, opts.confirm === true, opts.confirmUnchecked === true, admit);
+    tail = await takeOverLocked(botId, opts.confirm === true, opts.confirmUnchecked === true, admit, opts.confirmRead ?? '');
   } finally {
     releaseFleetBackupBusy(botId);
   }
@@ -1531,7 +1571,7 @@ export async function takeOver(botId: string, opts: { confirm?: boolean; confirm
 /** The lanes as one call each, under the op lock (the routes use startLane for the same functions). */
 export const handOver = (botId: string, slot: string, confirm = false) => runLane(botId, 'handover', admit => handOverMain(botId, slot, confirm, admit));
 export const cancelHandOver = (botId: string, confirm = false, confirmRead = '') => runLane(botId, 'handover', () => cancelMove(botId, confirm, confirmRead));
-export const takeOverMain = (botId: string, opts: { confirm?: boolean; confirmUnchecked?: boolean; start?: boolean } = {}) => runLane(botId, 'takeover', admit => takeOver(botId, opts, admit));
+export const takeOverMain = (botId: string, opts: { confirm?: boolean; confirmUnchecked?: boolean; start?: boolean; confirmRead?: string } = {}) => runLane(botId, 'takeover', admit => takeOver(botId, opts, admit));
 export const keepThisMain = (botId: string) => runLane(botId, 'keep-main', () => keepMain(botId));
 export const runAgain = (botId: string, confirm = false, confirmDump = '') => runLane(botId, RUN_AGAIN_OP, admit => runAgainMain(botId, confirm, admit, confirmDump));
 
@@ -1547,7 +1587,55 @@ function switchWarning(ask: 'W-PROMOTED' | 'W-UNPLANNED', where: string, reason:
     : `The main at ${where} did not answer (${reason}). Taking over now makes this copy the main without the main's last changes: the last change this copy received is from ${whenText(lastAt)}. If the main can come back, waiting for it loses nothing; then hand over from its manager. If you take over, power the old main's machine off in its provider's panel if you can, so it cannot run as a second main.${restoreWarn}`;
 }
 
-async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked: boolean, admit: () => void) {
+const dbAt = (c: Pick<JoinCode, 'machine' | 'host' | 'port'>) => (c.machine && c.machine !== c.host ? `${c.machine} (${c.host}:${c.port})` : `${c.host}:${c.port}`);
+const oldMainText = (s: SeenDb, above: string) => `${dbAt(s.code)} accepts writes with generation ${genOf(s)}, below ${above}`;
+
+/** The addresses of the list other than the join code's own, read one after another as this machine's login; this machine's own address is left out. */
+async function searchMain(inst: InstanceConfig, rec: FleetDbReplicaRecord, code: JoinCode, systemId: string, rows: JoinAddress[]): Promise<SeenDb[]> {
+  const mine = (a: { host: string; port: number }) => !!rec.publicHost && !!rec.hostPort && fleetJoin.sameAddress(a, { host: rec.publicHost, port: rec.hostPort });
+  const others = fleetJoin.otherAddresses(inst, rows.filter(a => a.slot !== rec.slot && !mine(a)), code);
+  const pulled = others.length > 0 ? await fleetJoin.ensureClientImage() : null;
+  const seen: SeenDb[] = [];
+  for (const other of others) {
+    const read: fleetJoin.ListRead = pulled ? { code: other, kind: 'unread', reason: pulled } : await fleetJoin.readListed(inst, other, systemId, 'takeover-list');
+    seen.push({ ...read, own: false });
+  }
+  return seen;
+}
+
+/** The copy's replicated address table, read whole: on a standby the slots and roles ADDRESS_READ_SQL checks do not exist. */
+export const REPLICATED_ADDRESSES_SQL = `SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('host', host, 'port', port, 'slot', slot, 'cert', cert, 'machine', machine) ORDER BY host, port), '[]') FROM smdb_manager.addresses;`;
+
+/** The listed certificate of a database the take-over found, kept with the unfinished take-over. */
+const movedCert = (c: JoinCode, rows: JoinAddress[]) => rows.find(a => fleetJoin.sameAddress(a, c) && (() => { try { return certFingerprint(a.cert) === c.fp; } catch { return false; } })())?.cert;
+
+/** The list's rows, then the replicated rows at an address the list does not hold. */
+export function mergeRows(listed: JoinAddress[], replicated: JoinAddress[]): JoinAddress[] {
+  return [...listed, ...replicated.filter(r => !listed.some(a => fleetJoin.sameAddress(a, r)))];
+}
+
+/** The main as it was last known: the highest generation among the machine the list was last read from, this copy's own row and the rows of the databases that answered, each with an address here; else the join code's own machine. */
+function lastKnownMain(inst: InstanceConfig, code: JoinCode, copyGen: GenRow | null, seen: SeenDb[], listRows: JoinAddress[]): { code: JoinCode; generation: number } {
+  const join = inst.fleetJoin;
+  const rec = inst.fleetDbReplica;
+  const rows = listRows.filter(a => a.slot === null || a.slot !== rec?.slot);
+  const codeOf = (row: JoinAddress | undefined) => (row ? fleetJoin.codeOfRow(inst, code, row) : null);
+  const readFrom = join?.readFrom;
+  let best = { code, generation: readFrom ? 0 : join?.generation ?? 0 };
+  const offer = (c: JoinCode | null, generation: number) => { if (c && generation > best.generation) best = { code: c, generation }; };
+  if (readFrom) offer(codeOf(rows.find(a => fleetJoin.sameAddress(a, readFrom))), join?.generation ?? 0);
+  for (const row of [copyGen, ...seen.map(s => ('gen' in s ? s.gen : null))]) {
+    if (!row || row.machine === machineNameOf(inst)) continue;
+    // The list read from the main first: a replicated row can be a stale entry of the same machine.
+    const listed = (join?.addresses ?? []).filter(a => (a.slot === null || a.slot !== rec?.slot) && a.machine === row.machine);
+    const named = listed.length > 0 ? listed : rows.filter(a => a.machine === row.machine);
+    const addresses = new Set(named.map(a => `${a.host.toLowerCase()}:${a.port}`));
+    offer(row.machine === code.machine ? code : addresses.size === 1 ? codeOf(named[named.length - 1]) : null, row.generation);
+  }
+  return best;
+}
+
+async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked: boolean, admit: () => void, confirmRead = '') {
   const inst = containerManager.getBot(botId)!;
   const rec = inst.fleetDbReplica as FleetDbReplicaRecord & { user: string; db: string };
   const t = { container: rec.containerName, user: rec.user };
@@ -1633,7 +1721,13 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
 
   let oldMain: OldMain = 'no-code';
   let reason = 'the join code stored here cannot be read, so the main was not checked';
+  let hostGen: GenRow | null = null;
+  let seen: SeenDb[] = [];
   const where = code ? `${code.host}:${code.port}` : `${rec.primaryHost}:${rec.primaryPort}`;
+  const searched = !!code && (inRecovery || !intent);
+  const replicated = searched ? await metaSql(t, rec.db, REPLICATED_ADDRESSES_SQL) : null;
+  const replicatedError = replicated && !replicated.ok && !missingTable(replicated.stderr) ? failText(replicated) : null;
+  const listRows = mergeRows(inst.fleetJoin?.addresses ?? [], replicated?.ok ? fleetJoin.parseAddressRows(replicated.stdout) : []);
   // T-c: a promoted copy without an intent probes the old main too (D47); a resume does not.
   if (code && (inRecovery || !intent)) {
     const cert = await fleetJoin.mainCertificate(code);
@@ -1646,6 +1740,8 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
         if (p.kind === 'writable' || p.kind === 'in-recovery') {
           oldMain = p.systemId !== facts.facts.systemId ? 'other-system' : p.kind;
           reason = oldMain === 'other-system' ? `another database answers there (system id ${p.systemId})` : p.kind;
+          hostGen = oldMain === 'other-system' ? null : p.gen;
+          if (oldMain !== 'other-system') seen.push({ code, kind: p.kind, pem: cert.pem, gen: p.gen, own: true });
         } else if (p.kind === 'fenced') {
           oldMain = p.systemId !== facts.facts.systemId ? 'other-system' : 'fenced';
           reason = p.reason;
@@ -1656,27 +1752,93 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
       }
     }
   }
-  const verdict = takeoverMode({ inRecovery, handover, gen: copyGen?.generation ?? null, intent, oldMain, slot: rec.slot, restore, confirm: confirm || confirmUnchecked });
+  if (searched && code) seen = [...seen, ...await searchMain(inst, rec, code, facts.facts.systemId, listRows)];
+  if (inRecovery) {
+    const now = await fleetJoin.readCopyFacts(rec);
+    if (!now.ok) return withdraw(`The copy's database did not answer (${now.reason}); ${again}${NOTHING}`);
+    if (now.facts.inRecovery && now.facts.streaming) {
+      return withdraw(`This copy still shows a connection to ${rec.primaryHost}:${rec.primaryPort}, the database it follows, so it was not promoted: a take-over now could make two mains. If that database answers, hand over from its manager (that loses nothing); if its machine is gone, press Take over again in a minute${NOTHING}`);
+    }
+  }
+  const ownGen = copyGen?.generation ?? 0;
+  const readBefore = inst.fleetJoin?.generation ?? 0;
+  const place = placeMain(seen, ownGen, readBefore);
+  const main = place.mains[0] ?? null;
+  const elsewhere = !!main && (!main.own || place.mains.length > 1);
+  const fencedAt = oldMain !== 'fenced' && place.fenced ? place.fenced : null;
+  if (main) oldMain = 'writable';
+  else if (fencedAt && oldMain !== 'writable') oldMain = 'fenced';
+  const above = ownGen >= readBefore ? `the ${ownGen} this copy holds` : `the ${readBefore} this manager read from the main before`;
+  const known = Math.max(readBefore, ...place.newer.map(genOf), ...place.old.map(genOf));
+  const otherRow = handover && handover.slot !== rec.slot ? listRows.find(a => a.slot === handover.slot) : undefined;
+  const otherRead = otherRow ? seen.find(s => !s.own && fleetJoin.sameAddress(s.code, otherRow)) : undefined;
+  const otherDown = !!handover && handover.slot !== rec.slot && (!otherRow || otherRead?.kind === 'unread');
+  // The take-over then lands on the target's generation, so the later check reads a tie once the target answers.
+  const toTarget = code && otherDown && otherRow && handover && known < handover.generation && !(intent && !inRecovery) ? fleetJoin.codeOfRow(inst, code, otherRow) : null;
+  const former = !code ? null
+    : toTarget && handover ? { code: toTarget, generation: handover.generation }
+    : intent && !inRecovery ? { code: (intent.former?.cert && fleetJoin.codeOfRow(inst, code, { ...intent.former, cert: intent.former.cert, slot: null }))
+      || (intent.former && fleetJoin.otherAddresses(inst, listRows, code).find(c => fleetJoin.sameAddress(c, intent.former!))) || code, generation: 0 }
+    : lastKnownMain(inst, code, copyGen, seen, listRows);
+  const moved = former && former.code !== code ? former.code : null;
+  const shownMoved = toTarget ? null : moved;
+  const verdict = takeoverMode({ inRecovery, handover, gen: copyGen?.generation ?? null, intent, oldMain, slot: rec.slot, restore, confirm: confirm || confirmUnchecked, known, otherDown });
+  const unreadList = place.unread.map(s => `${dbAt(s.code)} (${'reason' in s ? s.reason : ''})`);
+  // 7: a confirm holds only for the reads its question named.
+  const readKey = seen.filter(s => !s.own).map(s => `${s.code.host}:${s.code.port}=${s.kind}:${genOf(s)}`).sort().join(',') + (replicatedError ? ',replicated-unread' : '');
   if ('refusal' in verdict) {
-    const text = verdict.refusal === 'TK-MAINUP' ? `The main at ${where} still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop it first${NOTHING}`
+    const promoted = !inRecovery;
+    const not = promoted ? 'so this copy, which was promoted outside the manager, was not made the main' : 'so this copy was not promoted';
+    const also = place.old.length > 0 && main ? ` ${place.old.map(s => oldMainText(s, `the main's ${genOf(main)}`)).join('; ')}.` : '';
+    const found = verdict.refusal === 'TK-MAINUP' || verdict.refusal === 'TK-MAINUP-P' || verdict.refusal === 'TK-MAINFENCED' || verdict.refusal === 'TK-MAINFENCED-P';
+    const elsewhereText = !found ? null
+      : place.mains.length > 1 ? `${place.mains.length} databases accept writes with the same generation ${genOf(main!)}: ${place.mains.map(s => dbAt(s.code)).join(' and ')}. The manager can't confirm which one is the main, ${not}. Choose the one that stays the main in their managers; then Join here with its join code and press Re-seed${NOTHING}`
+      : elsewhere ? `The main is at ${dbAt(main!.code)} now: it answers as the main (generation ${genOf(main!)}), ${not}. ${fleetJoin.sameAddress(main!.code, code!) ? 'The join code here names another certificate for that address.' : `The join code here still names ${where}.`}${also}${unreadList.length > 0 ? ` The manager could not read these other addresses of the list: ${unreadList.join('; ')}.` : ''} ${promoted
+        ? "Both databases accept writes now. To keep that main, remove this copy, Join with that main's join code and add the copy again, which deletes every change made to it since it was promoted; nothing was changed."
+        : `To move the main here, Join with that main's join code, press Re-seed, then hand over from that main's manager (that loses nothing)${NOTHING}`}`
+      : !main && oldMain === 'writable' ? `The database at ${oldMainText(place.old.find(s => s.own)!, above)}, so it is an old main, and ${not.replace(/^so /, '')}: two databases would accept writes. Stop the bot and the database there in its manager, then press Take over again${NOTHING}`
+      : fencedAt && !main ? `The database at ${dbAt(fencedAt.code)} answers, but refuses every session except replication (${'reason' in fencedAt ? fencedAt.reason : ''}): a lane on its machine, such as a restore, holds a write fence on it, and it may be the main, ${not}. Let that lane finish there, then press Take over again${NOTHING}`
+      : null;
+    const movedRead = shownMoved && seen.find(s => !s.own && fleetJoin.sameAddress(s.code, shownMoved));
+    const movedTo = shownMoved ? ` (last known at ${dbAt(shownMoved)}${movedRead?.kind === 'unread' ? `, which could not be read: ${movedRead.reason}` : ''})`
+      : hostGen?.machine && code && hostGen.machine !== code.machine ? ` (its generation ${hostGen.generation} was written by ${hostGen.machine})` : '';
+    const copyAhead = hostGen && hostGen.generation > ownGen ? `. If that main is gone for good, take over in the manager of the database at ${where}, which holds generation ${hostGen.generation}, above this copy's ${ownGen}` : '';
+    const text = elsewhereText !== null ? elsewhereText
+      : verdict.refusal === 'TK-MAINUP' ? `The main at ${where} still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop it first${NOTHING}`
       : verdict.refusal === 'TK-MAINFENCED' ? `The main at ${where} answers, but refuses every session except replication (${reason}): a lane on its machine, such as a restore, holds a write fence on it. Let that lane finish there, then hand over from its manager${NOTHING}`
-      : verdict.refusal === 'TK-MAINCOPY' ? `The database at ${where} now follows another database, so the main moved somewhere else; Join with the current main's code${NOTHING}`
+      : verdict.refusal === 'TK-MAINCOPY' ? `The database at ${where} now follows another database, so the main moved somewhere else${movedTo}; Join with the current main's code${copyAhead}${NOTHING}`
       : verdict.refusal === 'TK-MAINUP-P' ? `The main at ${where} still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now. Stop the old main's bot and database in its manager, then press Take over again; or remove this copy and add it again, which deletes every change made to it since it was promoted.`
       : verdict.refusal === 'TK-MAINFENCED-P' ? `The main at ${where} answers, but refuses every session except replication (${reason}): a lane on its machine, such as a restore, holds a write fence on it. This copy, which was promoted outside the manager, was not made the main; nothing was changed. Let that lane finish, then stop the old main and press Take over again; or remove this copy and add it again.`
-      : `The main was handed over to ${handover?.machine ?? 'another machine'}, not to this copy; take over on ${handover?.machine ?? 'that machine'}'s manager${NOTHING}`;
+      : `The main was handed over to ${handover?.machine ?? 'another machine'}, not to this copy${otherRead && 'pem' in otherRead ? ` (it answers, as ${otherRead.kind === 'writable' ? 'a database that accepts writes' : 'a copy'})` : ''}; take over on ${handover?.machine ?? 'that machine'}'s manager${NOTHING}`;
     return withdraw(unchecked ? `${/[.?!]$/.test(text) ? text : `${text}.`} ${TK_PUSHED}` : text);
   }
   if (unchecked && verdict.mode === 'planned') return withdraw(TK_PUSHED);
-  if (verdict.ask || (unchecked && !confirmUnchecked)) {
-    const body = switchWarning(verdict.mode === 'promoted' ? 'W-PROMOTED' : 'W-UNPLANNED', where, reason, lastAt, verdict.inherit);
-    if (unchecked) return { success: false, needsConfirm: true, status: 409, confirmFlag: 'confirmUnchecked' as const, text: `${TK_PUSHED} ${body}${W_UNCHECKED_Q}` };
-    return { success: false, needsConfirm: true, status: 409, text: `${body}${markWarn ? W_RECEIVING : ''} Take over now?` };
+  const rebound = 'mode' in verdict && (verdict.mode === 'unplanned' || verdict.mode === 'promoted') && confirmRead !== readKey;
+  const ask = verdict.ask ?? (rebound ? (verdict.mode === 'promoted' ? 'W-PROMOTED' : 'W-UNPLANNED') : undefined);
+  if (ask || (unchecked && !confirmUnchecked)) {
+    const movedRead = shownMoved && seen.find(s => s.kind === 'unread' && fleetJoin.sameAddress(s.code, shownMoved));
+    const unread = place.unread.filter(s => s !== movedRead).map(s => `${dbAt(s.code)} (${'reason' in s ? s.reason : ''})`);
+    if (movedRead) unread.unshift(`${where}, which the join code names (${reason})`);
+    const note = (movedRead ? ' This copy does not follow that main: to hand over from it, Join with its join code and Re-seed first.' : '')
+      + (unread.length > 0 ? ` The manager could not read these other addresses of the list, so it can't confirm that none of them is the main: ${unread.join('; ')}.` : '')
+      + (replicatedError ? ` The list this copy replicated from its main could not be read (${replicatedError}), so only the list this manager read${inst.fleetJoin?.addressesReadAt ? ` on ${utcText(inst.fleetJoin.addressesReadAt)}` : ''} was searched.` : '')
+      + (handover && handover.slot !== rec.slot ? ((known >= handover.generation)
+        ? ` This copy holds a hand-over to ${handover.machine} with generation ${handover.generation}, but generation ${known} is known here, so that hand-over was overtaken.`
+        : !otherRow ? ` The main was being handed over to ${handover.machine} when this copy last received a change; that machine has no address here, so the manager can't read it; if it took over, taking over here makes two mains.`
+        : ` The main was being handed over to ${otherRead ? dbAt(otherRead.code) : handover.machine} when this copy last received a change, and that machine did not answer (${otherRead && 'reason' in otherRead ? otherRead.reason : 'not read'}): if it took over, taking over here makes two mains.`) : '')
+      + place.old.map(s => ` ${oldMainText(s, above)}, so it was not taken for the main. Its bot may still run there: stop the bot and the database there in its manager; no manager stops it after this take-over.`).join('')
+      + place.newer.map(s => ` ${dbAt(s.code)} follows another database and holds generation ${genOf(s)}${'gen' in s && s.gen?.machine ? `, written by ${s.gen.machine}` : ''}, above this copy's ${ownGen}: this copy lacks the changes made since a switch or a restore raised it.`).join('')
+      + (readBefore > ownGen ? ` This manager read generation ${readBefore} from the main before, above this copy's ${ownGen}: this copy lacks the changes made since a switch or a restore raised it.` : '');
+    const body = switchWarning(ask === 'W-PROMOTED' || ('mode' in verdict && verdict.mode === 'promoted') ? 'W-PROMOTED' : 'W-UNPLANNED', movedRead ? dbAt(movedRead.code) : where, movedRead && 'reason' in movedRead ? movedRead.reason : reason, lastAt, verdict.inherit) + note;
+    const bound = readKey ? { confirmRead: readKey } : {};
+    if (unchecked) return { success: false, needsConfirm: true, status: 409, confirmFlag: 'confirmUnchecked' as const, ...bound, text: `${TK_PUSHED} ${body}${W_UNCHECKED_Q}` };
+    return { success: false, needsConfirm: true, status: 409, ...bound, text: `${body}${markWarn ? W_RECEIVING : ''} Take over now?` };
   }
   if (unchecked) console.warn(`[Switch] ${inst.displayName}: taking over a copy whose main had not finished checking a push that replaced its database; the operator confirmed that no machine was pushing into the old main, or that the machine that pushed holds no newer database`);
   const planned = verdict.mode === 'planned' || (verdict.mode === 'resume' && intent?.planned === true);
   if (verdict.mode !== 'resume') {
     try {
-      containerManager.updateInstanceFleetDbReplicaTakeover(botId, { startedAt: new Date().toISOString(), planned, generation: verdict.target, ...(verdict.inherit ? { inherit: verdict.inherit } : {}), ...(unchecked ? { unchecked: true } : {}) });
+      containerManager.updateInstanceFleetDbReplicaTakeover(botId, { startedAt: new Date().toISOString(), planned, generation: verdict.target, ...(verdict.inherit ? { inherit: verdict.inherit } : {}), ...(unchecked ? { unchecked: true } : {}), ...(moved ? { former: { machine: moved.machine, host: moved.host, port: moved.port, ...(movedCert(moved, listRows) ? { cert: movedCert(moved, listRows) } : {}) } } : {}) });
     } catch (err) {
       return refusal(`The take-over could not be recorded (${errText(err)})${NOTHING}`);
     }
@@ -1728,7 +1890,7 @@ END $$;
     doubt: true,
   } : undefined;
   const fresh = containerManager.getBot(botId)!;
-  const formerMain = code ? { machine: code.machine, generation: copyGen?.generation ?? 0 } : undefined;
+  const formerMain = former ? { machine: former.code.machine, generation: Math.max(former.generation, ownGen), ...(moved ? { code: encodeJoinCode(moved) } : {}) } : undefined;
   const adopted = await fleetReplica.adoptPromotedReplica(fresh, { op: 'takeover', alone: !rec.publicHost, ...(restoreNotice ? { restoreNotice } : {}), ...(formerMain ? { formerMain } : {}) });
   if (!adopted.success && !adopted.flipped) {
     return refusal(`The copy is promoted and its generation raised, but it could not be filed as this machine's database (${adopted.error}). Press Take over again to finish.`);
@@ -1737,6 +1899,7 @@ END $$;
   return {
     planned, target: verdict.target, others, noticeHere: !!restoreNotice, alone: adopted.alone === true, lastAt,
     former: (!code ? 'nocode' : adopted.alone === true ? 'alone' : containerManager.getBot(botId)?.fleetDb?.replication ? 'follow' : 'norepl') as TakeoverTail['former'],
+    ...(moved && code ? { formerAt: { main: dbAt(moved), code: fleetJoin.sameAddress(moved, code) ? `${where} with another certificate` : where, ...(toTarget ? { handover: true } : {}) } } : {}),
     ...(adopted.success ? {} : { enable: adopted.error || 'no reason given' }), ...(adopted.addresses ? { addresses: adopted.addresses } : {}),
   };
 }
@@ -1744,6 +1907,7 @@ END $$;
 type TakeoverTail = {
   planned: boolean; target: number; others: { ok: true; names: string[] } | { ok: false; error: string }; noticeHere: boolean; enable?: string; alone: boolean;
   lastAt: string | null; addresses?: fleetJoin.AddressesOutcome; former: 'follow' | 'alone' | 'nocode' | 'norepl';
+  formerAt?: { main: string; code: string; handover?: boolean };
 };
 
 const lastLineOrEmpty = (text: string) => text.trim().split('\n').map(l => l.trim()).filter(l => l && !/(^|: )(WARNING|NOTICE): /.test(l)).pop() ?? '';
@@ -1759,7 +1923,7 @@ function copyNames(line: string): string[] {
 }
 
 const FORMER_TAIL: Record<TakeoverTail['former'], string> = {
-  follow: " This manager checks the old main every 5 minutes; if it runs again as a main, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first.",
+  follow: " This manager checks the old main every 5 minutes; if it runs again as a main below generation {target}, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first. If it holds a higher generation (a restore or a switch there that this machine never read), this manager blocks the bot's login here instead. At the same generation, both managers block the bot's login and ask you to choose. While this manager cannot reach the old main, no manager reports two mains: if it still runs, stop its bot there.",
   alone: " This machine has no address for other machines, so the old main's manager cannot learn of this switch: if the old main runs again, choose Off for the bot in its manager.",
   norepl: ' Replication is not enabled here, so this manager checks the old main every 5 minutes but cannot add this machine to its copy list, and the old main\'s manager does not learn of this switch: if the old main runs again, choose Off for the bot in its manager.',
   nocode: ' The join code stored here could not be read, so this manager cannot check the old main: if it runs again, choose Off for the bot in its manager, then rejoin it there as a copy of this machine.',
@@ -1769,7 +1933,7 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
   const date = utcText(Date.now());
   let text = r.planned
     ? `This machine is the main now (generation ${r.target}, ${date}): the copy held every change of the old main and was promoted.`
-    : `This machine is the main now (generation ${r.target}, ${date}). The old main's changes after ${whenText(r.lastAt)} are not here.${FORMER_TAIL[r.former]}`;
+    : `This machine is the main now (generation ${r.target}, ${date}). The old main's changes after ${whenText(r.lastAt)} are not here.${r.formerAt?.handover ? ` This manager checks ${r.formerAt.main} as the old main: the main was being handed over to it when this copy last received a change.` : r.formerAt ? ` The old main, as this machine last knew it, is at ${r.formerAt.main}; the join code named ${r.formerAt.code}.` : ''}${FORMER_TAIL[r.former].replace('{target}', String(r.target))}`;
   if (r.enable) text += ` Replication could not be enabled here (${r.enable}); enable it in the Replication section so other machines can use this database.`;
   if (r.alone) text += " This copy has no address for other machines, so it is the main only while it runs alone; other machines' bots cannot reach it.";
   text += fleetJoin.addressesText(r.addresses);

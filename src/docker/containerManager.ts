@@ -1767,7 +1767,7 @@ export function deployedComposeExists(botId: string): boolean {
  * the ones already running.
  */
 export function adoptFleetDbReplicaAsPrimary(
-  botId: string, replication?: FleetDbReplication, restoreNotice?: InstanceConfig['fleetRestoreError'], formerMain?: { machine: string; generation: number }, password?: string,
+  botId: string, replication?: FleetDbReplication, restoreNotice?: InstanceConfig['fleetRestoreError'], formerMain?: { machine: string; generation: number; code?: string }, password?: string,
 ): { success: boolean; error?: string } {
   const registry = loadRegistry();
   const stored = registry.instances[botId];
@@ -1789,11 +1789,12 @@ export function adoptFleetDbReplicaAsPrimary(
   if (restoreNotice) stored.fleetRestoreError = restoreNotice;
   // The seed record is about the standby this adopt just consumed.
   delete stored.fleetDbReplicaSeed;
-  // The take-over keeps the old main's join code (D45): this main checks it and reaches it when it runs again.
-  const oldCode = formerMain && stored.fleetJoin?.code ? decodeJoinCode(stored.fleetJoin.code) : null;
-  if (formerMain && oldCode?.ok) {
+  // The take-over keeps the code of the old main (D45): this main checks it and reaches it when it runs again.
+  const oldText = formerMain?.code ?? stored.fleetJoin?.code;
+  const oldCode = formerMain && oldText ? decodeJoinCode(oldText) : null;
+  if (formerMain && oldText && oldCode?.ok) {
     stored.fleetDb.formerMain = {
-      code: stored.fleetJoin!.code, slot: replica.slot, machine: formerMain.machine, host: oldCode.code.host, port: oldCode.code.port,
+      code: oldText, slot: replica.slot, machine: formerMain.machine, host: oldCode.code.host, port: oldCode.code.port,
       generation: formerMain.generation, at: new Date().toISOString(),
     };
   }
@@ -3148,7 +3149,7 @@ async function joinedLoginNotes(instance: InstanceConfig): Promise<string[]> {
   const replica = instance.fleetDbReplica;
   if (replica?.publicHost) {
     const fleetJoin = await import('../instance/fleetJoin');
-    const code = fleetJoin.storedJoin(instance);
+    const code = fleetJoin.currentMainCode(instance);
     let reason: string | null;
     if (!code) reason = 'the stored join code no longer decodes';
     else if (!fleetJoin.copyLoginOf(instance, code)) reason = 'no login to the main was stored for it';
@@ -3165,6 +3166,7 @@ async function joinedLoginNotes(instance: InstanceConfig): Promise<string[]> {
   const holders: Array<{ host: string; port: number }> = [];
   if (replica?.primaryHost && replica.primaryPort) holders.push({ host: replica.primaryHost, port: replica.primaryPort });
   else if (instance.fleetJoin) holders.push({ host: instance.fleetJoin.host, port: instance.fleetJoin.port });
+  if (instance.fleetJoin?.readFrom) holders.push({ host: instance.fleetJoin.readFrom.host, port: instance.fleetJoin.readFrom.port });
   const db = instance.fleetDb;
   for (const r of [db?.formerMain, db?.replacedBy, db?.mainConflict, db?.handover?.mode === 'stream' ? db.handover : undefined]) {
     if (r?.host && r.port) holders.push({ host: r.host, port: r.port });

@@ -3838,7 +3838,7 @@
         for (let round = 0; round < 3 && !res.success && res.needsConfirm; round++) {
           if (!confirm(round === 0 ? res.error : 'The question changed; read it again:\n\n' + res.error)) return;
           if (method === 'DELETE') res = await api(method, `${endpoint}${endpoint.includes('?') ? '&' : '?'}confirm=1${res.confirmRead ? `&confirmRead=${encodeURIComponent(res.confirmRead)}` : ''}`);
-          else res = await api(method, endpoint, { ...(body || {}), confirm: true, ...(res.confirmFlag ? { [res.confirmFlag]: true } : {}), ...(typeof res.confirmDump === 'string' ? { confirmDump: res.confirmDump } : {}) });
+          else res = await api(method, endpoint, { ...(body || {}), confirm: true, ...(res.confirmFlag ? { [res.confirmFlag]: true } : {}), ...(typeof res.confirmDump === 'string' ? { confirmDump: res.confirmDump } : {}), ...(res.confirmRead ? { confirmRead: res.confirmRead } : {}) });
         }
         if (!res.success && res.needsConfirm) { showMessage('error', 'The question changed again, so nothing was run. Press the button again to read the new question.'); return; }
         if (!res.success) { showMessage('error', res.error || (what === 'run-again' ? 'Running the main here again was refused' : `The ${what} was refused`)); return; }

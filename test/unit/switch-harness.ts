@@ -65,7 +65,7 @@ export function freshHarness(): Harness {
     app: true, stop: { success: true }, dbStop: { success: true }, dbStart: { success: true }, start: { success: true }, memoryNotice: null,
     cert: { ok: true, pem: FIXTURE_PEM },
     peer: () => ({ kind: 'unreachable', reason: 'connection refused' }),
-    copyFacts: { ok: true, facts: { inRecovery: true, streaming: true, systemId: '7001', timeline: 1, lsn: 1n } },
+    copyFacts: { ok: true, facts: { inRecovery: true, streaming: false, systemId: '7001', timeline: 1, lsn: 1n } },
     owedCopy: null,
     adopt: null, reseed: { success: true, started: true },
     hook: () => ({ ok: true, status: 200 }), dump: { success: true, file: 'pre-x-2026-10-28T12-00-00-000Z.dump' },

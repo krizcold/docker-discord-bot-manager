@@ -526,7 +526,7 @@ export function storedJoin(instance: InstanceConfig): JoinCode | null {
   return d.ok ? d.code : null;
 }
 
-const sameAddress = (a: { host: string; port: number }, b: { host: string; port: number }) => a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
+export const sameAddress = (a: { host: string; port: number }, b: { host: string; port: number }) => a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
 
 function rowFp(row: JoinAddress | undefined): string | null {
   try { return row ? certFingerprint(row.cert) : null; } catch { return null; }
@@ -1103,20 +1103,56 @@ async function readCodeHost(instance: InstanceConfig, join: FleetJoinRecord, cod
 
 type Moved = { main: Answered & { generation: number } } | { error: string };
 
+/** The code of a listed database, read as this machine's own login. */
+export function codeOfRow(instance: InstanceConfig, code: JoinCode, row: JoinAddress): JoinCode | null {
+  const fp = rowFp(row);
+  if (fp === null) return null;
+  const own = copyLoginOf(instance, code);
+  return { ...code, host: row.host, port: row.port, fp, machine: row.machine, ...(own ? { repl: { user: own.user, password: own.password } } : {}) };
+}
+
+/** The list's addresses other than the code's own, which stays in when the list names another certificate for it. */
+export function otherAddresses(instance: InstanceConfig, rows: JoinAddress[], code: JoinCode): JoinCode[] {
+  return rows.flatMap(a => {
+    const c = codeOfRow(instance, code, a);
+    return !c || (sameAddress(a, code) && c.fp === code.fp) ? [] : [c];
+  });
+}
+
+/** How one database of the list answered, read with its own stored certificate as this machine's own login. */
+export type ListRead = { code: JoinCode } & (
+  | { kind: 'writable' | 'in-recovery'; pem: string; gen: GenRow | null }
+  | { kind: 'fenced' | 'unread'; reason: string });
+
+export async function readListed(instance: InstanceConfig, other: JoinCode, systemId: string, suffix: string): Promise<ListRead> {
+  const cert = await mainCertificate(other);
+  if (!cert.ok) return { code: other, kind: 'unread', reason: cert.kind === 'fingerprint' ? `it shows another certificate, ${cert.reason}` : cert.reason };
+  const p = await peerProbe(instance, other, cert.pem, suffix);
+  if ('systemId' in p && p.systemId !== systemId) return { code: other, kind: 'unread', reason: `another database answers there, system id ${p.systemId}` };
+  if ('reason' in p) return { code: other, kind: p.kind === 'fenced' ? 'fenced' : 'unread', reason: p.reason };
+  return { code: other, kind: p.kind, pem: cert.pem, gen: p.gen };
+}
+
+/** The main's machine where the list was last read, when that is not the join code's own address; null otherwise. */
+export function movedMain(join: FleetJoinRecord | undefined): NonNullable<FleetJoinRecord['readFrom']> | null {
+  return join?.readFrom && !sameAddress(join.readFrom, join) ? join.readFrom : null;
+}
+
+/** The code that reaches the main: the machine the list was last read from, else the stored code. */
+export function currentMainCode(instance: InstanceConfig): JoinCode | null {
+  const code = storedJoin(instance);
+  const moved = movedMain(instance.fleetJoin);
+  const row = moved && (instance.fleetJoin?.addresses ?? []).find(a => sameAddress(a, moved));
+  return code && row ? codeOfRow(instance, code, row) ?? code : code;
+}
+
 /**
  * The main among the other addresses of the list, each read with its own stored certificate as this machine's own
  * login: the one that accepts writes, with the join's system id and a generation above that of every other one that
  * accepts writes, not below any that answers nor the one this machine read before. Null when the list has no other address.
  */
 async function findMovedMain(instance: InstanceConfig, join: FleetJoinRecord, code: JoinCode, host: Extract<CodeHostRead, { ok: false }>): Promise<Moved | null> {
-  const others = (join.addresses ?? []).flatMap(a => {
-    try {
-      const fp = certFingerprint(a.cert);
-      return sameAddress(a, code) && fp === code.fp ? [] : [{ ...code, host: a.host, port: a.port, fp, machine: a.machine }];
-    } catch {
-      return [];
-    }
-  });
+  const others = otherAddresses(instance, join.addresses ?? [], code);
   if (others.length === 0) return null;
   if (!join.systemId) return { error: "The other databases of the list were not tried, because the main's system id is not on record here; Join with the current main's join code records it." };
   const answered: Answered[] = [];
@@ -1132,16 +1168,10 @@ async function findMovedMain(instance: InstanceConfig, join: FleetJoinRecord, co
     answered.push(own);
   }
   for (const other of others) {
-    const cert = await mainCertificate(other);
-    if (!cert.ok) {
-      why.push(`${at(other)} (${cert.kind === 'fingerprint' ? `it shows another certificate, ${cert.reason}` : cert.reason})`);
-      continue;
-    }
-    const p = await peerProbe(instance, other, cert.pem, 'refresh');
+    const p = await readListed(instance, other, join.systemId, 'refresh');
     if ('reason' in p) why.push(`${at(other)} (${p.reason})`);
-    else if (p.systemId !== join.systemId) why.push(`${at(other)} (another database answers there, system id ${p.systemId})`);
     else {
-      answered.push({ code: other, pem: cert.pem, writable: p.kind === 'writable', generation: p.gen?.generation ?? 0 });
+      answered.push({ code: other, pem: p.pem, writable: p.kind === 'writable', generation: p.gen?.generation ?? 0 });
       if (p.kind === 'in-recovery') why.push(`${at(other)} (it follows another database)`);
     }
   }

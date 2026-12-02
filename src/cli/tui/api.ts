@@ -1602,7 +1602,7 @@ export interface RestoreSteps {
   claimFloor?: number;
   shardClaimsRaised?: number;
   shardClaimsExpired?: number;
-  counts?: { result?: string; tables?: number; rows?: number; text?: string } | null;
+  counts?: { result?: string; tables?: number; rows?: number; text?: string; fromFile?: true } | null;
   botState?: string;
   stopped?: unknown[];
   restarted?: unknown[];

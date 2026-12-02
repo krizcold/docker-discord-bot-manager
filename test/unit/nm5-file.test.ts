@@ -123,8 +123,8 @@ describe('O8 upload over a real HTTP request', () => {
     const r = await send(Buffer.from('PGDMP and the rest'), { 'x-file-name': 'evil/../x.dump' });
     expect(r.status).toBe(200);
     expect(r.body.file).toMatch(/^moved-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.dump$/);
-    expect(r.body.message).toBe(`Uploaded as ${r.body.file}. Put the bot in Maintenance or Off, then restore this file: the restore makes this machine the main.`);
-    expect(left()).toEqual([r.body.file]);
+    expect(r.body.message).toBe(`Uploaded as ${r.body.file}, with 2 tables and 3 rows counted from the file; its restore compares the restored tables with these counts. Put the bot in Maintenance or Off, then restore this file: the restore makes this machine the main.`);
+    expect(left().sort()).toEqual([r.body.file, `${r.body.file}.json`]);
     expect(fs.readFileSync(path.join(DIR, r.body.file), 'utf-8')).toBe('PGDMP and the rest');
   });
   it('F8: not a custom-format dump: the tmp deleted, 400', async () => {

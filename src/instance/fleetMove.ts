@@ -17,7 +17,7 @@ import { addressTableSql, getJoinCode } from './fleetReplication';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import { getBotDir } from '../git/repoManager';
 import {
-  backupDir, CHECKSUM_SQL, compareChecksums, compareCounts, COUNTS_SQL, parseChecksumLines, parseCountLines, utcText, validateDumpMeta,
+  backupDir, CHECKSUM_SQL, compareChecksums, compareCounts, COUNTS_SQL, parseChecksumLines, parseCountLines, uploadedDumpMeta, utcText, validateDumpMeta,
 } from './backupFiles';
 import { decodeJoinCode, decodeMoveCode, encodeJoinCode, encodeMoveCode, JoinLogin, MoveCode, sqlLiteral } from '../config/joinCode';
 import {
@@ -999,19 +999,64 @@ export function receiveUpload(botId: string, req: Request): Promise<{ status: nu
         fs.fsyncSync(fd);
         fs.closeSync(fd);
         if (n < 5 || head.toString('latin1') !== 'PGDMP') return fail(400, 'This file is not a database backup made by the manager (pg_dump custom format), so it was not kept');
-        fs.renameSync(tmp, final);
-        try {
-          const dfd = fs.openSync(dir, 'r');
-          fs.fsyncSync(dfd);
-          fs.closeSync(dfd);
-        } catch { /* a folder sync is not supported everywhere */ }
       } catch (err) {
         return fail(500, `The file could not be written (${errText(err)}), so nothing was kept`);
       }
+      // The body is in: the count may take minutes, and no request event may delete the file under it.
       done = true;
-      console.log(`[Switch] ${inst.displayName}: uploaded a backup as ${file} (${utcText(Date.now())})`);
-      resolve({ status: 200, body: { success: true, file, message: `Uploaded as ${file}. Put the bot in Maintenance or Off, then restore this file: the restore makes this machine the main.` } });
+      req.setTimeout?.(0);
+      keepCounted(inst.displayName, inst.fleetDb!.containerName, dir, tmp, final, file).then(resolve, err => {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* the sweep at the next start deletes it */ }
+        resolve({ status: 500, body: { success: false, error: `The upload stopped on an error (${errText(err)}), so nothing was kept` } });
+      });
     });
     req.pipe(out);
   });
+}
+
+const UPLOAD_NEXT = 'Put the bot in Maintenance or Off, then restore this file: the restore makes this machine the main.';
+
+/**
+ * NM52: the uploaded file's rows counted from the file and written as its counts file, marked as read from the file,
+ * then the file renamed into place, so the restore compares what it restores with them as it does for its own dumps.
+ * A count that cannot be read or written leaves no counts file, and the answer says so; the file is kept, and its
+ * restore counts it once the database runs.
+ */
+async function keepCounted(name: string, container: string, dir: string, tmp: string, final: string, file: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  const metaPath = `${final}.json`;
+  const counted = await fleetBackup.readArchiveCounts(container, tmp);
+  let countError = counted.ok ? null : counted.error;
+  let totals: { tables: number; rows: number } | null = null;
+  try {
+    if (counted.ok) {
+      const meta = uploadedDumpMeta(file, Date.now(), counted.counts);
+      fleetBackup.writeCountsFile(metaPath, meta);
+      totals = { tables: meta.tables, rows: meta.rows };
+    } else {
+      fs.rmSync(metaPath, { force: true });
+    }
+  } catch (err) {
+    countError = `its counts file could not be written: ${errText(err)}`;
+    try { fs.rmSync(`${metaPath}.tmp`, { force: true }); fs.rmSync(metaPath, { force: true }); } catch { /* the sweep at the next start deletes a counts file without its dump */ }
+  }
+  try {
+    fs.renameSync(tmp, final);
+    try {
+      const dfd = fs.openSync(dir, 'r');
+      fs.fsyncSync(dfd);
+      fs.closeSync(dfd);
+    } catch { /* a folder sync is not supported everywhere */ }
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); fs.rmSync(metaPath, { force: true }); } catch { /* the sweep at the next start deletes them */ }
+    return { status: 500, body: { success: false, error: `The file could not be written (${errText(err)}), so nothing was kept` } };
+  }
+  const when = utcText(Date.now());
+  if (totals) {
+    console.log(`[Switch] ${name}: uploaded a backup as ${file} (${when}); ${totals.tables} tables and ${totals.rows} rows counted from the file`);
+    return { status: 200, body: { success: true, file, tables: totals.tables, rows: totals.rows,
+      message: `Uploaded as ${file}, with ${totals.tables} tables and ${totals.rows} rows counted from the file; its restore compares the restored tables with these counts. ${UPLOAD_NEXT}` } };
+  }
+  console.warn(`[Switch] ${name}: uploaded a backup as ${file} (${when}), but its rows could not be counted now (${countError}); its restore counts them once the database runs`);
+  return { status: 200, body: { success: true, file,
+    message: `Uploaded as ${file}, but the rows in the file could not be counted now (${countError}; the bot's database may be stopped). Its restore starts the database and counts the rows in the file again; when they can be counted, it compares the restored tables with them. ${UPLOAD_NEXT}` } };
 }

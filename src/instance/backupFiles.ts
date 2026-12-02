@@ -4,6 +4,7 @@
  * (fleetBackup) and the test restore (backupCheck) read the folder and the registry and pass the facts in.
  */
 import * as path from 'path';
+import { StringDecoder } from 'string_decoder';
 import { BackupFamily, FleetBackupAlert, FleetBackupTestRecord } from '../types';
 
 export type { BackupFamily };
@@ -12,7 +13,11 @@ export type ScheduledKind = 'hourly' | 'daily';
 
 export interface ParsedDump { file: string; family: BackupFamily; kind: DumpKind; stamp: number | null }
 
-/** The counts file written beside every dump as <dump>.json. */
+/**
+ * The counts file written beside every dump as <dump>.json. readFromFile marks the counts file of an uploaded dump:
+ * its counts were read from the dump itself at the upload, takenAt is the upload's time, and inRecovery, dataAt and
+ * dbBytes were not measured (false, null, 0).
+ */
 export interface DumpMeta {
   file: string;
   takenAt: number;
@@ -24,6 +29,7 @@ export interface DumpMeta {
   tables: number;
   rows: number;
   counts: Record<string, number>;
+  readFromFile?: true;
 }
 
 const HOUR_MS = 3_600_000;
@@ -219,8 +225,11 @@ export function parseDfFreeKb(text: string): number | null {
   return field && /^\d+$/.test(field) ? Number(field) : null;
 }
 
-/** Same tables, same numbers, both ways; text is the X-MISMATCH reason when they differ. */
-export function compareCounts(recorded: Record<string, number>, restored: Record<string, number>): { ok: boolean; text: string } {
+export const RECORDED_COUNTS = 'the counts recorded when the backup was taken';
+export const UPLOADED_COUNTS = 'the counts read from the uploaded file';
+
+/** Same tables, same numbers, both ways; text is the X-MISMATCH reason when they differ, naming the counts as source says. */
+export function compareCounts(recorded: Record<string, number>, restored: Record<string, number>, source = RECORDED_COUNTS): { ok: boolean; text: string } {
   const diffs: string[] = [];
   for (const name of Object.keys(recorded).sort()) {
     if (!(name in restored)) diffs.push(`${name}: missing after the restore`);
@@ -231,7 +240,7 @@ export function compareCounts(recorded: Record<string, number>, restored: Record
   }
   if (diffs.length === 0) return { ok: true, text: '' };
   const more = diffs.length > 5 ? `, and ${diffs.length - 5} more` : '';
-  return { ok: false, text: `${diffs.length} table(s) differ from the counts recorded when the backup was taken: ${diffs.slice(0, 5).join('; ')}${more}` };
+  return { ok: false, text: `${diffs.length} table(s) differ from ${source}: ${diffs.slice(0, 5).join('; ')}${more}` };
 }
 
 const IDENT = '("(?:[^"]|"")+"|[^."]+)';
@@ -285,7 +294,155 @@ export function validateDumpMeta(value: unknown): { ok: true; meta: DumpMeta } |
   const values = Object.values(m.counts);
   if (!values.every(isCount)) return { ok: false, error: 'a count in the counts file is not a whole number of 0 or more' };
   if (m.tables !== values.length || m.rows !== values.reduce((a, b) => a + b, 0)) return { ok: false, error: 'the totals in the counts file do not match its counts' };
+  if (m.readFromFile !== undefined && m.readFromFile !== true) return { ok: false, error: 'the counts file has a mark that is not true' };
   return { ok: true, meta: m };
+}
+
+/** The counts file of an uploaded dump, from the counts ArchiveCountReader read out of it. */
+export function uploadedDumpMeta(file: string, at: number, counts: Record<string, number>): DumpMeta {
+  const parsed = parseDumpName(file);
+  const values = Object.values(counts);
+  return {
+    file, takenAt: at, family: parsed.family, kind: parsed.kind, inRecovery: false, dataAt: null, dbBytes: 0,
+    tables: values.length, rows: values.reduce((a, b) => a + b, 0), counts, readFromFile: true,
+  };
+}
+
+const PAIR_IDENT = /^(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_]*)/;
+
+/** `schema.table` as pg_restore prints it (format('%I.%I')'s form) at s[at]; null when it is not two identifiers. */
+function identPairAt(s: string, at: number): { name: string; end: number } | null {
+  const first = PAIR_IDENT.exec(s.slice(at));
+  if (!first || s[at + first[0].length] !== '.') return null;
+  const second = PAIR_IDENT.exec(s.slice(at + first[0].length + 1));
+  if (!second) return null;
+  const end = at + first[0].length + 1 + second[0].length;
+  return { name: s.slice(at, end), end };
+}
+
+const quotesOpen = (s: string) => s.split('"').length % 2 === 0;
+const COPY_TAIL = /^ (?:\(.*\))? FROM stdin;$/s;
+const SQL_LINE_MAX = 16 * 1024 * 1024;
+
+/**
+ * Counts the rows of a dump from `pg_restore -f -` (the whole script, read as text and never run): each table its
+ * `CREATE TABLE` creates, so the tables COUNTS_SQL counts (no unlogged, foreign or extension table, and no partitioned
+ * parent, which has `PARTITION BY` and no rows of its own), with the rows of its `COPY ... FROM stdin;` block, one per
+ * line up to `\.` (COPY's text form escapes a line break in a value), or 0 without one. Table data that is not a COPY
+ * block, a script without its first and last lines, or a line it cannot read fails the count.
+ */
+export class ArchiveCountReader {
+  private decoder = new StringDecoder('utf8');
+  private partial = '';
+  private longLine = false;
+  private copying: { name: string; rows: number } | null = null;
+  private joined: string | null = null;
+  private creating: { name: string; partitioned: boolean } | null = null;
+  private dataNext = false;
+  private head = false;
+  private tail = false;
+  private error: string | null = null;
+  private created = new Map<string, boolean>();
+  private copied = new Map<string, number>();
+
+  push(chunk: Buffer | string): void {
+    if (this.error) return;
+    this.scan(typeof chunk === 'string' ? chunk : this.decoder.write(chunk));
+  }
+
+  end(): { ok: true; counts: Record<string, number> } | { ok: false; error: string } {
+    if (!this.error) this.scan(this.decoder.end());
+    if (!this.error && !this.copying && this.partial !== '') this.sqlLine(this.partial);
+    if (this.error) return { ok: false, error: this.error };
+    if (this.copying) return { ok: false, error: `the script ended inside the rows of ${this.copying.name}` };
+    if (this.joined !== null || this.creating) return { ok: false, error: 'the script ended inside a statement' };
+    if (!this.head || !this.tail) return { ok: false, error: 'pg_restore did not print a whole dump script' };
+    const counts: Record<string, number> = {};
+    for (const name of [...this.created.keys()].sort()) if (!this.created.get(name)) counts[name] = this.copied.get(name) ?? 0;
+    return { ok: true, counts };
+  }
+
+  private fail(error: string): void {
+    this.error ??= error;
+  }
+
+  private scan(text: string): void {
+    let at = 0;
+    while (!this.error && at < text.length) {
+      const nl = text.indexOf('\n', at);
+      const piece = text.slice(at, nl < 0 ? text.length : nl);
+      at = nl < 0 ? text.length : nl + 1;
+      if (this.copying) {
+        if (!this.longLine) {
+          this.partial += piece;
+          if (this.partial.length > 2) { this.partial = ''; this.longLine = true; }
+        }
+        if (nl < 0) continue;
+        if (!this.longLine && this.partial === '\\.') {
+          this.copied.set(this.copying.name, this.copying.rows);
+          this.copying = null;
+        } else {
+          this.copying.rows++;
+        }
+        this.partial = '';
+        this.longLine = false;
+        continue;
+      }
+      this.partial += piece;
+      if (this.partial.length > SQL_LINE_MAX) return this.fail('a line of the script is longer than 16 MB');
+      if (nl < 0) continue;
+      const line = this.partial;
+      this.partial = '';
+      this.sqlLine(line);
+    }
+  }
+
+  private sqlLine(line: string): void {
+    if (this.joined !== null) {
+      this.joined += `\n${line}`;
+      if (this.joined.length > SQL_LINE_MAX) return this.fail('a statement of the script is longer than 16 MB');
+      if (!quotesOpen(this.joined)) {
+        const stmt = this.joined;
+        this.joined = null;
+        this.statement(stmt);
+      }
+      return;
+    }
+    if (this.creating) {
+      if (line.startsWith(' ')) return;
+      if (line.startsWith('PARTITION BY ')) this.creating.partitioned = true;
+      if (line.endsWith(';')) {
+        this.created.set(this.creating.name, this.creating.partitioned);
+        this.creating = null;
+      }
+      return;
+    }
+    if (line === '-- PostgreSQL database dump') this.head = true;
+    else if (line === '-- PostgreSQL database dump complete') this.tail = true;
+    else if (line.startsWith('-- Data for Name: ') && line.includes('; Type: TABLE DATA; ')) this.dataNext = true;
+    else if (line.startsWith('COPY ') || line.startsWith('CREATE TABLE ')) {
+      if (quotesOpen(line)) this.joined = line;
+      else this.statement(line);
+    } else if (this.dataNext && line !== '' && !line.startsWith('--')) {
+      this.fail(`the dump holds table data that is not a COPY block: ${line.slice(0, 200)}`);
+    }
+  }
+
+  private statement(stmt: string): void {
+    const copy = stmt.startsWith('COPY ');
+    const pair = identPairAt(stmt, copy ? 'COPY '.length : 'CREATE TABLE '.length);
+    if (!pair) return this.fail(`a statement of the script read back as ${stmt.slice(0, 200)}`);
+    const rest = stmt.slice(pair.end);
+    if (copy) {
+      if (!COPY_TAIL.test(rest) || this.copied.has(pair.name)) return this.fail(`a COPY line of the script read back as ${stmt.slice(0, 200)}`);
+      this.dataNext = false;
+      this.copying = { name: pair.name, rows: 0 };
+      return;
+    }
+    if (rest !== '' && !rest.startsWith(' ') && rest !== ';') return this.fail(`a statement of the script read back as ${stmt.slice(0, 200)}`);
+    if (rest.endsWith(';')) this.created.set(pair.name, false);
+    else this.creating = { name: pair.name, partitioned: false };
+  }
 }
 
 /** How much of a dump process's stderr is kept for the conflict check and the error text. */

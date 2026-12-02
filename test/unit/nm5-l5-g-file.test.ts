@@ -131,13 +131,13 @@ describe('receiveUpload keeps a dump', () => {
     let r: Result;
     try {
       r = (await send('PGDMP and more')).r;
-      expect(log.mock.calls.map(c => c[0])).toContainEqual(expect.stringMatching(new RegExp(`^\\[Switch\\] A: uploaded a backup as ${r.body.file.replace(/\./g, '\\.')} \\(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC\\)$`)));
+      expect(log.mock.calls.map(c => c[0])).toContainEqual(expect.stringMatching(new RegExp(`^\\[Switch\\] A: uploaded a backup as ${r.body.file.replace(/\./g, '\\.')} \\(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC\\); 2 tables and 3 rows counted from the file$`)));
     } finally {
       log.mockRestore();
     }
     expect(r.status).toBe(200);
     expect(r.body.success).toBe(true);
-    expect(left()).toEqual([r.body.file]);
+    expect(left().sort()).toEqual([r.body.file, `${r.body.file}.json`]);
   });
   it('free space equal to the need is enough', async () => {
     const spy = vi.spyOn(freeSpace, 'of').mockReturnValue(5 + 512 * 1024 * 1024);

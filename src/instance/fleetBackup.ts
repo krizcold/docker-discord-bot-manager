@@ -23,8 +23,8 @@ import { findAppCapabilities } from '../config/appCapabilities';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
 import { ContainerInfo, InstanceConfig, FleetBackupConfig, BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetDbHandover, FleetRestoreNotice, JoinAddress } from '../types';
 import {
-  ALERT_AFTER_MS, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, isRecoveryConflict, STDERR_KEEP, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
-  ScheduledKind, stampOf, testDue, trimVictims, utcText, validateDumpMeta,
+  ALERT_AFTER_MS, ArchiveCountReader, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, isRecoveryConflict, STDERR_KEEP, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
+  RECORDED_COUNTS, ScheduledKind, stampOf, testDue, trimVictims, UPLOADED_COUNTS, uploadedDumpMeta, utcText, validateDumpMeta,
 } from './backupFiles';
 import * as backupCheck from './backupCheck';
 import { probeErrorTail, redactSecrets } from '../config/secretText';
@@ -1244,6 +1244,14 @@ function syncPath(target: string, flags: 'r' | 'r+'): void {
   }
 }
 
+/** A counts file written through `<file>.tmp`, synced and renamed into place; throws when a step fails. */
+export function writeCountsFile(metaPath: string, meta: DumpMeta): void {
+  const metaTmp = `${metaPath}.tmp`;
+  fs.writeFileSync(metaTmp, JSON.stringify(meta), { mode: PRIVATE_FILE_MODE });
+  syncPath(metaTmp, 'r+');
+  fs.renameSync(metaTmp, metaPath);
+}
+
 type DumpTarget = { containerName: string; user: string; db: string };
 type RowSecurityTable = { schema: string | null; table: string };
 type DumpResult = { success: boolean; file?: string; error?: string; meta?: DumpMeta; conflict?: boolean; rowSecurity?: RowSecurityTable };
@@ -1412,9 +1420,7 @@ ${dumpErr}`);
         return fail(`Failed to finalize dump file: ${err}`);
       }
       try {
-        fs.writeFileSync(metaTmp, JSON.stringify(meta), { mode: PRIVATE_FILE_MODE });
-        syncPath(metaTmp, 'r+');
-        fs.renameSync(metaTmp, metaPath);
+        writeCountsFile(metaPath, meta);
       } catch (err: any) {
         return fail(`the dump finished, but its counts file could not be written (${err?.message || err}), so the dump was not kept`);
       }
@@ -1796,8 +1802,8 @@ type RestoreSteps = {
   counts: RestoreCounts | null;
 };
 
-/** The restored tables, counted right after pg_restore: compared with the dump's counts file, or unrecorded for an uploaded dump that has none. */
-type RestoreCounts = { result: 'matched' | 'differ' | 'unread' | 'unrecorded'; tables: number | null; rows: number | null; text: string | null };
+/** The restored tables, counted right after pg_restore: compared with the dump's counts file (fromFile: counts read from an uploaded dump, by the upload or by the restore), or unrecorded when neither could count it. */
+type RestoreCounts = { result: 'matched' | 'differ' | 'unread' | 'unrecorded'; tables: number | null; rows: number | null; text: string | null; fromFile?: true };
 
 const lastLine = (text: string) => text.trim().split('\n').map(l => l.trim()).filter(l => l && !/(^|: )(WARNING|NOTICE): /.test(l)).pop() || 'unknown reason';
 
@@ -2290,27 +2296,38 @@ export const unreadEntryText = (entry: string) => `pg_restore lists entry ${entr
  * parse's answer otherwise.
  */
 export function readArchiveMeta(containerName: string, dumpPath: string): Promise<MetaParse | { ok: false; error: string }> {
+  return readArchiveScript(containerName, dumpPath, ['--data-only', '-n', 'smdb_manager'], `reading its smdb_manager rows took more than ${DUMP_TIMEOUT_MS / 60000} minutes`, new MetaRowsReader(validAddress));
+}
+
+/**
+ * NM52: the rows of each table of a dump, counted from `pg_restore -f -` in the sidecar with the dump on stdin, which
+ * opens no database connection (ArchiveCountReader); the error when the count cannot be read.
+ */
+export function readArchiveCounts(containerName: string, dumpPath: string): Promise<{ ok: true; counts: Record<string, number> } | { ok: false; error: string }> {
+  return readArchiveScript(containerName, dumpPath, [], `counting its rows took more than ${DUMP_TIMEOUT_MS / 60000} minutes`, new ArchiveCountReader());
+}
+
+/** `pg_restore <args> -f -` in the sidecar with the dump on stdin, its output fed to reader while it is read; the reader's answer, or the error of a read that failed. */
+function readArchiveScript<R>(containerName: string, dumpPath: string, args: string[], slow: string, reader: { push(d: Buffer): void; end(): R }): Promise<R | { ok: false; error: string }> {
   return new Promise(resolve => {
     const startedAt = Date.now();
     let settled = false;
     let input: fs.ReadStream | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = (result: MetaParse | { ok: false; error: string }) => {
+    const finish = (result: R | { ok: false; error: string }) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       input?.destroy();
       resolve(result);
     };
-    const slow = `reading its smdb_manager rows took more than ${DUMP_TIMEOUT_MS / 60000} minutes`;
     const started = startProcess('docker', ['exec', '-i', containerName, 'timeout', '-s', 'KILL', String(Math.floor(DUMP_TIMEOUT_MS / 1000)),
-      'pg_restore', '--data-only', '-n', 'smdb_manager', '-f', '-']);
+      'pg_restore', ...args, '-f', '-']);
     if (!started.child) {
       finish({ ok: false, error: `Failed to run docker exec: ${started.reason}` });
       return;
     }
     const child = started.child;
-    const reader = new MetaRowsReader(validAddress);
     let stderr = '';
     let killed = false;
     timer = setTimeout(() => {
@@ -2858,6 +2875,12 @@ async function restoreLocked(
     if (!managerToc.ok) return await refuseBeforeFence(`The dump ${file} could not be read, so the restore was refused`, scrubbed(botId, managerToc.error), 'dumpRead');
     const lists = restoreLists(toc.toc, managerToc.toc);
     if (lists.refused !== null) return await refuseBeforeFence(`The dump ${file} could not be read, so the restore was refused`, lists.refused, 'shape');
+    // An upload counts its file only when the database runs; one uploaded while it was stopped is counted here.
+    if (meta === null) {
+      const counted = await readArchiveCounts(fleetDb.containerName, dumpPath);
+      if (counted.ok) meta = uploadedDumpMeta(file, Date.now(), counted.counts);
+      else console.warn(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the rows in the uploaded backup could not be counted (${scrubbed(botId, counted.error)}), so the restored tables will not be compared`);
+    }
     if (meta) {
       const gaps = metaTocGaps(meta.counts, toc.toc);
       if (gaps.length > 0) {
@@ -3193,13 +3216,14 @@ async function restoreLocked(
     let countsText = '';
     if (meta && restoredCounts) {
       const counted = countsToCompare(meta.counts, restoredCounts, badAddresses + overCap);
-      const compared = compareCounts(counted.recorded, counted.restored);
+      const compared = compareCounts(counted.recorded, counted.restored, meta.readFromFile ? UPLOADED_COUNTS : RECORDED_COUNTS);
+      const fromFile = meta.readFromFile ? { fromFile: true as const } : {};
       if (compared.ok) {
         const matched = totalsOf(counted.recorded);
-        steps.counts = { result: 'matched', ...matched, text: null };
-        console.log(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: ${matched.tables} tables and ${matched.rows} rows match its counts file`);
+        steps.counts = { result: 'matched', ...matched, text: null, ...fromFile };
+        console.log(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: ${matched.tables} tables and ${matched.rows} rows match ${meta.readFromFile ? UPLOADED_COUNTS : 'its counts file'}`);
       } else {
-        steps.counts = { result: 'differ', ...totalsOf(restoredCounts), text: compared.text };
+        steps.counts = { result: 'differ', ...totalsOf(restoredCounts), text: compared.text, ...fromFile };
         countsText = compared.text;
       }
     } else if (meta) {

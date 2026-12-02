@@ -36,6 +36,8 @@ export interface Harness {
   reseed: { success: boolean; error?: string; started?: boolean };
   hook: (action: string, body: unknown) => { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown };
   dump: { success: boolean; file?: string; error?: string };
+  /** fleetBackup.readArchiveCounts: what the count of an uploaded file answers. */
+  archiveCounts: { ok: true; counts: Record<string, number> } | { ok: false; error: string };
   notified: Array<{ text: string; key?: string }>;
   hookCalls: Array<{ action: string; body: unknown }>;
   reseedCalls: Array<{ code: string; opts: unknown }>;
@@ -69,6 +71,7 @@ export function freshHarness(): Harness {
     owedCopy: null,
     adopt: null, reseed: { success: true, started: true },
     hook: () => ({ ok: true, status: 200 }), dump: { success: true, file: 'pre-x-2026-10-28T12-00-00-000Z.dump' },
+    archiveCounts: { ok: true, counts: { 'public.t': 2, 'smdb_data.meta': 1 } },
     notified: [], hookCalls: [], reseedCalls: [], adoptCalls: [], failSwitchWrite: null, failTakeoverWrite: null, endSessions: { ok: true }, onOrder: null,
     notifyOutcome: { dm: 'sent', posted: true, place: 'dm' },
     block: { ok: true }, open: { ok: true }, mint: { kind: 'exists' }, registerCalls: [], register: null, capsMode: null,
@@ -183,6 +186,7 @@ export function fleetBackupMock(real: typeof import('../../src/instance/fleetBac
   return {
     ...real,
     shownRestoreNoticeFile: (id: string) => h.memoryNotice ?? real.shownRestoreNoticeFile(id),
+    readArchiveCounts: async (container: string) => { h.events.push(`count-file:${container}`); return h.archiveCounts; },
     runFleetDump: async (_inst: unknown, prefix: string) => {
       h.events.push(`dump:${prefix}`);
       if (!h.dump.success) return h.dump;

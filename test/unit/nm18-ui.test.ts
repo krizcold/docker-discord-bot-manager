@@ -46,7 +46,7 @@ const success = async (counts?: unknown) => {
   return seen.messages[seen.messages.length - 1];
 };
 
-const CONFIRM_A = ' A dump whose counts file is missing (an uploaded backup has none and is allowed), unreadable or does not fit the dump is refused before anything changes.';
+const CONFIRM_A = ' A dump whose counts file is missing (an uploaded backup whose rows could not be counted has none and is allowed), unreadable or does not fit the dump is refused before anything changes.';
 const CONFIRM_B = " Right after the rebuild, every restored table is counted and compared with the dump's counts file; if they differ, the bot writes nothing (its login stays blocked), the other instances stay stopped, and Running is refused until you restore a dump again (the safety dump, when one was taken, holds the database as it was) or dismiss the notice to keep the restored data.";
 
 describe('NM18 restoreFleetBackupFile', () => {
@@ -57,12 +57,12 @@ describe('NM18 restoreFleetBackupFile', () => {
 
   it('U2 an uploaded backup with totals', async () => {
     expect(await success({ result: 'unrecorded', tables: 2, rows: 3, text: null }))
-      .toEqual(['success', line(', 2 tables and 3 rows restored, not compared (an uploaded backup has no counts file)')]);
+      .toEqual(['success', line(', 2 tables and 3 rows restored, not compared (this uploaded backup has no counts file)')]);
   });
 
   it('U3 an uploaded backup whose tables could not be counted', async () => {
     expect(await success({ result: 'unrecorded', tables: null, rows: null, text: 'x' }))
-      .toEqual(['success', line(', not compared (an uploaded backup has no counts file), and the restored tables could not be counted (x)')]);
+      .toEqual(['success', line(', not compared (this uploaded backup has no counts file), and the restored tables could not be counted (x)')]);
   });
 
   it('U4 no counts key leaves the line as it was', async () => {

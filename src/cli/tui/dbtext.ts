@@ -494,7 +494,8 @@ export function switchLines(bot: Bot, r: Outcome<SwitchAnswer> | null): DbLine[]
   const genLines: DbLine[] = !g || db.replacedBy || db.mainConflict || db.pushBroken || db.handover || db.receive || view.takeover ? []
     : g.error ? [tip(`Can't confirm this database's generation: ${g.error}`)]
       : [tip(`This database is the main${g.machine ? `: ${g.machine},` : ','} generation ${g.generation}${g.since ? ` since ${g.since.slice(0, 10)} ${g.since.slice(11, 16)} UTC` : ''}.`)];
-  return [...genLines, ...lines];
+  const peerLines = view.peerCheck?.text ? [err(view.peerCheck.text)] : [];
+  return [...genLines, ...peerLines, ...lines];
 }
 
 /**

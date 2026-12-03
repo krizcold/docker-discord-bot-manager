@@ -1200,8 +1200,8 @@ async function stopPushSteps(inst: InstanceConfig): Promise<string | null> {
   return left.length ? `${left.join(', ')} could not be removed` : null;
 }
 
-/** `login`: this machine's own login stands on the database that was read. */
-type TargetRead = { verdict: fleetJoin.PeerProbe | null; reason: string; fpError?: string; login?: boolean };
+/** `login`: this machine's own login stands on the database that was read; `skipped`: why no probe ran. */
+type TargetRead = { verdict: fleetJoin.PeerProbe | null; reason: string; fpError?: string; login?: boolean; skipped?: 'pull' | 'code' };
 
 type PushRead = { login: boolean } & (
   | { state: 'main'; generation: number; since: string | null }
@@ -1292,7 +1292,7 @@ async function readPeer(inst: InstanceConfig, code: JoinCode, mint = false, push
   const cert = await fleetJoin.mainCertificate(code);
   if (!cert.ok) return { verdict: null, reason: cert.reason, ...(cert.kind === 'fingerprint' ? { fpError: cert.reason } : {}) };
   const pulled = await fleetJoin.ensureClientImage();
-  if (pulled) return { verdict: null, reason: pulled };
+  if (pulled) return { verdict: null, reason: pulled, skipped: 'pull' };
   let reader = inst;
   let minted: fleetJoin.MintAnswer | null = null;
   if (mint) {
@@ -1310,7 +1310,7 @@ async function readPeer(inst: InstanceConfig, code: JoinCode, mint = false, push
 /** The hand-over target read with a code composed from its registered address. */
 async function probeTarget(inst: InstanceConfig, h: { host?: string; port?: number; cert?: string; machine?: string }): Promise<TargetRead> {
   const composed = peerCode(inst, { host: h.host!, port: h.port!, cert: h.cert!, machine: h.machine || h.host! });
-  return composed.ok ? readPeer(inst, composed.code) : { verdict: null, reason: composed.error };
+  return composed.ok ? readPeer(inst, composed.code) : { verdict: null, reason: composed.error, skipped: 'code' };
 }
 
 // ─── Run the main here again ───
@@ -2093,6 +2093,7 @@ ORDER BY a.host, a.port;`;
 async function ownPeers(inst: InstanceConfig): Promise<Array<{ host: string; port: number; machine: string; cert: string }>> {
   const db = inst.fleetDb!;
   const r = await metaSql({ container: db.containerName, user: db.user }, db.db, ownPeersSql(copySlot(inst.id)));
+  peerStep(inst, 'peers', 'unread', r.ok ? '' : `the list of its copies could not be read (${failText(r)})`);
   if (!r.ok) return [];
   return r.stdout.split('\n').map(l => parseAddress(l.trim())).filter((a): a is NonNullable<ReturnType<typeof parseAddress>> => a !== null);
 }
@@ -2108,6 +2109,42 @@ function stepError(inst: InstanceConfig, step: string, what: string, error: stri
   if ((loginsLogged.get(key) ?? '') === error) return;
   loginsLogged.set(key, error);
   if (error) console.warn(`[Switch] ${inst.displayName}: ${what} (${error}); the manager tries again every 5 minutes`);
+}
+
+type PeerFailure = { state: 'unread' | 'failed'; reason: string };
+/** NM53: the peer check's standing failures per bot and step, for the view; a step its pass did not reach is cleared. */
+const peerFailures = new Map<string, Map<string, PeerFailure>>();
+const peerPass = new Map<string, Set<string>>();
+
+function peerStep(inst: InstanceConfig, step: string, state: PeerFailure['state'], reason: string): void {
+  stepError(inst, step, 'the manager could not check whether another database replaced this one as the main', reason);
+  if (!reason) loginsLogged.delete(`${inst.id}:${step}`);
+  peerPass.get(inst.id)?.add(step);
+  const standing = peerFailures.get(inst.id) ?? new Map<string, PeerFailure>();
+  if (reason) standing.set(step, { state, reason });
+  else standing.delete(step);
+  if (standing.size) peerFailures.set(inst.id, standing);
+  else peerFailures.delete(inst.id);
+}
+
+function endPeerPass(inst: InstanceConfig): void {
+  const seen = peerPass.get(inst.id);
+  peerPass.delete(inst.id);
+  if (seen) clearPeerSteps(inst, seen);
+}
+
+function clearPeerSteps(inst: InstanceConfig, keep = new Set<string>()): void {
+  for (const step of [...(peerFailures.get(inst.id)?.keys() ?? [])]) if (!keep.has(step)) peerStep(inst, step, 'failed', '');
+}
+
+/** Why a peer could not be checked, by the probe's kind only: the probe's reasons can name its address. */
+function peerUnchecked(who: string, read: Pick<TargetRead, 'verdict' | 'reason' | 'fpError' | 'skipped'>): string {
+  if (read.fpError) return `${who} shows another certificate than the one it registered`;
+  if (read.skipped === 'pull') return `${who} was not checked: the manager ${read.reason}`;
+  if (read.skipped === 'code') return `${who} was not checked: its join code could not be composed (${read.reason})`;
+  if (read.verdict?.kind === 'login-refused') return `${who} refused this machine's login`;
+  if (read.verdict?.kind === 'fenced') return `${who} is under a write fence`;
+  return `${who} did not answer`;
 }
 
 /** R25: the database that still holds this machine's own login's password, when one does. */
@@ -2367,11 +2404,22 @@ async function peerCheck(inst: InstanceConfig, now: number): Promise<void> {
   if (now - (peerCheckedAt.get(inst.id) ?? 0) < SWITCH_TIMING.peerEveryMs) return;
   peerCheckedAt.set(inst.id, now);
   const t = { container: db.containerName, user: db.user };
-  const own = await ownGeneration(t, db.db);
-  if (!own.ok) return;
-  const mine = own.row?.generation ?? 0;
-  const sys = await clusterSql(t, 'SELECT system_identifier FROM pg_control_system();');
-  const systemId = sys.ok ? lastLine(sys.stdout) : null;
+  peerPass.set(inst.id, new Set());
+  try {
+    const own = await ownGeneration(t, db.db);
+    peerStep(inst, 'generation', 'unread', own.ok || db.replacedBy ? '' : `this database's generation could not be read (${own.error})`);
+    if (!own.ok) return;
+    const mine = own.row?.generation ?? 0;
+    const sys = await clusterSql(t, 'SELECT system_identifier FROM pg_control_system();');
+    const systemId = sys.ok ? lastLine(sys.stdout) : null;
+    await peerChecks(inst, t, mine, systemId, now);
+  } finally {
+    endPeerPass(inst);
+  }
+}
+
+async function peerChecks(inst: InstanceConfig, t: Target, mine: number, systemId: string | null, now: number): Promise<void> {
+  const db = inst.fleetDb!;
   if (db.replacedBy) {
     await keepBlocked(inst, 'on a replaced main');
     return;
@@ -2392,6 +2440,7 @@ async function peerCheck(inst: InstanceConfig, now: number): Promise<void> {
       const probe = await probeTarget(inst, peer);
       const verdict = peerVerdict(mine, probe.verdict, systemId);
       const p = probe.verdict;
+      peerStep(inst, `peer:${peer.host}:${peer.port}`, 'failed', verdict === 'unknown' ? peerUnchecked(peer.machine, probe) : '');
       if (verdict === 'replaced' && p && 'gen' in p) {
         await markReplaced(inst, { machine: peer.machine, host: peer.host, port: peer.port, generation: p.gen?.generation ?? 0, own: mine, since: p.gen?.since ?? null, cert: peer.cert }, now);
         return;
@@ -2423,18 +2472,25 @@ async function formerCheck(inst: InstanceConfig, mine: number, systemId: string 
     formerError(inst, fm, { kind: 'code', reason: decoded.why });
     return;
   }
+  const who = `the old main ${fm.machine}`;
   const cert = await fleetJoin.mainCertificate(decoded.code);
   if (!cert.ok) {
     if (cert.kind === 'fingerprint') formerError(inst, fm, { kind: 'cert', reason: cert.reason });
+    else peerStep(inst, 'former', 'failed', peerUnchecked(who, { verdict: null, reason: cert.reason }));
     return;
   }
   if (fm.checkError) {
     const { checkError: _cleared, ...kept } = fm;
     saveSwitch(inst.id, { formerMain: kept });
   }
-  if (await fleetJoin.ensureClientImage()) return;
+  const pulled = await fleetJoin.ensureClientImage();
+  if (pulled) {
+    peerStep(inst, 'former', 'failed', peerUnchecked(who, { verdict: null, reason: pulled, skipped: 'pull' }));
+    return;
+  }
   const p = await fleetJoin.peerProbe(inst, decoded.code, cert.pem, 'former');
   const verdict = formerVerdict(mine, p, systemId);
+  peerStep(inst, 'former', 'failed', verdict === 'unknown' ? peerUnchecked(who, { verdict: p, reason: '' }) : '');
   const target = { machine: fm.machine, host: fm.host, port: fm.port, cert: cert.pem };
   if (verdict === 'replaced' && 'gen' in p) {
     await markReplaced(inst, { ...target, generation: p.gen?.generation ?? 0, own: mine, since: p.gen?.since ?? null }, now);
@@ -2545,9 +2601,17 @@ export async function rejoinComposed(botId: string): Promise<{ success: boolean;
     return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, false);
   }
   const t = inst.fleetDb.replacedBy ?? inst.fleetDb.mainConflict ?? (inst.fleetDb.handover?.mode === 'stream' ? inst.fleetDb.handover : null);
-  if (!t || !t.host || !t.port || !t.cert) return { success: false, error: 'No main is recorded to rejoin; paste its join code instead' };
+  if (!t || !t.host || !t.port || !t.cert) {
+    const error = 'No main is recorded to rejoin; paste its join code instead';
+    console.warn(`[Switch] ${inst.displayName}: Rejoin as a copy was refused: ${error}`);
+    return { success: false, error };
+  }
   const composed = peerCode(inst, { host: t.host, port: t.port, cert: t.cert, machine: t.machine || t.host });
-  if (!composed.ok) return { success: false, error: `The join code could not be composed (${composed.error}); paste the main's join code instead` };
+  if (!composed.ok) {
+    const error = `The join code could not be composed (${composed.error}); paste the main's join code instead`;
+    console.warn(`[Switch] ${inst.displayName}: Rejoin as a copy was refused: ${error}`);
+    return { success: false, error };
+  }
   const repl = inst.fleetDb.replication;
   return await fleetReplica.reseedStalePrimary(inst, composed.text, repl?.publicHost, repl?.hostPort, false);
 }
@@ -2633,6 +2697,7 @@ async function tickBot(listed: InstanceConfig, now: number): Promise<void> {
   if (fresh.fleetDb.receive && !after?.receive && handedOverNoAddress(after?.handover)) return;
   await clearStaleReceiveMark(fresh);
   if (fresh.fleetDb.replication || fresh.fleetDb.formerMain) await peerCheck(fresh, now);
+  else clearPeerSteps(fresh);
   await clearRestorePending(fresh);
   if (containerManager.getBot(inst.id)?.fleetDb?.replacedBy) {
     await replacedStep(inst.id, now);
@@ -2701,6 +2766,8 @@ export function resetSwitchState(): void {
   unreadLogged.clear();
   knownLogins.clear();
   staleMarkLogged.clear();
+  peerFailures.clear();
+  peerPass.clear();
   tickRunning = false;
 }
 
@@ -2720,6 +2787,17 @@ export interface SwitchView {
   noAddress: boolean;
   /** runAgainAdmission admits: both UIs offer Run the main here again. */
   runAgain: boolean;
+  /** NM53: the peer check's standing failure, absent once a pass checks every peer. */
+  peerCheck?: { state: 'unread' | 'failed'; text: string };
+}
+
+function peerCheckView(botId: string): SwitchView['peerCheck'] {
+  const standing = [...(peerFailures.get(botId)?.values() ?? [])];
+  if (!standing.length) return undefined;
+  return {
+    state: standing.some(f => f.state === 'unread') ? 'unread' : 'failed',
+    text: `This machine could not check whether another database replaced it as the main: ${standing.map(f => f.reason).join('; ')}. It keeps checking every 5 minutes.`,
+  };
 }
 
 /** The N-g line after the replaced line (D36). */
@@ -2820,6 +2898,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
     lines.push('A take-over did not finish. Press Take over again.');
     badges.push({ text: 'Take-over not finished', title: 'Press Take over again', danger: true });
   }
+  const pc = peerCheckView(inst.id);
   return {
     lines, badges, handover: h ? { ...h, cert: undefined, code: undefined } as FleetDbHandover : null,
     receive: db?.receive ?? null,
@@ -2829,6 +2908,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
     takeBack: handedOverNoAddress(h),
     noAddress: handoverNoAddress(h),
     runAgain: runAgainAdmission(inst) === null,
+    ...(pc ? { peerCheck: pc } : {}),
   };
 }
 

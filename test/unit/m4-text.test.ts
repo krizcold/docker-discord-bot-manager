@@ -156,4 +156,12 @@ describe('m4 dbtext: the top lines, seed, replication and move', () => {
     expect(texts(switchLines({ id: 'b1', fleetDb: { receive: { expiresAt: '2026-11-14T12:00:00.000Z' } } }, good({ lines: ['Waiting for a push.'], generation: { machine: 'a', generation: 1 } })))).toEqual(['Waiting for a push.']);
     expect(texts(switchLines({ id: 'b1' }, good({ lines: ['Take over is open.'], generation: { machine: 'a', generation: 1 } })))).toEqual(['Take over is open.']);
   });
+
+  it('NM53: a standing peer check failure is one error line after the generation line; none without it', () => {
+    const main: Bot = { id: 'b1', fleetDb: {} };
+    const text = 'This machine could not check whether another database replaced it as the main: copy-box did not answer. It keeps checking every 5 minutes.';
+    expect(switchLines(main, good({ lines: ['x'], generation: { machine: 'a', generation: 3 }, peerCheck: { state: 'failed', text } }))).toEqual([
+      { text: 'This database is the main: a, generation 3.' }, { text, error: true }, { text: 'x' }]);
+    expect(texts(switchLines(main, good({ lines: ['x'], generation: { machine: 'a', generation: 3 } })))).toEqual(['This database is the main: a, generation 3.', 'x']);
+  });
 });

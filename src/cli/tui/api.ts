@@ -1298,6 +1298,8 @@ export interface SwitchAnswer {
   noAddress?: boolean;
   /** True while Run the main here again's checks of stored facts admit it: the button is offered. */
   runAgain?: boolean;
+  /** Present while the peer check could not read its copies list or reach a peer (fleetSwitch.ts peerCheckView). */
+  peerCheck?: { state?: 'unread' | 'failed'; text?: string };
   generation?: { machine?: string; generation?: number; since?: string | null; error?: string } | null;
   /** streamingCopies (fleetSwitch.ts:1774): this main's copies and whether each streams now. */
   copies?: Array<{ slot?: string; machine?: string; streaming?: boolean }>;

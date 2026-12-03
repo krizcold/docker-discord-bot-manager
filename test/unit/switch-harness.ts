@@ -29,6 +29,8 @@ export interface Harness {
   memoryNotice: string | null;
   cert: { ok: true; pem: string } | { ok: false; kind: 'unreachable' | 'fingerprint'; reason: string; text: string };
   peer: (host: string, port: number) => Peer;
+  /** fleetJoin.ensureClientImage: why the client image could not be pulled (null: present). */
+  pull: string | null;
   copyFacts: CopyFacts | CopyFacts[];
   /** Why a stopped copy of a half state did not start; null when it runs. */
   owedCopy: string | null;
@@ -67,6 +69,7 @@ export function freshHarness(): Harness {
     app: true, stop: { success: true }, dbStop: { success: true }, dbStart: { success: true }, start: { success: true }, memoryNotice: null,
     cert: { ok: true, pem: FIXTURE_PEM },
     peer: () => ({ kind: 'unreachable', reason: 'connection refused' }),
+    pull: null,
     copyFacts: { ok: true, facts: { inRecovery: true, streaming: false, systemId: '7001', timeline: 1, lsn: 1n } },
     owedCopy: null,
     adopt: null, reseed: { success: true, started: true },
@@ -199,7 +202,7 @@ export function fleetJoinMock(real: typeof import('../../src/instance/fleetJoin'
   return {
     ...real,
     mainCertificate: async () => h.cert,
-    ensureClientImage: async () => null,
+    ensureClientImage: async () => h.pull,
     ensureCopyLogin: async (_inst: unknown, code: { host: string; port: number; db: string; repl: { user: string } }) => {
       h.events.push(`mint:${code.host}:${code.repl.user}`);
       if ('error' in h.mint) return { ok: false, error: h.mint.error };

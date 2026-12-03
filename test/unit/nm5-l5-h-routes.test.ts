@@ -65,7 +65,7 @@ const handlerOf = (method: string, routePath: string) => {
   const layer = (router as any).stack.find((l: any) => l.route?.path === routePath && l.route.methods[method]);
   return layer.route.stack[layer.route.stack.length - 1].handle;
 };
-const call = async (method: 'get' | 'post' | 'delete', routePath: string, body: unknown = {}, query: Record<string, string> = {}, params: any = { id: 'a' }): Promise<{ status: number; body: any }> => {
+const call = async (method: 'get' | 'post' | 'delete', routePath: string, body: unknown = {}, query: Record<string, string | string[]> = {}, params: any = { id: 'a' }): Promise<{ status: number; body: any }> => {
   const res: any = { statusCode: 200 };
   res.status = (c: number) => { res.statusCode = c; return res; };
   res.json = (b: unknown) => { res.body = b; return res; };

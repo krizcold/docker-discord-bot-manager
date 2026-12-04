@@ -20,7 +20,7 @@ import { callAppHook } from './appHookClient';
 import { redactSecrets, scramSha256Verifier } from '../config/secretText';
 import {
   addressList, CERT_PEM_RE, certFingerprint, decodeJoinCode, formatBackendUrlList, fp16, HOST_RE, isJoinCode,
-  JoinCode, lsnToBigInt, machineText, sqlLiteral,
+  JoinCode, JoinLogin, lsnToBigInt, machineText, sqlLiteral,
 } from '../config/joinCode';
 import { FleetJoinRecord, InstanceConfig, JoinAddress } from '../types';
 import { COPY_LOGIN_RE, copyLogin, GEN_READ_SQL, GenRow, joinOwed, loginOfSlot, machineNameOf, parseGenRow, pushReceivedSql, RECEIVE_MARK_COUNT_SQL } from './switchSql';
@@ -587,6 +587,22 @@ export function computeEnvList(instance: InstanceConfig): string[] | null {
   });
 }
 
+/** NM55: the list a replaced main's running bot gets: this machine's database first, the main that replaced it second. */
+export function replacedList(instance: InstanceConfig, app: JoinLogin, to: { host: string; port: number; fp: string }): string[] | null {
+  const db = instance.fleetDb;
+  if (!db) return null;
+  const repl = db.replication;
+  const mainHere = localDatabaseAt(instance, db.db, to);
+  return addressList({
+    app,
+    db: db.db,
+    certDir: `${appDataPath(instance)}/db-certs`,
+    local: { container: db.containerName, ...(repl ? { host: repl.publicHost, port: repl.hostPort } : {}) },
+    main: { host: to.host, port: to.port, fp: to.fp, ...(mainHere ? { container: mainHere } : {}) },
+    others: [],
+  });
+}
+
 /**
  * F1: the companion URL key holds the computed list. Written and the running bot marked for an Apply only when the
  * value differs. Throws when the env store refuses the write. The instance is read here, in the same synchronous step as
@@ -653,14 +669,21 @@ export async function sendAddresses(botId: string): Promise<AddressesOutcome> {
   const instance = containerManager.getBot(botId);
   const key = instance ? findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url : undefined;
   if (!instance || !key) return { state: 'not-running' };
-  if (await containerManager.appContainerRunning(botId) !== true) return { state: 'not-running' };
   const value = (envManager.getEnvVars(botId)[key] || '').trim();
+  const outcome = await offerAddresses(botId, value);
+  if (outcome.state !== 'not-running') recordOffer(containerManager.getBot(botId) ?? instance, listDigest(value), outcome);
+  return outcome;
+}
+
+/** A list offered to the running bot through the addresses hook; nothing is recorded. */
+export async function offerAddresses(botId: string, value: string): Promise<AddressesOutcome> {
+  const instance = containerManager.getBot(botId);
+  if (!instance || await containerManager.appContainerRunning(botId) !== true) return { state: 'not-running' };
   let outcome = addressesState(await callAppHook(instance, 'addresses', 'POST', { url: value }, ADDRESSES_HOOK_MS));
   if (outcome.state === 'files') {
     const place = dataPlace(containerManager.getBot(botId) ?? instance);
     outcome = { ...outcome, next: place === 'outside' ? true : place === 'json' ? false : null };
   }
-  recordOffer(containerManager.getBot(botId) ?? instance, listDigest(value), outcome);
   return outcome;
 }
 

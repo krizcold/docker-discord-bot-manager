@@ -20,7 +20,7 @@ import { callAppHook, capabilityRefusal } from './appHookClient';
 import { notifyOwner } from './backupCheck';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import { machineLoginsTickRuns, managedDbPassword } from './fleetReplication';
-import { certFingerprint, decodeJoinCode, encodeJoinCode, JoinCode, lsnToBigInt, machineText, sqlLiteral } from '../config/joinCode';
+import { certFingerprint, decodeJoinCode, encodeJoinCode, formatBackendUrlList, JoinCode, lsnToBigInt, machineText, sqlLiteral } from '../config/joinCode';
 import { backupDir, DM_RETRY_MS, utcText } from './backupFiles';
 import {
   BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveModeText,
@@ -2310,6 +2310,44 @@ async function markReplaced(inst: InstanceConfig, r: { machine: string; host: st
 }
 
 const offLogged = new Map<string, string>();
+const replacedListLogged = new Map<string, string>();
+
+const OFFER_FAILED: Partial<Record<fleetJoin.AddressesOutcome['state'], (e: string) => string>> = {
+  refused: e => `the bot refused the list (${e})`,
+  files: () => 'the bot keeps its data in files',
+  unsupported: () => "this bot's build has no hook for a new database list",
+  pending: e => `the bot did not confirm the list (${e})`,
+};
+
+/** NM55: why the new main's address could not be given to the bot; null once the bot took it, undefined when it does not run. */
+async function offerNewMain(inst: InstanceConfig, r: FleetDbReplaced): Promise<string | null | undefined> {
+  if (!r.cert) return `no certificate is recorded for ${r.machine}`;
+  let fp: string;
+  try { fp = certFingerprint(r.cert); } catch { return `the certificate recorded for ${r.machine} does not read`; }
+  const app = managedDbPassword(inst);
+  if (!app.ok) return app.why === 'lost' ? "the managed database's password on record no longer decrypts" : "the managed database's password is not on record";
+  const list = fleetJoin.replacedList(inst, { user: inst.fleetDb!.user, password: app.password }, { host: r.host, port: r.port, fp });
+  if (!list) return 'this instance holds no database';
+  const certError = await fleetJoin.writeCertFiles(inst, [r.cert]);
+  if (certError) return certError;
+  const o = await fleetJoin.offerAddresses(inst.id, formatBackendUrlList(list));
+  if (o.state === 'not-running') return undefined;
+  if (o.state === 'applied') return null;
+  const e = 'error' in o ? o.error : '';
+  return OFFER_FAILED[o.state]?.(e) ?? `the bot answered ${o.state}`;
+}
+
+async function replacedAddresses(inst: InstanceConfig, r: FleetDbReplaced): Promise<void> {
+  let error: string | null | undefined;
+  try { error = await offerNewMain(inst, r); } catch (err) { error = errText(err); }
+  if (error === undefined) return;
+  const line = error
+    ? `[Switch] ${inst.displayName}: the address of the new main on ${r.machine} could not be given to the bot, so it cannot save there what it holds (${error}); the manager tries again every 5 minutes`
+    : `[Switch] ${inst.displayName}: the bot took an address list that names the new main on ${r.machine}; it saves there what it holds once it reaches that database`;
+  if (replacedListLogged.get(inst.id) === line) return;
+  replacedListLogged.set(inst.id, line);
+  (error ? console.warn : console.log)(line);
+}
 
 /** N-g (D36): Maintenance first, which asks the bot what it holds, then Off once it holds nothing it could not save. */
 async function replacedStep(botId: string, now: number): Promise<void> {
@@ -2349,6 +2387,7 @@ async function replacedStep(botId: string, now: number): Promise<void> {
     offLogged.set(botId, off.state);
     (off.state === 'failed' ? console.warn : console.log)(logLine);
   }
+  if (plan === 'maintenance' || off.state === 'held') await replacedAddresses(containerManager.getBot(botId) ?? inst, fresh);
 }
 
 /** Re-blocks the bot's login when it reads open (N17, N48). */
@@ -2760,6 +2799,7 @@ export function resetSwitchState(): void {
   rejoinCheckedAt.clear();
   ensureLogged.clear();
   offLogged.clear();
+  replacedListLogged.clear();
   syncLogged.clear();
   formerLogged.clear();
   loginsLogged.clear();

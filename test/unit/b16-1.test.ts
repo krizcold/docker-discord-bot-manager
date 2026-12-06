@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -342,7 +343,7 @@ describe('R9-J3: Start, Restart, Update and Build refuse on an instance the rest
     let open: () => void = () => {};
     pg.restoreGate = new Promise<void>(r => { open = r; });
     const running = restore();
-    await vi.waitFor(() => expect(pg.events).toContain('pg_restore'));
+    await vi.waitFor(() => expect(pg.events).toContain('pg_restore'), TEST_WAIT_MS);
     expect(containerManager.startPreflightRefusal('w')?.error).toMatch(/A database restore is running on this instance's database; Start is refused/);
     expect(containerManager.updatePreflightRefusal('w')?.error).toMatch(/Update is refused/);
     expect(containerManager.buildPreflightRefusal('a')?.error).toMatch(/Build is refused/);

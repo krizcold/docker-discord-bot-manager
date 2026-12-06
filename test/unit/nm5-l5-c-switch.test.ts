@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -372,7 +373,7 @@ describe('L5 c: lane names and defaults', () => {
     }
     h.peer = (() => held.then(() => ({ kind: 'unreachable', reason: 'connection refused' }))) as any;
     const first = op === 'keep-main' ? keepThisMain('a') : cancelHandOver('a');
-    for (let i = 0; i < 50 && !h.events.some(e => e.startsWith('probe:')); i++) await new Promise(r => setTimeout(r, 5));
+    await pollUntil(() => h.events.some(e => e.startsWith('probe:')), 5);
     expect((await takeOverMain('a')).text).toBe(`Operation '${op}' is running on this bot; wait for it to finish${NOTHING}`);
     release();
     await first;

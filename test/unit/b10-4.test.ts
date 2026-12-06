@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => ({
   calls: [] as string[][],
@@ -266,7 +267,7 @@ describe('B10-4 Files and Console say docker did not answer when the container l
     const sent: string[] = [];
     const ws: any = { readyState: 1, send: (s: string) => sent.push(s) };
     t.handleTerminalMessage(ws, JSON.stringify({ type: 'terminal:start', botId: 'b1', container: 'app-bot-1' }));
-    for (let i = 0; i < 100 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    await pollUntil(() => sent.length > 0, 20);
     return JSON.parse(sent[0]).message;
   };
 

@@ -2,6 +2,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { expect, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 export const dataDir = (): string => process.env.DATA_DIR as string;
 export const registryPath = (): string => path.join(dataDir(), 'instances.json');
@@ -67,7 +68,7 @@ export async function tickOnce(fb: typeof import('../../src/instance/fleetBackup
   const spies = (['log', 'warn', 'error'] as const).map(k => vi.spyOn(console, k).mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); }));
   try {
     tick();
-    await vi.waitFor(() => expect(fb.isTickRunning() || fb.isTestRunning()).toBe(false), { timeout: 4000, interval: 5 });
+    await vi.waitFor(() => expect(fb.isTickRunning() || fb.isTestRunning()).toBe(false), { timeout: TEST_WAIT_MS, interval: 5 });
   } finally { spies.forEach(s => s.mockRestore()); }
   return lines;
 }

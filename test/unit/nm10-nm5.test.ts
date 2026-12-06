@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -76,7 +77,7 @@ const NO_JOB = { ok: true, status: 200, body: { success: true, job: null } };
 const calls = (action: string) => h.hookCalls.filter(c => c.action === action).length;
 
 async function until(f: () => boolean) {
-  for (let i = 0; i < 2000 && !f(); i++) await new Promise(r => setTimeout(r, 1));
+  await pollUntil(f, 1);
   expect(f()).toBe(true);
 }
 

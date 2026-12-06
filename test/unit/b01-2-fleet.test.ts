@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -151,7 +152,7 @@ describe('re-seeding a stale primary', () => {
     unwritableCompose();
     const started = await reseedStalePrimary(containerManager.getBot('b1')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/smdb'), 'standby.invalid', 5440, true, { dumpDone: true });
     expect(started).toMatchObject({ success: true });
-    for (let i = 0; i < 200 && !containerManager.getBot('b1')?.fleetDbReplicaSeed?.parked; i++) await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => containerManager.getBot('b1')?.fleetDbReplicaSeed?.parked, 10);
     const parked = containerManager.getBot('b1')!;
     expect(parked.fleetDbReplicaSeed?.parked).toBe(true);
     expect((await getFleetReplicaStatus(parked)).pinsWarning).toContain(composePath);

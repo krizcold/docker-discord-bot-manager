@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 import * as vm from 'vm';
 
 const tmp = vi.hoisted(() => {
@@ -302,7 +303,7 @@ describe('R8-J6: the decommission takes its safety dump under the write fence', 
 
 describe('R1-J37 and R8-J6: a stale-primary re-seed destroys only after a fenced dump', () => {
   const settled = async () => {
-    for (let i = 0; i < 300 && !containerManager.getBot('a')?.fleetDbReplicaSeed?.parked; i++) await new Promise(r => setTimeout(r, 10));
+    await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked, 10);
     return containerManager.getBot('a')!;
   };
   const start = () => reseedStalePrimary(containerManager.getBot('a')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'), 'standby.invalid', 5440, true);

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const s = {
@@ -361,7 +362,7 @@ describe('crash cells: the order is cut, then the first reconciler pass runs it 
   const resume = async () => {
     h.lock = null;
     await reconcileMaintenance();
-    for (let i = 0; i < 50 && (h.lock || !rec()?.settled); i++) await new Promise(r => setTimeout(r, 2));
+    await pollUntil(() => !h.lock && rec()?.settled, 2);
   };
   it.each([
     ['M16 after W1, before the hook', 'hook'],
@@ -698,7 +699,7 @@ describe('route entry refusals', () => {
     const results: any[] = [];
     const a = await orderMaintenance('b1', 'maintenance', 'm', (r) => results.push(r));
     expect(a).toEqual({ accepted: true });
-    for (let i = 0; i < 50 && results.length === 0; i++) await new Promise(r => setTimeout(r, 2));
+    await pollUntil(() => results.length > 0, 2);
     expect(results).toEqual([{ settled: true, text: S_M_DB }]);
   });
 });
@@ -865,7 +866,7 @@ describe('round 3: a refusal or a 404 keeps the order as the record', () => {
     await order('maintenance');
     h.hookBodies = [];
     await reconcileMaintenance();
-    for (let i = 0; i < 50 && h.lock; i++) await new Promise(r => setTimeout(r, 2));
+    await pollUntil(() => !h.lock, 2);
     expect(h.hookBodies).toEqual([]);
     expect(rec()).toMatchObject({ state: 'maintenance', settled: false, hook: 'missing' });
   });

@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -444,7 +445,7 @@ describe('S2, S3, S5 to S11, S13 to S15: the rest of the restore lane', () => {
     fb.startFleetBackupScheduler();
     spy.mockRestore();
     fb.stopFleetBackupScheduler();
-    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).not.toBeNull());
+    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).not.toBeNull(), TEST_WAIT_MS);
     expect(fb.getFleetFenceStuck('a')).toBe(`The database is READ-ONLY (a write fence was not lifted); whether a restart clears it could not be confirmed (its saved configuration could not be read); it belongs to a restore (started 2023-11-14 22:13 UTC), and ${step}`);
   });
 });

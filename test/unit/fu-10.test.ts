@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import * as vm from 'vm';
 
 const h = vi.hoisted(() => {
@@ -186,7 +187,7 @@ describe('B06-1b: a dump error shown on the card carries no secret', () => {
     spy.mockRestore();
     fleetBackup.stopFleetBackupScheduler();
     tick();
-    await vi.waitFor(() => expect(backupError(fleetBackup, 'b1b1b1b1-0000-4000-8000-000000000001')).not.toBeNull());
+    await vi.waitFor(() => expect(backupError(fleetBackup, 'b1b1b1b1-0000-4000-8000-000000000001')).not.toBeNull(), TEST_WAIT_MS);
   };
 
   it('hides the database and replication passwords that pg_dump quoted', async () => {

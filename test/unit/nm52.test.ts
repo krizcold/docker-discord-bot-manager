@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 // NM52: an uploaded backup's rows are counted from the file and written as its counts file, and its restore compares
 // the restored tables with them. The restore lane is faked as in nm18-restore; the count's pg_restore answers pg.script.
@@ -363,7 +364,7 @@ describe('NM52 the upload counts the file', () => {
     req.setTimeout = (ms: number) => { timeouts.push(ms); return req; };
     const answer = receiveUpload('a', req);
     req.end(BODY);
-    await vi.waitFor(() => expect(pg.countArgs).toHaveLength(1));
+    await vi.waitFor(() => expect(pg.countArgs).toHaveLength(1), TEST_WAIT_MS);
     expect(timeouts).toEqual([60_000, 0]);
     req.emit('aborted');
     req.emit('error', new Error('ECONNRESET'));

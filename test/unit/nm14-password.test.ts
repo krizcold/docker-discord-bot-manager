@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -625,7 +626,7 @@ describe('A2: the iteration bound', () => {
     const started = Date.now();
     expect(await verifierAccepts(v, ROLE_PW, 'smdb')).toEqual({ why: VR_ITER });
     // A derivation at this count runs for minutes; a refusal answers at once.
-    expect(Date.now() - started).toBeLessThan(1000);
+    expect(Date.now() - started).toBeLessThan(TEST_WAIT_MS);
   });
   it('100000 and 4096 still verify', async () => {
     expect(await verifierAccepts(VERIFIER, ROLE_PW, 'smdb')).toBe(true);

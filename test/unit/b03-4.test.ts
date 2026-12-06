@@ -1,6 +1,7 @@
 import http from 'http';
 import { AddressInfo } from 'net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import { WebSocketServer, WebSocket } from 'ws';
 import { Client } from '../../src/cli/client';
 import { dispatch } from '../../src/cli/commands';
@@ -111,8 +112,8 @@ describe('B03-4 dbm lifecycle answers', () => {
       setTimeout(() => ws.closeAll(), 50);
     };
     const t0 = Date.now();
-    expect(await run(['bots', 'start', 'b1'], { wait: true, timeout: '5' })).toBe(1);
-    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(await run(['bots', 'start', 'b1'], { wait: true, timeout: '60' })).toBe(1);
+    expect(Date.now() - t0).toBeLessThan(TEST_WAIT_MS);
     expect(err).toContain('event channel closed');
   });
 });

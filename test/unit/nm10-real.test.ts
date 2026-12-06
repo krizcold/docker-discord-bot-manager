@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 // The real containerManager, env store, maintenance, fleetBackup and bots router, with a fake at the docker boundary
 // (b08-2-build.test.ts's pattern): the docker fake keeps per project which services run and the app's environment from
@@ -288,8 +289,7 @@ describe('the lane against the real start, compose and gates (B-7)', () => {
     m.bot.getQueue = [];
   }
   async function until(f: () => boolean) {
-    const end = Date.now() + 5000;
-    while (!f() && Date.now() < end) await new Promise(r => setTimeout(r, 5));
+    await pollUntil(f, 5);
     expect(f()).toBe(true);
   }
   it('NM17 a move to JSON files of a bot with formerMain closes done, and instances.json holds no formerMain', async () => {

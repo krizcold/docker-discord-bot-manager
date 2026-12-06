@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -126,7 +127,7 @@ beforeEach(() => {
 afterAll(() => { fs.rmSync(tmp.dir, { recursive: true, force: true }); });
 
 const settled = async () => {
-  for (let i = 0; i < 300 && !containerManager.getBot('a')?.fleetDbReplicaSeed?.parked; i++) await new Promise(r => setTimeout(r, 10));
+  await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked, 10);
   return containerManager.getBot('a')!;
 };
 const pushedTo = (host = 'primary.invalid', over: Record<string, unknown> = {}) => containerManager.updateInstanceFleetDbSwitch('a', { handover: { mode: 'push', phase: 'pushing', machine: 'srv', host, port: 5433, generation: 4, pushId: 'p1', at: 'x', ...over } });

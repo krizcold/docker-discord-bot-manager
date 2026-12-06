@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -172,9 +173,9 @@ describe('F9, F11, F13: an upload that does not finish', () => {
       const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/', headers: { 'content-type': 'application/octet-stream', 'content-length': '100000' } });
       req.on('error', () => undefined);
       req.write(Buffer.from('PGDMP partial'));
-      await vi.waitFor(() => expect(left().some(n => n.endsWith('.dump.tmp'))).toBe(true));
+      await vi.waitFor(() => expect(left().some(n => n.endsWith('.dump.tmp'))).toBe(true), TEST_WAIT_MS);
       req.destroy();
-      await vi.waitFor(() => expect(seen).toHaveLength(1));
+      await vi.waitFor(() => expect(seen).toHaveLength(1), TEST_WAIT_MS);
       const r = await seen[0];
       expect(r.status).not.toBe(200);
       expect(left()).toEqual([]);

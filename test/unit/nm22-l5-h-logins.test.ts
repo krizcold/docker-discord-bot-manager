@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { pollUntil } from './wait';
 import { removeLoginOutcome, renewOutcome } from '../../src/cli/tui/actions';
 import { DatabaseScreen } from '../../src/cli/tui/database';
 import { replicationLines } from '../../src/cli/tui/dbtext';
@@ -16,7 +17,7 @@ const RM_Q = `The machine with the login ${A} streams from this database now (co
 const login = (over: Record<string, unknown> = {}) => ({ login: A, own: false, member: true, canLogin: true, slot: SA, slotState: 'absent', machine: 'copy-a', address: 'a.invalid:15433', client: null, ...over });
 const replication = (logins?: unknown) => ({ enabled: true, publicHost: 'main.example', hostPort: 15432, live: { sslOn: true, standbys: [], slots: [], slotWalKeep: '4096MB', ...(logins === undefined ? {} : { logins }) } });
 const until = async (test: () => boolean) => {
-  for (const end = Date.now() + 5000; Date.now() < end && !test();) await new Promise(r => setTimeout(r, 10));
+  await pollUntil(test, 10);
   expect(test()).toBe(true);
 };
 const deferred = () => {

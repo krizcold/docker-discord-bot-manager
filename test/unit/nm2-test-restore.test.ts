@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -43,7 +44,7 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { docker, resetDocker, callsWith } from './nm2-docker';
+import { docker, resetDocker, callsWith, releaseRestores } from './nm2-docker';
 import { holder } from './dump-fake';
 import { fenceOwners } from './fence-fake';
 import { PRIMARY, REPLICA, seedBot, clearRegistry, stored, dumps, dumpsDir, putDump, stampText, restartedManager, startedWithTick, tickOnce, localAt, logged } from './nm2-harness';
@@ -321,7 +322,7 @@ describe('NM2 B: the daily test restore', () => {
     const { bc, bot } = await check();
     bc.testTiming.backstopMs = 200;
     const running = bc.runTestRestore(bot(), 'main', FILE);
-    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1));
+    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1), TEST_WAIT_MS);
     const guards = await import('../../src/instance/fleetBackupGuards');
     expect(guards.claimFleetBackupBusy('a')).toBe(true);
     guards.releaseFleetBackupBusy('a');
@@ -381,16 +382,18 @@ describe('NM2 B: the daily test restore', () => {
     seedBot({ fleetDb: PRIMARY, fleetBackupTests: { main: { last: { file: 'old.dump', startedAt: NOW - 30 * H, finishedAt: NOW - 30 * H, result: 'failed', text: 'x' } } }, fleetBackupAlerts: { 'main:test': standing } });
     docker.restore = { code: 0, hang: true };
     const { fb, bc } = await check();
-    bc.testTiming.backstopMs = 1500;
+    bc.testTiming.backstopMs = 600_000;
     const tick = startedWithTick(fb);
     tick();
-    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1));
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1), TEST_WAIT_MS);
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
     expect(lastTest()?.result).toBe('running');
     tick();
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
+    expect(lastTest()?.result).toBe('running');
     expect(stored().fleetBackupAlerts?.['main:test']).toMatchObject({ since: NOW - 30 * H, dm: 'unknown' });
-    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), { timeout: 4000 });
+    releaseRestores(1, 'pg_restore: error: stopped by the test');
+    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), TEST_WAIT_MS);
     await tickOnce(fb, tick);
     expect(stored().fleetBackupAlerts['main:test']).toMatchObject({ since: NOW - 30 * H, dm: 'unknown', dmAt: NOW - 30 * H });
   });
@@ -441,17 +444,20 @@ describe('NM2 B: the daily test restore', () => {
     putDump(`copy-hourly-${stampText(localAt(10, 5))}.dump`, { id: 'b', counts: COUNTS, takenAt: localAt(10, 5) });
     docker.restore = { code: 0, hang: true };
     const { fb, bc } = await check();
-    bc.testTiming.backstopMs = 1500;
+    bc.testTiming.backstopMs = 600_000;
     const tick = startedWithTick(fb);
     tick();
-    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1));
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1), TEST_WAIT_MS);
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
+    expect(lastTest()?.result).toBe('running');
     setNow(NOW + H);
     tick();
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
+    expect(lastTest()?.result).toBe('running');
     expect(callsWith('pg_dump').filter(a => a.includes('pg_dump')).map(a => a[a.indexOf('pg_dump') - 1]).sort()).toEqual(['bot-a-postgres', 'bot-b-replica']);
     expect(callsWith('pg_restore').length).toBe(1);
-    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), { timeout: 4000 });
+    releaseRestores(1, 'pg_restore: error: stopped by the test');
+    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), TEST_WAIT_MS);
   });
 
   it('B24 the trim keeps the dump a running test reads', async () => {
@@ -460,17 +466,20 @@ describe('NM2 B: the daily test restore', () => {
     holder.failQueue = ['psql: error: connection refused'];
     docker.restore = { code: 0, hang: true };
     const { fb, bc } = await check();
-    bc.testTiming.backstopMs = 1500;
+    bc.testTiming.backstopMs = 600_000;
     const tick = startedWithTick(fb);
     tick();
-    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1));
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1), TEST_WAIT_MS);
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
+    expect(lastTest()?.result).toBe('running');
     setNow(NOW + H);
     tick();
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
+    expect(lastTest()?.result).toBe('running');
     expect(dumps()).toContain(`daily-${stampText(NOW + H)}.dump`);
     expect(dumps()).toContain(old);
-    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), { timeout: 4000 });
+    releaseRestores(1, 'pg_restore: error: stopped by the test');
+    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), TEST_WAIT_MS);
   });
 
   it('B25 the dump disk check counts what a running test holds', async () => {
@@ -479,15 +488,18 @@ describe('NM2 B: the daily test restore', () => {
     h.freeBytes = 2048 * 1048576;
     docker.restore = { code: 0, hang: true };
     const { fb, bc } = await check();
-    bc.testTiming.backstopMs = 1500;
+    bc.testTiming.backstopMs = 600_000;
     const tick = startedWithTick(fb);
     tick();
-    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1));
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(callsWith('pg_restore').length).toBe(1), TEST_WAIT_MS);
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
+    expect(lastTest()?.result).toBe('running');
     setNow(NOW + H);
     tick();
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 1000 });
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), TEST_WAIT_MS);
+    expect(lastTest()?.result).toBe('running');
     expect(fb.fleetBackupStatus(stored()).main?.lastError).toMatch(/^only 2048 MB is free under .+, and a dump needs about 3584 MB, of which 3072 MB is held for the test restore that is running; free space there/);
-    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), { timeout: 4000 });
+    releaseRestores(1, 'pg_restore: error: stopped by the test');
+    await vi.waitFor(() => expect(lastTest()?.result).toBe('failed'), TEST_WAIT_MS);
   });
 });

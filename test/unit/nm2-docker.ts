@@ -20,6 +20,8 @@ export interface DockerState {
   overrides: Array<{ match: (args: string[]) => boolean; answer: Answer | (() => Answer) }>;
   restore: { code: number; stderr?: string; hang?: boolean };
   restoreStdin: number;
+  /** Ends each restore `restore.hang` holds, oldest first. */
+  heldRestores: Array<(code: number, stderr: string) => void>;
   /** The counts the throwaway answers after the restore. */
   restoredCounts: Record<string, number> | null;
   ready: boolean;
@@ -30,7 +32,7 @@ export interface DockerState {
 function fresh(): DockerState {
   return {
     calls: [], running: {}, dumps: [], dumpHold: null, dumpHang: false, overrides: [],
-    restore: { code: 0 }, restoreStdin: 0, restoredCounts: null, ready: true, dfFreeKb: 50 * 1024 * 1024, orphans: { containers: [], volumes: [] },
+    restore: { code: 0 }, restoreStdin: 0, heldRestores: [], restoredCounts: null, ready: true, dfFreeKb: 50 * 1024 * 1024, orphans: { containers: [], volumes: [] },
   };
 }
 
@@ -39,6 +41,11 @@ export const docker: DockerState = ((globalThis as { __nm2Docker?: DockerState }
 export function resetDocker(): void {
   Object.assign(docker, fresh());
   resetHolder();
+}
+
+/** Ends every held restore with `code` and `stderr`. */
+export function releaseRestores(code: number, stderr: string): void {
+  for (const end of docker.heldRestores.splice(0)) end(code, stderr);
 }
 
 export const callsWith = (word: string): string[][] => docker.calls.filter(a => a.join(' ').includes(word));
@@ -90,7 +97,7 @@ function spawnFake(cmd: string, args: string[]): any {
   if (args.includes('pg_restore')) {
     child.stdin.on('data', (d: Buffer) => { docker.restoreStdin += d.length; });
     child.stdin.on('finish', () => {
-      if (docker.restore.hang) return;
+      if (docker.restore.hang) { docker.heldRestores.push((code, stderr) => close(code, '', stderr)); return; }
       close(docker.restore.code, '', docker.restore.stderr ?? '');
     });
     return child;

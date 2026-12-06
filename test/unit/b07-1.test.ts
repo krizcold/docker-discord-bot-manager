@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TIMER_EARLY_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -259,7 +260,7 @@ describe('B07-1 a start reports running only after a settle', () => {
     const t0 = Date.now();
     const res = await (dockerClient.verifyComposeProjectRunning as any)('bot1', 2000, 400);
     expect(res.allRunning).toBe(true);
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(400);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(400 - TIMER_EARLY_MS);
   });
 
   it('a start whose container listing went unanswered keeps the ids and says the count is unknown', async () => {
@@ -324,10 +325,12 @@ describe('B07-1 health readers and the status stamp', () => {
   it('the reconciler stamps when it read the record and which services are up, and an unanswered read keeps the old stamp', async () => {
     writeRecord({ status: 'running' });
     h.listing = [app('running'), redis('running')];
+    const before = Date.now();
     await containerManager.syncContainerStates();
     const read = (containerManager as any).getReconcileRead('b1');
     expect(read.servicesUp).toEqual(['app', 'redis']);
-    expect(Date.now() - Date.parse(read.statusCheckedAt)).toBeLessThan(5000);
+    expect(Date.parse(read.statusCheckedAt)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(read.statusCheckedAt)).toBeLessThanOrEqual(Date.now());
     h.down = true;
     await containerManager.syncContainerStates();
     expect((containerManager as any).getReconcileRead('b1').statusCheckedAt).toBe(read.statusCheckedAt);

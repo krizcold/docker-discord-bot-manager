@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => ({
   inst: null as any,
@@ -181,7 +182,7 @@ afterEach(() => { stopMaintenanceReconciler(); setMaintenanceListener(null); vi.
 
 const order = (to: string, message = 'Back soon') => runMaintenanceOrder('b1', to as any, message);
 const retry = () => runMaintenanceOrder('b1', 'running', 'x', { retry: true });
-const wait = async (cond: () => boolean) => { for (let i = 0; i < 200 && !cond(); i++) await new Promise(r => setTimeout(r, 2)); };
+const wait = async (cond: () => boolean) => { await pollUntil(cond, 2); };
 const pass = async () => { await reconcileMaintenance(); await wait(() => !h.lock); };
 const rec = () => h.inst.maintenance;
 

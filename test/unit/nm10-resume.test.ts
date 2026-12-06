@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 vi.mock('../../src/docker/containerManager', async () => (await import('./migrate-fake')).cmMock());
 vi.mock('../../src/env/manager', async (o) => (await import('./migrate-fake')).envMock(await o()));
@@ -32,8 +33,7 @@ describe('X: the manager restarted', () => {
   async function cutAt(kill: KillPoint, to: 'postgres' | 'file' = 'postgres'): Promise<void> {
     m.kill = kill;
     expect(await runMigration('b1', to, 'press')).toEqual({ accepted: true });
-    const end = Date.now() + 2000;
-    while (Date.now() < end && m.killSeen < (kill.nth ?? 1)) await new Promise(r => setTimeout(r, 2));
+    await pollUntil(() => m.killSeen >= (kill.nth ?? 1), 2);
     expect(m.killSeen).toBe(kill.nth ?? 1);
     await new Promise(r => setTimeout(r, 10));
     restart();

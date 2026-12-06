@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 import { createElement } from 'react';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
@@ -48,7 +49,7 @@ async function start(f: Fake) {
     }
   };
   const until = async (text: string) => {
-    for (let i = 0; i < 100 && !flat(frame()).includes(text); i++) await tick(20);
+    await pollUntil(() => flat(frame()).includes(text), 20);
     expect(flat(frame())).toContain(text);
   };
   const type = async (text: string) => {
@@ -188,7 +189,7 @@ describe('m3 env editor: rows', () => {
     await v.press(TAB, TAB, TAB, RIGHT);
     await v.until('Database URL (required)');
     await v.press(LEFT);
-    for (let i = 0; i < 20 && flat(v.frame()).includes('Database URL'); i++) await tick(20);
+    await pollUntil(() => !flat(v.frame()).includes('Database URL'), 20);
     expect(flat(v.frame())).not.toContain('Database URL');
     v.unmount();
   });
@@ -256,7 +257,7 @@ describe('m3 env editor: save', () => {
       removed: ['LOG_LEVEL'],
       renamed: {},
     }]);
-    for (let i = 0; i < 50 && f.paths().filter((p) => p === 'GET /api/bots').length === reads; i++) await tick(20);
+    await pollUntil(() => f.paths().filter((p) => p === 'GET /api/bots').length !== reads, 20);
     expect(f.paths().filter((p) => p === 'GET /api/bots').length).toBeGreaterThan(reads);
     v.unmount();
   });

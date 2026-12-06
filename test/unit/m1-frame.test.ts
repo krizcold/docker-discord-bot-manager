@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 import { createElement } from 'react';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
@@ -27,7 +28,7 @@ async function start(sc: FakeScript, initial?: FrameState, canHandOff = false) {
     }
   };
   const until = async (text: string) => {
-    for (let i = 0; i < 100 && !frame().includes(text); i++) await tick(20);
+    await pollUntil(() => frame().includes(text), 20);
     expect(frame()).toContain(text);
   };
   return { ...view, session, onHandOff, frame, press, until };

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -132,7 +133,7 @@ const writeRegistry = (over: Record<string, unknown> = {}, others: Record<string
 };
 
 beforeEach(async () => {
-  for (let i = 0; i < 300 && containerManager.isBotBusy('a') !== null; i++) await new Promise(r => setTimeout(r, 10));
+  await pollUntil(() => containerManager.isBotBusy('a') === null, 10);
   h.events.length = 0;
   h.volumes = new Map();
   h.onRetire = null;
@@ -143,8 +144,8 @@ afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 
 const bot = () => containerManager.getBot('a')!;
 const settled = async () => {
-  for (let i = 0; i < 300 && !bot().fleetDbReplicaSeed?.parked && containerManager.isBotBusy('a') !== null; i++) await new Promise(r => setTimeout(r, 10));
-  for (let i = 0; i < 300 && !bot().fleetDbReplicaSeed?.parked; i++) await new Promise(r => setTimeout(r, 10));
+  await pollUntil(() => bot().fleetDbReplicaSeed?.parked || containerManager.isBotBusy('a') === null, 10);
+  await pollUntil(() => bot().fleetDbReplicaSeed?.parked, 10);
   return bot();
 };
 const start = (opts: { dumpDone?: boolean; run?: number; confirmVolume?: string } = {}) =>

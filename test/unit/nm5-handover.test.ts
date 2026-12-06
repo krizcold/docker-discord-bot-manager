@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -344,7 +345,7 @@ describe('H28: shutdown during the lane', () => {
     };
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const lane = go();
-    await vi.waitFor(() => expect(held).toBe(true));
+    await vi.waitFor(() => expect(held).toBe(true), TEST_WAIT_MS);
     expect(inFlightLaneBlocker()).toBe('a database dump, restore or replication change is running on A');
     const t0 = Date.now();
     const waiting = waitForInFlightLanes(10_000, 5);

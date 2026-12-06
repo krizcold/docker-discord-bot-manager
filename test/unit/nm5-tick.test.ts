@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -293,7 +294,7 @@ describe('O10 the switch tick', () => {
       await vi.advanceTimersByTimeAsync(4_900);
       expect(h.hookCalls).toEqual([]);
       await vi.advanceTimersByTimeAsync(200);
-      await vi.waitFor(() => expect(h.hookCalls.map(c => c.action)).toContain('switch-notice'));
+      await vi.waitFor(() => expect(h.hookCalls.map(c => c.action)).toContain('switch-notice'), TEST_WAIT_MS);
       const calls = h.hookCalls.length;
       stopFleetSwitchTick();
       await vi.advanceTimersByTimeAsync(10 * 60_000);

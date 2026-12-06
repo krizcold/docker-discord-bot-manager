@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => ({ started: 0, stopped: 0 }));
 
@@ -36,7 +37,7 @@ describe('the manager entry point', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       await import('../../src/index');
-      await vi.waitFor(() => expect(h.started).toBe(1));
+      await vi.waitFor(() => expect(h.started).toBe(1), TEST_WAIT_MS);
       expect(h.stopped).toBe(0);
       handlers.SIGTERM();
       expect(h.stopped).toBe(1);

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -303,7 +304,7 @@ describe('NM2 A: the scheduled dump of one family', () => {
     docker.dumpHold = new Promise<void>(r => { release = r; });
     const { fb, tick } = await ready();
     const running = tickOnce(fb, tick);
-    await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+    await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
     const blocker = path.join(dumpsDir(), `daily-${stampText(NOW)}.dump`);
     fs.mkdirSync(path.join(blocker, 'inside'), { recursive: true });
     release();
@@ -389,7 +390,7 @@ describe('NM2 A: the scheduled dump of one family', () => {
     const { fb, tick } = await ready();
     const cm = await import('../../src/docker/containerManager');
     const running = tickOnce(fb, tick);
-    await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+    await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
     cm.updateInstanceFleetBackup('a', { enabled: false });
     release();
     await running;
@@ -433,7 +434,7 @@ describe('NM2 A: the scheduled dump of one family', () => {
     docker.dumpHold = new Promise<void>(r => { release = r; });
     const { fb, tick } = await ready();
     const running = tickOnce(fb, tick);
-    await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+    await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
     const res = await fb.restoreFleetBackup('a', `hourly-${stampText(NOW - 2 * H)}.dump`);
     release();
     await running;
@@ -446,7 +447,7 @@ describe('NM2 A: the scheduled dump of one family', () => {
     docker.dumpHold = new Promise<void>(r => { release = r; });
     const { fb, tick } = await ready();
     const running = tickOnce(fb, tick);
-    await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+    await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
     const guards = await import('../../src/instance/fleetBackupGuards');
     expect(guards.claimFleetBackupBusy('a')).toBe(false);
     release();

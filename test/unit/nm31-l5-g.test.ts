@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -217,7 +218,7 @@ describe('nm31 l5 g: a restore on a bot that shares an open record', () => {
     await vi.waitFor(() => {
       expect(fleetBackup.getFleetFenceStuck('a')).not.toBeNull();
       expect(fleetBackup.getFleetFenceStuck('b')).not.toBeNull();
-    });
+    }, TEST_WAIT_MS);
     const head = 'The database is READ-ONLY (a write fence was not lifted); whether a restart clears it could not be confirmed (its saved configuration could not be read); it belongs to a restore (started 2023-11-14 22:13 UTC), and ';
     expect(fleetBackup.getFleetFenceStuck('a')).toBe(`${head}finish Start on a new database in the Database window${RETRY}`);
     expect(fleetBackup.getFleetFenceStuck('b')).toBe(`${head}finish the other bot's operation in its Database window${RETRY}`);

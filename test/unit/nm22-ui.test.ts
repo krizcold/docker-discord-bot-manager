@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -798,7 +799,7 @@ const T_RENEW_ASK = "Make a new join code? The current code stops adding machine
 const tLogin = (over: Record<string, unknown> = {}) => ({ login: A, own: false, member: true, canLogin: true, slot: SA, slotState: 'absent', machine: 'copy-a', address: 'a.invalid:15433', client: null, ...over });
 const tReplication = (logins?: unknown) => ({ enabled: true, publicHost: 'main.example', hostPort: 15432, live: { sslOn: true, standbys: [], slots: [], slotWalKeep: '4096MB', ...(logins === undefined ? {} : { logins }) } });
 const tUntil = async (test: () => boolean) => {
-  for (const end = Date.now() + 5000; Date.now() < end && !test();) await new Promise(r => setTimeout(r, 10));
+  await pollUntil(test, 10);
   expect(test()).toBe(true);
 };
 const tEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

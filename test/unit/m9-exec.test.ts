@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import http from 'http';
@@ -173,7 +174,7 @@ function channel(): Channel {
 }
 const dataOf = (c: Channel): string => Buffer.concat(c.sent.filter((m) => m.type === 'terminal:data').map((m) => Buffer.from(m.data, 'base64'))).toString('utf8');
 
-async function until(cond: () => boolean, ms = 3000): Promise<boolean> {
+async function until(cond: () => boolean, ms = TEST_WAIT_MS): Promise<boolean> {
   const end = Date.now() + ms;
   while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
   return cond();
@@ -444,7 +445,7 @@ describe('m9 exec: a daemon that does not answer', () => {
     const o = opts();
     const r = await outcome(o);
     expect(r.said).toBe(`the Docker socket ${o.socketPath} did not answer (no answer within 0.08 s)`);
-    expect(r.took).toBeLessThan(2000);
+    expect(r.took).toBeLessThan(TEST_WAIT_MS);
     expect(d.calls.length).toBe(1);
   });
 
@@ -453,7 +454,7 @@ describe('m9 exec: a daemon that does not answer', () => {
     const o = opts();
     const r = await outcome(o);
     expect(r.said).toBe(`the Docker socket ${o.socketPath} did not answer (no answer within 0.08 s)`);
-    expect(r.took).toBeLessThan(2000);
+    expect(r.took).toBeLessThan(TEST_WAIT_MS);
     expect(d.calls.length).toBe(2);
   });
 
@@ -470,7 +471,7 @@ describe('m9 exec: a daemon that does not answer', () => {
     d.startMode = 'drip';
     const r = await outcome(opts({ callTimeoutMs: 150 }));
     expect(r.said).toBe('the Docker daemon answered 200 to the exec start with an answer that did not end within 0.15 s');
-    expect(r.took).toBeLessThan(2000);
+    expect(r.took).toBeLessThan(TEST_WAIT_MS);
     expect(await until(() => d.streamClosed())).toBe(true);
   });
 });

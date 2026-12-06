@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 import { createElement } from 'react';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
@@ -573,8 +574,7 @@ describe('m6 manager: D deployment mode', () => {
       const versions = v.reads(VERSION);
       await v.press('y');
       await v.untilFn(() => v.puts().length === 1, 'the PUT');
-      const end = Date.now() + 1500;
-      while (Date.now() < end && !(v.reads('/api/bots') > lists && v.reads(VERSION) > versions)) await tick(20);
+      await pollUntil(() => v.reads('/api/bots') > lists && v.reads(VERSION) > versions, 20);
       expect(v.reads('/api/bots')).toBeGreaterThan(lists);
       expect(v.reads(VERSION)).toBeGreaterThan(versions);
       for (const o of opened.splice(0)) {

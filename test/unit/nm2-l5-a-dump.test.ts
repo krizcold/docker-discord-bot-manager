@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -280,7 +281,7 @@ describe('NM2 L5 a: one dump', () => {
     const fb = await restartedManager();
     fb.dumpTiming.snapshotTimeoutMs = 20;
     const running = fb.runFleetDump(stored(), 'pre-restore-');
-    await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+    await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
     await new Promise(r => setTimeout(r, 60));
     release();
     expect(await running).toStrictEqual({ success: true, file: NAME });
@@ -309,7 +310,7 @@ describe('NM2 L5 a: one dump', () => {
     const fb = await restartedManager();
     fb.dumpTiming.holderExitMs = 300;
     const running = fb.runFleetDump(stored(), 'pre-restore-');
-    await vi.waitFor(() => expect(dumps()).toEqual([NAME]));
+    await vi.waitFor(() => expect(dumps()).toEqual([NAME]), TEST_WAIT_MS);
     h.holders[0].emit('error', new Error('late'));
     expect(await running).toStrictEqual({ success: true, file: NAME });
   });
@@ -333,7 +334,7 @@ describe('NM2 L5 a: one dump', () => {
     fb.dumpTiming.holderExitMs = 30;
     const out = await logged(async () => {
       const running = fb.runFleetDump(stored(), 'pre-restore-');
-      await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+      await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
       h.holders[0].emit('close', 0);
       release();
       const r = await running;
@@ -366,7 +367,7 @@ describe('NM2 L5 a: one dump', () => {
     seedBot({ fleetDb: PRIMARY });
     const fb = await restartedManager();
     const running = fb.runFleetDump(stored(), 'pre-restore-');
-    await vi.waitFor(() => expect(h.dumps.length).toBe(1));
+    await vi.waitFor(() => expect(h.dumps.length).toBe(1), TEST_WAIT_MS);
     h.dumps[0].emit('error', new Error('spawn docker ENOENT'));
     release();
     expect(await running).toStrictEqual({ success: false, error: 'Failed to run docker exec: spawn docker ENOENT' });
@@ -395,7 +396,7 @@ describe('NM2 L5 a: one dump', () => {
     seedBot({ fleetDb: PRIMARY });
     const fb = await restartedManager();
     const running = fb.runFleetDump(stored(), 'pre-restore-');
-    await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+    await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
     h.holders[0].stdout.write('\n');
     await new Promise(r => setTimeout(r, 20));
     release();
@@ -409,7 +410,7 @@ describe('NM2 L5 a: one dump', () => {
     seedBot({ fleetDb: PRIMARY });
     const fb = await restartedManager();
     const running = fb.runFleetDump(stored(), 'pre-restore-');
-    await vi.waitFor(() => expect(pgDumps().length).toBe(1));
+    await vi.waitFor(() => expect(pgDumps().length).toBe(1), TEST_WAIT_MS);
     h.holders[0].stdin.emit('error', new Error('EPIPE'));
     release();
     expect(await running).toStrictEqual({ success: true, file: NAME });
@@ -491,7 +492,7 @@ describe('NM2 L5 a: the snapshot line', () => {
     seedBot({ fleetDb: PRIMARY });
     const fb = await restartedManager();
     const running = fb.runFleetDump(stored(), 'pre-restore-');
-    await vi.waitFor(() => expect(h.dumps.length).toBe(1));
+    await vi.waitFor(() => expect(h.dumps.length).toBe(1), TEST_WAIT_MS);
     h.dumps[0].stderr.write(' '.repeat(4000));
     h.dumps[0].stderr.write('pg_dump: error: X\n');
     release();

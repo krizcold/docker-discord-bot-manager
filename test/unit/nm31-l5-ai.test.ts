@@ -238,11 +238,6 @@ function holdDump(): { release: () => void; reached: () => boolean } {
   return { release: () => release(), reached: () => docker.calls.some(a => a.includes('pg_dump')) };
 }
 
-async function until(test: () => boolean): Promise<void> {
-  for (let i = 0; i < 400 && !test(); i++) await new Promise(r => setTimeout(r, 5));
-  expect(test()).toBe(true);
-}
-
 beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});

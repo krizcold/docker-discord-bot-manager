@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 import { createElement } from 'react';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
@@ -71,7 +72,7 @@ async function openVault(f: Fake, rows = 60) {
     }
   };
   const until = async (text: string) => {
-    for (let i = 0; i < 100 && !flat(frame()).includes(text); i++) await tick(20);
+    await pollUntil(() => flat(frame()).includes(text), 20);
     expect(flat(frame())).toContain(text);
   };
   const type = async (text: string) => {
@@ -358,7 +359,7 @@ describe('m3 vault: edits across a reload', () => {
     await v.until('[12345677');
     const reads = vaultReads(f);
     await v.press(CTRL('r'));
-    for (let i = 0; i < 50 && vaultReads(f) === reads; i++) await tick(20);
+    await pollUntil(() => vaultReads(f) !== reads, 20);
     await tick(100);
     expect(flat(v.frame())).toContain('[12345677');
     expect(flat(v.frame())).toContain('[KEEP');
@@ -376,7 +377,7 @@ describe('m3 vault: edits across a reload', () => {
     expect(flat(v.frame())).toContain('[1234569');
     await v.press('\u001B[A', '\u001B[A');
     await v.until('Your unsaved edit to GUILD_ID was dropped; it was not saved.');
-    for (let i = 0; i < 50 && flat(v.frame()).includes('GUILD_ID ]'); i++) await tick(20);
+    await pollUntil(() => !flat(v.frame()).includes('GUILD_ID ]'), 20);
     expect(flat(v.frame())).not.toContain('[GUILD_ID');
     expect(flat(v.frame())).toContain('v Standalone (1)');
     v.unmount();

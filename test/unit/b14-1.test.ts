@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -118,7 +119,7 @@ async function runOneTick(): Promise<void> {
   const err = vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => { lines.push(a.join(' ')); });
   try {
     tick();
-    await vi.waitFor(() => expect(lines.some(l => l.includes('[FleetBackup] Dump'))).toBe(true), { timeout: 3000 });
+    await vi.waitFor(() => expect(lines.some(l => l.includes('[FleetBackup] Dump'))).toBe(true), TEST_WAIT_MS);
   } finally { log.mockRestore(); err.mockRestore(); }
   expect(lines.join('\n')).toContain('[FleetBackup] Dumped');
 }
@@ -138,7 +139,7 @@ describe('the scheduled trim', () => {
     const old = seedDumps(3, 10 * 86400000);
     h.duringDump = () => { h.duringDumpDone = true; };
     await runOneTick();
-    await vi.waitFor(() => expect(dumpsNow().some(f => !old.includes(f))).toBe(true), { timeout: 3000 });
+    await vi.waitFor(() => expect(dumpsNow().some(f => !old.includes(f))).toBe(true), TEST_WAIT_MS);
     expect(dumpsNow().length).toBe(4);
   });
 
@@ -151,7 +152,7 @@ describe('the scheduled trim', () => {
     fs.utimesSync(path.join(DUMPS, post), t, t);
     h.duringDump = () => { h.duringDumpDone = true; };
     await runOneTick();
-    await vi.waitFor(() => expect(dumpsNow().length).toBe(5), { timeout: 3000 });
+    await vi.waitFor(() => expect(dumpsNow().length).toBe(5), TEST_WAIT_MS);
     expect(dumpsNow()).toContain(post);
     for (const f of old) expect(dumpsNow()).toContain(f);
   });

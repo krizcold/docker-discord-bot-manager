@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -341,7 +342,7 @@ describe('the tick', () => {
     let release!: () => void;
     h.gate = new Promise<void>(r => { release = r; });
     const first = runFleetCopyTick(clock);
-    for (let i = 0; i < 1000 && h.sent.length === 0; i++) await new Promise(r => setTimeout(r, 5));
+    await pollUntil(() => h.sent.length > 0, 5);
     const writes = h.envWrites;
     await runFleetCopyTick(clock + 1);
     expect(h.envWrites).toBe(writes);

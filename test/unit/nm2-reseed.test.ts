@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -97,7 +98,7 @@ describe('NM2 D: a re-seed and a dump exclude each other', () => {
     const { fb, fr, bot } = await load();
     const tick = startedWithTick(fb);
     const running = tickOnce(fb, tick);
-    await vi.waitFor(() => expect(callsWith('pg_dump').length).toBe(1));
+    await vi.waitFor(() => expect(callsWith('pg_dump').length).toBe(1), TEST_WAIT_MS);
     const res = await fr.reseedStandby(bot());
     release();
     await running;
@@ -149,8 +150,8 @@ describe('NM2 D: a re-seed and a dump exclude each other', () => {
     const { fr, guards, bot } = await load();
     const res = await fr.reseedStandby(bot());
     expect(res).toEqual({ success: true, started: true });
-    await vi.waitFor(() => expect(guards.isFleetBackupBusy('a')).toBe(false), { timeout: 3000 });
-    await vi.waitFor(() => expect(stored().fleetDbReplicaSeed?.parked).toBe(true));
+    await vi.waitFor(() => expect(guards.isFleetBackupBusy('a')).toBe(false), TEST_WAIT_MS);
+    await vi.waitFor(() => expect(stored().fleetDbReplicaSeed?.parked).toBe(true), TEST_WAIT_MS);
   });
 
   it('D7 a restart mid re-seed: the slot is gone, the seed parks at boot, and a parked seed does not hold copy dumps', async () => {

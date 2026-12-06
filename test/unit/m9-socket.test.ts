@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import { EventEmitter } from 'events';
 
 const tmp = vi.hoisted(() => {
@@ -216,7 +217,7 @@ describe("M9: the manager's local socket", () => {
     };
     const viaSocket = await read(new Client({ socketPath: p }));
     const viaTcp = await read(new Client({ host: '127.0.0.1', port: (onTcp.address() as any).port }));
-    await vi.waitFor(() => { if (closed.length < 2) throw new Error('streams still open'); }, { timeout: 2000, interval: 20 });
+    await vi.waitFor(() => { if (closed.length < 2) throw new Error('streams still open'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     await closeServer(onSock);
     await closeServer(onTcp);
     expect(viaSocket.frames).toEqual([{ n: 1 }]);
@@ -231,11 +232,11 @@ describe("M9: the manager's local socket", () => {
     let opened = false;
     const before = s.wss.clients.size;
     const ws = c.openWs((m) => { if (m.type === 'm9:probe') got.push(m); }, () => { opened = true; }, (reason) => lost.push(reason));
-    await vi.waitFor(() => { if (!opened) throw new Error('not open'); }, { timeout: 2000, interval: 20 });
+    await vi.waitFor(() => { if (!opened) throw new Error('not open'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     broadcastToClients(s.wss, 'm9:probe', { n: 7 });
-    await vi.waitFor(() => { if (got.length === 0) throw new Error('no frame'); }, { timeout: 2000, interval: 20 });
+    await vi.waitFor(() => { if (got.length === 0) throw new Error('no frame'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     ws.close();
-    await vi.waitFor(() => { if (s.wss.clients.size !== before) throw new Error('still connected'); }, { timeout: 2000, interval: 20 });
+    await vi.waitFor(() => { if (s.wss.clients.size !== before) throw new Error('still connected'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     expect(got[0].type).toBe('m9:probe');
     expect(got[0].data).toEqual({ n: 7 });
     expect(lost).toEqual([]);
@@ -562,7 +563,7 @@ describe("M9: the manager's local socket", () => {
     } finally {
       delete process.env.MANAGER_SOCKET;
     }
-    await vi.waitFor(() => { if (lines.length === 0 || !started.server.listening) throw new Error('not up'); }, { timeout: 2000, interval: 20 });
+    await vi.waitFor(() => { if (lines.length === 0 || !started.server.listening) throw new Error('not up'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     const health = await get({ socketPath: p }, '/api/bots');
     started.wss.clients.forEach((c: any) => c.terminate());
     await closeServer(started.server);

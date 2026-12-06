@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -443,7 +444,7 @@ describe('B14-2Lb: the fence state reads both layers', () => {
     fb.startFleetBackupScheduler();
     spy.mockRestore();
     fb.stopFleetBackupScheduler();
-    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toMatch(/refuses every connection but the manager's/));
+    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toMatch(/refuses every connection but the manager's/), TEST_WAIT_MS);
     expect(fb.getFleetFenceStuck('a')).toMatch(/a restart keeps it on/);
     pg.layers = 'on|0';
     tick();
@@ -451,7 +452,7 @@ describe('B14-2Lb: the fence state reads both layers', () => {
     expect(fb.getFleetFenceStuck('a')).not.toBeNull();
     pg.layers = 'off|0';
     tick();
-    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toBeNull());
+    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toBeNull(), TEST_WAIT_MS);
   });
 });
 

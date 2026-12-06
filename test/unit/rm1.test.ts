@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import * as vm from 'vm';
 
 const h = vi.hoisted(() => {
@@ -122,7 +123,7 @@ async function tickOnce(tick: () => void, waitFor: string | null): Promise<strin
   const spies = (['log', 'warn', 'error'] as const).map(k => vi.spyOn(console, k).mockImplementation((...a: unknown[]) => { lines.push(a.join(' ')); }));
   try {
     tick();
-    if (waitFor) await vi.waitFor(() => expect(lines.join('\n')).toContain(waitFor), { timeout: 3000 });
+    if (waitFor) await vi.waitFor(() => expect(lines.join('\n')).toContain(waitFor), TEST_WAIT_MS);
     else await new Promise(r => setTimeout(r, 150));
   } finally { spies.forEach(s => s.mockRestore()); }
   return lines;
@@ -236,7 +237,7 @@ describe('RM1 F2: the scheduler tick writes held seed records again', () => {
       expect(h.retries).toBe(2);
     } finally {
       release();
-      await vi.waitFor(() => expect(dumpsNow().length).toBe(1));
+      await vi.waitFor(() => expect(dumpsNow().length).toBe(1), TEST_WAIT_MS);
     }
   });
 });
@@ -283,12 +284,12 @@ describe('RM1 F3: the primary and its copy keep separate stuck-fence warnings', 
     const fb = await restartedManager();
     fb.startFleetBackupScheduler();
     fb.stopFleetBackupScheduler();
-    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toContain('The copy is READ-ONLY'));
-    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toContain('The database is READ-ONLY'));
+    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toContain('The copy is READ-ONLY'), TEST_WAIT_MS);
+    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).toContain('The database is READ-ONLY'), TEST_WAIT_MS);
     h.fenced.set(copy.containerName, false);
     const tick = await startedWithTick(fb);
     tick();
-    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).not.toContain('The copy is READ-ONLY'));
+    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).not.toContain('The copy is READ-ONLY'), TEST_WAIT_MS);
     expect(fb.getFleetFenceStuck('a')).toContain('The database is READ-ONLY');
   });
 });

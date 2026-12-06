@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => ({
   inst: null as any,
@@ -75,7 +76,7 @@ const setup = (maintenance?: any, kind: 'database' | 'json' = 'database') => {
   if (kind === 'database') { h.inst.fleetDb = { containerName: 'b1-fleet-postgres', user: 'smdb', db: 'smdb', volume: 'v' }; h.env.vars = { DATA_BACKEND: 'postgres' }; }
   else h.env.vars = {};
 };
-const settle = async () => { for (let i = 0; i < 50 && h.lock; i++) await new Promise(r => setTimeout(r, 2)); };
+const settle = async () => { await pollUntil(() => !h.lock, 2); };
 
 let logs: string[] = [];
 beforeEach(() => {

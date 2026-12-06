@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import * as vm from 'vm';
 
 const tmp = vi.hoisted(() => {
@@ -100,7 +101,7 @@ async function scheduledDump(fb: typeof import('../../src/instance/fleetBackup')
   spy.mockRestore();
   fb.stopFleetBackupScheduler();
   tick();
-  await vi.waitFor(() => expect(fs.readdirSync(DIR).filter(f => f.endsWith('.dump') && f !== OLD && f !== OTHER).length).toBeGreaterThan(0));
+  await vi.waitFor(() => expect(fs.readdirSync(DIR).filter(f => f.endsWith('.dump') && f !== OLD && f !== OTHER).length).toBeGreaterThan(0), TEST_WAIT_MS);
   await new Promise(r => setTimeout(r, 50));
 }
 

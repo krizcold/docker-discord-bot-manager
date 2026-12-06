@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import * as vm from 'vm';
 
 const h = vi.hoisted(() => {
@@ -114,7 +115,7 @@ async function tickOnce(tick: () => void, waitFor: string | null): Promise<strin
   const spies = (['log', 'warn', 'error'] as const).map(k => vi.spyOn(console, k).mockImplementation((...a: unknown[]) => { lines.push(a.join(' ')); }));
   try {
     tick();
-    if (waitFor) await vi.waitFor(() => expect(lines.join('\n')).toContain(waitFor), { timeout: 3000 });
+    if (waitFor) await vi.waitFor(() => expect(lines.join('\n')).toContain(waitFor), TEST_WAIT_MS);
     else await new Promise(r => setTimeout(r, 150));
   } finally { spies.forEach(s => s.mockRestore()); }
   return lines;
@@ -161,7 +162,7 @@ describe('R9-12: the trim keeps each family apart', () => {
     seed({ fleetDbReplica: replica, fleetBackup: { enabled: true, hour: hour() } });
     seedDumps([...plain, ...copies], 2);
     await runOneTick('[FleetBackup] Dumped');
-    await vi.waitFor(() => expect(dumpsNow().filter(f => f.startsWith('copy-')).length).toBe(1), { timeout: 3000 });
+    await vi.waitFor(() => expect(dumpsNow().filter(f => f.startsWith('copy-')).length).toBe(1), TEST_WAIT_MS);
     const now = dumpsNow();
     for (const f of plain) expect(now).toContain(f);
     for (const f of copies) expect(now).not.toContain(f);
@@ -171,7 +172,7 @@ describe('R9-12: the trim keeps each family apart', () => {
     seed({ fleetDb, fleetBackup: { enabled: true, hour: hour() } });
     seedDumps([...copies, ...plain], 2);
     await runOneTick('[FleetBackup] Dumped');
-    await vi.waitFor(() => expect(dumpsNow().filter(f => !f.startsWith('copy-')).length).toBe(1), { timeout: 3000 });
+    await vi.waitFor(() => expect(dumpsNow().filter(f => !f.startsWith('copy-')).length).toBe(1), TEST_WAIT_MS);
     for (const f of copies) expect(dumpsNow()).toContain(f);
   });
 });

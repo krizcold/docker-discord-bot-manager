@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => ({ events: [] as string[] }));
 const mark = (name: string) => () => { h.events.push(name); };
@@ -41,13 +42,13 @@ describe('the manager entry point', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
     await import('../../src/index');
-    await vi.waitFor(() => expect(h.events).toContain('state-reconciler-start'));
+    await vi.waitFor(() => expect(h.events).toContain('state-reconciler-start'), TEST_WAIT_MS);
     expect(h.events).toContain('copy-watch-start');
     expect(h.events).not.toContain('copy-watch-stop');
     const term = added('SIGTERM');
     expect(term).toHaveLength(1);
     (term[0] as () => void)();
     expect(h.events).toContain('copy-watch-stop');
-    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), TEST_WAIT_MS);
   });
 });

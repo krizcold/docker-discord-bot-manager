@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -146,7 +147,7 @@ const writeRegistry = (b1: Record<string, unknown> = {}, others: Record<string, 
 
 const bot = () => containerManager.getBot('b1')!;
 const waitFor = async (cond: () => boolean): Promise<void> => {
-  for (let i = 0; i < 300 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+  await pollUntil(cond, 10);
 };
 const wiped = () => h.spawns.some((a) => a.some((s) => s.includes('rm -rf')));
 

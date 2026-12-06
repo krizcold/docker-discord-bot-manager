@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -125,10 +126,10 @@ describe('NM2 L5 b: the snapshot session', () => {
     docker.dumpHold = new Promise<void>(r => { release = r; });
     const { lines } = await logged(async () => {
       tick();
-      await vi.waitFor(() => expect(pgDumps().length).toBe(1), { timeout: 4000, interval: 5 });
+      await vi.waitFor(() => expect(pgDumps().length).toBe(1), { timeout: TEST_WAIT_MS, interval: 5 });
       h.holders[0].emit('close', 0);
       release();
-      await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 4000, interval: 5 });
+      await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: TEST_WAIT_MS, interval: 5 });
     });
     expect(lines.filter(l => l.includes('did not end'))).toEqual([]);
     expect(dumps().length).toBe(1);
@@ -351,11 +352,11 @@ describe('NM2 L5 b: the tick', () => {
     mainBot();
     const { fb, tick } = await ready();
     tick();
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 4000, interval: 5 });
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: TEST_WAIT_MS, interval: 5 });
     expect(h.testCalls).toBe(1);
     setNow(NOW + 60_000);
     tick();
-    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: 4000, interval: 5 });
+    await vi.waitFor(() => expect(fb.isTickRunning()).toBe(false), { timeout: TEST_WAIT_MS, interval: 5 });
     expect(h.testCalls).toBe(1);
   });
 

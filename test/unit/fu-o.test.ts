@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -177,7 +178,7 @@ describe('FU-O row 6: half lifts leave an owner that the next step clears', () =
     pg.ownerDropFails = false;
     const tick = await startedWithTick(fb);
     tick();
-    await vi.waitFor(() => expect(state().ownerFile).toBeNull());
+    await vi.waitFor(() => expect(state().ownerFile).toBeNull(), TEST_WAIT_MS);
   });
 
   it('pg_hba lines stripped with a failed read-only reset keep the owner file, and the lane\'s next run lifts the layer', async () => {

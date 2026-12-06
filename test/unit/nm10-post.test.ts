@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { onFakeClock } from './wait';
 
 vi.mock('../../src/docker/containerManager', async () => (await import('./migrate-fake')).cmMock());
 vi.mock('../../src/env/manager', async (o) => (await import('./migrate-fake')).envMock(await o()));
@@ -227,7 +228,7 @@ describe('C: round 1', () => {
     Object.assign(MIGRATE_TIMING, { windowMs: 60_000, readyMs: 6_000, retryPauseMs: 1_500, sessionPauseMs: 1_500, sessionMs: 60_000 });
     m.bot.postQueue.push(noAnswer(), noAnswer(), { ...refusal(S0S), body: { success: false, error: S0S, jobId: 'mgr-old', to: 'postgres' } });
     for (let i = 0; i < 500; i++) m.bot.postQueue.push(noAnswer());
-    await press();
+    await onFakeClock(() => press());
     m.bot.postQueue = [];
     expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'following' });
     const n = Number(/has not answered for (\d+) seconds?/.exec(rec().text)?.[1]);
@@ -236,7 +237,7 @@ describe('C: round 1', () => {
     expect(fromFirst - fromRefusal).toBeGreaterThanOrEqual(4.5);
     expect(Math.abs(n - fromRefusal)).toBeLessThanOrEqual(1);
     expect(fromFirst - n).toBeGreaterThanOrEqual(3.5);
-  }, 20_000);
+  });
   it('C-6 a parked record whose companion does not start parks with MG-DB-START-WAIT', async () => {
     seedBot();
     m.bot.postQueue.push(unknownPost(), unknownPost(), unknownPost());

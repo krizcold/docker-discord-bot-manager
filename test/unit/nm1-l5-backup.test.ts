@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import { copyGroupEnsureSql } from '../../src/instance/switchSql';
 
 const h = vi.hoisted(() => {
@@ -283,7 +284,7 @@ describe('NM1 L5: fleetBackup argv and the missing-role retry', () => {
     };
     try {
       fleetBackup.startFleetBackupScheduler();
-      await vi.waitFor(() => expect(callWith('pg_file_settings').length).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(callWith('pg_file_settings').length).toBeGreaterThan(0), TEST_WAIT_MS);
     } finally {
       fleetBackup.stopFleetBackupScheduler();
       fenceOwners.clear();

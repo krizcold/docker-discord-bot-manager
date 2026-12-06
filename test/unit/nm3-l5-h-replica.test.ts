@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -97,7 +98,7 @@ const settled = async () => {
   throw new Error('the seed did not settle');
 };
 const idle = async () => {
-  for (let i = 0; i < 500 && containerManager.isBotBusy('b'); i++) await new Promise(r => setTimeout(r, 10));
+  await pollUntil(() => !containerManager.isBotBusy('b'), 10);
 };
 const destructive = () => docker.events.filter(e => ['dump', 'service-out', 'wipe', 'basebackup'].includes(e));
 const claimFree = (): boolean => {

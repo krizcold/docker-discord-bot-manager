@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -157,7 +158,7 @@ const registered = (): boolean => 'b1' in JSON.parse(fs.readFileSync(registryPat
 const stored = (): any => JSON.parse(fs.readFileSync(registryPath, 'utf-8')).instances.b1;
 const bot = () => containerManager.getBot('b1')!;
 const waitFor = async (cond: () => boolean): Promise<void> => {
-  for (let i = 0; i < 300 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+  await pollUntil(cond, 10);
 };
 const deleteError = (keepData: boolean, confirmPromoted = false): Promise<string | null> =>
   containerManager.deleteBot('b1', keepData, false, false, confirmPromoted).then(() => null, (e: Error) => e.message);

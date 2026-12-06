@@ -1,6 +1,7 @@
 // NX5 test 11: Maintenance and Off on a save-order app: the order row, the wait for every claim holder's answer, the
 // block, the final read and its verdict, with every failure rule of decision 4 (H3, J1, L4, P1, P2, R1, R2).
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 vi.mock('../../src/docker/processStart', async (o) => (await import('./nx5-kit')).processStartMock(await o()));
 vi.mock('../../src/instance/switchSql', async (o) => (await import('./nx5-kit')).switchSqlMock(await o()));
@@ -43,7 +44,7 @@ const RUN = () => runMaintenanceOrder('b1', 'running', '');
 const retry = (to = 'maintenance') => runMaintenanceOrder('b1', to as any, '', { retry: true });
 const resumed = (to = 'maintenance') => runMaintenanceOrder('b1', to as any, '', { resumed: true });
 const readsBefore = (step: string) => h.events.slice(0, Math.max(0, h.events.indexOf(step))).filter(e => e === 'read').length;
-const idle = async () => { for (let i = 0; i < 100 && h.lock; i++) await new Promise(r => setTimeout(r, 2)); };
+const idle = async () => { await pollUntil(() => !h.lock, 2); };
 const row = (id: string, over: Record<string, unknown> = {}) => ({ id, state: 'maintenance' as const, message: 'old', generation: 3, reason: 'order' as const, upMs: 100_000, ...over });
 /** A settled Maintenance whose order X every process (p1 on host-a) answered, the login blocked since. */
 const settledX = (over: Record<string, unknown> = {}) => {

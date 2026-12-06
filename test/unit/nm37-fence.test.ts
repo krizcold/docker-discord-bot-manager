@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -120,7 +121,7 @@ const onC = () => docker.calls.filter(a => a.includes(CONTAINER));
 async function started(): Promise<() => void> {
   docker.calls.length = 0;
   const tick = startedWithTick(fleetBackup);
-  await vi.waitFor(() => expect(fenceRead(B_CONTAINER).length).toBeGreaterThan(0), { timeout: 4000, interval: 5 });
+  await vi.waitFor(() => expect(fenceRead(B_CONTAINER).length).toBeGreaterThan(0), { timeout: TEST_WAIT_MS, interval: 5 });
   return tick;
 }
 
@@ -180,10 +181,10 @@ describe('nm37 fence: the scheduler\'s start leaves an unchecked new database al
 
   it('F1c (the control): the same at db-up: the fence is read and the owner file removed', async () => {
     await ownerFileOver('db-up');
-    await vi.waitFor(() => expect(rootExec(CONTAINER).length).toBe(1), { timeout: 4000, interval: 5 });
+    await vi.waitFor(() => expect(rootExec(CONTAINER).length).toBe(1), { timeout: TEST_WAIT_MS, interval: 5 });
     expect(fenceRead(CONTAINER).length).toBe(1);
     expect(rootExec(CONTAINER)[0].join(' ')).toContain('rm -f');
-    await vi.waitFor(() => expect(fenceOwners.has(CONTAINER)).toBe(false));
+    await vi.waitFor(() => expect(fenceOwners.has(CONTAINER)).toBe(false), TEST_WAIT_MS);
   });
 });
 
@@ -206,7 +207,7 @@ describe('nm37 fence: a start pressed while the scheduler\'s start reads an earl
     docker.calls.length = 0;
     h.hold = null;
     release();
-    await vi.waitFor(() => expect(fenceRead(B_CONTAINER).length).toBeGreaterThan(0), { timeout: 4000, interval: 5 });
+    await vi.waitFor(() => expect(fenceRead(B_CONTAINER).length).toBeGreaterThan(0), { timeout: TEST_WAIT_MS, interval: 5 });
     await new Promise(r => setTimeout(r, 50));
     expect(onC()).toEqual([]);
     expect(fenceOwners.get(CONTAINER)).toBe(OWNER);
@@ -222,7 +223,7 @@ describe('nm37 fence: the backup tick\'s pass over an owner file left before the
     h.rmFails = true;
     docker.running[CONTAINER] = true;
     const tick = await started();
-    await vi.waitFor(() => expect(rootExec(CONTAINER).length + rootExec(B_CONTAINER).length).toBe(2), { timeout: 4000, interval: 5 });
+    await vi.waitFor(() => expect(rootExec(CONTAINER).length + rootExec(B_CONTAINER).length).toBe(2), { timeout: TEST_WAIT_MS, interval: 5 });
     await new Promise(r => setTimeout(r, 30));
     await runTo(step);
     // The new volume holds no owner file.
@@ -263,8 +264,8 @@ describe('nm37 fence: the backup tick\'s pass over a stuck entry set before the 
     expect(stored().keptOp.lastError).toContain(STOP_ERROR);
     docker.running[CONTAINER] = true;
     const tick = await started();
-    await vi.waitFor(() => expect(fleetBackup.getFleetFenceStuck('a')).not.toBeNull(), { timeout: 4000, interval: 5 });
-    await vi.waitFor(() => expect(fleetBackup.getFleetFenceStuck('b')).not.toBeNull(), { timeout: 4000, interval: 5 });
+    await vi.waitFor(() => expect(fleetBackup.getFleetFenceStuck('a')).not.toBeNull(), { timeout: TEST_WAIT_MS, interval: 5 });
+    await vi.waitFor(() => expect(fleetBackup.getFleetFenceStuck('b')).not.toBeNull(), { timeout: TEST_WAIT_MS, interval: 5 });
     const text = fleetBackup.getFleetFenceStuck('a')!;
     await runTo(step);
     return { tick, text };

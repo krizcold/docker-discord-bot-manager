@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -145,7 +146,7 @@ describe('a git build on a source checkout', () => {
     let open!: () => void;
     h.upGate = new Promise<void>(r => { open = r; });
     const build = containerManager.buildBot('b1');
-    for (let i = 0; i < 50 && !h.events.includes('build-start'); i++) await new Promise(r => setTimeout(r, 10));
+    await pollUntil(() => h.events.includes('build-start'), 10);
     const fetch = sourceManager.fetchSource('s1');
     await new Promise(r => setTimeout(r, 20));
     open();

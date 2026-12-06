@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -90,7 +91,7 @@ async function start(f: Fake, opts: { rows?: number; columns?: number; editMode?
     }
   };
   const until = async (text: string) => {
-    for (let i = 0; i < 100 && !flat(frame()).includes(text); i++) await tick(20);
+    await pollUntil(() => flat(frame()).includes(text), 20);
     expect(flat(frame())).toContain(text);
   };
   const type = async (text: string) => {
@@ -186,7 +187,7 @@ describe('m3 config editor: fields and save', () => {
       { path: '/app/config.json', body: '{\n  "prefix": "!"\n}\n', readOnly: true, enabled: true },
       { path: '/app/gateway.conf', body: 'x\n', enabled: true },
     ]]);
-    for (let i = 0; i < 50 && f.paths().filter((p) => p === 'GET /api/bots').length === reads; i++) await tick(20);
+    await pollUntil(() => f.paths().filter((p) => p === 'GET /api/bots').length !== reads, 20);
     expect(f.paths().filter((p) => p === 'GET /api/bots').length).toBeGreaterThan(reads);
     v.unmount();
   });
@@ -345,7 +346,7 @@ describe('m3 config editor: a guided file', () => {
     await v.until('Language');
     expect(flat(v.frame())).toContain('Raw body 4 lines; Enter edits it in nano');
     await v.press(TAB, TAB, TAB, TAB, RIGHT);
-    for (let i = 0; i < 50 && !f.paths().includes('POST /api/config/serialize'); i++) await tick(20);
+    await pollUntil(() => f.paths().includes('POST /api/config/serialize'), 20);
     await v.press(...TO_SAVE, ENTER);
     await v.until('Config files of mybot saved.');
     const sent = putFiles(f)[0] as Array<{ body: string }>;
@@ -358,7 +359,7 @@ describe('m3 config editor: a guided file', () => {
     const v = await openConfig(f, { editMode: 'rewrite' });
     await v.press(TAB, TAB, TAB, ENTER);
     await v.until('Took the edited body of /app/general.json');
-    for (let i = 0; i < 50 && !f.paths().includes('POST /api/config/parse'); i++) await tick(20);
+    await pollUntil(() => f.paths().includes('POST /api/config/parse'), 20);
     expect(f.calls.find((c) => c.path === '/api/config/parse')?.body).toEqual({ format: 'json', body: 'edited: true\n' });
     v.unmount();
   });
@@ -507,7 +508,7 @@ describe('m3 fix 1b: a serialize that never answers', () => {
       }
     };
     const until = async (text: string) => {
-      for (let i = 0; i < 100 && !frame().includes(text); i++) await tick(20);
+      await pollUntil(() => frame().includes(text), 20);
       expect(frame()).toContain(text);
     };
     await press(ENTER, 'c');
@@ -546,7 +547,7 @@ describe('m3 fix 1b: a serialize that never answers', () => {
       }
     };
     const until = async (text: string) => {
-      for (let i = 0; i < 100 && !frame().includes(text); i++) await tick(20);
+      await pollUntil(() => frame().includes(text), 20);
       expect(frame()).toContain(text);
     };
     await press('i');

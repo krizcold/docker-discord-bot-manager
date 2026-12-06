@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -112,7 +113,7 @@ async function failText(): Promise<string | undefined> {
 }
 
 const restoreChild = async () => {
-  await vi.waitFor(() => expect(h.children.some(c => c.args.includes('pg_restore'))).toBe(true));
+  await vi.waitFor(() => expect(h.children.some(c => c.args.includes('pg_restore'))).toBe(true), TEST_WAIT_MS);
   return h.children.find(c => c.args.includes('pg_restore')).child;
 };
 

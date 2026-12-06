@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import * as http from 'http';
 
 const h = vi.hoisted(() => ({
@@ -216,7 +217,7 @@ describe('NM12: the sender', () => {
     let release!: () => void;
     h.hold = new Promise<void>(r => { release = r; });
     const first = runMemorySendTick(t0);
-    await vi.waitFor(() => expect(h.requests).toHaveLength(1));
+    await vi.waitFor(() => expect(h.requests).toHaveLength(1), TEST_WAIT_MS);
     h.containerId = `e${t0}`;
     await runMemorySendTick(t0 + 1);
     release();

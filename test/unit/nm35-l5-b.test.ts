@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -147,7 +148,7 @@ beforeEach(() => {
 afterAll(() => { fs.rmSync(tmp.dir, { recursive: true, force: true }); });
 
 const settled = async () => {
-  for (let i = 0; i < 300 && !containerManager.getBot('a')?.fleetDbReplicaSeed?.parked; i++) await new Promise(r => setTimeout(r, 10));
+  await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked, 10);
   return containerManager.getBot('a')!;
 };
 const start = () => reseedStalePrimary(containerManager.getBot('a')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'), 'standby.invalid', 5440, true);
@@ -187,8 +188,8 @@ describe('NM35 L5: the psql runs on the primary pass their whole argv', () => {
     fs.writeFileSync(REGISTRY, JSON.stringify(reg, null, 2));
     fs.mkdirSync(path.join(tmp.dir, 'bots', 'b1', 'env'), { recursive: true });
     expect(provisionFleetReplica(containerManager.getBot('b1')!, 'standby.invalid', 5440, true)).toMatchObject({ success: true });
-    for (let i = 0; i < 300 && containerManager.isBotBusy('b1') === null; i++) await new Promise(r => setTimeout(r, 2));
-    for (let i = 0; i < 300 && containerManager.isBotBusy('b1') !== null; i++) await new Promise(r => setTimeout(r, 10));
+    await pollUntil(() => containerManager.isBotBusy('b1') !== null, 2);
+    await pollUntil(() => containerManager.isBotBusy('b1') === null, 10);
     for (const needle of ['SELECT pg_is_in_recovery()']) {
       for (const r of primaryRun(needle)) {
         expect(r.mount[0]).toBe('-v');

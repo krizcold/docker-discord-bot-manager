@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -69,7 +70,7 @@ describe('NM2 F: the scheduler start', () => {
     docker.orphans = { containers: ['smdb-testrestore-x1', 'smdb-testrestore-x;rm'], volumes: ['smdb-testrestore-y_2'] };
     const fb = await restartedManager();
     startedWithTick(fb);
-    await vi.waitFor(() => expect(docker.calls.some(a => a[0] === 'volume' && a[1] === 'rm')).toBe(true));
+    await vi.waitFor(() => expect(docker.calls.some(a => a[0] === 'volume' && a[1] === 'rm')).toBe(true), TEST_WAIT_MS);
     expect(docker.calls.filter(a => a[0] === 'rm' || (a[0] === 'volume' && a[1] === 'rm'))).toEqual([['rm', '-f', 'smdb-testrestore-x1'], ['volume', 'rm', 'smdb-testrestore-y_2']]);
     const list = docker.calls.find(a => a[0] === 'ps')!;
     expect(list).toEqual(['ps', '-a', '--filter', 'label=smdb.testrestore', '--format', '{{.Names}}']);
@@ -82,7 +83,7 @@ describe('NM2 F: the scheduler start', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
     try {
       startedWithTick(fb);
-      await vi.waitFor(() => expect(lines.join('\n')).toContain('Cannot connect to the Docker daemon'));
+      await vi.waitFor(() => expect(lines.join('\n')).toContain('Cannot connect to the Docker daemon'), TEST_WAIT_MS);
     } finally { spy.mockRestore(); }
   });
 });

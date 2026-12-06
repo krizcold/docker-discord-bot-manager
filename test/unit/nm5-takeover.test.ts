@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -308,10 +309,10 @@ describe('T36 to T45: the bot login blocked on the copy until the raise (D35), a
     expect(fake.dbs['c-pg'].hbaLive).toBe(false);
   });
   it('T44: planned with the bot role NOLOGIN: the block without the wait, then promote', async () => {
-    fake.dbs['c-pg'].authTimeout = '5';
+    fake.dbs['c-pg'].authTimeout = '60';
     const t0 = Date.now();
     expect((await takeOverMain('c')).success).toBe(true);
-    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(Date.now() - t0).toBeLessThan(TEST_WAIT_MS);
     expect(stepsOf()).toEqual([...BLOCK, 'end-sessions', 'promote', 'raise', ...LIFT, 'adopt']);
   });
   it.each([

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -982,7 +983,7 @@ describe('Y rows: actions while a restore is held at pg_restore', () => {
     let open: () => void = () => {};
     pg.restoreGate = new Promise<void>(r => { open = r; });
     const running = restore();
-    await vi.waitFor(() => expect(pg.events).toContain('pg_restore'));
+    await vi.waitFor(() => expect(pg.events).toContain('pg_restore'), TEST_WAIT_MS);
     return { running, open };
   };
 

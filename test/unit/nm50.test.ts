@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 // NM50: a database a lane starts only to dump it before it destroys it starts under the write fence. The lanes run
 // for real (decommission, the stale-primary re-seed of a rejoin), with the real registry and the real
@@ -759,8 +760,8 @@ describe('NM50 decommission starts the database under the fence', () => {
 
 describe('NM50 the rejoin (stale-primary re-seed) starts the old main under the fence', () => {
   const settled = async () => {
-    for (let i = 0; i < 400 && !containerManager.getBot('a')?.fleetDbReplicaSeed?.parked && !containerManager.getBot('a')?.fleetDbReplicaSeed?.committed; i++) await new Promise(r => setTimeout(r, 10));
-    for (let i = 0; i < 400 && !containerManager.getBot('a')?.fleetDbReplicaSeed?.parked; i++) await new Promise(r => setTimeout(r, 10));
+    await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked || containerManager.getBot('a')?.fleetDbReplicaSeed?.committed, 10);
+    await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked, 10);
     return containerManager.getBot('a')!;
   };
   const start = () => reseedStalePrimary(containerManager.getBot('a')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'), 'standby.invalid', 5440, true);

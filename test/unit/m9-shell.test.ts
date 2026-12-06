@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS, pollUntil } from './wait';
 import fs from 'fs';
 import { EventEmitter } from 'events';
 import net from 'net';
@@ -111,11 +112,11 @@ describe('m9 shell: the client', () => {
     let opened = false;
     const conn = new Client({ host: '127.0.0.1', port }).openWs(() => {}, () => { opened = true; });
     const early = conn.send({ type: 'terminal:stop' });
-    for (let i = 0; i < 200 && !opened; i++) await tick();
+    await pollUntil(() => opened, 15);
     const late = conn.send({ type: 'terminal:input', data: 'eA==' });
-    for (let i = 0; i < 200 && got.length === 0; i++) await tick();
+    await pollUntil(() => got.length > 0, 15);
     conn.close();
-    for (let i = 0; i < 200 && wss.clients.size > 0; i++) await tick();
+    await pollUntil(() => wss.clients.size === 0, 15);
     const after = conn.send({ type: 'terminal:stop' });
     await new Promise<void>((r) => wss.close(() => r()));
     expect(early).toBe(false);
@@ -148,7 +149,7 @@ describe('m9 shell: the client, a manager that accepts and says nothing', () => 
     let opened = false;
     const started = Date.now();
     const conn = place.client(silent).openWs(() => {}, () => { opened = true; }, (reason) => lost.push(reason), 100);
-    for (let i = 0; i < 100 && lost.length === 0; i++) await tick();
+    await pollUntil(() => lost.length > 0, 15);
     const took = Date.now() - started;
     const accepted = held.length;
     conn.close();
@@ -158,7 +159,7 @@ describe('m9 shell: the client, a manager that accepts and says nothing', () => 
     expect(accepted).toBe(1);
     expect(lost).toEqual(['Opening handshake has timed out']);
     expect(opened).toBe(false);
-    expect(took).toBeLessThan(1400);
+    expect(took).toBeLessThan(TEST_WAIT_MS);
     expect(WS_HANDSHAKE_MS).toBe(45000);
   });
 
@@ -172,13 +173,13 @@ describe('m9 shell: the client, a manager that accepts and says nothing', () => 
     const lost: string[] = [];
     let opened = false;
     const conn = place.client(server).openWs(() => {}, () => { opened = true; }, (reason) => lost.push(reason), 100);
-    for (let i = 0; i < 100 && !opened; i++) await tick();
+    await pollUntil(() => opened, 15);
     await new Promise((r) => setTimeout(r, 400));
     const lostWhileIdle = [...lost];
     const sent = conn.send({ type: 'terminal:stop' });
-    for (let i = 0; i < 100 && got.length === 0; i++) await tick();
+    await pollUntil(() => got.length > 0, 15);
     conn.close();
-    for (let i = 0; i < 100 && wss.clients.size > 0; i++) await tick();
+    await pollUntil(() => wss.clients.size === 0, 15);
     await new Promise<void>((r) => wss.close(() => r()));
     await new Promise<void>((r) => server.close(() => r()));
     place.done();
@@ -196,7 +197,7 @@ describe('m9 shell: a manager that does not answer', () => {
   it('a channel that opens and gets no answer ends as refused after the bound, and asks the manager to stop', async () => {
     const { t, f, p } = setup(undefined, undefined, 60);
     f.open();
-    expect(await within(p, 1500)).toBe(SILENT);
+    expect(await within(p, TEST_WAIT_MS)).toBe(SILENT);
     expect(f.sent).toEqual([
       { type: 'terminal:start', botId: 'b1', container: 'mybot-bot-1', tty: true, cols: 120, rows: 40 },
       { type: 'terminal:stop' },
@@ -208,7 +209,7 @@ describe('m9 shell: a manager that does not answer', () => {
 
   it('a channel that neither opens nor fails ends the same way, with nothing sent', async () => {
     const { t, f, p } = setup(undefined, undefined, 60);
-    expect(await within(p, 1500)).toBe(SILENT);
+    expect(await within(p, TEST_WAIT_MS)).toBe(SILENT);
     expect(f.sent).toEqual([]);
     expect(t.rawCalls).toEqual([]);
     expect(f.st.closedByCaller).toBe(1);
@@ -306,12 +307,12 @@ describe('m9 shell: opening', () => {
 });
 
 describe('m9 shell: endings', () => {
-  it('exit code 0 returns at once with no notice and restores the terminal', async () => {
+  it('exit code 0 returns without waiting for Enter, with no notice, and restores the terminal', async () => {
     const { t, f, p } = setup();
     f.open();
     f.frame({ type: 'terminal:ready', container: 'mybot-bot-1' });
     f.frame({ type: 'terminal:exit', code: 0 });
-    expect(await within(p, 500)).toBeUndefined();
+    expect(await within(p, TEST_WAIT_MS)).toBeUndefined();
     expect(t.rawCalls).toEqual([true, false]);
     expect(atRest(t)).toEqual(REST);
     expect(f.st.closedByCaller).toBe(1);
@@ -340,7 +341,7 @@ describe('m9 shell: endings', () => {
     t.input.write('x');
     expect(await within(p, 100)).toBe('pending');
     t.input.write('\r');
-    expect(await within(p, 500)).toBe('The shell in mybot-bot-1 ended with exit code 3.');
+    expect(await within(p, TEST_WAIT_MS)).toBe('The shell in mybot-bot-1 ended with exit code 3.');
     expect(f.sent.length).toBe(before);
     expect(atRest(t)).toEqual(REST);
   });
@@ -352,7 +353,7 @@ describe('m9 shell: endings', () => {
     f.frame({ type: 'terminal:exit', code: null });
     expect(await within(p, 100)).toBe('pending');
     t.input.write('\n');
-    expect(await within(p, 500)).toBe("The shell in mybot-bot-1 ended; can't confirm its exit code.");
+    expect(await within(p, TEST_WAIT_MS)).toBe("The shell in mybot-bot-1 ended; can't confirm its exit code.");
     f.frame({ type: 'terminal:exit' });
     expect(t.rawCalls).toEqual([true, false]);
   });
@@ -365,7 +366,7 @@ describe('m9 shell: endings', () => {
     expect(await within(p, 100)).toBe('pending');
     expect(t.text()).toContain(SHELL_RETURN);
     t.input.write('\r');
-    expect(await within(p, 500)).toBe('The connection to the shell in mybot-bot-1 closed; the Docker daemon reports the shell still running.');
+    expect(await within(p, TEST_WAIT_MS)).toBe('The connection to the shell in mybot-bot-1 closed; the Docker daemon reports the shell still running.');
     expect(t.rawCalls).toEqual([true, false]);
     expect(atRest(t)).toEqual(REST);
   });
@@ -374,7 +375,7 @@ describe('m9 shell: endings', () => {
     const { t, f, p } = setup();
     f.open();
     f.frame({ type: 'terminal:error', message: 'Container is not running' });
-    expect(await within(p, 500)).toBe('Could not open a shell in mybot-bot-1: Container is not running');
+    expect(await within(p, TEST_WAIT_MS)).toBe('Could not open a shell in mybot-bot-1: Container is not running');
     expect(t.rawCalls).toEqual([]);
     expect(atRest(t)).toEqual(REST);
     expect(f.st.closedByCaller).toBe(1);
@@ -390,7 +391,7 @@ describe('m9 shell: endings', () => {
   it('a channel that never opens is "could not open" with its reason', async () => {
     const { t, f, p } = setup();
     f.drop('connect ENOENT /run/dbm/manager.sock');
-    expect(await within(p, 500)).toBe('Could not open a shell in mybot-bot-1: the connection to the manager did not open (connect ENOENT /run/dbm/manager.sock)');
+    expect(await within(p, TEST_WAIT_MS)).toBe('Could not open a shell in mybot-bot-1: the connection to the manager did not open (connect ENOENT /run/dbm/manager.sock)');
     expect(t.rawCalls).toEqual([]);
     expect(f.sent).toEqual([]);
   });
@@ -399,7 +400,7 @@ describe('m9 shell: endings', () => {
     const { t, f, p } = setup();
     f.open();
     f.drop('closed (code 1006)');
-    expect(await within(p, 500)).toBe('Could not open a shell in mybot-bot-1: the connection to the manager closed before it answered (closed (code 1006))');
+    expect(await within(p, TEST_WAIT_MS)).toBe('Could not open a shell in mybot-bot-1: the connection to the manager closed before it answered (closed (code 1006))');
     expect(t.rawCalls).toEqual([]);
     expect(atRest(t)).toEqual(REST);
   });

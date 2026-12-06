@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { onFakeClock } from './wait';
 
 vi.mock('../../src/docker/containerManager', async () => (await import('./migrate-fake')).cmMock());
 vi.mock('../../src/env/manager', async (o) => (await import('./migrate-fake')).envMock(await o()));
@@ -257,11 +258,11 @@ describe('M2 to M6: prepare', () => {
     const at: number[] = [];
     m.saveAnswers.push(() => { at.push(Date.now()); return { ok: false, status: 500, error: 'busy' }; });
     m.saveAnswers.push(() => { at.push(Date.now()); return { ok: true, status: 200, body: { success: true, saved: true } }; });
-    const t0 = Date.now();
-    await press();
+    let t0 = 0;
+    await onFakeClock(() => { t0 = Date.now(); return press(); });
     expect(at).toHaveLength(2);
     expect(at[0] - t0).toBeLessThan(250);
-    expect(at[1] - at[0]).toBeGreaterThanOrEqual(280);
+    expect(at[1] - at[0]).toBeGreaterThanOrEqual(300);
     expect(last()).toMatchObject({ outcome: 'done' });
   });
   it('a shutdown during a failed try of the save hook: no further try', async () => {

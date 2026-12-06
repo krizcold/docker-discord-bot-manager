@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -99,7 +100,7 @@ function changeReplica(patch: Record<string, unknown>): void {
 
 const wentOn = (): boolean => docker.calls.some(a => a[0] === 'rm' && a[2] === 'bota-fleet-replica-seed');
 const settled = async (guards: { isFleetBackupBusy: (id: string) => boolean }) =>
-  vi.waitFor(() => expect(guards.isFleetBackupBusy('a')).toBe(false), { timeout: 3000 });
+  vi.waitFor(() => expect(guards.isFleetBackupBusy('a')).toBe(false), TEST_WAIT_MS);
 
 beforeEach(() => {
   resetDocker();

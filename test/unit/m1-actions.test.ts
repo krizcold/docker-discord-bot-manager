@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { pollUntil } from './wait';
 import {
   Bot, buildFrameLine, containerFrameLine, followStream, lifecycleAction, listBots, StreamLines, stopBot,
 } from '../../src/cli/tui/api';
@@ -148,7 +149,7 @@ describe('m1 start, restart, build and update', () => {
     const s = new Session(fakeClient(sc));
     const r = await s.act(b1, 'build');
     expect(r).toEqual({ ok: true, text: 'Built mybot.' });
-    for (let i = 0; i < 100 && !s.runs.get('b1')?.progress?.end; i++) await new Promise((res) => setTimeout(res, 20));
+    await pollUntil(() => s.runs.get('b1')?.progress?.end, 20);
     expect(s.runs.get('b1')?.progress).toEqual({
       lines: ['Step 1/4', 'npm ci done', 'Warning: cache miss'],
       end: { ok: true, text: 'The build finished. Bot status: stopped.' },

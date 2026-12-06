@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 // NM10 L5 e: the migration fence's write and lift on the docker argv and replies, the backup scope guard, the
 // database sharers and the restore remedy a migration names. A fake docker answers each call from h.
@@ -370,7 +371,7 @@ describe("the remedy a seeded restore fence names while a migration holds the da
     fb.startFleetBackupScheduler();
     spy.mockRestore();
     fb.stopFleetBackupScheduler();
-    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).not.toBeNull());
+    await vi.waitFor(() => expect(fb.getFleetFenceStuck('a')).not.toBeNull(), TEST_WAIT_MS);
     return fb.getFleetFenceStuck('a')!;
   };
   it("this bot's own open migration", async () => {

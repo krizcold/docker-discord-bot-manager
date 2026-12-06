@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -224,7 +225,7 @@ function holdDump(): { release: () => void; reached: () => boolean } {
 }
 
 async function until(test: () => boolean): Promise<void> {
-  for (let i = 0; i < 400 && !test(); i++) await new Promise(r => setTimeout(r, 5));
+  await pollUntil(test, 5);
   expect(test()).toBe(true);
 }
 

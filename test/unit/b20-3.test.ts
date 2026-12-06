@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -54,7 +55,7 @@ async function seededWarning(): Promise<string> {
   spy.mockRestore();
   fb.stopFleetBackupScheduler();
   let text: string | null = null;
-  await vi.waitFor(() => { text = fb.getFleetFenceStuck('a'); expect(text).not.toBeNull(); });
+  await vi.waitFor(() => { text = fb.getFleetFenceStuck('a'); expect(text).not.toBeNull(); }, TEST_WAIT_MS);
   return text as unknown as string;
 }
 

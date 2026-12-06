@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -594,7 +595,7 @@ describe('round 2 fixes', () => {
     let release!: () => void;
     h.gate = new Promise<void>(r => { release = r; });
     const tick = runFleetCopyTick(clock);
-    for (let i = 0; i < 1000 && h.sent.length === 0; i++) await new Promise(r => setTimeout(r, 5));
+    await pollUntil(() => h.sent.length > 0, 5);
     expect(h.sent).toHaveLength(1);
     expect(containerManager.adoptFleetDbReplicaAsPrimary('b')).toEqual({ success: true });
     release();
@@ -609,7 +610,7 @@ describe('round 2 fixes', () => {
     let release!: () => void;
     h.gate = new Promise<void>(r => { release = r; });
     const tick = runFleetCopyTick(clock);
-    for (let i = 0; i < 1000 && h.sent.length === 0; i++) await new Promise(r => setTimeout(r, 5));
+    await pollUntil(() => h.sent.length > 0, 5);
     const newer = { kind: 'held' as const, text: 'newer', since: clock + 1, dm: 'pending' as const };
     containerManager.updateInstanceFleetCopyAlert('b', 'held', newer);
     release();

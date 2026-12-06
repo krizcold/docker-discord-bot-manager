@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -218,7 +219,7 @@ describe('P15, P18: a push cut after the intent', () => {
       return run(args, env, input);
     }) as typeof run;
     const first = push('a', CODE);
-    await vi.waitFor(() => expect(crashed).toBe(true));
+    await vi.waitFor(() => expect(crashed).toBe(true), TEST_WAIT_MS);
     // The manager stops while the client runs: the registry stays as it is now, and the op lock goes with the process.
     const atCrash = fs.readFileSync(registryFile());
     expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'push', phase: 'pushing' });

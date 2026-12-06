@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -872,7 +873,7 @@ describe('NM42 rows 16, 28: the route and the served flag', () => {
     const r = await post({ confirm: true });
     expect(r.status).toBe(200);
     expect(r.body).toEqual({ success: true, opId: expect.any(String) });
-    await vi.waitFor(() => expect(stored('a').fleetDb.handover).toBeUndefined());
+    await vi.waitFor(() => expect(stored('a').fleetDb.handover).toBeUndefined(), TEST_WAIT_MS);
     await settle();
   });
 
@@ -885,7 +886,7 @@ describe('NM42 rows 16, 28: the route and the served flag', () => {
     spyRestore(restoredTo(4));
     const r = await post({ confirm: true, confirmDump: DUMP });
     expect(r.body).toEqual({ success: true, opId: expect.any(String) });
-    await vi.waitFor(() => expect(stored('a').fleetDb.handover).toBeUndefined());
+    await vi.waitFor(() => expect(stored('a').fleetDb.handover).toBeUndefined(), TEST_WAIT_MS);
     await settle();
   });
 

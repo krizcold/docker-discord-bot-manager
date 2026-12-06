@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 type Answer = string | { stderr: string } | { stdout: string; stderr: string } | undefined;
 
@@ -231,7 +232,7 @@ describe("NM1 L5: reseedStalePrimary's identity read", () => {
       const r = await fleetReplica.reseedStalePrimary(containerManager.getBot('b1')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/smdb'),
         'standby.invalid', 5440, true);
       expect(r.success, r.error).toBe(true);
-      await vi.waitFor(() => expect(containerManager.getBot('b1')?.fleetDbReplicaSeed?.parked).toBe(true), { timeout: 5000 });
+      await vi.waitFor(() => expect(containerManager.getBot('b1')?.fleetDbReplicaSeed?.parked).toBe(true), TEST_WAIT_MS);
     } finally {
       spies.forEach(s => s.mockRestore());
     }

@@ -1062,8 +1062,8 @@ describe('NM22 the delete\'s warning in the terminal and in `dbm bots delete` (R
     const cases: Array<[Record<string, string | boolean>, Record<string, unknown>, string]> = [
       [{}, { vaulted: false, envDeleted: false }, 'Bot removed (data preserved)'],
       [{}, { vaulted: true, envDeleted: false, keptDataDir: '/data/bots/b1' }, 'Bot removed; its data stays in /data/bots/b1, and a new install does not reuse that folder; environment values copied to the vault'],
-      [{ 'delete-data': true, 'no-keep-env': true }, { vaulted: false, envDeleted: true, keptReplicaVolume: 'b1-replica', dbDumpsKept: { count: 2, folder: 'backups/b1' } },
-        "Bot removed; the replica volume b1-replica that Remove replica kept was not deleted; its 2 database dumps stay in the manager's backups/b1 folder; environment values deleted"],
+      [{ 'delete-data': true, 'no-keep-env': true }, { vaulted: false, envDeleted: true, dbDumpsKept: { count: 2, folder: 'backups/b1' } },
+        "Bot removed; its 2 database dumps stay in the manager's backups/b1 folder; environment values deleted"],
       [{ 'delete-data': true, 'no-keep-env': true }, { vaulted: false, envDeleted: false, dbDumpsKept: { count: 1, folder: 'backups/b1' } },
         "Bot removed; its 1 database dump stays in the manager's backups/b1 folder; deleting the environment values could not be confirmed"],
       [{ 'delete-data': true }, { vaulted: false, envDeleted: false, warning: W }, `Bot removed. ${W}`],

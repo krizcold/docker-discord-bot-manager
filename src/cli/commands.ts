@@ -45,7 +45,6 @@ function deleteHuman(body: unknown, keepData: boolean, keepEnv: boolean): void {
   let msg = !keepData ? 'Bot removed'
     : typeof b.keptDataDir === 'string' && b.keptDataDir ? `Bot removed; its data stays in ${b.keptDataDir}, and a new install does not reuse that folder`
       : 'Bot removed (data preserved)';
-  if (typeof b.keptReplicaVolume === 'string' && b.keptReplicaVolume) msg += `; the replica volume ${b.keptReplicaVolume} that Remove replica kept was not deleted`;
   if (dumps && typeof dumps.count === 'number') msg += `; its ${dumps.count} database ${dumps.count === 1 ? 'dump stays' : 'dumps stay'} in the manager's ${String(dumps.folder)} folder`;
   if (!keepEnv) msg += b.envDeleted === true ? '; environment values deleted' : '; deleting the environment values could not be confirmed';
   else if (b.vaulted === true) msg += '; environment values copied to the vault';

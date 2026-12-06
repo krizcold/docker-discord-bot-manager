@@ -438,7 +438,7 @@ export function provisionOutcome(r: Outcome<CopyAnswer>): Said {
 // removeFleetReplica (:3387).
 export const removeQuestion = (slot: string | null) => [
   'Remove this copy?',
-  `The data volume is kept, but the MAIN keeps this copy's replication slot${slot ? ` (${slot})` : ''}, which retains WAL until it is dropped there: the main's Database window lists it with a Drop action once nothing streams on it.`,
+  `The data volume is kept, but the MAIN keeps this copy's replication slot${slot ? ` (${slot})` : ''}, which retains WAL until it is dropped there: the main's Database window lists it with a Drop action once nothing streams on it. A later live copy here takes this volume again, unless it is Kept data, and asks before clearing it; removing the bot without keeping its data deletes it.`,
 ];
 
 export function removeOutcome(r: Outcome<CopyAnswer>): Said {

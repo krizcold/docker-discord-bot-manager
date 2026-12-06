@@ -132,7 +132,7 @@ describe('m6 delete: the dialog', () => {
   it('the data texts for a bot that hosts the fleet database or holds a copy (updateDataWarning, index.html:2050)', () => {
     const choice = { deleteData: true, deleteEnv: false, focus: 0 as const };
     expect(deleteLines('mybot', { id: 'b1', fleetDb: {} }, 'docker', choice, 200).join(' ')).toContain('This instance hosts the fleet database. While its volume exists the manager refuses to delete the data: decommission it on the Database modal first, which takes a safety dump');
-    expect(deleteLines('mybot', { id: 'b1', fleetDbReplica: {} }, 'docker', choice, 200).join(' ')).toContain('This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first, which keeps that volume');
+    expect(deleteLines('mybot', { id: 'b1', fleetDbReplica: {} }, 'docker', choice, 200).join(' ').replace(/\s+/g, ' ')).toContain('This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first. A later data deletion deletes the volume it leaves, and asks first when the copy had been promoted');
   });
 
   it('both toggles are off at each open, Space toggles the focused one, and Tab moves the focus', async () => {
@@ -206,8 +206,8 @@ describe('m6 delete: the answers', () => {
     expect(deleteDoneText({ vaulted: true, envDeleted: false }, false, true)).toBe('Bot removed; environment values copied to the vault');
     expect(deleteDoneText({ vaulted: false, envDeleted: true }, true, false)).toBe('Bot removed (data preserved); environment values deleted');
     expect(deleteDoneText({ vaulted: false, envDeleted: false }, false, false)).toBe('Bot removed; deleting the environment values could not be confirmed');
-    expect(deleteDoneText({ vaulted: false, envDeleted: true, keptReplicaVolume: 'mybot-replica', dbDumpsKept: { count: 1, folder: 'backups/b1/fleet-postgres' } }, false, false))
-      .toBe("Bot removed; the replica volume mybot-replica that Remove replica kept was not deleted; its 1 database dump stays in the manager's backups/b1/fleet-postgres folder; environment values deleted");
+    expect(deleteDoneText({ vaulted: false, envDeleted: true, dbDumpsKept: { count: 1, folder: 'backups/b1/fleet-postgres' } }, false, false))
+      .toBe("Bot removed; its 1 database dump stays in the manager's backups/b1/fleet-postgres folder; environment values deleted");
     expect(deleteDoneText({ vaulted: false, envDeleted: false, dbDumpsKept: { count: 3, folder: 'backups/b1/fleet-postgres' } }, true, true))
       .toBe("Bot removed (data preserved); its 3 database dumps stay in the manager's backups/b1/fleet-postgres folder");
   });

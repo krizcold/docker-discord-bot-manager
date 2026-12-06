@@ -546,7 +546,6 @@ export interface DeleteDone {
   envDeleted: boolean;
   keptDataDir?: string;
   dbDumpsKept?: { count: number; folder: string };
-  keptReplicaVolume?: string;
   /** What the delete left for another machine's operator (deleteBot's notes, R24). */
   warning?: string;
 }
@@ -579,7 +578,6 @@ export async function deleteBot(client: Client, botId: string, keepData: boolean
       envDeleted: b.envDeleted === true,
       ...(typeof b.keptDataDir === 'string' && b.keptDataDir ? { keptDataDir: b.keptDataDir } : {}),
       ...(dumps && typeof dumps.count === 'number' && typeof dumps.folder === 'string' ? { dbDumpsKept: { count: dumps.count, folder: dumps.folder } } : {}),
-      ...(typeof b.keptReplicaVolume === 'string' && b.keptReplicaVolume ? { keptReplicaVolume: b.keptReplicaVolume } : {}),
       ...(typeof b.warning === 'string' && b.warning ? { warning: b.warning } : {}),
     },
   };

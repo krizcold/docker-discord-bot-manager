@@ -24,7 +24,7 @@ export function modeTexts(mode: string | null | undefined): { desc: string; step
 export function dataWarning(bot: Bot | undefined, mode: string | null | undefined, deleteData: boolean): string {
   if (deleteData) {
     if (bot?.fleetDb) return 'This instance hosts the fleet database. While its volume exists the manager refuses to delete the data: decommission it on the Database modal first, which takes a safety dump';
-    if (bot?.fleetDbReplica) return 'This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first, which keeps that volume';
+    if (bot?.fleetDbReplica) return 'This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first. A later data deletion deletes the volume it leaves, and asks first when the copy had been promoted';
     return 'All settings and user data will be permanently deleted';
   }
   return mode === 'docker'
@@ -63,7 +63,6 @@ export function deleteDoneText(done: DeleteDone, keepData: boolean, keepEnv: boo
   let msg = !keepData ? 'Bot removed'
     : done.keptDataDir ? `Bot removed; its data stays in ${done.keptDataDir}, and a new install does not reuse that folder`
       : 'Bot removed (data preserved)';
-  if (done.keptReplicaVolume) msg += `; the replica volume ${done.keptReplicaVolume} that Remove replica kept was not deleted`;
   if (done.dbDumpsKept) msg += `; its ${done.dbDumpsKept.count} database ${done.dbDumpsKept.count === 1 ? 'dump stays' : 'dumps stay'} in the manager's ${done.dbDumpsKept.folder} folder`;
   if (!keepEnv) msg += done.envDeleted ? '; environment values deleted' : '; deleting the environment values could not be confirmed';
   else if (done.vaulted) msg += '; environment values copied to the vault';

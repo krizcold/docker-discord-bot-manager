@@ -430,7 +430,6 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }
       let dbDumps = 0;
       try { dbDumps = fleetBackup.listFleetBackups(req.params.id).length; } catch { /* the answer then names none */ }
-      const keptReplicaVolume = !keepData ? bot.fleetDbReplicaKept?.volume : undefined;
 
       // Docker mode keys a bot's data folder by its id, so a later install
       // under the same name starts on a new, empty folder.
@@ -535,7 +534,6 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         success: true, vaulted: savedGroupId !== null, envDeleted,
         ...(keptDataDir ? { keptDataDir } : {}),
         ...(dbDumps > 0 ? { dbDumpsKept: { count: dbDumps, folder: `backups/${req.params.id}/fleet-postgres` } } : {}),
-        ...(keptReplicaVolume ? { keptReplicaVolume } : {}),
         ...(notes.length > 0 ? { warning: notes.join(' ') } : {}),
       });
     } catch (error) {

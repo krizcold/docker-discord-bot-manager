@@ -2057,7 +2057,7 @@
         warn.textContent = delBot && delBot.fleetDb
           ? 'This instance hosts the fleet database. While its volume exists the manager refuses to delete the data: decommission it on the Database modal first, which takes a safety dump'
           : delBot && delBot.fleetDbReplica
-            ? 'This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first, which keeps that volume'
+            ? 'This instance holds a copy of the fleet database. While its volume exists the manager refuses to delete the data: remove the replica on the Database modal first. A later data deletion deletes the volume it leaves, and asks first when the copy had been promoted'
             : 'All settings and user data will be permanently deleted';
         warn.style.color = 'var(--danger)';
       } else {
@@ -2095,7 +2095,6 @@
         let msg = !preserveData ? 'Bot removed'
           : res.keptDataDir ? `Bot removed; its data stays in ${res.keptDataDir}, and a new install does not reuse that folder`
           : 'Bot removed (data preserved)';
-        if (res.keptReplicaVolume) msg += `; the replica volume ${res.keptReplicaVolume} that Remove replica kept was not deleted`;
         if (res.dbDumpsKept) msg += `; its ${res.dbDumpsKept.count} database ${res.dbDumpsKept.count === 1 ? 'dump stays' : 'dumps stay'} in the manager's ${res.dbDumpsKept.folder} folder`;
         if (!keepEnv) msg += res.envDeleted ? '; environment values deleted' : '; deleting the environment values could not be confirmed';
         else if (res.vaulted) msg += '; environment values copied to the vault';
@@ -3661,7 +3660,7 @@
 
     async function removeFleetReplica(botId) {
       const rec = (bots.find(b => b.id === botId) || {}).fleetDbReplica;
-      if (!confirm(`Remove this copy?\n\nThe data volume is kept, but the MAIN keeps this copy's replication slot${rec ? ` (${rec.slot})` : ''}, which retains WAL until it is dropped there: the main's Database window lists it with a Drop action once nothing streams on it.`)) return;
+      if (!confirm(`Remove this copy?\n\nThe data volume is kept, but the MAIN keeps this copy's replication slot${rec ? ` (${rec.slot})` : ''}, which retains WAL until it is dropped there: the main's Database window lists it with a Drop action once nothing streams on it. A later live copy here takes this volume again, unless it is Kept data, and asks before clearing it; removing the bot without keeping its data deletes it.`)) return;
       try {
         let res = await api('DELETE', `/bots/${botId}/fleet-replica`);
         if (!res.success && res.needsConfirm) {

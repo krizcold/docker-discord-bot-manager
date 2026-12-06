@@ -10,11 +10,14 @@ const h = vi.hoisted(() => {
   return {
     dir,
     volumes: new Map<string, 'exists' | 'unknown'>(),
+    inspectAs: new Map<string, 'exists' | 'absent' | 'unknown'>(),
     removedVolumes: [] as string[],
     inRecovery: 't' as 't' | 'f' | 'error',
     running: 'true' as 'true' | 'false',
     replicaRemoved: [] as string[],
     spawns: [] as string[][],
+    applyFails: false,
+    dropFails: false,
   };
 });
 
@@ -30,7 +33,8 @@ vi.mock('child_process', async (importOriginal) => {
   const execFile = (_cmd: string, args: string[], opts: any, cb?: any) => {
     const done = typeof opts === 'function' ? opts : cb;
     if (args[0] === 'volume' && args[1] === 'inspect') {
-      const state = volState(args[args.length - 1]);
+      const name = args[args.length - 1];
+      const state = h.inspectAs.get(name) ?? volState(name);
       if (state === 'exists') return done(null, '2026-10-01T00:00:00Z\n', '');
       return done(new Error('fail'), '', state === 'absent' ? 'Error: No such volume' : 'Cannot connect to the Docker daemon');
     }
@@ -75,13 +79,20 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   listContainersByBotId: async () => [],
   volumeState: (name: string) => volState(name),
 }));
-vi.mock('../../src/docker/containerManager', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../src/docker/containerManager')>()),
-  deployedComposeExists: () => true,
-  applyFleetDbReplicaService: async () => ({ success: true }),
-  markPendingApplyIfRunning: async () => {},
-  removeFleetDbReplicaService: async (_id: string, name: string) => { h.replicaRemoved.push(name); return { success: true }; },
-}));
+vi.mock('../../src/docker/containerManager', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/docker/containerManager')>();
+  return {
+    ...real,
+    dropInstanceFleetDbReplicaKept: (botId: string, volume: string) => {
+      if (h.dropFails) throw new Error('the registry could not be written (fake)');
+      real.dropInstanceFleetDbReplicaKept(botId, volume);
+    },
+    deployedComposeExists: () => true,
+    applyFleetDbReplicaService: async () => (h.applyFails ? { success: false, error: 'the compose could not be written (fake)' } : { success: true }),
+    markPendingApplyIfRunning: async () => {},
+    removeFleetDbReplicaService: async (_id: string, name: string) => { h.replicaRemoved.push(name); return { success: true }; },
+  };
+});
 vi.mock('../../src/instance/fleetReplication', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetReplication')>()),
   generateCertPair: async (dir: string) => {
@@ -120,7 +131,7 @@ const REPLICA = {
 };
 
 const registryPath = path.join(h.dir, 'instances.json');
-const writeRegistry = (over: Record<string, unknown> = {}): void => {
+const writeRegistry = (over: Record<string, unknown> = {}, others: Record<string, unknown> = {}): void => {
   fs.writeFileSync(registryPath, JSON.stringify({
     instances: {
       b1: {
@@ -129,6 +140,7 @@ const writeRegistry = (over: Record<string, unknown> = {}): void => {
         createdAt: '2026-10-24T00:00:00.000Z', updatedAt: '2026-10-24T00:00:00.000Z',
         ...over,
       },
+      ...others,
     },
   }));
 };
@@ -155,11 +167,14 @@ const call = async (method: string, routePath: string, req: any): Promise<{ stat
 beforeEach(async () => {
   await waitFor(() => containerManager.isBotBusy('b1') === null);
   h.volumes = new Map();
+  h.inspectAs = new Map();
   h.removedVolumes = [];
   h.inRecovery = 't';
   h.running = 'true';
   h.replicaRemoved = [];
   h.spawns = [];
+  h.applyFails = false;
+  h.dropFails = false;
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
   fs.mkdirSync(path.join(h.dir, 'bots', 'b1', 'env'), { recursive: true });
 });
@@ -208,13 +223,16 @@ describe('a data-deleting Remove of an instance holding the fleet database', () 
     expect(registered()).toBe(true);
   });
 
-  it('the answer names the dumps and the kept replica volume a data-deleting Remove leaves', async () => {
-    writeRegistry({ fleetDbReplicaKept: { volume: REPLICA_VOL, removedAt: '2026-10-20T00:00:00.000Z', held: 'standby' } });
+  it('the answer names the dumps a data-deleting Remove leaves, and the replica volume Remove replica left is deleted', async () => {
+    writeRegistry({ fleetDbReplicaKept: [{ volume: REPLICA_VOL, removedAt: '2026-10-20T00:00:00.000Z', held: 'standby' }] });
+    h.volumes.set(REPLICA_VOL, 'exists');
     const dumps = path.join(h.dir, 'backups', 'b1', 'fleet-postgres');
     fs.mkdirSync(dumps, { recursive: true });
     fs.writeFileSync(path.join(dumps, 'pre-decommission-1.dump'), 'x');
     const res = await call('delete', '/:id', { params: { id: 'b1' }, query: { keepData: 'false', keepEnv: 'false' } });
-    expect(res.body).toMatchObject({ success: true, dbDumpsKept: { count: 1, folder: 'backups/b1/fleet-postgres' }, keptReplicaVolume: REPLICA_VOL });
+    expect(res.body).toMatchObject({ success: true, dbDumpsKept: { count: 1, folder: 'backups/b1/fleet-postgres' } });
+    expect(res.body.keptReplicaVolume).toBeUndefined();
+    expect(h.removedVolumes).toEqual([REPLICA_VOL]);
     expect(fs.existsSync(path.join(dumps, 'pre-decommission-1.dump'))).toBe(true);
   });
 
@@ -314,7 +332,7 @@ describe('provisioning a standby over a kept volume', () => {
   });
 
   it('names what Remove replica recorded about the volume', () => {
-    writeRegistry({ ...worker, fleetDbReplicaKept: { volume: REPLICA_VOL, removedAt: '2026-10-20T00:00:00.000Z', held: 'promoted' } });
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ volume: REPLICA_VOL, removedAt: '2026-10-20T00:00:00.000Z', held: 'promoted' }] });
     h.volumes.set(REPLICA_VOL, 'exists');
     const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
     expect(res.error).toMatch(/Remove replica left it on 2026-10-20.*promoted/);
@@ -364,7 +382,7 @@ describe('Remove replica', () => {
     const done = await fleetReplica.removeFleetReplica(bot(), { confirmPromoted: true });
     expect(done.success).toBe(true);
     expect(h.replicaRemoved).toEqual([REPLICA.containerName]);
-    expect(bot().fleetDbReplicaKept).toMatchObject({ volume: REPLICA_VOL, held: 'promoted' });
+    expect(bot().fleetDbReplicaKept).toMatchObject([{ volume: REPLICA_VOL, held: 'promoted' }]);
   });
 
   it('refuses when the running copy cannot be read, naming the stop for a running instance', async () => {
@@ -413,12 +431,262 @@ describe('Remove replica', () => {
   it('records a standby copy, and an unread stopped one as unknown', async () => {
     writeRegistry({ ...worker, fleetDbReplica: REPLICA });
     expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
-    expect(bot().fleetDbReplicaKept).toMatchObject({ volume: REPLICA_VOL, held: 'standby' });
+    expect(bot().fleetDbReplicaKept).toMatchObject([{ volume: REPLICA_VOL, held: 'standby' }]);
     writeRegistry({ ...worker, fleetDbReplica: REPLICA });
     h.running = 'false';
     h.inRecovery = 'error';
     expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
-    expect(bot().fleetDbReplicaKept).toMatchObject({ volume: REPLICA_VOL, held: 'unknown' });
+    expect(bot().fleetDbReplicaKept).toMatchObject([{ volume: REPLICA_VOL, held: 'unknown' }]);
+  });
+});
+
+describe('NM56: the volumes Remove replica leaves', () => {
+  const worker = { sourceType: 'git', sourceUrl: FLEET_URL, envVars: {}, fleetJoin: joinRecordFor('postgresql://replicator:fakepass@primary.invalid:5433/smdb') };
+  const LEFT1 = `${REPLICA_VOL}-2026-12-05T00-00-00-000Z`;
+  const LEFT2 = `${REPLICA_VOL}-2026-12-06T00-00-00-000Z`;
+  const keeper = (...volumes: string[]) => ({
+    k: {
+      id: 'k', sanitizedName: 'botk', displayName: 'Bot K', titleName: 'Bot K', status: 'stopped', sourceType: 'docker-image', envVars: {},
+      createdAt: '2026-10-24T00:00:00.000Z', updatedAt: '2026-10-24T00:00:00.000Z',
+      keptSets: volumes.map((volume, i) => ({ id: `s${i}`, copy: { volume } })),
+    },
+  });
+  const left = (volume: string) => ({ volume, removedAt: '2026-12-05T00:00:00.000Z', held: 'standby' });
+  const wipedVolumes = () => h.spawns.filter((a) => a.some((s) => s.includes('rm -rf'))).map((a) => a[a.indexOf('-v') + 1].split(':')[0]);
+
+  it('a new copy after Remove replica, with the plain name kept, takes the volume the removal left and asks before clearing it', async () => {
+    writeRegistry({ ...worker, fleetDbReplica: { ...REPLICA, volume: LEFT1 } }, keeper(REPLICA_VOL));
+    h.volumes.set(LEFT1, 'exists');
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
+    expect(res).toMatchObject({ success: false, needsConfirm: true, confirmVolume: LEFT1 });
+    expect(res.error).toContain(`The replica volume ${LEFT1} already exists`);
+    expect(res.error).toMatch(/Remove replica left it on \d{4}-\d{2}-\d{2}, when it held a standby copy/);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(wiped()).toBe(false);
+  });
+
+  it('a left volume that is itself kept data is never reused: the copy takes a stamped name and the left volume stays untouched and recorded', async () => {
+    writeRegistry({ ...worker, fleetDbReplica: { ...REPLICA, volume: LEFT1 } }, keeper(REPLICA_VOL, LEFT1));
+    h.volumes.set(LEFT1, 'exists');
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
+    expect(res).toMatchObject({ success: true });
+    await waitFor(() => !bot().fleetDbReplicaSeed);
+    const volume = bot().fleetDbReplica?.volume;
+    expect(volume).toMatch(new RegExp(`^${REPLICA_VOL}-\\d{4}-`));
+    expect(volume).not.toBe(LEFT1);
+    expect(wipedVolumes()).toEqual([volume]);
+    expect(h.volumes.get(LEFT1)).toBe('exists');
+    expect(bot().fleetDbReplicaKept).toMatchObject([{ volume: LEFT1, held: 'standby' }]);
+  });
+
+  it('a left volume removed by hand is not reused: the old rule names the volume, and the record stays', async () => {
+    writeRegistry({ ...worker, fleetDbReplica: { ...REPLICA, volume: LEFT1 } });
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
+    expect(res).toMatchObject({ success: true });
+    await waitFor(() => !bot().fleetDbReplicaSeed);
+    expect(bot().fleetDbReplica?.volume).toBe(REPLICA_VOL);
+    expect(bot().fleetDbReplicaKept).toMatchObject([{ volume: LEFT1 }]);
+  });
+
+  it('two removals with no provision between them keep both volumes recorded, and a data-deleting Remove of the bot deletes both', async () => {
+    writeRegistry({ ...worker, fleetDbReplica: { ...REPLICA, volume: LEFT1 } });
+    h.volumes.set(LEFT1, 'exists');
+    h.volumes.set(LEFT2, 'exists');
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    containerManager.updateInstanceFleetDbReplica('b1', { ...REPLICA, volume: LEFT2 });
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    expect(bot().fleetDbReplicaKept).toMatchObject([{ volume: LEFT1 }, { volume: LEFT2 }]);
+    await expect(containerManager.deleteBot('b1', false, false)).resolves.toBe(true);
+    expect([...h.removedVolumes].sort()).toEqual([LEFT1, LEFT2]);
+    expect(registered()).toBe(false);
+  });
+
+  it('a keep-data Remove of the bot deletes neither left volume', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1), left(LEFT2)] });
+    h.volumes.set(LEFT1, 'exists');
+    h.volumes.set(LEFT2, 'exists');
+    const res = await call('delete', '/:id', { params: { id: 'b1' }, query: { keepData: 'true', keepEnv: 'false' } });
+    expect(res.body).toMatchObject({ success: true });
+    expect(h.removedVolumes).toEqual([]);
+    expect(h.volumes.get(LEFT1)).toBe('exists');
+    expect(h.volumes.get(LEFT2)).toBe('exists');
+  });
+
+  it('a data-deleting Remove of the bot leaves a left volume that is kept data, and its answer names it', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1), left(LEFT2)] }, keeper(LEFT1));
+    h.volumes.set(LEFT1, 'exists');
+    h.volumes.set(LEFT2, 'exists');
+    const res = await call('delete', '/:id', { params: { id: 'b1' }, query: { keepData: 'false', keepEnv: 'false' } });
+    expect(res.body).toMatchObject({ success: true });
+    expect(h.removedVolumes).toEqual([LEFT2]);
+    expect(h.volumes.get(LEFT1)).toBe('exists');
+    expect(res.body.warning).toContain(`The replica volume ${LEFT1} that Remove replica left was not deleted: it is kept by Bot K's Kept data.`);
+  });
+
+  it('the seed that reuses a left volume clears that volume\'s record and only that one', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1), left(LEFT2)] });
+    h.volumes.set(LEFT1, 'exists');
+    h.volumes.set(LEFT2, 'exists');
+    const asked = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
+    expect(asked).toMatchObject({ success: false, needsConfirm: true, confirmVolume: LEFT2 });
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440, false, { confirmVolume: LEFT2 });
+    expect(res).toMatchObject({ success: true });
+    await waitFor(() => !bot().fleetDbReplicaSeed);
+    expect(bot().fleetDbReplica?.volume).toBe(LEFT2);
+    expect(wipedVolumes()).toEqual([LEFT2]);
+    expect(bot().fleetDbReplicaKept).toEqual([left(LEFT1)]);
+  });
+
+  it('a first provision on a left volume whose service fails to start keeps that volume recorded', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1)] });
+    h.volumes.set(LEFT1, 'exists');
+    h.applyFails = true;
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440, false, { confirmVolume: LEFT1 });
+    expect(res).toMatchObject({ success: true });
+    await waitFor(() => bot().fleetDbReplicaSeed?.parked === true);
+    expect(bot().fleetDbReplicaSeed?.lastError).toMatch(/standby service start failed/);
+    expect(wipedVolumes()).toEqual([LEFT1]);
+    expect(bot().fleetDbReplica).toBeUndefined();
+    expect(bot().fleetDbReplicaKept).toEqual([{ ...left(LEFT1), held: 'cleared', clearedAt: expect.any(String) }]);
+  });
+
+  it('a seed that fails after clearing a promoted left volume records the volume as cleared', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'promoted' }, left(LEFT2)] });
+    h.volumes.set(LEFT1, 'exists');
+    h.volumes.set(LEFT2, 'exists');
+    h.applyFails = true;
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440, false, { confirmVolume: LEFT2 });
+    expect(res).toMatchObject({ success: true });
+    await waitFor(() => bot().fleetDbReplicaSeed?.parked === true);
+    expect(wipedVolumes()).toEqual([LEFT2]);
+    expect(bot().fleetDbReplicaKept).toEqual([{ ...left(LEFT1), held: 'promoted' }, { ...left(LEFT2), held: 'cleared', clearedAt: expect.any(String) }]);
+  });
+
+  it('a data-deleting Remove deletes a cleared left volume without asking the promoted question', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'cleared', clearedAt: '2026-12-06T00:00:00.000Z' }] });
+    h.volumes.set(LEFT1, 'exists');
+    expect(await fleetReplica.instanceRemovalRefusal(bot(), false, false)).toBeNull();
+    await expect(containerManager.deleteBot('b1', false, false)).resolves.toBe(true);
+    expect(h.removedVolumes).toEqual([LEFT1]);
+    expect(registered()).toBe(false);
+  });
+
+  it('the next provision over a cleared left volume says a provision cleared it and its seed did not finish', () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'cleared', clearedAt: '2026-12-06T00:00:00.000Z' }] });
+    h.volumes.set(LEFT1, 'exists');
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
+    expect(res).toMatchObject({ success: false, needsConfirm: true, confirmVolume: LEFT1 });
+    expect(res.error).toContain('A provision cleared it on 2026-12-06, and that provision\'s seed did not finish');
+    expect(res.error).not.toMatch(/promoted|writes no other database has/);
+  });
+
+  it('a provision whose left-volume record cannot be dropped after its service started still succeeds, and warns', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1)] });
+    h.volumes.set(LEFT1, 'exists');
+    h.dropFails = true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440, false, { confirmVolume: LEFT1 });
+      expect(res).toMatchObject({ success: true });
+      await waitFor(() => !bot().fleetDbReplicaSeed);
+      expect(bot().fleetDbReplicaSeed).toBeUndefined();
+      expect(bot().fleetDbReplica?.volume).toBe(LEFT1);
+      expect(warn.mock.calls.map((c) => String(c[0]))).toContainEqual(expect.stringMatching(new RegExp(`^\\[FleetReplica\\] b1: .*${LEFT1}.*could not be cleared \\(the registry could not be written \\(fake\\)\\)`)));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a keep-data Remove of the bot names each left volume that stays and removes none', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1)] });
+    h.volumes.set(LEFT1, 'exists');
+    const res = await call('delete', '/:id', { params: { id: 'b1' }, query: { keepData: 'true', keepEnv: 'false' } });
+    expect(res.body).toMatchObject({ success: true });
+    expect(res.body.warning).toContain(`The replica volume ${LEFT1} that Remove replica left stays; nothing records it after this delete.`);
+    expect(h.removedVolumes).toEqual([]);
+    expect(h.volumes.get(LEFT1)).toBe('exists');
+  });
+
+  it('a data-deleting Remove asks before deleting a left volume that held a promoted copy, and deletes nothing until confirmed', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'promoted' }] });
+    h.volumes.set(LEFT1, 'exists');
+    const asked = await call('delete', '/:id', { params: { id: 'b1' }, query: { keepData: 'false', keepEnv: 'false' } });
+    expect(asked.body).toMatchObject({ success: false, needsConfirm: true, confirmFlag: 'confirmPromoted' });
+    expect(asked.body.error).toContain(`Remove replica left volume ${LEFT1} (left on 2026-12-05, held a promoted copy)`);
+    expect(asked.body.error).toContain('deletes that volume');
+    await expect(containerManager.deleteBot('b1', false, false)).rejects.toThrow(/held a promoted copy/);
+    expect(h.removedVolumes).toEqual([]);
+    expect(registered()).toBe(true);
+    await expect(containerManager.deleteBot('b1', false, false, false, true)).resolves.toBe(true);
+    expect(h.removedVolumes).toEqual([LEFT1]);
+  });
+
+  it('an unknown left volume asks too; a standby one, or a promoted one kept with the data, does not', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'unknown' }] });
+    h.volumes.set(LEFT1, 'exists');
+    expect(await fleetReplica.instanceRemovalRefusal(bot(), false, false)).toMatchObject({ needsConfirm: true, confirmFlag: 'confirmPromoted' });
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1)] });
+    expect(await fleetReplica.instanceRemovalRefusal(bot(), false, false)).toBeNull();
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'promoted' }] });
+    expect(await fleetReplica.instanceRemovalRefusal(bot(), true, false)).toBeNull();
+  });
+
+  it('one question names every left volume that needs it', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'promoted' }, { ...left(LEFT2), removedAt: '2026-12-06T00:00:00.000Z', held: 'unknown' }] });
+    h.volumes.set(LEFT1, 'exists');
+    h.volumes.set(LEFT2, 'exists');
+    const asked = await fleetReplica.instanceRemovalRefusal(bot(), false, false);
+    expect(asked).toMatchObject({ needsConfirm: true, confirmFlag: 'confirmPromoted' });
+    expect(asked!.error).toContain(`Remove replica left volumes ${LEFT1} (left on 2026-12-05, held a promoted copy) and ${LEFT2} (left on 2026-12-06,`);
+    expect(asked!.error).toContain('deletes those volumes');
+  });
+
+  it('a promoted left volume docker did not answer for refuses the Remove, and the delete does not remove it when docker answers later', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'promoted' }] });
+    h.volumes.set(LEFT1, 'exists');
+    h.inspectAs.set(LEFT1, 'unknown');
+    const refusal = await fleetReplica.instanceRemovalRefusal(bot(), false, false);
+    expect(refusal?.needsConfirm).toBeUndefined();
+    expect(refusal?.error).toMatch(new RegExp(`replica volume ${LEFT1} exists, so the manager can't confirm`));
+    await expect(containerManager.deleteBot('b1', false, false)).rejects.toThrow(/can't confirm/);
+    expect(h.removedVolumes).toEqual([]);
+    expect(registered()).toBe(true);
+  });
+
+  it('a promoted left volume whose other users cannot be confirmed refuses instead of skipping the question', async () => {
+    const other = { o: { id: 'o', sanitizedName: 'boto', displayName: 'Bot O', status: 'stopped', sourceType: 'docker-image', envVars: {}, createdAt: '2026-10-24T00:00:00.000Z', updatedAt: '2026-10-24T00:00:00.000Z' } };
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'promoted' }] }, other);
+    fs.mkdirSync(path.join(h.dir, 'bots', 'o'), { recursive: true });
+    fs.writeFileSync(path.join(h.dir, 'bots', 'o', 'docker-compose.yml'), 'volumes: [data]\n');
+    h.volumes.set(LEFT1, 'exists');
+    const refusal = await fleetReplica.instanceRemovalRefusal(bot(), false, false);
+    expect(refusal?.needsConfirm).toBeUndefined();
+    expect(refusal?.error).toMatch(/the manager can't confirm no other bot uses it \(the compose of instance o cannot be read\); nothing was removed/);
+  });
+
+  it('the delete keeps a promoted left volume it was not confirmed for, even when the refusal saw it absent', async () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [{ ...left(LEFT1), held: 'promoted' }] });
+    h.volumes.set(LEFT1, 'exists');
+    h.inspectAs.set(LEFT1, 'absent');
+    await expect(containerManager.deleteBot('b1', false, false)).rejects.toThrow(new RegExp(`replica volume ${LEFT1} kept: it may hold a promoted copy`));
+    expect(h.removedVolumes).toEqual([]);
+    expect(registered()).toBe(true);
+    expect(bot().fleetDbReplicaKept).toMatchObject([{ volume: LEFT1, held: 'promoted' }]);
+  });
+
+  it('a left volume whose other users cannot be confirmed is kept, and the instance and its record stay for a retry', async () => {
+    const other = { o: { id: 'o', sanitizedName: 'boto', displayName: 'Bot O', status: 'stopped', sourceType: 'docker-image', envVars: {}, createdAt: '2026-10-24T00:00:00.000Z', updatedAt: '2026-10-24T00:00:00.000Z' } };
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1)] }, other);
+    fs.mkdirSync(path.join(h.dir, 'bots', 'o'), { recursive: true });
+    fs.writeFileSync(path.join(h.dir, 'bots', 'o', 'docker-compose.yml'), 'volumes: [data]\n');
+    h.volumes.set(LEFT1, 'exists');
+    await expect(containerManager.deleteBot('b1', false, false)).rejects.toThrow(new RegExp(`replica volume ${LEFT1} kept: the manager can't confirm no other bot uses it \\(the compose of instance o cannot be read\\)`));
+    expect(h.removedVolumes).toEqual([]);
+    expect(registered()).toBe(true);
+    expect(bot().fleetDbReplicaKept).toEqual([left(LEFT1)]);
   });
 });
 

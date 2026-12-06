@@ -195,6 +195,14 @@ export interface FleetDbReplication {
   keptPlain?: string[];                // addresses Enable left non-TLS access for (a running bot on its old URL); the next start narrows them
 }
 
+/** A volume Remove replica left on this machine, and what it held then. */
+export interface FleetDbReplicaKeptEntry {
+  volume: string;
+  removedAt: string;
+  held: 'standby' | 'promoted' | 'unknown' | 'cleared';
+  clearedAt?: string;
+}
+
 // Manager-provisioned streaming REPLICA of another machine's fleet database
 // (PLAN_REPLICATION.md Stage 2). Lives beside an instance that does not host the database;
 // seeded with pg_basebackup, runs as a hot standby, exposed like the primary
@@ -394,7 +402,7 @@ export interface InstanceConfig {
   fleetDbReplica?: FleetDbReplicaRecord; // manager-provisioned standby of another machine's fleet DB
   fleetDbReplicaSeed?: FleetReplicaSeedRecord; // standby seed in flight or parked (B4m-2b); cleared on success, cancel or dismiss
   addressesPush?: { digest: string; state: 'pending' | 'refused' | 'unsupported'; error?: string; at: string }; // a database list offered to the running bot (contract 3), never the value
-  fleetDbReplicaKept?: { volume: string; removedAt: string; held: 'standby' | 'promoted' | 'unknown' }; // what the volume Remove replica kept held then; cleared when a seed refiles a standby on it
+  fleetDbReplicaKept?: FleetDbReplicaKeptEntry[]; // each volume Remove replica left, oldest first; an entry goes when a seed refiles a standby on its volume or a data-deleting Remove deletes it
   fleetDbPinsWarning?: string;         // the last retire of the database env pins could not edit a deployed compose; cleared by a clean retire
   projectVolumes?: string[];          // every {project}_ volume this instance's deployed composes have declared (union over deploys)
   projectVolumesUnverified?: boolean; // a deploy or Remove found its compose unreadable, so projectVolumes may be incomplete

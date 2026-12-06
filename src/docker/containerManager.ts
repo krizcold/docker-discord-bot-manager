@@ -18,7 +18,7 @@ const execAsync = promisify(exec);
 import {
   InstanceConfig, InstanceRegistry, BotStatus, BotSourceType, DeploymentMode,
   CreateInstanceRequest, CreateDockerImageInstanceRequest, UpdateInstanceRequest,
-  DetectionResult, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetReplicaSeedRecord,
+  DetectionResult, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice,
 } from '../types';
@@ -887,11 +887,41 @@ export function updateInstanceFleetDbReplicaAndSeed(botId: string, replica: Flee
   saveRegistry(registry);
 }
 
-export function updateInstanceFleetDbReplicaKept(botId: string, kept: InstanceConfig['fleetDbReplicaKept'] | null): void {
+/** The volumes Remove replica left on this instance, oldest first. */
+export function replicaVolumesLeft(instance: InstanceConfig): FleetDbReplicaKeptEntry[] {
+  return Array.isArray(instance.fleetDbReplicaKept) ? instance.fleetDbReplicaKept : [];
+}
+
+/** Records a volume Remove replica left, as the newest entry; an earlier entry for the same volume is replaced. */
+export function updateInstanceFleetDbReplicaKept(botId: string, entry: FleetDbReplicaKeptEntry): void {
   const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
   const instance = registry.instances[botId];
   if (!instance) return;
-  if (kept) instance.fleetDbReplicaKept = kept;
+  instance.fleetDbReplicaKept = [...replicaVolumesLeft(instance).filter(e => e.volume !== entry.volume), entry];
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+}
+
+/** Records that a provision cleared one left volume, in its place in the list; a volume with no entry stays unrecorded. */
+export function markInstanceFleetDbReplicaKeptCleared(botId: string, volume: string, clearedAt: string): void {
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
+  const instance = registry.instances[botId];
+  if (!instance || !replicaVolumesLeft(instance).some(e => e.volume === volume)) return;
+  instance.fleetDbReplicaKept = replicaVolumesLeft(instance).map(e => (e.volume === volume ? { volume, removedAt: e.removedAt, held: 'cleared' as const, clearedAt } : e));
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+}
+
+/** Drops the record of one left volume; the others stay. */
+export function dropInstanceFleetDbReplicaKept(botId: string, volume: string): void {
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
+  const instance = registry.instances[botId];
+  if (!instance || !replicaVolumesLeft(instance).some(e => e.volume === volume)) return;
+  const rest = replicaVolumesLeft(instance).filter(e => e.volume !== volume);
+  if (rest.length) instance.fleetDbReplicaKept = rest;
   else delete instance.fleetDbReplicaKept;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
@@ -3383,6 +3413,33 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
     console.warn(`[ContainerManager] Instance ${botId} hosted a database standby: the PRIMARY at ${instance.fleetDbReplica.primaryHost}:${instance.fleetDbReplica.primaryPort} keeps replication slot ${instance.fleetDbReplica.slot}, which retains WAL until it is dropped there (its Database modal lists the slot with a Drop action once nothing streams on it). Its login ${copyLogin(instance.id)} stays on the main until the main's operator removes it there.`);
   }
 
+  // The volumes Remove replica left are custom-named as well; one that is kept data or another bot's stays.
+  const leftVolumes: string[] = [];
+  if (!keepData) {
+    for (const { volume, held } of replicaVolumesLeft(instance)) {
+      if (volume === instance.fleetDbReplica?.volume || volume === instance.fleetDb?.volume) continue;
+      const state = dockerClient.volumeState(volume);
+      if (state === 'absent') continue;
+      const shared = sharedVolumeReason(volume, botId);
+      // A real owner's volume stays theirs; an unconfirmed one keeps the instance and its record for a retry.
+      if (shared && !shared.startsWith("the manager can't confirm")) {
+        notes.push(`The replica volume ${volume} that Remove replica left was not deleted: ${shared}.`);
+        continue;
+      }
+      leftVolumes.push(volume);
+      // The refusal asked from an earlier read; a volume not proven a standby or cleared is never deleted unconfirmed.
+      if (held !== 'standby' && held !== 'cleared' && !confirmPromoted) failures.push(`replica volume ${volume} kept: it may hold a promoted copy and this Remove was not confirmed for it; remove again to be asked`);
+      else if (shared) failures.push(`replica volume ${volume} kept: ${shared}`);
+      else if (state === 'unknown') failures.push(`replica volume ${volume}: docker did not say whether it exists`);
+      else if (!dockerClient.removeVolume(volume)) failures.push(`replica volume ${volume}: docker volume rm reported failure`);
+    }
+  } else {
+    for (const { volume } of replicaVolumesLeft(instance)) {
+      if (volume === instance.fleetDbReplica?.volume || volume === instance.fleetDb?.volume) continue;
+      if (dockerClient.volumeState(volume) === 'exists') notes.push(`The replica volume ${volume} that Remove replica left stays; nothing records it after this delete.`);
+    }
+  }
+
   // 3c. Derived-name helpers run UNCONDITIONALLY: a helper can outlive its
   // record (a seed whose --rm was defeated by a daemon crash), and the remnants gate probes these
   // same names unconditionally - a remnant the delete never retries removing
@@ -3410,7 +3467,7 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
     // stuck in error forever. Only keep the registry entry when something the
     // delete owns actually remains; then the user retains a Delete button to
     // retry against the listed remnants.
-    const remnants = await listDeleteRemnants(instance, appName, botDir, keepData, keepEnv, deploymentMode, ownVolumes, volumesVerified);
+    const remnants = await listDeleteRemnants(instance, appName, botDir, keepData, keepEnv, deploymentMode, [...ownVolumes, ...leftVolumes], volumesVerified);
     if (remnants.length > 0) {
       await stampFailureFromDocker(botId, instance.status);
       const summary =

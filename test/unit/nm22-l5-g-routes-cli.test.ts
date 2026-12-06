@@ -102,11 +102,6 @@ describe('NM22 L5 g: `dbm bots delete` prints only the body fields of the types 
     expect(await printed({ keptDataDir: 7 })).toBe('Bot removed (data preserved)\n');
   });
 
-  it('an empty or numeric keptReplicaVolume adds no replica clause', async () => {
-    expect(await printed({ keptReplicaVolume: '' })).toBe('Bot removed (data preserved)\n');
-    expect(await printed({ keptReplicaVolume: 7 })).toBe('Bot removed (data preserved)\n');
-  });
-
   it('a dump count given as text adds no dumps clause', async () => {
     expect(await printed({ dbDumpsKept: { count: '2', folder: 'f' } })).toBe('Bot removed (data preserved)\n');
   });

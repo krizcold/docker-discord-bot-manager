@@ -161,7 +161,7 @@ const call = async (routePath: string, req: any): Promise<{ status: number; body
 
 describe('B15-1r: the stale-primary re-seed asks before it clears an existing replica volume', () => {
   it('asks, naming the volume, and dumps, retires and clears nothing', async () => {
-    writeRegistry({ fleetDbReplicaKept: { volume: REPLICA_VOL, removedAt: '2026-10-20T00:00:00.000Z', held: 'promoted' } });
+    writeRegistry({ fleetDbReplicaKept: [{ volume: REPLICA_VOL, removedAt: '2026-10-20T00:00:00.000Z', held: 'promoted' }] });
     h.volumes.set(REPLICA_VOL, 'exists');
     const res = await start();
     expect(res).toMatchObject({ success: false, needsConfirm: true, confirmVolume: REPLICA_VOL });
@@ -251,6 +251,31 @@ describe('B15-1r: the stale-primary re-seed asks before it clears an existing re
     expect(ran.body).toMatchObject({ success: true, started: true });
     await settled();
     expect(h.events).toContain('wipe');
+  });
+});
+
+describe('NM56: the stale-primary re-seed takes the volume Remove replica left', () => {
+  const LEFT = `${REPLICA_VOL}-2026-12-05T00-00-00-000Z`;
+  const left = { volume: LEFT, removedAt: '2026-12-05T00:00:00.000Z', held: 'standby' };
+  const keeper = (volume: string) => ({ k: { id: 'k', displayName: 'Bot K', sanitizedName: 'botk', status: 'stopped', keptSets: [{ id: 's0', copy: { volume } }] } });
+
+  it('asks before clearing the left volume, with the Remove replica wording', async () => {
+    writeRegistry({ fleetDbReplicaKept: [left] }, keeper(REPLICA_VOL));
+    h.volumes.set(LEFT, 'exists');
+    const res = await start();
+    expect(res).toMatchObject({ success: false, needsConfirm: true, confirmVolume: LEFT });
+    expect(res.error).toMatch(/Remove replica left it on 2026-12-05, when it held a standby copy/);
+    await new Promise(r => setTimeout(r, 60));
+    expect(h.events).toEqual([]);
+  });
+
+  it('never reuses a left volume that is kept data', async () => {
+    writeRegistry({ fleetDbReplicaKept: [left] }, keeper(LEFT));
+    h.volumes.set(LEFT, 'exists');
+    h.volumes.set(REPLICA_VOL, 'exists');
+    const res = await start();
+    expect(res).toMatchObject({ success: false, needsConfirm: true, confirmVolume: REPLICA_VOL });
+    expect(res.error).not.toContain(LEFT);
   });
 });
 

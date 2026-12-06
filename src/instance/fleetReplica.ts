@@ -604,9 +604,13 @@ function replicaRecordFor(instance: InstanceConfig, intake: ValidatedIntake): Fl
   const spec = findAppCapabilities(instance.sourceUrl)?.companionDb;
   const containerName = `${instance.sanitizedName}-fleet-postgres-replica`;
   const plain = `${instance.sanitizedName}-fleet-postgres-replica-data`;
+  // The volume the last Remove replica left is reused while it exists and is not kept data; the provision asks before clearing it.
+  const leftVolumes = containerManager.replicaVolumesLeft(instance);
+  const last = leftVolumes[leftVolumes.length - 1]?.volume;
+  const reuse = last && dockerClient.volumeState(last) === 'exists' && !containerManager.keptVolumeReason(last) ? last : null;
   return {
     containerName,
-    volume: containerManager.keptVolumeReason(plain) ? `${plain}-${stampOf(Date.now())}` : plain,
+    volume: reuse ?? (containerManager.keptVolumeReason(plain) ? `${plain}-${stampOf(Date.now())}` : plain),
     slot: slotNameFor(instance),
     primaryHost: intake.join.host,
     primaryPort: intake.join.port,
@@ -998,12 +1002,22 @@ async function assertSeedableSource(instance: InstanceConfig, intake: ValidatedI
 
 /** What the first provision would clear, worded for its confirm; names what Remove replica recorded about the volume. */
 function keptVolumeQuestion(instance: InstanceConfig, volume: string): string {
-  const kept = instance.fleetDbReplicaKept?.volume === volume ? instance.fleetDbReplicaKept : null;
+  const kept = containerManager.replicaVolumesLeft(instance).find(e => e.volume === volume) ?? null;
   const held = !kept ? 'Nothing on record says what it holds; a volume left by Remove replica can be a promoted copy with writes no other database has'
     : kept.held === 'promoted' ? `Remove replica left it on ${kept.removedAt.slice(0, 10)}, and the copy in it had been promoted, so it may hold writes no other database has`
       : kept.held === 'standby' ? `Remove replica left it on ${kept.removedAt.slice(0, 10)}, when it held a standby copy that was still following its primary`
-        : `Remove replica left it on ${kept.removedAt.slice(0, 10)}, while its container was not running, so what it held then is unknown`;
+        : kept.held === 'cleared' ? `A provision cleared it on ${(kept.clearedAt ?? kept.removedAt).slice(0, 10)}, and that provision's seed did not finish`
+          : `Remove replica left it on ${kept.removedAt.slice(0, 10)}, while its container was not running, so what it held then is unknown`;
   return `The replica volume ${volume} already exists, and provisioning clears everything in it for good. ${held}`;
+}
+
+/** The record of a left volume this seed just cleared stops saying what Remove replica saw in it; the wipe already ran, so a refused write only warns. */
+function markLeftVolumeCleared(botId: string, volume: string): void {
+  try {
+    containerManager.markInstanceFleetDbReplicaKeptCleared(botId, volume, new Date().toISOString());
+  } catch (err) {
+    console.warn(`[FleetReplica] ${botId}: the replica volume ${volume} was cleared, and its record as left by Remove replica could not be updated to say so (${errorText(err)})`);
+  }
 }
 
 /** The volume a first provision may clear: used by no other instance, and proven absent or the one the operator's confirm named. */
@@ -1088,6 +1102,7 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
   setCopyCleared(instance.id, true);
   const wipe = await volExec(record.volume, `find ${PGDATA} -mindepth 1 -maxdepth 1 -exec rm -rf {} +`);
   if (!wipe.ok) throw new Error(`could not clear the replica volume: ${wipe.stderr.trim()}`);
+  markLeftVolumeCleared(instance.id, record.volume);
   throwIfCancelled(instance.id);
 
   saveSeed(instance.id, { phase: 'seeding' });
@@ -1153,9 +1168,7 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
   // The seed that built it, by identity: the run that asked reads it back.
   const builtBy = seedRecord(instance.id)?.startedAt;
   const rebuilt = { ...restored, ...kept, seededAt: Date.now(), ...(typeof builtBy === 'number' ? { seededBy: builtBy } : {}) };
-  containerManager.updateInstanceFleetDbReplica(instance.id, rebuilt);
-  if (containerManager.getBot(instance.id)?.fleetDbReplicaKept?.volume === record.volume) containerManager.updateInstanceFleetDbReplicaKept(instance.id, null);
-  const apply = await containerManager.applyFleetDbReplicaService(instance.id);
+  containerManager.updateInstanceFleetDbReplica(instance.id, rebuilt);  const apply =await containerManager.applyFleetDbReplicaService(instance.id);
   if (!apply.success) {
     // A first provision leaves no half record behind; either re-seed keeps the
     // standby's record, because the copy is complete and only its service is
@@ -1170,6 +1183,12 @@ async function runProvisioning(instance: InstanceConfig, record: FleetDbReplicaR
       }
     }
     throw new Error(`standby service start failed: ${apply.error}`);
+  }
+  // Only a copy whose service started holds the volume; a failed first provision leaves it recorded as left.
+  try {
+    containerManager.dropInstanceFleetDbReplicaKept(instance.id, record.volume);
+  } catch (err) {
+    console.warn(`[FleetReplica] ${instance.id}: the standby runs on the replica volume ${record.volume}, and the record of that volume as left by Remove replica could not be cleared (${errorText(err)})`);
   }
   // The copy runs. Other machines learn its address from the main's list, and this machine's bot gets it first in
   // its database list, which a recreate applies; the running project is marked so Start applies it.
@@ -1386,7 +1405,28 @@ export async function instanceRemovalRefusal(
   if (instance.fleetDbReplica) {
     const state = await dockerVolumeState(instance.fleetDbReplica.volume);
     if (state === 'unknown') return { error: `Docker did not say whether the replica volume ${instance.fleetDbReplica.volume} exists, so the manager can't confirm deleting the data would not destroy it; nothing was removed, try again` };
-    if (state === 'exists') return { error: `This instance holds a copy of the fleet database in volume ${instance.fleetDbReplica.volume}, and a copy can be promoted and hold writes no other database has. Remove the replica on the Database modal first (that keeps the volume), or remove the instance and keep its data. Nothing was removed` };
+    if (state === 'exists') return { error: `This instance holds a copy of the fleet database in volume ${instance.fleetDbReplica.volume}, and a copy can be promoted and hold writes no other database has. Remove the replica on the Database modal first (a later data-deleting Remove deletes the volume it leaves, and asks first when the copy had been promoted), or remove the instance and keep its data. Nothing was removed` };
+  }
+  // A data-deleting Remove deletes each volume Remove replica left; one that held a promoted or unknown copy asks first.
+  if (!confirmPromoted) {
+    const asks: string[] = [];
+    for (const left of containerManager.replicaVolumesLeft(instance)) {
+      if (left.held === 'standby' || left.held === 'cleared' || left.volume === instance.fleetDbReplica?.volume || left.volume === instance.fleetDb?.volume) continue;
+      const state = await dockerVolumeState(left.volume);
+      if (state === 'absent') continue;
+      if (state === 'unknown') return { error: `Docker did not say whether the replica volume ${left.volume} exists, so the manager can't confirm deleting the data would not destroy it; nothing was removed, try again` };
+      const shared = containerManager.sharedVolumeReason(left.volume, instance.id);
+      if (shared?.startsWith("the manager can't confirm")) return { error: `The replica volume ${left.volume} that Remove replica left may hold writes no other database has, and ${shared}; nothing was removed, try again` };
+      if (shared) continue;
+      const held = left.held === 'promoted' ? 'held a promoted copy' : 'held a copy that nothing on record says was or was not promoted';
+      asks.push(`${left.volume} (left on ${left.removedAt.slice(0, 10)}, ${held})`);
+    }
+    if (asks.length === 1) {
+      return { needsConfirm: true, confirmFlag: 'confirmPromoted', error: `Remove replica left volume ${asks[0]}, so it may hold writes no other database has. Removing the instance without keeping its data deletes that volume` };
+    }
+    if (asks.length > 1) {
+      return { needsConfirm: true, confirmFlag: 'confirmPromoted', error: `Remove replica left volumes ${asks.slice(0, -1).join(', ')} and ${asks[asks.length - 1]}, so they may hold writes no other database has. Removing the instance without keeping its data deletes those volumes` };
+    }
   }
   if (findAppCapabilities(instance.sourceUrl)?.companionDb && !confirmFleetData) {
     const dir = await instanceDataDir(instance);

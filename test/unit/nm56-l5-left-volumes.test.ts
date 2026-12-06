@@ -413,4 +413,25 @@ describe('NM56 L5: the question before a data-deleting Remove', () => {
     expect(asked).toMatchObject({ needsConfirm: true, confirmFlag: 'confirmPromoted' });
     expect(asked!.error).toBe(`Remove replica left volume ${LEFT1} (left on 2026-12-05, held a promoted copy), so it may hold writes no other database has. Removing the instance without keeping its data deletes that volume`);
   });
+
+  it('three left volumes that each need the question are named in one sentence, separated by commas and a final "and", and nothing is removed', async () => {
+    const LEFT3 = `${REPLICA_VOL}-2026-12-07T00-00-00-000Z`;
+    writeRegistry({ ...worker, fleetDbReplicaKept: [
+      left(LEFT1, 'promoted'),
+      left(LEFT2, 'unknown', '2026-12-06T00:00:00.000Z'),
+      left(LEFT3, 'unknown', '2026-12-07T00:00:00.000Z'),
+    ] });
+    h.volumes.set(LEFT1, 'exists');
+    h.volumes.set(LEFT2, 'exists');
+    h.volumes.set(LEFT3, 'exists');
+    const unknown = 'held a copy that nothing on record says was or was not promoted';
+    const expected = `Remove replica left volumes ${LEFT1} (left on 2026-12-05, held a promoted copy), ${LEFT2} (left on 2026-12-06, ${unknown}) and ${LEFT3} (left on 2026-12-07, ${unknown}), so they may hold writes no other database has. Removing the instance without keeping its data deletes those volumes`;
+    const asked = await fleetReplica.instanceRemovalRefusal(bot(), false, false);
+    expect(asked).toMatchObject({ needsConfirm: true, confirmFlag: 'confirmPromoted' });
+    expect(asked!.error).toBe(expected);
+    expect(await deleteError(false)).toBe(expected);
+    expect(h.removedVolumes).toEqual([]);
+    expect(registered()).toBe(true);
+    expect([LEFT1, LEFT2, LEFT3].map((v) => h.volumes.get(v))).toEqual(['exists', 'exists', 'exists']);
+  });
 });

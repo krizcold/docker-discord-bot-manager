@@ -14,6 +14,7 @@ const h = vi.hoisted(() => {
     inspectAs: new Map<string, 'exists' | 'absent' | 'unknown'>(),
     rmFails: new Set<string>(),
     removedVolumes: [] as string[],
+    probedVolumes: [] as string[],
     inRecovery: 't' as 't' | 'f' | 'error',
     running: 'true' as 'true' | 'false',
     spawns: [] as string[][],
@@ -32,6 +33,7 @@ vi.mock('child_process', async (importOriginal) => {
     const done = typeof opts === 'function' ? opts : cb;
     if (args[0] === 'volume' && args[1] === 'inspect') {
       const name = args[args.length - 1];
+      h.probedVolumes.push(name);
       const state = h.inspectAs.get(name) ?? volState(name);
       if (state === 'exists') return done(null, '2026-10-01T00:00:00Z\n', '');
       return done(new Error('fail'), '', state === 'absent' ? 'Error: No such volume' : 'Cannot connect to the Docker daemon');
@@ -80,7 +82,10 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   },
   checkDockerConnection: async () => true,
   listContainersByBotId: async () => [],
-  volumeState: (name: string) => volState(name),
+  volumeState: (name: string) => {
+    h.probedVolumes.push(name);
+    return volState(name);
+  },
 }));
 vi.mock('../../src/docker/containerManager', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../src/docker/containerManager')>();
@@ -117,6 +122,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { certSource } from '../../src/instance/fleetJoin';
+import { removeQuestion } from '../../src/cli/tui/actions';
 import { fixtureCert, joinRecordFor } from './join-fake';
 
 const DB = 'bot1-fleet-postgres-data';
@@ -179,6 +185,7 @@ beforeEach(async () => {
   h.inspectAs = new Map();
   h.rmFails = new Set();
   h.removedVolumes = [];
+  h.probedVolumes = [];
   h.inRecovery = 't';
   h.running = 'true';
   h.spawns = [];
@@ -310,6 +317,20 @@ describe('NM56 L5: a data-deleting Remove and the left volumes it skips', () => 
     expect(h.volumes.get(LEFT1)).toBe('exists');
   });
 
+  it('an instance with no left volumes has its leftover check probe only the volumes its records name, and the delete completes', async () => {
+    writeRegistry({ ...worker, fleetDbReplica: REPLICA });
+    h.rmFails.add(REPLICA_VOL);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await deleteError(false)).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
+    expect(h.removedVolumes).toEqual([REPLICA_VOL]);
+    expect([...new Set(h.probedVolumes)]).toEqual([REPLICA_VOL]);
+    expect(registered()).toBe(false);
+  });
+
   it('an absent left volume is not asked to be removed, and the delete completes', async () => {
     writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1)] });
     expect(await deleteError(false)).toBeNull();
@@ -386,6 +407,25 @@ describe('NM56 L5: the question before a provision clears a left volume', () => 
     const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
     expect(res).toMatchObject({ success: false, needsConfirm: true, confirmVolume: LEFT1 });
     expect(res.error).toContain('Remove replica left it on 2026-12-05, while its container was not running, so what it held then is unknown');
+  });
+
+  it('names only the date, with no time, for a copy that had been promoted', () => {
+    writeRegistry({ ...worker, fleetDbReplicaKept: [left(LEFT1, 'promoted', '2026-12-05T13:45:30.000Z')] });
+    h.volumes.set(LEFT1, 'exists');
+    const res = fleetReplica.provisionFleetReplica(bot(), 'standby.invalid', 5440);
+    expect(res).toMatchObject({ success: false, needsConfirm: true, confirmVolume: LEFT1 });
+    expect(res.error).toContain('Remove replica left it on 2026-12-05, and the copy in it had been promoted, so it may hold writes no other database has');
+    expect(res.error).not.toContain('13:45');
+  });
+});
+
+describe('NM56 L5: the question before Remove replica', () => {
+  it('with no slot on record, the second line goes straight from "replication slot" to the comma', () => {
+    expect(removeQuestion(null)[1]).toContain("the MAIN keeps this copy's replication slot, which retains WAL");
+  });
+
+  it('with a slot on record, the second line names it in parentheses after "replication slot"', () => {
+    expect(removeQuestion('fleet_standby_b1')[1]).toContain("the MAIN keeps this copy's replication slot (fleet_standby_b1), which retains WAL");
   });
 });
 

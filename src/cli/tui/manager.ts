@@ -7,7 +7,6 @@ import type { Session } from './session';
 
 export const MANAGER_RUNNING_NOTICE = 'A manager update is running; M follows it.';
 export const READING_VERSION = 'Reading the version (git fetch, up to 30 s)';
-// The page's confirm says the UI reconnects; under dbm.sh and dbm.ps1 the terminal closes instead.
 export const UPDATE_QUESTION = "Update the Bot Manager now? It pulls, rebuilds and restarts the manager. If this terminal runs inside the manager's container (./dbm.sh, .\\dbm.ps1), it closes when the manager restarts; open it again and press M to see the outcome.";
 /** updateManager's texts. */
 export const UPDATE_NOT_CHANGED = 'Nothing was changed.';
@@ -49,7 +48,7 @@ export function liveFollow(session: Session): ManagerFollow | null {
   return f && !f.end ? f : null;
 }
 
-/** GET /api/manager/version; with `join`, an answer that shows a running update starts following it (the page's loadManagerVersion). */
+/** GET /api/manager/version; with `join`, an answer that shows a running update starts following it. */
 export function readVersion(session: Session, join: boolean): Promise<void> {
   const m = session.manager;
   if (join) m.joinPending = true;
@@ -112,7 +111,7 @@ export function joinUpdate(session: Session, v: ManagerVersion | null): ManagerF
 
 /**
  * One manager update followed from the terminal: the /ws frames of its opId (manager.ts:60 to :78) and, every
- * pollMs, GET /version judged as the page's resolveManagerReconnect. It lives in the
+ * pollMs, GET /version, read by `judge`. It lives in the
  * Session, so Esc and a reopened screen keep it.
  */
 export class ManagerFollow {
@@ -233,7 +232,6 @@ export class ManagerFollow {
     this.handle(type, data);
   }
 
-  // The page's ws handler.
   private handle(type: string, d: Record<string, unknown>): void {
     if (type === 'manager:log') this.add(str(d.line));
     else if (type === 'manager:restarting') {
@@ -274,7 +272,7 @@ export class ManagerFollow {
     const r = await readManagerVersion(this.session.client, this.session.managerTimes.readMs);
     this.polling = false;
     if (this.end || this.stopped) return;
-    // The page's poll is quiet: a read that fails waits for the next one.
+    // The poll is quiet: a read that fails waits for the next one.
     if (r.ok !== true) return;
     this.judge(r.value);
   }
@@ -344,7 +342,6 @@ function when(at: string | undefined): string {
   return Number.isNaN(t) ? at : `${new Date(t).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
 }
 
-/** The version lines with the page's words. */
 function lastUpdateLine(v: ManagerVersion): string {
   const lu = v.lastUpdate;
   return lu ? `Last update: ${lu.state || 'unknown'} at ${when(lu.at)}${lu.message ? `: ${lu.message}` : ''}` : 'Last update: none recorded.';
@@ -412,7 +409,7 @@ export class ManagerScreen {
     this.dialog = null;
   }
 
-  // A read that starts a follow shows the update view, as the page opens its log.
+  // A read that starts a follow shows the update view.
   private readVersion(): void {
     const s = this.session;
     const before = s.managerFollow;

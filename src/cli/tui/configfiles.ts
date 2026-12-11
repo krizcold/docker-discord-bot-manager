@@ -4,12 +4,12 @@ import { EditRequest, EditResult } from './editbody';
 import { editField, Field, field, FieldKey, showField } from './field';
 import { GuidedBlock, Manifest } from './guided';
 
-/** One config file card of the page (buildConfigFileBlockHtml). */
+/** One config file card of a form. */
 export interface ConfigFile {
   path: Field;
   body: string;
   enabled: boolean;
-  /** The page's data-readonly: the mode the file was loaded with, undefined when the operator never chose. */
+  /** The mode the file was loaded with, undefined when the operator never chose. */
   loadedReadOnly: boolean | undefined;
   writable: boolean;
   writableTouched: boolean;
@@ -63,7 +63,7 @@ function wrapText(text: string, width: number, indent: string): string[] {
   return out;
 }
 
-/** The page's configFileReadOnly: the toggle once moved, else the mode loaded (undefined when unset). */
+/** The toggle once moved, else the mode loaded (undefined when unset). */
 export function readOnlyOf(cf: ConfigFile): boolean | undefined {
   return cf.writableTouched ? !cf.writable : cf.loadedReadOnly;
 }
@@ -129,7 +129,7 @@ export class ConfigFileList {
     for (const cf of this.files) cf.guided?.validateAll();
   }
 
-  /** The page's "+ Add config file": an empty card; the returned id is its path field. */
+  /** Adds an empty card; the returned id is its path field. */
   add(): string {
     this.files.push(this.make({ path: '', body: '' }));
     return `p${this.files.length - 1}`;
@@ -163,7 +163,7 @@ export class ConfigFileList {
     if (g) g.block.leave(g.sub);
   }
 
-  /** The page's collectConfigFiles: a repo default left as loaded is skipped; an enabled file needs a body. */
+  /** A repo default left as loaded is skipped; an enabled file needs a body. */
   collect(): ConfigFileBody[] {
     const out: ConfigFileBody[] = [];
     for (const cf of this.files) {
@@ -194,7 +194,7 @@ export class ConfigFileList {
     return i;
   }
 
-  // The page's Raw body, edited in nano: a guided file's pending form changes go into the body first.
+  // The raw body, edited in nano: a guided file's pending form changes go into the body first.
   private async edit(cf: ConfigFile): Promise<EditRequest | null> {
     if (cf.guided) {
       for (const sub of Object.keys(cf.guided.drafts)) cf.guided.leave(sub);

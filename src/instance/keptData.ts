@@ -257,7 +257,7 @@ type KeptKey = Pick<KeptOpRecord, 'op' | 'set' | 'stamp'>;
 const keptRunKeys = new Map<string, KeptKey>();
 
 /**
- * A run's first act on its record: one compare-and-save that drops the last stop's reason, so the page reads the
+ * A run's first act on its record: one compare-and-save that drops the last stop's reason, so a client reads the
  * record as running until the run writes its own stop. Answers KEPT_RECORD_CLOSED when the record no longer matches.
  */
 function beginRun(botId: string, key: KeptKey): string | null {

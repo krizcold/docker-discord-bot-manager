@@ -22,7 +22,7 @@ export interface VaultOptions {
   date?: (ms: number) => string;
 }
 
-/** One entry row as edited: the page's .vault-entry with its data-original-key and data-orig-value. */
+/** One entry row as edited, with the key and value it was read with. */
 interface Row {
   groupId: string;
   type: VaultGroup['type'];
@@ -51,7 +51,7 @@ function localDate(ms: number): string {
 
 const rowId = (groupId: string, key: string) => `${groupId}\u0000${key}`;
 
-/** The page's Credentials Vault (loadVault to addVaultEntry); the frame shows its view and passes it every key. */
+/** The Credentials Vault screen; the frame shows its view and passes it every key. */
 export class VaultScreen {
   groups: VaultGroup[] = [];
   /** The groups on screen: the last read, unless a reload is held back for a focused edit. */
@@ -355,7 +355,6 @@ export class VaultScreen {
     this.changed();
   }
 
-  // deleteDeletedVaultGroup: the page's own question.
   private askGroup(g: VaultGroup): void {
     this.confirm = {
       lines: [`Remove "${g.name}" and all its saved credentials? This cannot be undone.`, '', `It holds ${g.entries.length} entr${g.entries.length === 1 ? 'y' : 'ies'}.`],
@@ -451,7 +450,7 @@ export class VaultScreen {
     const kf = showField(row.key, KEY_WIDTH);
     const vw = Math.max(inner - KEY_WIDTH - 5, 12);
     const vf = showField(row.value, vw, row.hidden);
-    // The page's placeholder for a hidden value: the route's masked form, shown while nothing is typed.
+    // A hidden value shows the route's masked form while nothing is typed.
     const valueText = row.hidden && row.value.text === '' ? `[${row.masked.slice(0, vw - 2).padEnd(vw - 2)}]` : vf.text;
     const text = `  ${kf.text} ${valueText}${row.dirty ? ' *' : ''}`;
     if (this.focus === `k:${id}`) return { text, focus: `k:${id}`, col: 2 + kf.col };

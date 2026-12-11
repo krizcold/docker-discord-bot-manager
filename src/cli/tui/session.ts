@@ -52,9 +52,9 @@ export interface ActionRun {
 export class Session {
   list: ListState = { bots: [], readAt: null, error: null };
   runs = new Map<string, ActionRun>();
-  /** The newest deployment mode a list read carried; kept when a later read has none, as the page's loadBots does. */
+  /** The newest deployment mode a list read carried; kept when a later read has none. */
   deploymentMode: string | null = null;
-  /** BOT_PORT_BIND from the last list read; replaced on each read, as the page's loadBots did. */
+  /** BOT_PORT_BIND from the last list read; replaced on each read. */
   portBind: PortBind | null = null;
   notice: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
@@ -83,7 +83,7 @@ export class Session {
   listSeq = 0;
   /** The file write running per bot (the Files screen's guard), so a reopened screen sends nothing until it answers. */
   filesBusy = new Map<string, FilesBusy>();
-  /** The dump folders of removed bots, read after each successful list read as the page's loadOrphanBackups does. */
+  /** The dump folders of removed bots, read after each successful list read. */
   orphans: OrphanRead | null = null;
   /** The Database screen's call running per bot, so a screen opened again during a held restore waits for it. */
   dbBusy = new Map<string, { text: string; escape: boolean }>();
@@ -93,7 +93,7 @@ export class Session {
   openEditor: ((from: Screen, request: EditRequest) => boolean) | null = null;
   /** The code field that has focus: it takes the keys first and receives a bracketed paste. */
   codeFocus: CodeField | null = null;
-  /** The bots whose last provision or re-seed got no answer and are being read again (the page's provisionChecking). */
+  /** The bots whose last provision or re-seed got no answer and are being read again. */
   lostChecks = new Set<string>();
   lostCheck = { ...LOST_CHECK };
   /** A move code per bot that was made while its code screen could not open; dropped when that screen opens. */

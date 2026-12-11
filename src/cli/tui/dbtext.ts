@@ -5,9 +5,7 @@ import {
   SwitchAnswer,
 } from './api';
 
-// The text functions of the page's Database window and bot card, with the page's words.
-
-/** A line of the Database screen; error marks the page's error-message boxes. */
+/** A line of the Database screen; error marks an error message. */
 export interface DbLine {
   text: string;
   error?: boolean;
@@ -83,7 +81,6 @@ export function fleetBackupBadges(fb: FleetBackupStatus | null | undefined): Bad
   ];
 }
 
-// switchDate: UTC, as the page writes it.
 export function switchDate(iso: string | undefined): string {
   const t = Date.parse(iso || '');
   return Number.isFinite(t) ? `${new Date(t).toISOString().slice(0, 16).replace('T', ' ')} UTC` : 'an unknown time';
@@ -123,7 +120,7 @@ export function switchBadges(bot: Bot): Badge[] {
   return out;
 }
 
-/** The card's database badges in the page's order: backup alerts, restore, fence, switch, state, migrate. */
+/** The card's database badges in this order: backup alerts, restore, fence, switch, state, migrate. */
 export function databaseBadges(bot: Bot, when: When): Badge[] {
   const fb = bot.fleetBackup;
   return [
@@ -175,7 +172,7 @@ export function pendingBadges(bot: Bot): Badge[] {
   return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates only the containers whose definition changed; Restart recreates everything.', danger: false }];
 }
 
-/** The card's badges before the database ones, in the page's order: lane, cut, pending. */
+/** The card's badges before the database ones: lane, cut, pending. */
 export function botNoteBadges(bot: Bot, when: When): Badge[] {
   return [...laneBadges(bot, when), ...cutOpBadges(bot, when), ...pendingBadges(bot)];
 }
@@ -259,7 +256,7 @@ export const keptDeleteQuestion = (date: string) => [
   "The kept database is copied to a scratch volume, the copy is dumped and the dump is restored in a throwaway database to check it; the kept folder is archived and the archive checked. Only then are the volume and the folder removed. The dump and the archive stay in this manager's backups folder.",
 ];
 
-// The page runs an open record again and keeps a Delete with no question; here a key that sends asks first.
+// Run again and Keep (which stops a Delete) send on one key press, so both ask first.
 export const keptAgainQuestion = (doing: string) => [
   `Run the ${doing} again?`,
   'It goes on from the step the open record reached; the Kept data lines name what is done so far.',
@@ -352,7 +349,7 @@ export function keptOpenLineText(rec: KeptOpView): string {
   return `${head} Done so far: ${done.length ? done.join(', ') : 'nothing'}. ${next}`;
 }
 
-// keptDataHtml: the Kept data section; its buttons are rows of A Actions. Empty when the page shows none.
+// The Kept data section; its actions are rows of A Actions. Empty when there is nothing to show.
 export function keptDataLines(bot: Bot): DbLine[] {
   const sets = bot.keptSets || [];
   const rec = bot.keptOp || null;
@@ -520,7 +517,7 @@ export function connectionLineText(r: Outcome<ConnectionsAnswer> | null): string
   return `Connections: this bot's ${machines} seen in the last 7 days can open up to ${c.count} connections to this database at once${tail}, more than the ${c.allowed} it accepts (max_connections ${c.max}, less ${c.reserved} that Postgres reserves for superusers and for roles granted pg_use_reserved_connections). A connection past that is refused.`;
 }
 
-/** The retrying text the page shows for a refused or unanswered read, with the reason. */
+/** The retrying text for a refused or unanswered read, with the reason. */
 export function retryingText(page: string, r: { ok: false | null; text: string }): string {
   return r.ok === null ? `${page} (no answer: ${r.text}); retrying.` : `${page}${r.text ? ` (${r.text})` : ''}; retrying.`;
 }
@@ -872,7 +869,7 @@ export function migrateAcceptedText(view: MigrateView, channelClosed = false): s
     : `${lead}; the State screen shows its progress and its outcome`;
 }
 
-// The page's line under the backup list.
+// The line under the backup list.
 export const RESTORE_TIP = 'Restoring a backup rewinds every guild\'s data on this database at once. The database is fenced (it refuses every connection but the manager\'s and is read-only) and a fresh safety dump is taken under that fence before anything changes (skipped only when the database itself is missing).';
 
 /** How a dump from elsewhere is brought in (owner question M4 Q1, option (a)): copied into the backups folder. */
@@ -917,7 +914,6 @@ export function restoreConfirmLines(file: string, sharers: string): string[] {
   ];
 }
 
-// restoreFleetBackupFile's outcomes; the page's alerts become sentences of the same text.
 export function restoreOutcome(file: string, r: Outcome<RestoreAnswer>): { ok: boolean | null; text: string } {
   if (r.ok === null) return { ok: null, text: 'No answer from the manager; the restore may still be running. Check its state before trying again.' };
   const res: RestoreAnswer = r.ok === true ? r.value : { success: false, error: r.text };
@@ -942,7 +938,7 @@ export function restoreOutcome(file: string, r: Outcome<RestoreAnswer>): { ok: b
   return { ok: true, text: res.warning ? `${done} Restore finished WITH A WARNING: ${res.warning}` : done };
 }
 
-// The dismiss question: the page asks nothing; the terminal says what dismissing keeps.
+// The dismiss question says what dismissing keeps.
 export const DISMISS_LINES = [
   'Dismiss the restore notice?',
   'Running is refused until a restore succeeds or this notice is dismissed. Dismissing keeps the data the restore left in the database as the bot\'s data.',

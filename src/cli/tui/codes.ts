@@ -31,10 +31,7 @@ export interface CodeShown {
   heldAt?: number;
 }
 
-/**
- * fetchJoinCode: a refusal is the route's error or the page's own text; no answer is the page's
- * showNoAnswer('join code'), with the reason.
- */
+/** A refusal is the route's error or a fixed text when it names none; no answer gives the reason. */
 export function joinCodeFailure(r: { ok: false | null; text: string }): string {
   if (r.ok === null) return `No answer from the manager (${r.text}); the join code may still be running. Check its state before trying again.`;
   return r.text || 'No join code was made';

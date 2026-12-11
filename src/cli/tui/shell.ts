@@ -2,7 +2,7 @@ import { ChildProcess, spawn as nodeSpawn, SpawnOptions } from 'child_process';
 import { Container } from './api';
 import { wrap } from './install';
 
-// The page's console wrapper (terminal.ts:1298 to :1303) without its stty line: the real TTY carries the size.
+// No stty line: the real TTY carries the size.
 export const SHELL_WRAP = 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi';
 
 export const SHELL_RETURN = 'Press Enter to return to Bot Manager.';
@@ -46,7 +46,7 @@ export function shellBanner(container: string, columns: number): string {
   return lines.join('\n') + '\n\n';
 }
 
-/** The running containers of a containers answer, by the page's rule. */
+/** The running containers of a containers answer: named, with a state that contains "run". */
 export function runningContainers(list: Container[]): Container[] {
   return list.filter((c) => !!c && typeof c.name === 'string' && c.name !== '' && /run/i.test(String(c.state ?? '')));
 }

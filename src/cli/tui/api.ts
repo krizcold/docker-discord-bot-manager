@@ -401,7 +401,7 @@ export interface StreamLines {
 
 const MAX_LINES = 2000;
 
-/** Applies one parsed frame to the lines: a keyed line replaces its earlier copy, as the web page shows progress. */
+/** Applies one parsed frame to the lines: a keyed line replaces its earlier copy, so a progress line updates in place. */
 export function applyLine(state: StreamLines, keys: Map<string, number>, parsed: { line?: string; key?: string; end?: StreamEnd }): void {
   if (parsed.end) state.end = parsed.end;
   if (parsed.line === undefined) return;
@@ -461,7 +461,7 @@ export interface Source {
   lastCommitHash?: string | null;
 }
 
-/** The page's getRepoName: the last path part of a git URL, without .git or credentials. */
+/** The last path part of a git URL, without .git or credentials. */
 export function repoName(url: string | undefined): string | null {
   if (!url) return null;
   const match = url.replace(/\/\/([^@]+)@/, '//').match(/\/([^/]+?)(?:\.git)?$/);
@@ -497,7 +497,7 @@ async function send(client: Client, method: string, path: string, body?: unknown
     return { status: null, outcome: { ok: null, text: why(err) } };
   }
   const b = res.body as Body | null;
-  // The page reads a reply it cannot parse as no answer: what the manager did is unknown.
+  // A reply that cannot be parsed counts as no answer: what the manager did is unknown.
   if (!b || typeof b !== 'object') return { status: res.status, outcome: { ok: null, text: `the reply was not JSON, HTTP ${res.status}` } };
   return { status: res.status, outcome: { ok: true, value: b } };
 }
@@ -524,7 +524,7 @@ const bare = (text: string): string => text.replace(/[.\s]+$/, '');
 const failed = (b: Body): boolean => b.success !== true;
 const bodyError = (b: Body, fallback: string): string => (typeof b.error === 'string' && b.error ? b.error : fallback);
 
-// The same route as `dbm bots containers` (bots.ts:928); the fallback is the page's.
+// The same route as `dbm bots containers` (bots.ts:928).
 export async function readContainers(client: Client, botId: string, limitMs: number): Promise<Outcome<Container[]>> {
   const r = await call(client, 'GET', `/api/bots/${botId}/containers`, undefined, limitMs);
   if (r.ok !== true) return r;
@@ -572,7 +572,7 @@ function fsAnswer(r: Outcome<Body>, fallback: string): FsAnswer<Body> {
   return { ok: false, text: text || fallback, ...(b.exists === true ? { exists: true } : {}) };
 }
 
-/** GET /api/bots/:id/fs/list (bots.ts:1464, terminal.ts:1145); the fallback is the page's. */
+/** GET /api/bots/:id/fs/list (bots.ts:1464, terminal.ts:1145). */
 export async function fsList(client: Client, botId: string, target: string, path: string, limitMs: number): Promise<FsAnswer<FsListing>> {
   const r = fsAnswer(await call(client, 'GET', `/api/bots/${botId}/fs/list?${fsQuery(target, path)}`, undefined, limitMs), 'Failed to list');
   if (r.ok !== true) return r;
@@ -584,7 +584,7 @@ export async function fsList(client: Client, botId: string, target: string, path
   return { ok: true, value: { path: at, entries: rows } };
 }
 
-/** GET /api/bots/:id/fs/read (bots.ts:1473, terminal.ts:1164); the fallback is the page's. */
+/** GET /api/bots/:id/fs/read (bots.ts:1473, terminal.ts:1164). */
 export async function fsRead(client: Client, botId: string, target: string, path: string, limitMs: number): Promise<FsAnswer<FsFile>> {
   const r = fsAnswer(await call(client, 'GET', `/api/bots/${botId}/fs/read?${fsQuery(target, path)}`, undefined, limitMs), 'Cannot open file');
   if (r.ok !== true) return r;
@@ -639,7 +639,7 @@ export type DeleteAnswer =
   | { ok: null; text: string };
 
 /**
- * DELETE /api/bots/:id (bots.ts:390), as `dbm bots delete` and the page's confirmDeleteBot send it;
+ * DELETE /api/bots/:id (bots.ts:390), as `dbm bots delete` sends it;
  * no time limit. A question (instanceRemovalRefusal, fleetReplica.ts:1283) names the one flag that answers it.
  */
 export async function deleteBot(client: Client, botId: string, keepData: boolean, keepEnv: boolean, flags: DeleteFlag[]): Promise<DeleteAnswer> {
@@ -665,7 +665,7 @@ export async function deleteBot(client: Client, botId: string, keepData: boolean
   };
 }
 
-/** PUT /api/bots/:id/web-auth (bots.ts:2298); no time limit. The fallback is the page's. */
+/** PUT /api/bots/:id/web-auth (bots.ts:2298); no time limit. */
 export async function setWebAuth(client: Client, botId: string, mode: WebAuthMode): Promise<Outcome<Body>> {
   const r = await call(client, 'PUT', `/api/bots/${encodeURIComponent(botId)}/web-auth`, { mode });
   if (r.ok !== true) return r;
@@ -807,7 +807,7 @@ export async function listSources(client: Client): Promise<Source[]> {
   return r.value.sources as Source[];
 }
 
-// The same route and body as `dbm sources add`; the page sends main when the branch is left blank.
+// The same route and body as `dbm sources add`; a branch left blank is sent as main.
 export async function addSource(client: Client, url: string, branch: string): Promise<Outcome<Source>> {
   const r = await call(client, 'POST', '/api/sources', { url, branch: branch || 'main' });
   if (r.ok !== true) return r;
@@ -914,7 +914,7 @@ export interface SourceEnvs {
   inspectError?: string;
 }
 
-/** GET /api/sources/:id/envs as the page reads it; scan runs the source-code scan, inspect pulls and inspects an image. */
+/** GET /api/sources/:id/envs; scan runs the source-code scan, inspect pulls and inspects an image. */
 export async function readSourceEnvs(client: Client, id: string, mode?: 'scan' | 'inspect'): Promise<Outcome<SourceEnvs>> {
   const query = mode === 'scan' ? '?scan=true' : mode === 'inspect' ? '?inspect=true' : '';
   const r = await call(client, 'GET', `/api/sources/${id}/envs${query}`);
@@ -940,7 +940,7 @@ function nameQuery(name: string, sourceId: string | undefined): string {
   return `name=${encodeURIComponent(name)}${sourceId ? `&sourceId=${encodeURIComponent(sourceId)}` : ''}`;
 }
 
-/** GET /api/validate-name, the page's live name check. */
+/** GET /api/validate-name, the install form's name check. */
 export async function validateName(client: Client, name: string, sourceId: string | undefined): Promise<Outcome<NameCheck>> {
   const r = await call(client, 'GET', `/api/validate-name?${nameQuery(name, sourceId)}`);
   if (r.ok !== true) return r;
@@ -954,7 +954,7 @@ export interface RecoveredEnvs {
   vaultBroken?: boolean;
 }
 
-/** GET /api/recover-envs, the page's Load envs. */
+/** GET /api/recover-envs, the install form's Load envs (Ctrl+L). */
 export async function recoverEnvs(client: Client, name: string, sourceId: string | undefined): Promise<Outcome<RecoveredEnvs>> {
   const r = await call(client, 'GET', `/api/recover-envs?${nameQuery(name, sourceId)}`);
   if (r.ok !== true) return r;
@@ -1232,12 +1232,12 @@ export async function readVault(client: Client): Promise<Outcome<VaultList>> {
   return { ok: true, value: r.value as VaultList };
 }
 
-// The route `dbm vault set` calls, with the page's hidden flag.
+// The route `dbm vault set` calls, with the hidden flag.
 export async function addVaultEntry(client: Client, key: string, value: string, hidden: boolean): Promise<Outcome<Answer>> {
   return call(client, 'POST', '/api/vault/standalone', { key, value, hidden });
 }
 
-// The route `dbm vault update` calls; the page also sends newKey for a rename and leaves out an empty value.
+// The route `dbm vault update` calls; the vault screen adds newKey for a rename and leaves out an empty value.
 export async function updateVaultEntry(client: Client, key: string, body: { newKey?: string; value?: string }): Promise<Outcome<Answer>> {
   return call(client, 'PUT', `/api/vault/standalone/${encodeURIComponent(key)}`, body);
 }

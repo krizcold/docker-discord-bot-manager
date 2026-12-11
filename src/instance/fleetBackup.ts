@@ -207,7 +207,7 @@ export function dismissFleetRestoreError(botId: string): boolean {
   return true;
 }
 
-/** The page's Dismiss: refused while an operation holds the bot, and clears only the notice written at `at` (any notice that has no time). */
+/** Refused while an operation holds the bot; clears only the notice written at `at` (any notice that has no time). */
 export function dismissShownRestoreNotice(botId: string, at: string): { dismissed: boolean; error?: string } {
   const op = containerManager.isBotBusy(botId);
   if (op === 'restore') return { dismissed: false, error: 'A restore of this bot is running; dismiss its notice when it ends' };

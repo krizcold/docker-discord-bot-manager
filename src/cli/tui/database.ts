@@ -27,7 +27,7 @@ import { clock } from './format';
 import { wrap } from './install';
 
 export interface DatabaseOptions {
-  /** How often the screen reads its routes again (the page polls its panels every 3 s). */
+  /** How often the screen reads its routes again. */
   everyMs?: number;
   /** The time limit of each read. */
   limitMs?: number;
@@ -137,7 +137,7 @@ function wrapPath(text: string, width: number, indent: string): string[] {
   return out;
 }
 
-/** The page's Database window, read-only: the frame shows its view and passes it every key. */
+/** The Database screen, read-only: the frame shows its view and passes it every key. */
 export class DatabaseScreen {
   got: Partial<Record<Kind, Outcome<unknown>>> = {};
   pick = 0;
@@ -157,7 +157,7 @@ export class DatabaseScreen {
   private readonly hourSaveMs: number;
   private readonly laneLimitMs: number;
   private readonly pushLimitMs: number;
-  /** The schedule as last stored (the page's fleetBackupStored); null until the bot list carried it. */
+  /** The schedule as last stored; null until the bot list carried it. */
   stored: { enabled: boolean; hour: number } | null = null;
   /** The hour moved with Left and Right and not saved yet. */
   hourDraft: number | null = null;
@@ -379,7 +379,7 @@ export class DatabaseScreen {
     });
   }
 
-  // The page offers the join code buttons while replication is on.
+  // The join code actions are offered while replication is on.
   private replicationOn(): boolean {
     const r = this.got.replication;
     return !!r && r.ok === true && !!(r.value as { replication?: ReplicationStatus }).replication?.enabled;

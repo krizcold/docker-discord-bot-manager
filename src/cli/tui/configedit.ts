@@ -19,7 +19,7 @@ export interface ConfigOptions {
   flushMs?: number;
 }
 
-/** The page's config file editor (showConfigEditor to saveConfigEditor) for one bot. */
+/** The config file editor for one bot. */
 export class ConfigEditor {
   state: 'loading' | 'failed' | 'form' | 'saving' = 'loading';
   loadError = '';

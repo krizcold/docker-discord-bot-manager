@@ -69,7 +69,7 @@ export function deleteDoneText(done: DeleteDone, keepData: boolean, keepEnv: boo
   return msg;
 }
 
-/** Why the page's confirmDeleteBot would send nothing now, or null. */
+/** Why a delete would send nothing now, or null. */
 export function deleteBlocked(bot: Bot | undefined, frameBusy: boolean): string | null {
   if (!bot) return null;
   if (bot.activeOp) return `the operation '${bot.activeOp}' is running`;

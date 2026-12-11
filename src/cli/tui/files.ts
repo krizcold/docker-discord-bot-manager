@@ -116,7 +116,7 @@ interface FormState {
   f: Field;
 }
 
-/** The page's Files window (showFiles to hideFiles); the frame passes it every key. */
+/** The Files screen; the frame passes it every key. */
 export class FilesScreen {
   places: string[] = [HOST];
   placesNote: string | null = null;

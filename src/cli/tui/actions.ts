@@ -47,9 +47,9 @@ export interface ActionReads {
   moveCodeHeld?: boolean;
 }
 
-/** The actions the page offers for the bot's state, in the page's order. */
+/** The actions offered for the bot's state, in the order they are listed. */
 export function actionRows(layout: DbLayout, reads: ActionReads, bot?: Bot): ActionRow[] {
-  // The page shows the move code once, under the Move buttons; a code held after Esc is shown from here.
+  // A move code is shown once when it is made; a code held after Esc is shown again from here.
   const held: ActionRow[] = reads.moveCodeHeld ? [{ kind: 'showcode', label: 'Show the move code' }] : [];
   const kept = bot ? keptRows(bot) : [];
   if (layout === 'copy') return [...held, ...copyRows(reads, bot), ...copySwitchRows(reads), ...kept];
@@ -82,8 +82,7 @@ function keptRows(bot: Bot): ActionRow[] {
   return rows;
 }
 
-// renderFleetSwitch: a switch read that failed shows its line and no button; the page fills the panel
-// only from a read that answered.
+// A switch read that failed shows its line and no action; only a read that answered offers switch actions.
 function switchRead(reads: ActionReads): SwitchAnswer | null {
   const r = reads.switch;
   return r && r.ok === true ? r.value : null;
@@ -372,7 +371,7 @@ const ENABLE_FIELDS = [
 
 export type EnableBody = { enabled: true; publicHost: string; hostPort?: number; slotWalKeepMb?: number };
 
-/** The Enable form: three fields, Up/Down or Tab between them; `send` checks them as the page does. */
+/** The Enable form: three fields, Up/Down or Tab between them; `body` checks them before anything is sent. */
 export class EnableForm {
   fields: Field[] = [field(), field(), field()];
   focus = 0;
@@ -393,7 +392,7 @@ export class EnableForm {
     return null;
   }
 
-  /** The body to send, or the page's refusal (refuseBadNumbers, the host check); nothing is sent then. */
+  /** The body to send, or a refusal (a field that is not a number, the host check); nothing is sent then. */
   body(): EnableBody | { refusal: string } {
     const [host, port, keep] = this.fields.map((f) => f.text.trim());
     const bad = [[port, 'port'], [keep, 'WAL bound']].filter(([v]) => v !== '' && !Number.isFinite(Number(v))).map(([, l]) => l);
@@ -419,7 +418,6 @@ export class EnableForm {
 // joinFleetFromPanel and provisionFleetReplica: shown while a code is checked.
 export const CHECKING_TEXT = 'Checking the join code; the first check on a machine downloads the database image and can take a few minutes.';
 export const CHECKING_REFUSAL = 'The last request on this instance got no answer; its state is still being checked.';
-// followLostProvisioning's end, which names the page's panel.
 export const NO_SEED_TEXT = "No seed run shows on this instance after 60 s, so the request most likely did not start one. Check the copy's lines on the Database screen before trying again.";
 export const NO_CODE_TEXT = "Paste the join code from the main's manager first";
 // postProvision: the questions asked before the last answer is shown as it is.
@@ -495,7 +493,7 @@ export function retireOutcome(r: Outcome<CopyAnswer>): Said {
   return r.value.warning ? { ok: false, text: r.value.warning } : { ok: true, text: 'The env pins are removed' };
 }
 
-/** The lanes of part 4 by the page's op names (switchRequest's `what`). */
+/** The lanes of part 4 by op name. */
 export type LaneOp = 'hand-over' | 'cancel' | 'take-over' | 'keep' | 'receive' | 'stop' | 'push' | 'move' | 'run-again';
 
 // SWITCH_TIMING (fleetSwitch.ts:31 to :44) plus a Running order's hook wait of 120 s: how long an accepted hand-over or
@@ -646,7 +644,7 @@ export const newCodeQuestion = (name: string) => [
   "The code shown before stops working: its login's password changes. No new dump is taken.",
 ];
 
-// Plan section 9.4: the page pushes with no dialog; here a paste's line break must not start a push.
+// Plan section 9.4: a push asks first, so a line break in a pasted code cannot start one.
 export const pushQuestion = (name: string) => [
   `Push ${name}'s main database to the machine that made the move code?`,
   "That machine's database is replaced with this one and checked by counts and checksums; it becomes the main, and this machine then rebuilds itself as its copy. A dump of this database is kept with the backups.",
@@ -685,7 +683,6 @@ export function rejoinOutcome(r: Outcome<CopyAnswer>): Said {
 export const STALE_TIP = "When the bot now runs on another machine's database, this database is a stale fork that must never serve again. Rejoining makes it a copy of the new main: it is dumped once under a write fence (kept with the backups) and then deleted; if the dump fails, nothing is deleted. Anything written here after the other machine became the main survives only in that dump.";
 export const STALE_RUNNING = 'Stop the bot to rejoin this machine as a copy: that deletes the database it runs on.';
 
-// reseedStalePrimary, whole; the page's window is the terminal's screen.
 export const STALE_QUESTION = [
   'Rejoin this machine as a copy?',
   "This instance's database is dumped once under a write fence (outside connections refused, read-only, sessions closed) and the dump is kept with the backups, then the database is DELETED and replaced with a fresh copy of the pasted main. Before the delete, the pasted main must report a copy of this database (the same system id) on the same or a later timeline; if it does not, or if the dump fails, nothing is deleted. Whatever this database holds that the pasted main does not is discarded; anything written here after the other machine became the main survives only in that dump.",
@@ -759,7 +756,7 @@ export class JoinForm {
     return null;
   }
 
-  /** The body the page sends, or its refusal; nothing is sent then. */
+  /** The body to send, or a refusal; nothing is sent then. */
   body(): ProvisionBody | { refusal: string } {
     const joinCode = this.code.text;
     if (this.kind === 'join' || this.kind === 'rejoin') return joinCode ? { joinCode } : { refusal: NO_CODE_TEXT };

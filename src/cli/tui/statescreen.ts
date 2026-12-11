@@ -38,7 +38,7 @@ interface Line {
   col?: number;
 }
 
-/** The page's State window (stateWindowHtml to applyState) and its Migrate control; the frame passes it every key. */
+/** The State screen and its Migrate control; the frame passes it every key. */
 export class StateScreen {
   info: Outcome<MaintenanceInfo> | null = null;
   mview: MigrateView | null = null;

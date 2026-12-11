@@ -11,9 +11,8 @@ export interface PickerView {
 }
 
 /**
- * The page's vault dropdown on an env value (toggleEnvVaultDropdown): the entries whose key matches the row's key, or
- * every entry with a value when none does, one per key and value. Only the key and the source are shown, as the page
- * shows them; the value goes into the row when picked.
+ * The vault picker on an env value: the entries whose key matches the row's key, or every entry with a value when
+ * none does, one per key and value. Only the key and the source are shown; the value goes into the row when picked.
  */
 export class VaultPicker {
   state: 'closed' | 'reading' | 'open' = 'closed';

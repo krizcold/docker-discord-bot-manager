@@ -173,12 +173,10 @@ const CANCELLED: Partial<Record<ActionKind, (name: string) => string>> = {
   apply: (name) => `Cancelled: the pending change was not applied to ${name}.`,
 };
 
-// The page's build log window offers Dismiss note when its idle frame names a cut operation.
 export function canDismissCut(bot: Bot): boolean {
   return !!bot.cutOp && !bot.activeOp;
 }
 
-// Apply is the page's button on a running bot that holds a pending change.
 export function canApply(bot: Bot, busy: boolean): boolean {
   return !busy && !bot.activeOp && bot.status === 'running' && bot.pendingApply === true;
 }
@@ -194,17 +192,16 @@ function waitingText(kind: ActionKind, name: string): string {
   }[kind];
 }
 
-// The page offers Env and Config on a bot that is not running and has no operation in flight.
+// Env and Config are offered on a bot that is not running and has no operation in flight.
 export function canEditEnv(bot: Bot, busy: boolean): boolean {
   return !busy && !bot.activeOp && !['running', 'building', 'starting', 'stopping'].includes(bot.status ?? '');
 }
 
-// The page offers Files on a running bot and on one started before.
 export function canBrowseFiles(bot: Bot): boolean {
   return bot.status === 'running' || !!bot.hasBeenStarted || !!bot.lastStartAt;
 }
 
-// The page offers Delete on a bot that is not running and not busy.
+// Delete is offered on the same bots as Env: not running and not busy.
 export function canDelete(bot: Bot, busy: boolean): boolean {
   return canEditEnv(bot, busy);
 }

@@ -286,7 +286,7 @@ describe('m4 the three layouts', () => {
 });
 
 describe('m4 reads: refusal, no answer and the time limit', () => {
-  // The page's text for each panel, refused with the route's error and unanswered.
+  // Each read's text, refused with the route's error and unanswered.
   const PANELS: Array<{ route: string; refused: string; unanswered: string; good: string }> = [
     { route: 'maintenance', refused: 'Bot not found', unanswered: "No answer from the manager, so the bot's state can't be shown", good: 'State: Running.' },
     { route: 'memory', refused: "Room to reshard beside the running shards: can't confirm: Bot not found", unanswered: "Room to reshard beside the running shards: can't confirm: no answer from the manager", good: 'yes, 2048 MB free for 300 MB' },

@@ -62,7 +62,7 @@ function withActiveOp<T extends { id: string } | null | undefined>(bot: T): T | 
   return { ...bot, activeOp: containerManager.isBotBusy(bot.id) };
 }
 
-// The computed health keys every bot record carries to the page, so a push
+// The computed health keys every bot record carries to a client, so a push
 // never replaces them with the raw record's fleetBackup config.
 function botHealth(bot: InstanceConfig): { fleetBackup: ReturnType<typeof fleetBackup.fleetBackupStatus> | null; fenceStuck: string | null; maintenanceDrift: string | null; takeBack: boolean; noAddress: boolean } {
   return {
@@ -1633,7 +1633,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** DELETE /api/bots/:id/fleet-backups/restore-error?at=<the notice's time> - Dismiss the restore notice the page shows. */
+  /** DELETE /api/bots/:id/fleet-backups/restore-error?at=<the notice's time> - Dismiss the restore notice. */
   router.delete('/:id/fleet-backups/restore-error', (req: Request, res: Response) => {
     if (!containerManager.getBot(req.params.id)) {
       res.status(404).json({ success: false, error: 'Bot not found' });

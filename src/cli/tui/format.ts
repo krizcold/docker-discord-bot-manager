@@ -50,7 +50,7 @@ export function updateText(bot: Bot): string {
 
 const short = (commit: string) => commit.substring(0, 7);
 
-/** The page's source tag and commit line: built commit, the source's commit, its name or image. */
+/** The bot's source tag and commit line: built commit, the source's commit, its name or image. */
 export function versionText(bot: Bot): string {
   if (bot.sourceType === 'docker-image') return `Image ${bot.imageRef || '-'}`;
   const from = bot.source ? `source ${sourceName(bot.source)}` : 'its source is not in the source list';
@@ -59,7 +59,7 @@ export function versionText(bot: Bot): string {
   return `${built}; ${from}${at}`;
 }
 
-/** The page's Open button: the bot's web address while it runs. */
+/** The bot's web address while it runs. */
 export function webPageText(bot: Bot): string {
   if (bot.status !== 'running' || !(bot.publicUrl || bot.webOpenUrl || bot.hostPort)) return '-';
   if (!bot.webUiReady) return WEB_STARTING;
@@ -69,7 +69,7 @@ export function webPageText(bot: Bot): string {
   return `port ${bot.hostPort} on this machine, path ${path}`;
 }
 
-/** The page's Open title (openButtonTitle): which address the bot's web UI port is published on; null when there is nothing to say. */
+/** Which address the bot's web UI port is published on; null when there is nothing to say. */
 export function webPortText(bot: Bot, portBind: PortBind | null): string | null {
   const page = webPageText(bot);
   if (page === '-' || page === WEB_STARTING || (!bot.publicUrl && bot.webOpenUrl)) return null;

@@ -8,7 +8,7 @@ export type WebAuthExit = { quit: true } | { leave: true; notice?: string; share
 
 type WebAuthKey = DialogKey & { escape?: boolean; return?: boolean };
 
-/** The options of the page's web auth select. */
+/** The web auth modes offered. */
 export const WEB_AUTH_MODES: Array<{ mode: WebAuthMode; label: string }> = [
   { mode: 'auto', label: 'Auto' },
   { mode: 'managed', label: 'Managed' },
@@ -24,7 +24,7 @@ export const WEB_AUTH_NO_ANSWER = "No answer from the manager, so the web auth c
 
 const label = (mode: WebAuthMode): string => WEB_AUTH_MODES.find((m) => m.mode === mode)?.label ?? mode;
 
-/** The mode the page's select shows: the bot's webAuth, Auto when it has none. */
+/** The bot's web auth mode: its webAuth, Auto when it has none. */
 export function webAuthOf(bot: Bot | undefined): WebAuthMode {
   const m = bot?.webAuth;
   return m === 'managed' || m === 'public' ? m : 'auto';

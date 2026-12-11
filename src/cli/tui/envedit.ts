@@ -25,19 +25,19 @@ interface Row {
   id: number;
   hint: EditorVar | null;
   key: Field;
-  /** The page's data-original-key: the key the row was read with, '' for an added row. */
+  /** The key the row was read with, '' for an added row. */
   originalKey: string;
   /** The value the save sends; for a list row, the items joined with commas. */
   value: Field;
   items: Field[] | null;
-  /** The page's data-sensitive: a blank value keeps the stored one. */
+  /** A blank value keeps the stored one. */
   sensitive: boolean;
   /** Shown as asterisks: a secret the route blanked, a generated secret or a value picked from the vault. */
   mask: boolean;
-  /** The page's vault button: text and number rows built from the route's list. */
+  /** The vault can fill the row: text and number rows built from the route's list. */
   vault: boolean;
   vaultKey: string;
-  /** A stored select value matching no option: the page keeps it as its own last option. */
+  /** A stored select value matching no option, kept as the select's last option. */
   carried?: string;
 }
 
@@ -49,7 +49,7 @@ interface Line {
   col?: number;
 }
 
-// The page's ENV_LABELS: names for keys the route gives no label.
+// Names for keys the route gives no label.
 const ENV_LABELS: Record<string, string> = {
   TOKEN: 'Discord Bot Token',
   DISCORD_TOKEN: 'Discord Bot Token',
@@ -75,7 +75,7 @@ function listItems(value: string): Field[] {
   return (items.length ? items : ['']).map((s) => field(s));
 }
 
-/** The page's env editor (showEnvEditor to saveEnvEditor) for one bot; the frame shows its view and passes it every key. */
+/** The env editor for one bot; the frame shows its view and passes it every key. */
 export class EnvEditor {
   state: 'loading' | 'failed' | 'form' | 'saving' = 'loading';
   loadError = '';
@@ -182,7 +182,7 @@ export class EnvEditor {
     }
     const row = this.newRow(e, e.key, value, !options && !e.list && !e.autoWired && !e.inactive);
     row.carried = carried;
-    // Only the page's text input carries data-sensitive; a select or a list sends what it holds.
+    // Only a text row is sensitive; a select or a list sends what it holds.
     row.sensitive = !!e.sensitive && !options && !e.list;
     if (!options && e.list) row.items = listItems(value);
     return row;
@@ -384,7 +384,7 @@ export class EnvEditor {
     this.changed();
   }
 
-  // saveEnvEditor: the page's checks, the database test, then PUT env with the kept, removed and renamed keys.
+  // The form's checks, the database test, then PUT env with the kept, removed and renamed keys.
   private async save(): Promise<EditorExit> {
     const vars: Record<string, string> = {};
     const badNumbers: string[] = [];

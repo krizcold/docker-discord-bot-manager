@@ -61,7 +61,7 @@ const KIND: Record<string, string> = { 'user-id': 'user', 'role-id': 'role', 'ch
 const PAUSED = 'The file does not parse, so its guided form is paused; it goes as the repo has it.';
 const TEXTLIKE = new Set(['text', 'password', 'number', 'color', ...Object.keys(KIND)]);
 
-// The page's guidedConfig.js path grammar: [N] is an array index, a dotted part is a key.
+// The guided form's path grammar: [N] is an array index, a dotted part is a key.
 export function splitPath(p: string): Array<string | number> {
   const out: Array<string | number> = [];
   const re = /\[(\d+)\]|([^.[\]]+)/g;
@@ -119,7 +119,6 @@ function wrap(text: string, width: number, indent: string): string[] {
   return out;
 }
 
-// renderChip on the page, in its words.
 function chipText(kind: string, r: { success?: boolean; status?: string; name?: string; resolvedKind?: string; reason?: string }): string {
   if (!r || r.success !== true) return "Can't validate";
   const k = r.resolvedKind || kind;
@@ -164,7 +163,7 @@ export class GuidedBlock {
     readonly format: string,
     parsed: unknown,
     private body: { get: () => string; set: (b: string) => void },
-    /** The page's lock for a stored file that no longer decrypts: the form stays paused until the body is entered again. */
+    /** Set for a stored file that no longer decrypts: the form stays paused until the body is entered again. */
     private undecryptable: string | null = null,
   ) {
     let tokenPath: string | null = null;
@@ -426,7 +425,6 @@ export class GuidedBlock {
     this.validateAll();
   }
 
-  // guidedEnvAltMode on the page.
   private switchEnv(f: FieldSpec, path: string): void {
     if (!f.envAlt) return;
     const toEnv = this.envMode(f) === 'file';

@@ -30,11 +30,11 @@ interface EnvRow {
   hint: EnvHint | null;
   key: Field;
   value: Field;
-  /** The page's data-sensitive: a blank value is left out of the save. */
+  /** A blank value is left out of the save. */
   sensitive: boolean;
-  /** Shown as asterisks: the page leaves it out of the form, the route marks it sensitive, or it came from the vault. */
+  /** Shown as asterisks: the route marks it sensitive, it came from the vault, or it is the generic token row. */
   mask: boolean;
-  /** The page's vault button: text and number rows from the route's hints, and the generic token row. */
+  /** The vault can fill the row: text and number rows from the route's hints, and the generic token row. */
   vault: boolean;
 }
 
@@ -67,7 +67,7 @@ const STEP_TEXT: Record<InstallStep, string> = {
   config: 'Save the config files',
 };
 
-// The page's sanitizeNamePreview, a mirror of the server's sanitizeName.
+// A mirror of the server's sanitizeName.
 function namePreview(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'unnamed';
 }
@@ -95,7 +95,7 @@ export function matches(equals: string | string[], value: string): boolean {
   return (Array.isArray(equals) ? equals : String(equals).split(',')).includes(value);
 }
 
-/** The install wizard of the web page, screen by screen; the frame shows its view and passes it every key. */
+/** The install wizard, screen by screen; the frame shows its view and passes it every key. */
 export class InstallWizard {
   screen: InstallScreen = 'sources';
   notice: string | null = null;
@@ -188,7 +188,6 @@ export class InstallWizard {
     this.say(r.ok === false ? `Could not clone ${name}: ${r.text}` : `No answer from the manager; the clone of ${name} may still be running (${r.text}). Check its state before trying again.`);
   }
 
-  // fetchSource on the page.
   private async fetch(source: Source): Promise<void> {
     const name = sourceName(source);
     this.busy = `Fetching ${name}.`;
@@ -201,7 +200,7 @@ export class InstallWizard {
     else this.say(`No answer from the manager; the fetch of ${name} may still be running (${r.text}). Check its state before trying again.`);
   }
 
-  // addSource on the page; after a lost answer it watches the list for the URL, as waitForSourceUrl does.
+  // After a lost answer it watches the source list for the URL.
   private async add(): Promise<void> {
     const url = this.addUrl.text.trim();
     const branch = this.addBranch.text.trim();
@@ -279,7 +278,7 @@ export class InstallWizard {
     for (const row of this.rows) {
       if (row.hint?.generate && !row.value.text.trim()) row.value = field(this.secret());
     }
-    // The page builds the wizard's cards with no saved mode, on, and the repo's mode when the route knows it.
+    // The wizard's cards start with no saved mode, on, and the repo's mode when the route knows it.
     this.cfg.set((Array.isArray(envs.configFiles) ? envs.configFiles : []).map((cf) => ({
       path: cf.inContainerPath, body: cf.rawBody || '', enabled: true, manifest: cf.manifest, format: cf.format, parsed: cf.parsed,
       ...(cf.repoReadOnly !== undefined ? { repoReadOnly: cf.repoReadOnly } : {}),
@@ -406,7 +405,6 @@ export class InstallWizard {
     return this.nameState.kind === 'answer' && this.nameState.answer.valid === true && this.nameState.answer.envsAvailable === true && !this.envsLoaded;
   }
 
-  // loadPreviousEnvs on the page.
   private async loadEnvs(): Promise<void> {
     const name = this.name.text.trim();
     if (!name || this.loadingEnvs) return;
@@ -513,7 +511,7 @@ export class InstallWizard {
       : `${found}.`);
   }
 
-  // doInstall: the page's checks, then its calls in order. One install per opened form; Esc during its wait closes the form.
+  // The form's checks, then its calls in order. One install per opened form; Esc during its wait closes the form.
   private async install(): Promise<WizardExit> {
     if (this.installingHere()) return undefined;
     const seq = this.seq;
@@ -1047,7 +1045,6 @@ export class InstallWizard {
   }
 }
 
-// reuseDetailText on the page.
 function reuseDetail(res: NameCheck): string {
   const parts: string[] = [];
   if (res.reuseAvailable) {

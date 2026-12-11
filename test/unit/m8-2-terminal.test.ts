@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 
@@ -47,7 +48,7 @@ describe('M8 lane 2: the console route', () => {
     const sent: any[] = [];
     const ws: any = { readyState: 1, bufferedAmount: 0, send: (s: string) => sent.push(JSON.parse(s)) };
     handleTerminalMessage(ws, JSON.stringify({ type: 'terminal:start', botId: 'b1', container: 'app-bot-1', cols: 100, rows: 30 }));
-    await vi.waitFor(() => { if (sent.length === 0) throw new Error('no answer'); }, { timeout: 3000, interval: 10 });
+    await vi.waitFor(() => { if (sent.length === 0) throw new Error('no answer'); }, { timeout: TEST_WAIT_MS, interval: 10 });
     closeTerminal(ws);
     expect(sent).toEqual([{ type: 'terminal:ready', container: 'app-bot-1' }]);
     expect(h.opened).toHaveLength(1);

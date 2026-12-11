@@ -331,7 +331,7 @@ describe('M8 lane 2: dbm reaches only the socket', () => {
       process.argv = ['node', 'dbm', '--port', '8080', 'bots', 'list'];
       vi.resetModules();
       await import('../../src/cli/dbm');
-      await vi.waitFor(() => { if (exits.length === 0) throw new Error('no exit'); }, { timeout: 3000, interval: 20 });
+      await vi.waitFor(() => { if (exits.length === 0) throw new Error('no exit'); }, { timeout: TEST_WAIT_MS, interval: 20 });
     } finally {
       process.argv = argv;
       exit.mockRestore();

@@ -24,7 +24,7 @@ import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
 import { ContainerInfo, InstanceConfig, FleetBackupConfig, BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetDbHandover, FleetRestoreNotice, JoinAddress } from '../types';
 import {
   ALERT_AFTER_MS, ArchiveCountReader, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, isRecoveryConflict, STDERR_KEEP, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
-  RECORDED_COUNTS, ScheduledKind, stampOf, testDue, trimVictims, UPLOADED_COUNTS, uploadedDumpMeta, utcText, validateDumpMeta,
+  RECORDED_COUNTS, ScheduledKind, stampOf, strayTrimVictims, testDue, trimVictims, UPLOADED_COUNTS, uploadedDumpMeta, utcText, validateDumpMeta,
 } from './backupFiles';
 import * as backupCheck from './backupCheck';
 import { probeErrorTail, redactSecrets } from '../config/secretText';
@@ -79,6 +79,8 @@ const familyKey = (botId: string, family: BackupFamily) => `${botId}:${family}`;
 const lastErrors: Map<string, string> = new Map();
 // The hour slot each family's scheduled dump was last attempted in.
 const attemptedSlots: Map<string, number> = new Map();
+// The hour slot each bot's trim of a family it does not back up last ran in.
+const strayTrimSlots: Map<string, number> = new Map();
 // When a tick last found the family's database stopped.
 const pausedAt: Map<string, number> = new Map();
 const pausedNow: Set<string> = new Set();
@@ -1223,15 +1225,55 @@ function trimFamily(instance: InstanceConfig, family: BackupFamily, justWritten:
     console.warn(`[FleetBackup] Kept every backup of ${label}: a backup is dated ahead of the clock, so the clock may have stepped back`);
     return;
   }
-  const dir = backupDir(instance.id);
+  deleteDumps(instance.id, label, victims);
+}
+
+/** Deletes each dump before its counts file; the dumps deleted. */
+function deleteDumps(botId: string, label: string, victims: string[]): string[] {
+  const dir = backupDir(botId);
+  const deleted: string[] = [];
   for (const file of victims) {
     try {
       fs.unlinkSync(path.join(dir, file));
+      deleted.push(file);
       fs.rmSync(path.join(dir, `${file}.json`), { force: true });
     } catch (err) {
       console.warn(`[FleetBackup] Failed to trim ${file} of ${label}:`, err);
     }
   }
+  return deleted;
+}
+
+/**
+ * Once per hour slot, deletes the dumps past their keep of a family the instance does not back up now while it backs up
+ * the other (backupFiles.strayTrimVictims); the family's last good dump is kept while the backed-up family has none.
+ */
+function trimStrayFamily(instance: InstanceConfig): void {
+  if (!effectiveFleetBackup(instance).enabled) return;
+  const now = Date.now();
+  if (strayTrimSlots.get(instance.id) === hourSlot(now)) return;
+  if (busy.has(instance.id) || containerManager.isShuttingDown()) return;
+  const held = FAMILIES.filter(f => familyPlan(instance, f) !== null);
+  if (held.length !== 1) return;
+  strayTrimSlots.set(instance.id, hourSlot(now));
+  const family: BackupFamily = held[0] === 'main' ? 'copy' : 'main';
+  const label = backupCheck.familyText(instance, family);
+  let names: string[];
+  try {
+    names = readFolder(instance.id);
+  } catch (err) {
+    console.warn(`[FleetBackup] Kept every backup of ${label}: ${err instanceof Error ? err.message : err}`);
+    return;
+  }
+  const testing = runningTest?.botId === instance.id ? runningTest.file : null;
+  const { victims, clockAhead } = strayTrimVictims(names, family, now, backupCheck.currentTests(instance, family).lastGood,
+    backupCheck.currentTests(instance, held[0]).lastGood, [restoreNotice(instance.id)?.file, testing]);
+  if (clockAhead) {
+    console.warn(`[FleetBackup] Kept every backup of ${label}: a backup is dated ahead of the clock, so the clock may have stepped back`);
+    return;
+  }
+  const deleted = deleteDumps(instance.id, label, victims);
+  if (deleted.length > 0) console.log(`[FleetBackup] Deleted backups of ${label}, which this machine does not back up now, each past its keep: ${deleted.join(', ')}`);
 }
 
 // A file opens 'r+': Windows refuses to flush a handle opened read-only.
@@ -1704,6 +1746,8 @@ async function runFleetBackupTick(): Promise<void> {
       const instance = containerManager.getBot(id);
       if (instance) await scheduledDump(instance, family);
     }
+    const instance = containerManager.getBot(id);
+    if (instance) trimStrayFamily(instance);
   }
   if (containerManager.isShuttingDown()) return;
   for (const id of ids) {

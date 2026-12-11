@@ -157,23 +157,25 @@ describe('R9-12: the scheduled dump follows the database\'s live role', () => {
 describe('R9-12: the trim keeps each family apart', () => {
   const plain = [`hourly-${stampAgo(60)}.dump`, `hourly-${stampAgo(59)}.dump`, `hourly-${stampAgo(58)}.dump`];
   const copies = [`copy-hourly-${stampAgo(60)}.dump`, `copy-hourly-${stampAgo(59)}.dump`, `copy-hourly-${stampAgo(58)}.dump`];
+  const plainInKeep = [`hourly-${stampAgo(42)}.dump`, `hourly-${stampAgo(41)}.dump`, `hourly-${stampAgo(40)}.dump`];
+  const copiesInKeep = [`copy-hourly-${stampAgo(42)}.dump`, `copy-hourly-${stampAgo(41)}.dump`, `copy-hourly-${stampAgo(40)}.dump`];
 
-  it('the copy\'s trim deletes its own dumps past their keep and every primary dump stays', async () => {
+  it('the copy\'s trim deletes its own dumps past their keep and every primary dump within its keep stays', async () => {
     seed({ fleetDbReplica: replica, fleetBackup: { enabled: true, hour: hour() } });
-    seedDumps([...plain, ...copies], 2);
+    seedDumps([...plainInKeep, ...copies], 2);
     await runOneTick('[FleetBackup] Dumped');
     await vi.waitFor(() => expect(dumpsNow().filter(f => f.startsWith('copy-')).length).toBe(1), TEST_WAIT_MS);
     const now = dumpsNow();
-    for (const f of plain) expect(now).toContain(f);
+    for (const f of plainInKeep) expect(now).toContain(f);
     for (const f of copies) expect(now).not.toContain(f);
   });
 
-  it('the primary\'s trim never deletes a copy- dump', async () => {
+  it('the primary\'s trim never deletes a copy- dump within its keep', async () => {
     seed({ fleetDb, fleetBackup: { enabled: true, hour: hour() } });
-    seedDumps([...copies, ...plain], 2);
+    seedDumps([...copiesInKeep, ...plain], 2);
     await runOneTick('[FleetBackup] Dumped');
     await vi.waitFor(() => expect(dumpsNow().filter(f => !f.startsWith('copy-')).length).toBe(1), TEST_WAIT_MS);
-    for (const f of copies) expect(dumpsNow()).toContain(f);
+    for (const f of copiesInKeep) expect(dumpsNow()).toContain(f);
   });
 });
 

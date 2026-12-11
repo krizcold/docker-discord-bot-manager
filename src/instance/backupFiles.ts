@@ -116,8 +116,27 @@ export function trimVictims(files: string[], family: BackupFamily, now: number, 
   if (mine.some(p => p.stamp! > now + CLOCK_SLACK_MS)) return { victims: [], clockAhead: true };
   const newest = newestScheduled(files, family)?.file;
   const kept = new Set(protect.filter((f): f is string => typeof f === 'string'));
-  const victims = mine.filter(p => p.file !== newest && !kept.has(p.file)
-    && now - p.stamp! > (p.kind === 'hourly' ? HOURLY_KEEP_MS : DAILY_KEEP_MS)).map(p => p.file).sort();
+  const victims = mine.filter(p => p.file !== newest && !kept.has(p.file) && pastKeep(p, now)).map(p => p.file).sort();
+  return { victims, clockAhead: false };
+}
+
+function pastKeep(p: ParsedDump, now: number): boolean {
+  return now - p.stamp! > (p.kind === 'hourly' ? HOURLY_KEEP_MS : DAILY_KEEP_MS);
+}
+
+/**
+ * The dumps past their keep of a family this machine does not back up now. Kept: the newest hourly or daily dump of the
+ * whole folder (either family), the family's last tested good dump while the family backed up here has none in the
+ * folder (heldLastGood null or not among files), the protected names, and every safety or other file. Nothing when any stamp in the folder is
+ * ahead of the clock.
+ */
+export function strayTrimVictims(files: string[], family: BackupFamily, now: number, lastGood: string | null | undefined, heldLastGood: string | null | undefined, protect: Array<string | null | undefined>): { victims: string[]; clockAhead: boolean } {
+  const all = [...scheduled(files, 'main'), ...scheduled(files, 'copy')];
+  if (all.some(p => p.stamp! > now + CLOCK_SLACK_MS)) return { victims: [], clockAhead: true };
+  const newest = all.reduce<ParsedDump | null>((a, p) => (!a || p.stamp! > a.stamp! ? p : a), null)?.file;
+  const heldHasGood = !!heldLastGood && files.includes(heldLastGood);
+  const kept = new Set([...protect, heldHasGood ? null : lastGood].filter((f): f is string => typeof f === 'string'));
+  const victims = all.filter(p => p.family === family && p.file !== newest && !kept.has(p.file) && pastKeep(p, now)).map(p => p.file).sort();
   return { victims, clockAhead: false };
 }
 

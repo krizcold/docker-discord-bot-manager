@@ -869,7 +869,7 @@ describe('NM4 round 2 fixes', () => {
     expect(registryA().fleetRestoreError.text).toBe("Restore of old.dump was refused before the database was dropped, but the database volume bot-a-pgdata is gone now, so this manager can't confirm that the data exists; with the bot in Maintenance or Off, restore a dump again");
   });
 
-  it('R4: Dismiss of a notice that has no time clears it, whatever the page sent', () => {
+  it('R4: Dismiss of a notice that has no time clears it, whatever time the client sent', () => {
     const { at: _at, ...old } = PRIOR;
     writeRegistry({ ...MAINTAINED, fleetRestoreError: old });
     expect(fleetBackup.dismissShownRestoreNotice('a', '')).toEqual({ dismissed: true });

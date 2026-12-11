@@ -124,7 +124,7 @@ export class StateScreen {
     );
   }
 
-  // showStateWindow: the state, then the migrate view; a failed migrate read shows no Migrate control.
+  // A failed migrate read shows no Migrate control.
   async load(): Promise<void> {
     const n = ++this.loads;
     const r = await readMaintenance(this.client, this.botId, this.limitMs);

@@ -236,7 +236,7 @@ describe('m9 exec: where the daemon is and the size', () => {
 });
 
 describe('m9 exec: terminal:start', () => {
-  it('creates an exec with a TTY and the page wrapper, starts it with an upgrade to a raw stream, and says ready', async () => {
+  it('creates an exec with a TTY and the bash-or-sh wrapper, starts it with an upgrade to a raw stream, and says ready', async () => {
     const c = await open();
     expect(await until(() => c.sent.length > 0)).toBe(true);
     expect(c.sent).toEqual([{ type: 'terminal:ready', container: 'app-bot-1' }]);

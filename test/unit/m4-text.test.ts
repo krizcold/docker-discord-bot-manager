@@ -29,7 +29,7 @@ describe('m4 dbtext: times, sizes and the layout rule', () => {
     expect(answer({ host: 'm', port: 1, machine: 'm', owed: 'No list yet.' })).not.toContain('Apply (in place)');
   });
 
-  it('formatBackupSize and seedPurposeText use the page\'s words', () => {
+  it('formatBackupSize gives B, KB and MB; seedPurposeText names the seed\'s purpose', () => {
     expect([formatBackupSize(900), formatBackupSize(2048), formatBackupSize(5_400_000)]).toEqual(['900 B', '2.0 KB', '5.1 MB']);
     expect(seedPurposeText('reseed-standby', true, 'cleared')).toBe('Rebuilding the copy (it had been emptied by a Re-seed or rebuild that stopped)');
     expect(seedPurposeText('reseed-standby', true, undefined)).toBe('Rebuilding the copy');
@@ -37,7 +37,7 @@ describe('m4 dbtext: times, sizes and the layout rule', () => {
     expect(seedPurposeText('provision', false, undefined)).toBe('Provisioning the standby');
   });
 
-  it('picks the layout and the D key as the page does', () => {
+  it('picks the layout from the fleet fields, and offers the database screen by the bot\'s fields', () => {
     const b = (over: Partial<Bot>): Bot => ({ id: 'b1', ...over });
     expect(layoutOf(b({}))).toBe('none');
     expect(layoutOf(b({ fleetDb: {} }))).toBe('main');

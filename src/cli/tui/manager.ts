@@ -238,7 +238,7 @@ export class ManagerFollow {
       this.add('Manager restarting - waiting for it to come back...');
       this.title = 'Restarting Bot Manager...';
     } else if (type === 'manager:update-pending') {
-      this.add(str(d.message) || 'The recreate is still running; this page reconnects when it finishes.');
+      this.add(str(d.message) || "The recreate is still running; when it finishes, the manager's last update shows its outcome.");
       this.title = 'Recreate still running';
     } else if (type === 'manager:update-complete') {
       const state = str(d.state);
@@ -297,7 +297,6 @@ export class ManagerFollow {
     this.finish(null, NO_RECORD, UNKNOWN_TITLE, UNKNOWN_TOAST);
   }
 
-  /** finishFromLastUpdate, without the reload. */
   private fromLast(lu: ManagerLastUpdate): void {
     const message = str(lu.message);
     if (lu.state === 'applied') this.finish(true, message || 'Updated.', 'Bot Manager updated', 'Bot Manager updated');

@@ -210,7 +210,7 @@ describe('m2 guided form', () => {
     v.unmount();
   });
 
-  it('adds and removes list items with their own ops, as the page does', async () => {
+  it('adds and removes list items with their own ops', async () => {
     const f = base();
     const v = await openForm(f);
     await v.press(...tabs(AT.admins), CTRL('n'));
@@ -237,7 +237,7 @@ describe('m2 guided form', () => {
 });
 
 describe('m2 guided round trips', () => {
-  it('shows a refused or unanswered serialize on the file and refuses Install with the page reason', async () => {
+  it('shows a refused or unanswered serialize on the file and refuses Install with the reason', async () => {
     const f = base().on('POST', '/api/config/serialize', refused(500, { success: false, error: 'Internal error' }));
     const v = await openForm(f);
     await v.press(...tabs(AT.prefix), '?', TAB);

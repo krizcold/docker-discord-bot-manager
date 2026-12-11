@@ -176,7 +176,7 @@ export class ConfigFileList {
     return out;
   }
 
-  /** The files whose stored copy no longer decrypts and which now hold a body (saveConfigEditor's question). */
+  /** The files whose stored copy no longer decrypts and which now hold a body; the save asks before replacing them. */
   replacing(): string[] {
     return this.files.filter((cf) => cf.undecryptable && cf.body.trim()).map((cf) => cf.path.text.trim() || '(no path)');
   }

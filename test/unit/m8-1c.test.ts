@@ -71,7 +71,7 @@ describe('m8 1c: G3, kept data on the Database screen', () => {
     v.unmount();
   });
 
-  it('Put back asks Y with the page question, then sends POST put-back { reverse: false }', async () => {
+  it('Put back asks Y first, then sends POST put-back { reverse: false }', async () => {
     const { f, set } = botFake({});
     f.on('POST', `/api/bots/b1/fleet-db/kept/${SET.id}/put-back`, () => {
       set({ keptSets: [], keptLast: { op: 'put-back', set: SET.id, outcome: 'done', text: 'Put back done.', at: SET.id } });
@@ -149,7 +149,7 @@ describe('m8 1c: G3, kept data on the Database screen', () => {
     v.unmount();
   });
 
-  it('Start on a new database asks Y with the page question and sends POST new-start {}', async () => {
+  it('Start on a new database asks Y first and sends POST new-start {}', async () => {
     const { f } = botFake({
       keptSets: [], appHooks: true, dataPlace: 'outside', keptStartVariant: 'folder', maintenance: { state: 'off', settled: true },
     });

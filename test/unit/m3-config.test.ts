@@ -380,7 +380,7 @@ describe('m3 install form: config pieces', () => {
       .on('PUT', '/api/bots/b9/config', configSaved());
   }
 
-  it('edits the path, the body in the editor, Writable, and adds a file; Install sends them as the page does', async () => {
+  it('edits the path, the body in the editor, Writable, and adds a file; Install sends them', async () => {
     const f = installBase();
     const v = await start(f);
     await v.press('i');

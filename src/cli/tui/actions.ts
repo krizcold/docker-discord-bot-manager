@@ -57,7 +57,7 @@ export function actionRows(layout: DbLayout, reads: ActionReads, bot?: Bot): Act
   return [...held, ...mainRows(reads), ...mainSwitchRows(reads, bot), ...kept];
 }
 
-// keptDataHtml's buttons: the open record's Run it again, Put back and Keep it, each set's Put back and
+// The kept data's rows: the open record's Run it again, Put back and Keep it, each set's Put back and
 // Delete, then Start on a new database. The section comes last in every layout.
 function keptRows(bot: Bot): ActionRow[] {
   const rows: ActionRow[] = [];
@@ -96,7 +96,6 @@ function copySwitchRows(reads: ActionReads): ActionRow[] {
   return switchRead(reads) || promoted ? [{ kind: 'takeover', label: 'Take over' }] : [];
 }
 
-// switchPanelHtml for a bot with a main database.
 function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
   const view = switchRead(reads);
   const db = bot?.fleetDb;
@@ -158,8 +157,7 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
 function mainRows(reads: ActionReads): ActionRow[] {
   const rows: ActionRow[] = [];
   const replica = reads.replica;
-  // renderSeedBanner: a seed in flight shows Cancel while cancelable and not yet cancelled; a stopped one shows
-  // Dismiss. A failed read shows the retry line and no button.
+  // A failed read shows the retry line and no button.
   if (replica && replica.ok === true) {
     const r = replica.value.replica || null;
     const p = r?.provisioning;
@@ -172,7 +170,7 @@ function mainRows(reads: ActionReads): ActionRow[] {
       rows.push({ kind: 'seed', label: 'Dismiss the stopped seed', startedAt: k.startedAt, parked: true });
     }
   }
-  // renderFleetReplication: a failed read shows the retry line and no control.
+  // A failed read shows the retry line and no control.
   const repl = reads.replication;
   if (!repl || repl.ok !== true) return rows;
   const rep = repl.value.replication || { enabled: false };
@@ -188,7 +186,7 @@ function mainRows(reads: ActionReads): ActionRow[] {
   for (const s of (live && live.slots) || []) {
     if (s.fleet && !s.active) rows.push({ kind: 'drop', label: `Drop slot ${s.slot}${s.machine ? ` (the copy on ${s.machine})` : ''}`, slot: s.slot });
   }
-  // Remove on every machine login but this machine's own (renderFleetReplication's Machine logins list).
+  // Remove on every machine login but this machine's own.
   for (const l of (live && live.logins) || []) {
     if (!l.own) {
       const who = loginWho(l);
@@ -201,7 +199,7 @@ function mainRows(reads: ActionReads): ActionRow[] {
   return rows;
 }
 
-// renderFleetReplica: a failed read shows the retry line and no button.
+// A failed read shows the retry line and no button.
 function copyRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
   const rows: ActionRow[] = [];
   const read = reads.replica;
@@ -234,7 +232,6 @@ function copyRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
   return rows;
 }
 
-/** showNoAnswer with its op name, and the reason the answer was lost. */
 export function noAnswerText(op: string, why: string): string {
   return `No answer from the manager (${why}); the ${op} may still be running. Check its state before trying again.`;
 }
@@ -362,7 +359,6 @@ export function seedCancelOutcome(r: Outcome<SeedCancelAnswer>): Said {
 export const SEED_CHANGED_TEXT = 'The seed changed each time it was confirmed, so nothing was cancelled; look again';
 export const SEED_ROUNDS = 3;
 
-// The form of renderFleetReplication's off state: host, port and WAL bound.
 const ENABLE_FIELDS = [
   { label: 'Public host', tip: 'Public host or IP of THIS machine' },
   { label: 'Port', tip: 'empty for 15432' },
@@ -513,10 +509,10 @@ export const RUN_AGAIN_LIMIT_MS = 60 * 60_000;
 
 const capitalized = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
-// switchRequest, while an accepted lane runs.
+// Shown while an accepted lane runs.
 export const workingText = (name: string) => `Working on ${name}; the result shows here when it finishes`;
 
-/** switchRequest and onBotSwitch: the outcome of a lane's last answer. */
+/** The outcome of a lane's last answer. */
 export function laneOutcome(op: LaneOp, r: LaneResult): Said {
   switch (r.kind) {
     case 'no-stream':

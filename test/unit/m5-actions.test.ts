@@ -59,7 +59,7 @@ describe('m5 the Actions rows', () => {
 });
 
 describe('m5 the texts', () => {
-  it('Enable: success with and without the URL kept, every note, refusal, page fallback and no answer', () => {
+  it('Enable: success with and without the URL kept, every note, refusal, the fixed text for a refusal with no reason, and no answer', () => {
     expect(enableOutcome({ ok: true, value: { success: true } }).text).toBe('Replication enabled. Restart the instance to publish the port and apply the new database URL.');
     expect(enableOutcome({ ok: true, value: { success: true, certRotated: true, plainClientsKept: 2, urlKept: 'Kept.', addressesText: ' Took it.' } }).text)
       .toBe('Replication enabled. Restart the instance to publish the port. Another server certificate was installed: every other machine that does not hold it needs the new join code. The database keeps admitting connections without TLS from 2 address(es) that the bot may still use on its old URL, until a start finds none of them connected that way. Kept. Took it.');

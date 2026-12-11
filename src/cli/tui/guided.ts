@@ -137,7 +137,7 @@ function chipText(kind: string, r: { success?: boolean; status?: string; name?: 
   return (r.reason && why[r.reason]) || "Can't validate";
 }
 
-/** One config file's guided form (guidedConfig.js): the body stays the file's text, changed only by the serialize round trip. */
+/** One config file's guided form: the body stays the file's text, changed only by the serialize round trip. */
 export class GuidedBlock {
   parsed: unknown;
   readonly tokenPath: string | null;

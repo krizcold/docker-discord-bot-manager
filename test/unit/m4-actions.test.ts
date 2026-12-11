@@ -306,7 +306,7 @@ describe('m4 dismiss the restore notice', () => {
 });
 
 describe('m4 decommission', () => {
-  it('asks with the page\'s text; another key sends nothing; each answer is worded', async () => {
+  it('asks before sending; another key sends nothing; each answer is worded', async () => {
     let answer: () => Reply = () => ok({ success: false, error: STOP_FIRST });
     const f = routes(fake()).on('POST', `${B}/fleet-db/decommission`, () => answer());
     const v = await openDb(f);

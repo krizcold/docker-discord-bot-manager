@@ -94,7 +94,7 @@ async function openDelete(f: Fake, opts: Parameters<typeof start>[1] = {}) {
 }
 
 describe('m6 delete: the dialog', () => {
-  it('docker mode: the page words, both toggles off, and the list whose last line follows the data toggle', async () => {
+  it('docker mode: the dialog text, both toggles off, and the list whose last line follows the data toggle', async () => {
     const { f } = manager();
     const v = await openDelete(f);
     const text = flat(v.frame());
@@ -186,7 +186,7 @@ describe('m6 delete: the dialog', () => {
 });
 
 describe('m6 delete: the answers', () => {
-  it('success removes the bot: the notice is the page text and the frame goes to the list', async () => {
+  it('success removes the bot: the notice is the removed text and the frame goes to the list', async () => {
     const { f, state } = manager();
     f.on('DELETE', DEL(), () => {
       state.deleted = true;
@@ -341,7 +341,7 @@ describe('m6 delete: the answers', () => {
     w.unmount();
   });
 
-  it('no answer and a body that is not JSON give the page text', async () => {
+  it('no answer and a body that is not JSON give the no-answer text', async () => {
     for (const reply of [noAnswer(), { status: 502, ok: false, body: 'Bad Gateway' }] as Reply[]) {
       const { f } = manager();
       f.on('DELETE', DEL(), reply);

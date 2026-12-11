@@ -177,7 +177,7 @@ describe('m8 1a: G9 and G10, the version and the web page', () => {
   });
 });
 
-describe('m8 1a: G10, the web UI port outside the login (the page\'s Open title)', () => {
+describe('m8 1a: G10, the web UI port outside the login', () => {
   const offLoop = { bind: '0.0.0.0', loopback: false };
   const onLoop = { bind: '127.0.0.1', loopback: true };
   const port = (over: Record<string, unknown>, pb: { bind: string; loopback: boolean } | null) =>

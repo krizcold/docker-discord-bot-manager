@@ -240,7 +240,7 @@ describe('m3 env editor: rows', () => {
 });
 
 describe('m3 env editor: save', () => {
-  it('sends the page body: blank secrets left out, a removed stored key in removed, then Saved and the bot list re-read', async () => {
+  it('sends the env body: blank secrets left out, a removed stored key in removed, then Saved and the bot list re-read', async () => {
     const f = base().on('PUT', ENV, saved({ removed: ['LOG_LEVEL'] }));
     const v = await openEditor(f);
     await v.press(...TO_SAVE);

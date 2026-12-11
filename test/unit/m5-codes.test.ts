@@ -67,7 +67,7 @@ describe('m5 the code screen lines', () => {
 });
 
 describe('m5 the join code texts', () => {
-  it('a refusal is the route error, or the page text when it names none; no answer is the page text with the reason', () => {
+  it('a refusal is the route error, or a fixed text when it names none; no answer is the no-answer text with the reason', () => {
     expect(joinCodeFailure({ ok: false, text: 'Bot not found' })).toBe('Bot not found');
     expect(joinCodeFailure({ ok: false, text: '' })).toBe('No join code was made');
     expect(joinCodeFailure({ ok: null, text: 'the manager did not answer within 15 s' }))

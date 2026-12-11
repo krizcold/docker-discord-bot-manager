@@ -18,7 +18,6 @@ export const WEB_AUTH_MODES: Array<{ mode: WebAuthMode; label: string }> = [
 /** The select's title text. */
 export const WEB_AUTH_TITLE = "Public URL access: Auto detects self-authenticating bots, Managed puts the bot behind the stack's Authelia SSO login (optional MFA), Public disables auth. Applies on the bot's next Update or Build.";
 
-/** setBotWebAuth's texts and showNoAnswer('web auth change', true). */
 export const WEB_AUTH_SAVED = 'Web auth mode saved: applies on the next Update or Build';
 export const WEB_AUTH_NO_ANSWER = "No answer from the manager, so the web auth change can't be confirmed. Check whether it took effect before trying again.";
 

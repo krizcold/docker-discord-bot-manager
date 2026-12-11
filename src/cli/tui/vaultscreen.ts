@@ -90,7 +90,7 @@ export class VaultScreen {
     this.timer = null;
   }
 
-  // loadVault: a failed read keeps the last list and tries again in 10 s.
+  // A failed read keeps the last list and tries again in 10 s.
   async load(): Promise<void> {
     const r = await readVault(this.client);
     if (this.closed) return;
@@ -116,7 +116,7 @@ export class VaultScreen {
     this.render();
   }
 
-  // renderVault, captureVaultEdits and restoreVaultEdits: edits stay on the rows they were made on; a focused dirty row
+  // Edits stay on the rows they were made on; a focused dirty row
   // whose entry is gone or folded keeps the old list until it is left.
   private render(): void {
     const focused = this.focusedRow();

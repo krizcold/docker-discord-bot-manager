@@ -206,7 +206,7 @@ export async function readLastUpdate(): Promise<LastUpdate | null> {
   }
   if (last.state === 'restarting' || last.state === 'pending') {
     const helper = await helperState();
-    if (isLive(helper.status)) return { ...last, state: 'pending', message: 'The recreate is still running; this page reconnects when it finishes.' };
+    if (isLive(helper.status)) return { ...last, state: 'pending', message: "The recreate is still running; when it finishes, the manager's last update shows its outcome." };
     if (helper.status === 'exited' || helper.status === 'dead') {
       const failed = await fromExitedHelper(helper.status === 'dead' ? 1 : helper.exitCode);
       if (failed) return failed;
@@ -627,7 +627,7 @@ async function doManagerUpdate(
   emit('[Update] Recreate launched - waiting for the manager to restart...', 'info');
   if (restartAuthelia) {
     emit("[Update] Authelia's configuration changed, so the recreate also restarts Authelia; that logs every admin session out. " +
-      `This page cannot confirm the restart. If the new Authelia settings do not apply, run on the host:  docker compose -f ${self.composeFile} restart authelia`, 'warning');
+      `The manager checks only that the restart command succeeds; if the new Authelia settings do not apply, run on the host:  docker compose -f ${self.composeFile} restart authelia`, 'warning');
   }
   onRestarting(newHead, { composeFile: self.composeFile, imageId: newImageId });
 
@@ -661,7 +661,7 @@ async function doManagerUpdate(
   }
   if (status !== '' && status !== 'exited' && status !== 'dead') {
     const last = (await helperLogs()).split('\n').filter((l) => l.trim()).pop() ?? 'no output yet';
-    const message = `The recreate is still running (${last}); this page reconnects when it finishes.`;
+    const message = `The recreate is still running (${last}); when it finishes, the manager's last update shows its outcome.`;
     emit(`[Update] ${message}`, 'warning');
     onPending(newHead, message, { composeFile: self.composeFile, imageId: newImageId });
     return { state: 'pending', message };

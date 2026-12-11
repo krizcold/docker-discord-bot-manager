@@ -238,7 +238,6 @@ export class InstallWizard {
     this.say(`can't confirm the source was added: the manager did not answer (${r.text}), and the source is not in the list. Check the list before adding it again.`);
   }
 
-  // showInstallModal: read the source's details, then the form or the detect error.
   async openSource(source: Source): Promise<void> {
     const seq = ++this.seq;
     this.source = source;
@@ -265,7 +264,6 @@ export class InstallWizard {
     if (!this.detectError) void this.checkName();
   }
 
-  // renderInstallModal: the name, the env rows from the hints, the config templates.
   private buildForm(envs: SourceEnvs): void {
     const hints = Array.isArray(envs.vars) ? envs.vars : [];
     this.interactive = envs.interactiveSetup || null;
@@ -302,7 +300,7 @@ export class InstallWizard {
     return { id: this.nextRow++, hint, key: field(key), value: field(value), sensitive: false, mask, vault };
   }
 
-  // toggleEnvVaultDropdown with the key the row was built with; the pick goes in as setEnvInputValue puts it.
+  // A row built from a hint looks up the vault by the hint's key, not the key as typed.
   private pickInto(row: EnvRow): void {
     const key = row.hint?.key ?? row.key.text.trim();
     void this.picker.open(key, (value) => {

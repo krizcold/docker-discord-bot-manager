@@ -170,7 +170,7 @@ describe('m5 the Actions list on the Database screen', () => {
 });
 
 describe('m5 Enable replication', () => {
-  it('the form: a bad number and an empty host send nothing; then one POST with the fields filled and the page text', async () => {
+  it('the form: a bad number and an empty host send nothing; then one POST with the fields filled and the outcome text', async () => {
     const f = routes({ replication: replicationOff() }).on('POST', REPL, enabledBody({ certRotated: true, addressesText: ADDRESSES_APPLIED }));
     const v = await toDb(f);
     await take(v, 'Enable replication');
@@ -282,7 +282,7 @@ describe('m5 Drop slot', () => {
     expect(calls(f, 'DELETE', `${REPL}/slots/smdb_copy_b`)).toHaveLength(1);
   });
 
-  it('a refusal, the NM20 partial text, the page fallback and no answer', async () => {
+  it('a refusal, the NM20 partial text, the fixed text for a refusal with no reason, and no answer', async () => {
     let next: Reply = replRefused(SLOT_STREAMING);
     const f = routes().on('DELETE', `${REPL}/slots/smdb_copy_b`, () => next);
     const v = await toDb(f);
@@ -370,7 +370,7 @@ describe('m5 the seed banner: Cancel and Dismiss', () => {
     ]);
   });
 
-  it('a seed that changes at each round ends after three sends with the page text; another key ends it with nothing more sent', async () => {
+  it('a seed that changes at each round ends after three sends with the seed-changed text; another key ends it with nothing more sent', async () => {
     let round = 0;
     const f = routes({ replica: replicaBody(seedParked()) }).on('DELETE', SEED, () => {
       round++;

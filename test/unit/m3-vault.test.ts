@@ -92,7 +92,7 @@ const vaultReads = (f: Fake) => f.paths().filter((p) => p === 'GET /api/vault').
 const AT = { apiValue: 2, guildKey: 3, guildValue: 4, newKey: 5, newValue: 6, newHidden: 7, d2: 8, d1: 9, mybot: 10 };
 
 describe('m3 vault: reading', () => {
-  it('V opens the vault; groups as the page paints them, hidden values as the masked form only', async () => {
+  it('V opens the vault; standalone, deleted and bot groups with their counts, hidden values as the masked form only', async () => {
     const f = base();
     const v = await openVault(f);
     await v.until('v Standalone (2)');
@@ -169,7 +169,7 @@ describe('m3 vault: reading', () => {
 });
 
 describe('m3 vault: saving', () => {
-  it('a standalone value is saved with the page body; Saved only on the route answer, then the list is read again', async () => {
+  it('a standalone value is saved with a body of only its value; Saved only on the route answer, then the list is read again', async () => {
     const f = base().on('PUT', '/api/vault/standalone/API_KEY', done());
     const v = await openVault(f);
     await v.press(...tabs(AT.apiValue));
@@ -366,7 +366,7 @@ describe('m3 vault: edits across a reload', () => {
     v.unmount();
   });
 
-  it('a reload that drops the focused edited entry is held back with the page text until the row is left', async () => {
+  it('a reload that drops the focused edited entry is held back with a notice until the row is left', async () => {
     const f = base();
     const v = await openVault(f);
     await v.press(...tabs(AT.guildValue));
@@ -383,7 +383,7 @@ describe('m3 vault: edits across a reload', () => {
     v.unmount();
   });
 
-  it('leaving an edited row puts its values back, as the page does; Esc leaves without a question', async () => {
+  it('leaving an edited row puts its values back; Esc leaves without a question', async () => {
     const f = base();
     const v = await openVault(f);
     await v.press(...tabs(AT.guildValue));

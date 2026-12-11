@@ -133,7 +133,7 @@ describe('m5 laneCall', () => {
     expect(await laneCall(f.client, 'b1', 'POST', HANDOVER, {}, OPTS)).toEqual({ kind: 'lost', text: 'the reply was not JSON, HTTP 200' });
   });
 
-  it('turns each answer into the page\'s text (switchRequest :3553, onBotSwitch :3534)', () => {
+  it('turns each lane answer into its outcome text', () => {
     expect(laneOutcome('hand-over', { kind: 'refused', text: '' })).toEqual({ ok: false, text: 'The hand-over was refused' });
     expect(laneOutcome('take-over', { kind: 'question', text: 'Take over now?' })).toEqual({ ok: false, text: 'Take over now?' });
     expect(laneOutcome('keep', { kind: 'done', text: '' })).toEqual({ ok: true, text: 'Done' });
@@ -491,7 +491,7 @@ describe('m5 Keep this machine as the main', () => {
 });
 
 describe('m5 a failed switch read', () => {
-  it('offers no Move action and shows the page\'s text; a generation error shows :3603\'s', async () => {
+  it('with no move read offers no Move action and says so; a generation error shows its own line', async () => {
     let sw: Reply = noAnswer();
     const f = mainRoutes({ bot: mainLaneBot({ mainConflict: undefined }), switch: () => sw });
     const v = await toDb(f, { db: { everyMs: 200 } });

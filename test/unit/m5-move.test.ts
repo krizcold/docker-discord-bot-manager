@@ -152,7 +152,7 @@ describe('m5 Receive a main', () => {
     expect(calls(f, 'POST', RECEIVE)).toEqual([]);
   });
 
-  it('the dialog, Y Y Y sending one POST, the code screen with the page\'s text, then Esc dropping the code', async () => {
+  it('the dialog, Y Y Y sending one POST, the code screen with its text, then Esc dropping the code', async () => {
     const h = held();
     const f = mainRoutes().on('POST', RECEIVE, h.answer);
     const v = await toDb(f);

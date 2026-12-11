@@ -92,7 +92,7 @@ type Asked = { ask: () => void; lost: Said };
 
 type Kind = 'state' | 'memory' | 'connections' | 'replica' | 'replication' | 'switch' | 'backups';
 
-// The panels each layout of showFleetBackups fills.
+// The panels each layout of the screen fills.
 const KINDS: Record<DbLayout, Kind[]> = {
   none: ['state', 'memory'],
   copy: ['state', 'memory', 'replica', 'switch', 'backups'],
@@ -363,7 +363,7 @@ export class DatabaseScreen {
     this.hourTimer.unref?.();
   }
 
-  // restoreFleetBackupFile: the preview, the question, then one POST held until the restore ends.
+  // The preview, the question, then one POST held until the restore ends.
   private async restore(file: string): Promise<void> {
     if (this.busy) return;
     const mine = { text: 'Reading the instances that share this database.', escape: false };
@@ -608,7 +608,7 @@ export class DatabaseScreen {
   }
 
   /**
-   * switchRequest: one lane route through laneCall. A route question is a further dialog, sent again once with
+   * One lane route through laneCall. A route question is a further dialog, sent again once with
    * confirm and its confirmFlag (DELETE with ?confirm=1); an accepted lane waits for its bot:switch frame, keys held.
    */
   private lane(

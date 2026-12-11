@@ -149,7 +149,7 @@ describe('m5 Take over', () => {
 describe('m5 Rejoin as a copy', () => {
   const REJOIN_TEXT = "Rebuild this machine's database as a copy of yundera? A dump of it is kept with the backups first; it holds every change this machine has that yundera lacks.";
 
-  it('recorded: the dialog, Y once with {replaced: true}, the page\'s texts', async () => {
+  it('recorded: the dialog, Y once with {replaced: true}, the outcome texts', async () => {
     let next: Reply = rejoinStarted();
     const f = mainRoutes({ bot: mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } }) }).on('POST', RESEED_STALE, () => next);
     const v = await toDb(f);
@@ -174,7 +174,7 @@ describe('m5 Rejoin as a copy', () => {
     await v.until('The rejoin was refused');
   });
 
-  it('recorded, no answer: the page\'s text, then the check refuses a second rejoin until it ends', async () => {
+  it('recorded, no answer: the no-answer text, then the check refuses a second rejoin until it ends', async () => {
     const f = mainRoutes({ bot: mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } }) }).on('POST', RESEED_STALE, () => noAnswer());
     const v = await toDb(f, { check: { reads: 20, everyMs: 300 } });
     await take(v, 'Rejoin as a copy');
@@ -222,7 +222,7 @@ describe('m5 Rejoin as a copy', () => {
 });
 
 describe('m5 the stale-primary rejoin', () => {
-  it('while the bot runs: the page\'s lines and no form', async () => {
+  it('while the bot runs: the running-bot lines and no form', async () => {
     const f = mainRoutes({ bot: mainLaneBot({}, { status: 'running' }) });
     const v = await toDb(f);
     await take(v, 'Rejoin as a copy (join code)');

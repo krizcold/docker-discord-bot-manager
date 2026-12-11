@@ -124,7 +124,7 @@ describe('m2 fix 1: one install at a time', () => {
     v.unmount();
   });
 
-  it("Esc while the changes are being written closes the form, and the install stops with the page's text", async () => {
+  it("Esc while the changes are being written closes the form, and the install stops with the closed-form text", async () => {
     const f = slowSerialize(base());
     const v = await openForm(f);
     await v.press(...tabs(AT.prefix), '?', ...tabs(5), ENTER, ESC);
@@ -172,7 +172,7 @@ describe('m2 fix 1b: an install left behind by Esc', () => {
 });
 
 describe('m2 fix 1: a reply that is not JSON', () => {
-  it("says can't confirm the bot was created, as the page does", async () => {
+  it("says can't confirm the bot was created when the reply is not JSON", async () => {
     const f = base().on('POST', '/api/bots', refused(502, '<html><body>502 Bad Gateway</body></html>'));
     const v = await openForm(f);
     await v.press(...tabs(AT.install + 3), ENTER);

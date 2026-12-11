@@ -40,7 +40,6 @@ export class ConfigEditor {
     this.changed();
   }
 
-  // showConfigEditor: read the files, then the cards; a failed read shows the route's text and nothing to save.
   async open(): Promise<void> {
     this.state = 'loading';
     this.changed();
@@ -131,7 +130,7 @@ export class ConfigEditor {
     return undefined;
   }
 
-  // saveConfigEditor: the guided forms flushed and their erasures confirmed, the undecryptable copies confirmed, then PUT.
+  // The guided forms flushed and their erasures confirmed, the undecryptable copies confirmed, then PUT.
   private async save(): Promise<ConfigExit> {
     this.state = 'saving';
     this.say(null);

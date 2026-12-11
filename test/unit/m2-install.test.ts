@@ -198,7 +198,7 @@ describe('m2 source details', () => {
     v.unmount();
   });
 
-  it("shows the detect error with the route's text, retries, and continues manually with the page's token row", async () => {
+  it("shows the detect error with the route's text, retries, and continues manually with the generic token row", async () => {
     const f = base().on('GET', '/api/sources/s1/envs', notClonedEnvs());
     const v = await start(f);
     await v.press('i');
@@ -323,7 +323,7 @@ describe('m2 name check', () => {
 });
 
 describe('m2 env rows', () => {
-  it('edits, adds and removes rows as the page does', async () => {
+  it('edits, adds and removes rows', async () => {
     const f = base();
     const v = await openForm(f);
     await v.press(TAB, TAB, TAB, TAB);
@@ -444,7 +444,7 @@ describe('m2 install', () => {
     v.unmount();
   });
 
-  it("refuses an empty name and a bad number with the page's text and sends nothing", async () => {
+  it("refuses an empty name and a bad number with a reason and sends nothing", async () => {
     const f = installRoutes(base()).on('GET', '/api/sources/s1/envs', repoEnvs({
       vars: [envVar({ key: 'SHARDS', inputType: 'number', min: 1, max: 16, step: 1, displayLabel: 'Shard count' })],
       configFiles: [],

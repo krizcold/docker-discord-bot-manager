@@ -101,7 +101,7 @@ describe('m6 web login: the picker', () => {
     v.unmount();
   });
 
-  it('a bot with no webAuth shows Auto as the page does (index.html:1668)', async () => {
+  it('a bot with no webAuth shows Auto as current', async () => {
     const v = await openPicker(manager({ publicUrl: 'https://mybot.example.org' }).f);
     expect(flat(v.frame())).toContain('> Auto (current)');
     v.unmount();
@@ -120,7 +120,7 @@ describe('m6 web login: the picker', () => {
 });
 
 describe('m6 web login: the change', () => {
-  it('a change asks Y with the page words; Y sends one PUT and the outcome reaches the bot screen', async () => {
+  it('a change asks Y first; Y sends one PUT and the outcome reaches the bot screen', async () => {
     const { f, state } = manager();
     f.on('PUT', PUT, () => {
       state.bots = [botRow({ status: 'running', ...URL_BOT, webAuth: 'public' })];
@@ -153,7 +153,7 @@ describe('m6 web login: the change', () => {
     v.unmount();
   });
 
-  it('a refusal shows the route text; no answer and a body that is not JSON give the page text', async () => {
+  it('a refusal shows the route text; no answer and a body that is not JSON give the no-answer text', async () => {
     // bots.ts:2308 (the 400) and :2316 (String(error) of a throw).
     const cases: Array<[Reply, string]> = [
       [refused(400, { success: false, error: "mode must be 'auto', 'managed' or 'public'" }), "mybot: mode must be 'auto', 'managed' or 'public'"],

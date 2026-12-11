@@ -762,7 +762,7 @@ describe('NM22 the delete\'s warning in the terminal and in `dbm bots delete` (R
     return { out, err, code };
   };
 
-  it('a delete that succeeded prints the page\'s text on one line, each body field in its clause', async () => {
+  it('a delete that succeeded prints the removed text on one line, each body field in its clause', async () => {
     const cases: Array<[Record<string, string | boolean>, Record<string, unknown>, string]> = [
       [{}, { vaulted: false, envDeleted: false }, 'Bot removed (data preserved)'],
       [{}, { vaulted: true, envDeleted: false, keptDataDir: '/data/bots/b1' }, 'Bot removed; its data stays in /data/bots/b1, and a new install does not reuse that folder; environment values copied to the vault'],

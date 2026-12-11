@@ -102,7 +102,6 @@ export class EnvEditor {
     this.changed();
   }
 
-  // showEnvEditor: read the env, then the rows; a failed read shows the route's text and nothing to save.
   async open(): Promise<void> {
     this.state = 'loading';
     this.changed();
@@ -121,7 +120,7 @@ export class EnvEditor {
     this.changed();
   }
 
-  // renderEnvRows: groups in the route's order, each group's advanced rows after its others, ungrouped advanced rows last.
+  // Groups in the route's order, each group's advanced rows after its others, ungrouped advanced rows last.
   private build(vars: EditorVar[]): void {
     this.rows = [];
     this.parts = [];
@@ -168,7 +167,7 @@ export class EnvEditor {
     };
   }
 
-  // renderEnvRow and buildEnvRowHtml: a secret is blank; a select keeps an unknown stored value as "(current)".
+  // A secret is blank; a select keeps an unknown stored value as "(current)".
   private hintRow(e: EditorVar): Row {
     const current = e.value !== undefined && e.value !== null ? e.value : e.defaultValue || '';
     let value = e.sensitive ? '' : current;
@@ -249,7 +248,6 @@ export class EnvEditor {
     row.value = field(row.items.map((f) => f.text.trim()).filter((v) => v !== '').join(','));
   }
 
-  // setEnvInputValue for a text row: the value the vault entry holds.
   private pickInto(row: Row): void {
     void this.picker.open(row.vaultKey, (value) => {
       if (!this.rows.includes(row)) return;

@@ -84,14 +84,14 @@ describe('DELETE /:id/fleet-backups/restore-error (N3)', () => {
     expect(stored()).toEqual(NOTICE);
   });
 
-  it('keeps a newer notice than the one the page showed, and says so', async () => {
+  it('keeps a newer notice than the one the client showed, and says so', async () => {
     withNotice();
     const r = await del('a', '2026-10-27T10:00:00.000Z');
     expect(r).toEqual({ status: 409, body: { success: false, error: 'A newer restore notice replaced the one shown, so it was kept; read it, then dismiss it again' } });
     expect(stored()).toEqual(NOTICE);
   });
 
-  it('clears the notice whose time the page sent', async () => {
+  it('clears the notice whose time the client sent', async () => {
     withNotice();
     const r = await del('a', NOTICE.at);
     expect(r).toEqual({ status: 200, body: { success: true, dismissed: true } });

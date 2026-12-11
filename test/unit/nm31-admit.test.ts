@@ -628,7 +628,7 @@ describe('nm31 admit: code review 3', () => {
     unchanged(before);
   });
 
-  it('C13 (code review 3): the variant the page is given is the one admission runs: a main whose URL names another host gets the folder variant', async () => {
+  it('C13 (code review 3): the variant a client is given is the one admission runs: a main whose URL names another host gets the folder variant', async () => {
     await seedMain();
     expect(keptData.newStartVariantOf(containerManager.getBot('a')!)).toBe('main');
     envManager.setEnvVars('a', { DATA_BACKEND_URL: 'postgresql://smdb:pw@db.example:5432/smdb' });

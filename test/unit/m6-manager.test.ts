@@ -296,7 +296,7 @@ describe('m6 manager: U', () => {
     expect(v.posts()).toBe(1);
   });
 
-  it('no answer and a body that is not JSON give the page text (index.html:1163)', async () => {
+  it('no answer and a body that is not JSON say whether the update started cannot be confirmed', async () => {
     const state: { r: Reply } = { r: noAnswer() };
     const f = routes().on('POST', UPDATE, () => state.r);
     const v = await toManager(f);
@@ -325,7 +325,7 @@ describe('m6 manager: the update view', () => {
     return v;
   }
 
-  it('shows the log lines of its opId only, then the restart and pending lines (index.html:1350 to :1357)', async () => {
+  it('shows the log lines of its opId only, then the restart and pending lines', async () => {
     const f = routes();
     const v = await accepted1(f);
     f.emit('manager:log', { opId: 'op-1', line: 'Fetching origin', level: 'info' });
@@ -334,7 +334,7 @@ describe('m6 manager: the update view', () => {
     f.emit('manager:restarting', { opId: 'op-1', target: 'def5678' });
     await v.until('Manager restarting - waiting for it to come back...');
     expect(flat(v.frame())).toContain('Restarting Bot Manager...');
-    f.emit('manager:update-pending', { opId: 'op-1', message: 'The recreate is still running; this page reconnects when it finishes.' });
+    f.emit('manager:update-pending', { opId: 'op-1', message: "The recreate is still running; when it finishes, the manager's last update shows its outcome." });
     await v.until('Recreate still running');
     const text = flat(v.frame());
     expect(text).toContain('Fetching origin');
@@ -342,7 +342,7 @@ describe('m6 manager: the update view', () => {
     expect(text).not.toContain('not ours');
   });
 
-  it('update-complete applied, update-complete failed and update-failed end it as the page does', async () => {
+  it('update-complete applied, update-complete failed and update-failed end it with their toast and line', async () => {
     const cases: Array<[string, Record<string, unknown>, string, string]> = [
       ['manager:update-complete', { state: 'applied', message: 'Update applied without a manager restart.' }, 'Bot Manager updated', 'Update applied without a manager restart.'],
       // noopOutcome's failed state (selfUpdate.ts:535) arrives on update-complete (manager.ts:72).

@@ -192,7 +192,7 @@ describe('m5 the copy layout rows', () => {
     expect(actionRows('copy', {})).toEqual([]);
   });
 
-  it('the lost-answer check reads 20 times, 3 s apart, as the page does', () => {
+  it('the lost-answer check reads 20 times, 3 s apart', () => {
     expect(LOST_CHECK).toEqual({ reads: 20, everyMs: 3000 });
   });
 });
@@ -390,7 +390,7 @@ describe('m5 Add a live copy', () => {
 });
 
 describe('m5 the lost-answer check held by the Session', () => {
-  it('after a lost provision Join and Add refuse on a reopened screen and send nothing; none after the reads gives the page text', async () => {
+  it('after a lost provision Join and Add refuse on a reopened screen and send nothing; none after the reads gives the no-answer text', async () => {
     const f = routes().on('POST', REPLICA, () => noAnswer()).on('POST', JOIN, joinedBody());
     const v = await toDb(f, { reads: 20, everyMs: 300 });
     await take(v, 'Add a live copy');

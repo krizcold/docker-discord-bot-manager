@@ -199,7 +199,6 @@ export function hasDatabaseScreen(bot: Bot): boolean {
   return !!own || !!bot.appHooks;
 }
 
-// databaseButtonHtml's kept.
 export function hasKeptData(bot: Bot): boolean {
   return (!!bot.keptSets && bot.keptSets.length > 0) || !!bot.keptOp;
 }
@@ -366,7 +365,6 @@ export function keptDataLines(bot: Bot): DbLine[] {
 
 export type DbLayout = 'none' | 'copy' | 'main';
 
-// showFleetBackups: the three layouts.
 export function layoutOf(bot: Bot): DbLayout {
   if (!bot.fleetDb && !bot.fleetDbReplica && !bot.fleetDbReplicaSeed && !bot.fleetWorker && !bot.hasDbBackups) return 'none';
   return bot.fleetDb ? 'main' : 'copy';
@@ -432,7 +430,6 @@ export function backupAlertLines(a: BackupAlert | null | undefined, when: When):
 
 const KEPT_WAIT = "Backups wait until this bot's Start on a new database or Put back finishes.";
 
-// backupStatusHtml: the backup lines of one family.
 export function backupStatusLines(f: BackupFamilyStatus | null | undefined, when: When): DbLine[] {
   if (!f) return [];
   const testAlert = f.alerts && f.alerts.test ? [backupTestLine(f, when), ...backupAlertLines(f.alerts.test, when)] : [];
@@ -458,7 +455,6 @@ export function backupStatusLines(f: BackupFamilyStatus | null | undefined, when
   return lines;
 }
 
-// fleetBackupErrorHtml; its Dismiss button is part 3's.
 export function fleetBackupErrorLines(fb: FleetBackupStatus | null | undefined, when: When): DbLine[] {
   return [...(fb?.restoreError ? [err(`${fb.restoreError}.`)] : []), ...backupStatusLines(fb?.main, when)];
 }
@@ -467,7 +463,6 @@ export function copyDumpLines(info: BackupFamilyStatus | null | undefined, when:
   return info ? backupStatusLines(info, when) : [];
 }
 
-// fleetBackupListHtml's empty text.
 export function emptyBackupsText(fb: FleetBackupStatus): string {
   return !fb.enabled
     ? 'Backups are off for this bot: no backup is taken and none is deleted.'
@@ -522,7 +517,7 @@ export function retryingText(page: string, r: { ok: false | null; text: string }
   return r.ok === null ? `${page} (no answer: ${r.text}); retrying.` : `${page}${r.text ? ` (${r.text})` : ''}; retrying.`;
 }
 
-// renderSeedBanner: the seed lines of the main layout; Cancel and Dismiss are M5's.
+// The seed lines of the main layout; Cancel and Dismiss are rows of A Actions.
 export function seedBannerLines(r: Outcome<ReplicaAnswer> | null): DbLine[] {
   if (!r) return [];
   if (r.ok !== true) return [tip(retryingText('Could not read the seed state', r))];
@@ -571,7 +566,7 @@ export function rebuildLines(rebuild: ReplicaAnswer['rebuild']): DbLine[] {
 
 export const REPLICA_CONSENT = 'This copy follows the main and never takes over by itself.';
 
-// renderFleetReplica: the copy layout's lines; every button and form in it is M5's.
+// The copy layout's lines; its actions are rows of A Actions.
 export function replicaLines(r: Outcome<ReplicaAnswer> | null, when: When): DbLine[] {
   if (!r) return [tip('Loading...')];
   if (r.ok !== true) return [err(retryingText("Failed to load the copy's status", r))];
@@ -622,7 +617,7 @@ export function replicaLines(r: Outcome<ReplicaAnswer> | null, when: When): DbLi
   ];
 }
 
-// readAgo in renderFleetReplication: how long ago a machine last read the database list.
+// How long ago a machine last read the database list.
 export function readAgo(seconds: number): string {
   if (seconds < 60) return 'less than a minute ago';
   const minutes = Math.floor(seconds / 60);
@@ -631,13 +626,12 @@ export function readAgo(seconds: number): string {
   return hours < 48 ? `${hours} hours ago` : `${Math.floor(seconds / 86400)} days ago`;
 }
 
-// loginWho in renderFleetReplication: the bot and machine of a login's last read, else its address row's machine.
+// The bot and machine of a login's last read, else its address row's machine.
 export function loginWho(l: MachineLogin): string {
   return l.read ? (l.read.bot === l.read.machine ? l.read.bot : `${l.read.bot} on ${l.read.machine}`) : (l.machine || 'no address listed');
 }
 
-// renderFleetReplication: the main's Replication lines; the Enable form, Apply bound, Drop slot, join code and
-// Disable are M5's.
+// The main's Replication lines; Enable, Apply bound, Drop slot, the join code and Disable are rows of A Actions.
 export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }> | null, when: When): DbLine[] {
   if (!r) return [tip('Loading...')];
   if (r.ok !== true) return [err(retryingText('Failed to load replication status', r))];
@@ -707,7 +701,7 @@ export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }>
   ];
 }
 
-// renderFleetSwitch and switchPanelHtml: the Move lines; every button is M5's.
+// The Move lines; the move actions are rows of A Actions.
 export function switchLines(bot: Bot, r: Outcome<SwitchAnswer> | null): DbLine[] {
   if (!r) return [];
   if (r.ok === null) return [err(`No answer from the manager (${r.text}); the move controls are not shown. Retrying.`)];
@@ -768,7 +762,6 @@ export function moveOutText(root: string | null, botId: string, file: string, te
     + `refused, and a moved- dump restores without one.${rest ? ` ${rest}` : ''}`;
 }
 
-// loadOrphanBackups, with the host folder.
 export function orphanLines(r: Outcome<{ folders?: Array<{ id: string; dumps: number | null; folder: string }> }> | null, root: string | null): string[] {
   if (!r) return [];
   if (r.ok === null) return [`The manager could not list database dumps of removed instances: no answer (${r.text})`];
@@ -814,7 +807,6 @@ export function heldWarningText(bot: Bot | undefined, action: HeldAction): strin
   return `${lead}${note} ${does} ${held.state === 'no' ? 'those changes' : 'any it still holds'}. ${ask}`;
 }
 
-// stateWindowHtml's notes.
 export const KIND_NOTES: Record<string, string> = {
   database: "The manager blocks the bot's database login and closes its open connections, so no process of this bot, on any machine, can write until Running.",
   copy: 'This machine holds a live copy of the database. Only the manager of the machine with the main database can block the login; here the bot is put into maintenance through its own answer.',
@@ -823,14 +815,13 @@ export const KIND_NOTES: Record<string, string> = {
   none: 'This app declares no lifecycle hooks, so Maintenance is not available; Off stops the bot.',
 };
 
-// stateWindowHtml's line under each state.
 export function stateLineFor(state: string, kind: string | null | undefined): string {
   if (state === 'running') return 'The bot runs normally.';
   if (state === 'maintenance') return 'The bot stays online and answers every command with the message below; no module code runs. Members who join get no welcome or auto-role, messages earn no XP, and reminders that fall due fire when maintenance ends.';
   return `The bot is stopped.${kind === 'database' ? " Its database keeps running for backups and copies, with the bot's login blocked." : ''}`;
 }
 
-// migrateHtml: the record and last lines; the button is the screen's M key.
+// The record and last lines; the Migrate action is the screen's M key.
 export function migrateRecordLines(view: MigrateView, when: When): string[] {
   const at = (v: string | number | undefined) => when(typeof v === 'number' ? v : Date.parse(v ?? ''));
   return [
@@ -905,7 +896,6 @@ export function restoreSharersText(r: Outcome<RestorePreview>, botId: string): s
   return `Other instances on this manager share it: ${names.join(', ')}. Each one docker shows running when the restore starts is stopped`;
 }
 
-// restoreFleetBackupFile's question, with the terminal's screen names.
 export function restoreConfirmLines(file: string, sharers: string): string[] {
   const moved = file.startsWith('moved-') ? " This backup was made for a move: restoring it makes this machine's database the main, with a generation above the file's and this database's." : '';
   return [

@@ -308,7 +308,7 @@ describe('m5 J on the Database screen', () => {
     expect(v.session.notice).toBeNull();
   });
 
-  it('no answer, a reply that is not JSON and the time limit show the page text with the reason, and no code screen', async () => {
+  it('no answer, a reply that is not JSON and the time limit show the no-answer text with the reason, and no code screen', async () => {
     let next: () => Reply | Promise<Reply> = () => noAnswer();
     const f = routes(() => next());
     const v = await toDb(f, { db: { limitMs: 300 } });

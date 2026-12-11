@@ -104,7 +104,7 @@ afterAll(async () => {
 });
 
 describe('M8 lane 2: the hook port', () => {
-  it('1. the API, the page and a write answer 404 JSON on the hook port', async () => {
+  it('1. the API, GET / and /index.html, and a write answer 404 JSON on the hook port', async () => {
     for (const [method, url] of [['GET', '/api/bots'], ['GET', '/'], ['GET', '/index.html'], ['PUT', '/api/bots/x/env']]) {
       const r = await call(hook(), method, url);
       expect([method, url, r.status, r.body]).toEqual([method, url, 404, NOT_FOUND]);

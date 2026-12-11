@@ -194,7 +194,7 @@ export class FilesScreen {
     this.confirm = null;
   }
 
-  // showFiles: persistent data first, then each running container.
+  // Persistent data first, then each running container.
   private async readPlaces(): Promise<void> {
     const r = await readContainers(this.client, this.botId, this.containersLimitMs);
     if (this.closed) return;

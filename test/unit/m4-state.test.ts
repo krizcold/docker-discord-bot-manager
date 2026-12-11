@@ -147,7 +147,7 @@ describe('m4 the State screen: reading', () => {
     expect(f.opened).toBe(1);
   });
 
-  it('a refused, unanswered and late read shows the page\'s text and keeps the screen', async () => {
+  it('a refused, unanswered and late read shows its reason and keeps the screen', async () => {
     let answer: 'refuse' | 'none' | 'late' = 'refuse';
     const f = routes(wsFake()).on('GET', `${B}/maintenance`, () => (answer === 'refuse' ? refused(404, { success: false, error: 'Bot not found' }) : answer === 'none' ? noAnswer() : never()));
     const v = await openState(f, { state: { limitMs: 200 } });
@@ -245,7 +245,7 @@ describe('m4 the State screen: changing the state', () => {
     expect(puts(f)).toHaveLength(1);
   });
 
-  it('refused keeps the screen with the route\'s error; no answer shows the page\'s text', async () => {
+  it('refused keeps the screen with the route\'s error; no answer says the change may still be running', async () => {
     let answer: 'busy' | 'none' = 'busy';
     const f = routes(wsFake()).on('PUT', `${B}/maintenance`, () => (answer === 'busy' ? stateBusy() : noAnswer()));
     const v = await openState(f);
@@ -329,7 +329,7 @@ describe('m4 Migrate', () => {
     expect(posts(f, `${B}/migrate`).map((c) => c.body)).toEqual([{ to: 'file' }]);
   });
 
-  it('the POST refused and unanswered, and the GET unanswered, use the page\'s texts', async () => {
+  it('the POST refused and unanswered, and the GET unanswered, each show their text', async () => {
     let post: 'refuse' | 'none' = 'refuse';
     let get: 'ok' | 'none' = 'ok';
     const f = routes(wsFake())

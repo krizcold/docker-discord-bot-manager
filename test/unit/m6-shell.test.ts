@@ -31,7 +31,7 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | 'pending'> {
 }
 
 describe('m6 shell: the command', () => {
-  it('is docker exec -it <container> /bin/sh -c with the page wrapper and no stty line', () => {
+  it('is docker exec -it <container> /bin/sh -c with the bash-or-sh wrapper and no stty line', () => {
     expect(shellCommand('mybot-bot-1', {})).toEqual({ program: 'docker', args: ARGS });
     expect(SHELL_WRAP).toBe('if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi');
     expect(SHELL_WRAP).not.toContain('stty');
@@ -153,7 +153,7 @@ describe('m6 shell: the containers read', () => {
   const path1 = '/api/bots/b1/containers';
   const rows = [{ name: 'mybot-bot-1', state: 'running', status: 'Up 2 hours' }, { name: 'mybot-db-1', state: 'exited', status: 'Exited (0) 1 hour ago' }];
 
-  it('success gives the rows; the running ones are those the page keeps', async () => {
+  it('success gives the rows; the running ones are those whose state contains run', async () => {
     const f = fake().on('GET', path1, ok({ success: true, containers: rows, appName: 'mybot' }));
     const r = await readContainers(f.client, 'b1', 1000);
     expect(r).toEqual({ ok: true, value: rows });

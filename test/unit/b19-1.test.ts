@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -87,7 +87,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as fleetBackupGuards from '../../src/instance/fleetBackupGuards';
 import * as fleetReplication from '../../src/instance/fleetReplication';
-import { enableFleetReplication, disableFleetReplication } from '../../src/instance/fleetReplication';
+import { enableFleetReplication, disableFleetReplication as disableInLane } from '../../src/instance/fleetReplication';
 
 const botDir = path.join(h.dir, 'bots', 'b1b1b1b1-0000-4000-8000-000000000001');
 const dbUrl = 'postgresql://smdb:Db-Secret-0123456789@bot1-fleet-postgres:5432/smdb';
@@ -110,7 +110,15 @@ const writeRegistry = (extra: Record<string, unknown> = {}): void => {
 };
 
 const bot = () => containerManager.getBot('b1b1b1b1-0000-4000-8000-000000000001')!;
-const enable = () => enableFleetReplication(bot(), 'primary.invalid', 15432);
+const lanes = new Set<Promise<unknown>>();
+const tracked = <T>(run: Promise<T>): Promise<T> => {
+  lanes.add(run);
+  run.then(() => lanes.delete(run), () => lanes.delete(run));
+  return run;
+};
+const enable = () => tracked(enableFleetReplication(bot(), 'primary.invalid', 15432));
+const disableFleetReplication = (inst: Parameters<typeof disableInLane>[0]) => tracked(disableInLane(inst));
+let openGate: (() => void) | null = null;
 const ran = (re: RegExp) => h.calls.filter(c => re.test(`${c.args.join(' ')}\n${c.stdin}`));
 const hbaWrites = () => h.calls.filter(c => c.args.join(' ').includes('pg_hba.conf'));
 
@@ -130,6 +138,16 @@ beforeEach(() => {
   h.gate = null;
 });
 
+// A case that failed or timed out may leave its lane running with the busy slot claimed; the next case waits for it.
+afterEach(async () => {
+  openGate?.();
+  openGate = null;
+  await Promise.allSettled([...lanes]);
+  const wasBusy = fleetBackupGuards.isFleetBackupBusy('b1b1b1b1-0000-4000-8000-000000000001');
+  fleetBackupGuards.releaseFleetBackupBusy('b1b1b1b1-0000-4000-8000-000000000001');
+  expect(wasBusy).toBe(false);
+});
+
 afterAll(() => {
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
@@ -137,7 +155,7 @@ afterAll(() => {
 describe('the replication lane is serialized per instance', () => {
   it('refuses a second Enable while the first runs, and the first still finishes', async () => {
     let open!: () => void;
-    h.gate = new Promise<void>(r => { open = r; });
+    h.gate = new Promise<void>(r => { open = r; openGate = r; });
     const first = enable();
     await new Promise(r => setTimeout(r, 30));
     const second = await enable();
@@ -316,7 +334,7 @@ describe('a running bot on its old URL keeps reaching its database', () => {
 
   it('narrows at the next start once the kept client no longer connects without TLS', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, replication: { ...replication, keptPlain: ['10.5.0.7'] } } });
-    const warning = await fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001');
+    const warning = await tracked(fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001'));
     expect(warning).toBeNull();
     expect(hbaWrites()[0].stdin).toBe(fleetReplication.pgHbaContent('smdb'));
     expect(ran(/pg_reload_conf/).length).toBe(1);
@@ -327,7 +345,7 @@ describe('a running bot on its old URL keeps reaching its database', () => {
   it('keeps the line and says so while the client still connects without TLS', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, replication: { ...replication, keptPlain: ['10.5.0.7'] } } });
     h.plainClients = '10.5.0.7';
-    const warning = await fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001');
+    const warning = await tracked(fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001'));
     expect(warning).toMatch(/still connect to the database without TLS/);
     expect(hbaWrites()[0].stdin).toMatch(/10\.5\.0\.7\/32/);
     expect(bot().fleetDb!.replication!.keptPlain).toEqual(['10.5.0.7']);
@@ -336,7 +354,7 @@ describe('a running bot on its old URL keeps reaching its database', () => {
   it('never adds a non-TLS line for an address Enable did not keep', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, replication: { ...replication, keptPlain: ['10.5.0.7'] } } });
     h.plainClients = '10.9.9.9';
-    const warning = await fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001');
+    const warning = await tracked(fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001'));
     expect(warning).toBeNull();
     expect(hbaWrites()[0].stdin).toBe(fleetReplication.pgHbaContent('smdb'));
   });

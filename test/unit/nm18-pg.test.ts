@@ -194,12 +194,13 @@ describe.skipIf(!dockerRuns)('NM18 the whole-bot restore compares counts against
     expect(fenceLines()).toBe('0');
   }, 300000);
 
-  it('PG5 an uploaded backup without a counts file is restored and its totals shown', async () => {
+  it('PG5 an uploaded backup without a counts file is counted from the file, restored and compared', async () => {
     const { id, file } = await arrange('nm18pg5');
     const meta = metaOf(id, file);
     fs.copyFileSync(path.join(backupDir(id), file), path.join(backupDir(id), MOVED));
+    expect(fs.existsSync(path.join(backupDir(id), `${MOVED}.json`))).toBe(false);
     const r = await fleetBackup.restoreFleetBackup(id, MOVED);
     expect(r.success, r.error).toBe(true);
-    expect(r.steps.counts).toEqual({ result: 'unrecorded', tables: meta.tables, rows: meta.rows, text: null });
+    expect(r.steps.counts).toEqual({ result: 'matched', tables: meta.tables, rows: meta.rows, text: null, fromFile: true });
   }, 300000);
 });

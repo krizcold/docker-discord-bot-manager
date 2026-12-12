@@ -28,6 +28,8 @@ const U = 'app';
 const DB = 'app';
 const PW = 'nm34-pg-bot-password';
 const NO_ADMIN_STDERR = 'psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: FATAL:  role "dbm_admin" does not exist';
+// The image's build picks the socket directory (postgres:16-alpine moved it to /run/postgresql); the manager never reads it.
+const withoutSocketDir = (stderr: string) => stderr.replace(/ on socket "\/[^"]*\/(\.s\.PGSQL\.\d+)"/, ' on socket "$1"');
 
 const ok = (r: { status: number | null; out: string; err: string }) => {
   expect(r.status, r.err).toBe(0);
@@ -95,7 +97,7 @@ const clusters: Cluster[] = [];
 afterAll(() => {
   for (const c of clusters) c.remove();
   fs.rmSync(h.dir, { recursive: true, force: true });
-});
+}, 300_000);
 
 describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM34: the reads as the bot role on a cluster with no dbm_admin (Linux with docker)', () => {
   it('PG1: ensureManagerDbRole answers missing-role with NO_ADMIN_ERROR; psql\'s stderr is NO_ADMIN_STDERR; the Off\'s reason is adminFailText of it', async () => {
@@ -105,7 +107,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM34: the reads as
     expect(await ensureManagerDbRole({ container: c.name, user: U })).toEqual({ ok: false, cls: 'missing-role', error: NO_ADMIN_ERROR });
     const r = docker(['exec', '-i', c.name, 'psql', '-U', 'dbm_admin', '-d', 'postgres', '-tA', '-c', 'SELECT 1']);
     expect(r.status).not.toBe(0);
-    expect(r.err).toBe(NO_ADMIN_STDERR);
+    expect(withoutSocketDir(r.err)).toBe(withoutSocketDir(NO_ADMIN_STDERR));
     expect(adminFailText(NO_ADMIN_ERROR)).toBe(NO_ADMIN_OFF_REASON);
   }, 240_000);
 

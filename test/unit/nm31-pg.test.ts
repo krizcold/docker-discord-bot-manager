@@ -80,7 +80,7 @@ const clusters: Cluster[] = [];
 afterAll(() => {
   for (const c of clusters) c.remove();
   fs.rmSync(h.dir, { recursive: true, force: true });
-});
+}, 300_000);
 
 describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM31 part 2: the generation read of A20 against a real Postgres 16 (Linux with docker)', () => {
   it('PG5 (the read half): an old cluster gives missingLogin dbm_meta, and readGenerationAsAdmin reads no table', async () => {

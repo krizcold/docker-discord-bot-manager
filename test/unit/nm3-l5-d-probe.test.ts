@@ -46,12 +46,12 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { ensureClientImage, ensureProbeCert, mainProbe, probeFailureText, readAddresses, unreachableText } from '../../src/instance/fleetJoin';
+import { ensureClientImage, ensureProbeCert, mainProbe, noteListReadSql, probeFailureText, readAddresses, unreachableText } from '../../src/instance/fleetJoin';
 import { COPY_SESSION_OPTIONS } from '../../src/instance/dbLogin';
 import { GEN_READ_SQL } from '../../src/instance/switchSql';
 import { FIXTURE_FP, FIXTURE_PEM, fakeJoin } from './join-fake';
 
-const instance = { id: 'b1', sanitizedName: 'b1', fleetLogin: { password: 'Own-Machine-Secret-01' } } as any;
+const instance = { id: 'b1', sanitizedName: 'b1', displayName: 'B1 bot', fleetLogin: { password: 'Own-Machine-Secret-01' } } as any;
 const fp16 = FIXTURE_FP.slice(0, 16);
 const certFile = path.join(h.dir, 'bots', 'b1', 'fleet-join', `${fp16}.crt`);
 const mount = `${path.resolve(h.dir).replace(/\\/g, '/')}/bots/b1/fleet-join/${fp16}.crt:/primary-ca.crt:ro`;
@@ -176,10 +176,27 @@ describe('readAddresses', () => {
     await read([]);
     expect(h.execs[0].args).toEqual(['rm', '-f', 'b1-fleet-join-list']);
     const a = h.spawns[0].args;
-    expect(a.slice(0, a.length - 3)).toEqual(['run', '--rm', '--name', 'b1-fleet-join-list', '-e', 'PGPASSWORD', '-v', mount,
+    expect(a.slice(0, a.length - 5)).toEqual(['run', '--rm', '--name', 'b1-fleet-join-list', '-e', 'PGPASSWORD', '-v', mount,
       '--entrypoint', 'psql', 'postgres:16-alpine', '-X', dsn, '-v', 'ON_ERROR_STOP=1', '-Atc']);
-    expect(a.at(-3)).toContain('FROM smdb_manager.addresses a');
-    expect(a.slice(-2)).toEqual(['-c', GEN_READ_SQL]);
+    expect(a.at(-5)).toContain('FROM smdb_manager.addresses a');
+    expect(a.slice(-4)).toEqual(['-c', GEN_READ_SQL, '-c', noteListReadSql('B1 bot', 'B1 bot')]);
+  });
+
+  it('a trailing DO line of the note leaves the list and the generation as they read without it', async () => {
+    const list = JSON.stringify([row()]);
+    h.run.out = `${list}\n3|m|2026-12-12T20:05:00Z\nDO\n`;
+    const withDo = await readAddresses(instance, fakeJoin(), FIXTURE_PEM);
+    h.run.out = `${list}\n3|m|2026-12-12T20:05:00Z\n`;
+    const without = await readAddresses(instance, fakeJoin(), FIXTURE_PEM);
+    expect(withDo).toEqual(without);
+    expect(withDo).toMatchObject({ ok: true, generation: 3 });
+    expect(withDo.ok && withDo.addresses).toHaveLength(1);
+  });
+
+  it('a main without the generation table stops psql before the note, and the list still reads', async () => {
+    h.run = { code: 3, out: JSON.stringify([row()]), err: 'psql:/dev/stdin:1: ERROR:  relation "smdb_manager.generation" does not exist\n' };
+    const r = await readAddresses(instance, fakeJoin(), FIXTURE_PEM);
+    expect(r).toMatchObject({ ok: true, generation: 0 });
   });
 
   it('keeps a valid row with its slot, the trimmed certificate and a default machine name', async () => {
@@ -196,5 +213,29 @@ describe('readAddresses', () => {
     const badCert = '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----';
     const r = await read([null, row({ port: 0 }), row({ port: 65536 }), row({ slot: 'Bad-slot' }), row({ cert: badCert }), row({ host: 'kept.invalid' })]);
     expect(r).toEqual({ ok: true, addresses: [{ host: 'kept.invalid', port: 5432, slot: 'fleet_a', cert: pemBare, machine: 'm1' }] });
+  });
+});
+
+describe('noteListReadSql', () => {
+  it('sends each name as the hex of its printable form, so a name holding $$ or a quote cannot end the block', () => {
+    const accented = String.fromCharCode(0xe9);
+    const sql = noteListReadSql("m$$x'y", `Bot $$ ${accented}t${accented}`);
+    expect(sql.split('$$')).toHaveLength(3);
+    expect(sql).not.toContain("'y");
+    const hex = (s: string) => Buffer.from(s, 'utf-8').toString('hex');
+    expect(sql).toContain(`pg_catalog.decode('${hex("m$$x'y")}', 'hex')`);
+    expect(sql).toContain(`pg_catalog.decode('${hex('Bot $$ t')}', 'hex')`);
+  });
+
+  it('never waits for a synchronous standby, bounds its lock wait and swallows every error after both are set', () => {
+    const sql = noteListReadSql('m', 'b');
+    const sync = sql.indexOf("set_config('synchronous_commit', 'local', true)");
+    const lock = sql.indexOf("set_config('lock_timeout', '5s', true)");
+    const inner = sql.indexOf('  BEGIN\n');
+    expect(sync).toBeGreaterThan(0);
+    expect(lock).toBeGreaterThan(sync);
+    expect(inner).toBeGreaterThan(lock);
+    expect(sql.indexOf('EXCEPTION WHEN OTHERS THEN NULL;')).toBeGreaterThan(sql.indexOf('PERFORM smdb_manager.note_list_read('));
+    expect(sql).toContain("IF pg_catalog.to_regprocedure('smdb_manager.note_list_read(text, text)') IS NOT NULL THEN");
   });
 });

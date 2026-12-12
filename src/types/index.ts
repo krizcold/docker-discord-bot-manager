@@ -291,6 +291,7 @@ export interface MachineLoginStatus {
   machine: string | null;              // the machine name of its address row
   address: string | null;              // host:port of its address row
   client: string | null;               // the address streaming on its slot
+  read: { machine: string; bot: string; at: string; agoSeconds: number } | null; // its last recorded list read
 }
 
 // The main this instance joined with a join code. The code itself is a record secret (encrypted at rest); the

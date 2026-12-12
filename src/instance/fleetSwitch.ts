@@ -25,7 +25,7 @@ import { backupDir, DM_RETRY_MS, utcText } from './backupFiles';
 import {
   BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveModeText,
   parseGenRow, parseReceiveMark, parseRestoreState, raiseSql, RECEIVE_MARK_READ_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkVerdict, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, RestoreState, TAKEOVER_ROLE_RE,
-  SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript,
+  SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript, LIST_READS_ENSURE_SQL,
 } from './switchSql';
 import { FleetDbConflict, FleetDbFormerMain, FleetDbHandover, FleetDbReplaced, FleetDbReplicaRecord, FleetDbSwitchNotice, InstanceConfig, JoinAddress, MaintenanceHeld, MaintenanceRecord, OwnerDm } from '../types';
 
@@ -2111,6 +2111,12 @@ function stepError(inst: InstanceConfig, step: string, what: string, error: stri
   if (error) console.warn(`[Switch] ${inst.displayName}: ${what} (${error}); the manager tries again every 5 minutes`);
 }
 
+/** NM68: the record of list reads made on a main whose manager was updated; a database that has it gets no write. */
+export async function ensureListReads(inst: InstanceConfig, t: Target, db: string): Promise<void> {
+  const r = await metaSql(t, db, LIST_READS_ENSURE_SQL);
+  stepError(inst, 'reads', 'the record of when machines read the database list could not be set up', r.ok ? '' : failText(r));
+}
+
 type PeerFailure = { state: 'unread' | 'failed'; reason: string };
 /** NM53: the peer check's standing failures per bot and step, for the view; a step its pass did not reach is cleared. */
 const peerFailures = new Map<string, Map<string, PeerFailure>>();
@@ -2473,6 +2479,7 @@ async function peerChecks(inst: InstanceConfig, t: Target, mine: number, systemI
         syncLogged.set(inst.id, error);
         if (error) console.warn(`[Switch] ${inst.displayName}: the list of this database's copies could not be written (${error}); the manager tries again every 5 minutes`);
       }
+      await ensureListReads(inst, t, db.db);
       await machineLoginsCheck(inst, t);
     }
     for (const peer of await ownPeers(inst)) {

@@ -197,7 +197,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM9 the shard clai
     expect(seen).toEqual({ pg4v3: { shards: true, clock: true, shape: 'claims' }, pg4v2: { shards: false, clock: false, shape: 'claims' } });
   }, 180000);
 
-  it('PG5 a whole-bot restore of a v3 bot renumbers above the live floor and expires every restored claim; the manager writes its five tables, smdb_manager.addresses among them (Y1)', async () => {
+  it('PG5 a whole-bot restore of a v3 bot renumbers above the live floor and expires every restored claim; the manager writes its seven tables, smdb_manager.addresses among them (Y1)', async () => {
     const id = `nm9pg5${process.pid}`;
     makeDb('pg5', V3(10000), `SELECT setval('smdb_data.claim_seq', 5); ${row('g3', 3)} ${row('g5', 5)} ${shard(1, 0, 3, 50000)} ${shard(1, 1, 5, 50000)}`);
     register(id, 'pg5');
@@ -222,8 +222,10 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM9 the shard clai
     const after = countsOf('pg5');
     const data = (counts: Record<string, number>) => Object.fromEntries(Object.entries(counts).filter(([name]) => name.startsWith('smdb_data.')));
     expect(compareCounts(data(meta.counts), data(after)).text).toBe('');
-    expect(Object.keys(after).filter(name => !name.startsWith('smdb_data.'))).toEqual(['smdb_manager.addresses', 'smdb_manager.copies', 'smdb_manager.generation', 'smdb_manager.handover', 'smdb_manager.received']);
+    expect(Object.keys(after).filter(name => !name.startsWith('smdb_data.'))).toEqual(['smdb_manager.addresses', 'smdb_manager.copies', 'smdb_manager.generation', 'smdb_manager.handover', 'smdb_manager.list_reads', 'smdb_manager.list_reads_since', 'smdb_manager.received']);
     expect(after['smdb_manager.generation']).toBe(1);
+    expect(after['smdb_manager.list_reads']).toBe(0);
+    expect(after['smdb_manager.list_reads_since']).toBe(1);
   }, 300000);
 
   it('PG6 a live v3 database and a v2 dump: T11, nothing dropped or changed, the fence lifted', async () => {

@@ -3117,11 +3117,27 @@
         : !l.canLogin ? 'closed (replication was disabled)'
         : l.slotState === 'active' ? (l.client ? `streaming from ${l.client}` : 'streaming')
         : l.slotState === 'absent' ? 'no slot' : 'not connected';
+      const readAgo = seconds => {
+        if (seconds < 60) return 'less than a minute ago';
+        const minutes = Math.floor(seconds / 60);
+        if (minutes < 120) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`;
+        const hours = Math.floor(seconds / 3600);
+        return hours < 48 ? `${hours} hours ago` : `${Math.floor(seconds / 86400)} days ago`;
+      };
+      const loginWho = l => l.read ? (l.read.bot === l.read.machine ? l.read.bot : `${l.read.bot} on ${l.read.machine}`) : (l.machine || 'no address listed');
+      const loginRead = (l, reads) => l.own ? ''
+        : l.read ? `last read the database list ${readAgo(l.read.agoSeconds)}`
+        : reads && reads.state === 'recorded' ? `no read of the database list recorded since ${new Date(reads.since).toLocaleString()}` : '';
+      const reads = live && live.reads;
+      const readsHtml = !reads || reads.state === 'recorded' ? ''
+        : reads.state === 'none' ? '<div class="env-tip">This database does not record yet when each machine last read the database list.</div>'
+        : `<div class="env-tip" style="color:var(--warning);">When each machine last read the database list could not be read (${escapeHtml(reads.reason || 'no reason given')}).</div>`;
       const loginsHtml = !live ? ''
         : !Array.isArray(live.logins) ? '<div class="env-tip" style="color:var(--warning);">The machine logins could not be read.</div>'
-        : '<div class="env-tip" style="margin-top:6px;"><b>Machine logins</b></div>' + live.logins.map(l => {
+        : '<div class="env-tip" style="margin-top:6px;"><b>Machine logins</b></div>' + readsHtml + live.logins.map(l => {
             const removeBtn = l.own ? '' : ` <button class="btn btn-secondary btn-small" onclick="removeMachineLogin('${botId}', ${jsArg(l.login)})" title="Block this login, end its sessions, drop its slot and take its address off the list">Remove</button>`;
-            return `<div class="env-tip">${escapeHtml(l.machine || 'no address listed')} (${escapeHtml(l.login)})${l.own ? ' (this machine)' : ''}: ${escapeHtml(loginState(l))}${removeBtn}</div>`;
+            const read = loginRead(l, reads);
+            return `<div class="env-tip">${escapeHtml(loginWho(l))} (${escapeHtml(l.login)})${l.own ? ' (this machine)' : ''}: ${escapeHtml(loginState(l))}${read ? '; ' + escapeHtml(read) : ''}${removeBtn}</div>`;
           }).join('');
       const keepTip = live && live.slotWalKeep === '-1'
         ? ` - <span style="color:var(--warning)">WAL retention UNBOUNDED</span> <button class="btn btn-secondary btn-small" onclick="applyFleetReplBound('${botId}')">Apply 4096 MB bound</button>`
@@ -3327,7 +3343,7 @@
       }
     }
 
-    // A needsConfirm answer (the login streams now) asks its question and repeats with confirm.
+    // A needsConfirm answer (the login streams now, read the list within a day, or its last read can't be shown) asks its question and repeats with confirm.
     async function removeMachineLogin(botId, login) {
       const url = `/bots/${botId}/fleet-replication/logins/${encodeURIComponent(login)}`;
       try {

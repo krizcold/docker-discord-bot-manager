@@ -44,9 +44,9 @@ import { createBotRoutes } from '../../src/webui/routes/bots';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { COPY_SESSION_OPTIONS } from '../../src/instance/dbLogin';
-import { getJoinCode, removeCopyLogin as removeInLane, renewJoinCode as renewInLane } from '../../src/instance/fleetReplication';
+import { getFleetReplicationStatus, getJoinCode, removeCopyLogin as removeInLane, renewJoinCode as renewInLane } from '../../src/instance/fleetReplication';
 import { REMOVE_BLOCK_SQL, ROLE_SETTINGS_RESET_SQL } from '../../src/instance/switchSql';
-import { lane, resetLane } from './nm22-lane-fake';
+import { lane, LIST_READS_OLD, resetLane } from './nm22-lane-fake';
 import http from 'http';
 import { AddressInfo } from 'net';
 import { Client } from '../../src/cli/client';
@@ -1100,5 +1100,221 @@ describe('NM22 the delete\'s warning in the terminal and in `dbm bots delete` (R
       expect(r.err).toBe(`dbm: request failed: ${body.error}\n`);
       expect(r.code).toBe(1);
     }
+  });
+});
+
+const N_C = 'smdb_copy_cccccccccccccccccccccccccccccccc';
+const N_D = 'smdb_copy_dddddddddddddddddddddddddddddddd';
+const N_READ = { login: A, machine: 'y.example.net', bot: 'SMDB Test', readAt: '2026-12-12T20:00:00Z', agoSeconds: 300 };
+const nReads = (reads: unknown[], since = '2026-12-01T00:00:00Z', sinceSeconds = 1000000) => JSON.stringify({ since, sinceSeconds, reads });
+const N_LOST = "A machine whose login is removed no longer learns this database's new addresses. Remove it?";
+const N_RECENT = `SMDB Test on y.example.net uses the login ${A}; its manager last read this database's list of databases 5 minutes ago (2026-12-12 20:00 UTC), so that machine most likely still uses this database. Removing its login stops those reads: that machine no longer learns this database's new addresses, and only its own Database window shows the error. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`;
+const READS_CALL = 'FROM smdb_manager.list_reads_since';
+
+describe("NM68 Remove asks first for a login whose machine read the list within a day, or whose last read can't be shown", () => {
+  it('a read 5 minutes ago: asks, naming the bot, the machine and the time, and changes nothing', async () => {
+    lane.listReads = nReads([N_READ]);
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: false, needsConfirm: true, error: N_RECENT });
+    expect(block()).toBeUndefined();
+    expect(callOf(READS_CALL)!.args).toContain('-U dbm_meta -d smdb');
+    expect(callOf(READS_CALL)!.args).toContain(`WHERE login = '${A}'`);
+  });
+
+  it('a read 23 hours and 59 minutes ago still asks; 24 hours ago goes on', async () => {
+    lane.listReads = nReads([{ ...N_READ, agoSeconds: 86399 }]);
+    expect((await removeCopyLogin(bot(), A, false)).needsConfirm).toBe(true);
+    resetLane(); lane.slotActive = 'false'; lane.slotStates = ['false', 'absent'];
+    lane.listReads = nReads([{ ...N_READ, agoSeconds: 86400 }]);
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: true, text: DONE });
+  });
+
+  it('a read 25 hours ago goes on as before', async () => {
+    lane.listReads = nReads([{ ...N_READ, agoSeconds: 90000 }]);
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: true, text: DONE });
+  });
+
+  it('no row on a record begun over a day ago goes on as before', async () => {
+    lane.listReads = LIST_READS_OLD;
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: true, text: DONE });
+  });
+
+  it("no row on a record begun under a day ago (a restore, a push or an update): asks, saying the manager can't confirm", async () => {
+    lane.listReads = nReads([], '2026-12-12T10:00:00Z', 1200);
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: false, needsConfirm: true, error: `This database has recorded when each machine last read its list of databases only since 2026-12-12 10:00 UTC, so the manager can't confirm whether a machine still uses the login ${A}. ${N_LOST}` });
+    expect(block()).toBeUndefined();
+  });
+
+  it("the record missing (an older main): asks, saying the manager can't confirm", async () => {
+    lane.rules.push({ match: READS_CALL, code: 1, err: 'ERROR:  relation "smdb_manager.list_reads" does not exist\nLINE 4: ...\n' });
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: false, needsConfirm: true, error: `This database does not record yet when each machine last read its list of databases, so the manager can't confirm whether a machine still uses the login ${A}. ${N_LOST}` });
+  });
+
+  it("the read failing or answering another shape: asks, with the reason", async () => {
+    lane.rules.push({ match: READS_CALL, code: 1, err: 'ERROR:  out of shared memory\n' });
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: false, needsConfirm: true, error: `The manager can't confirm whether a machine still uses the login ${A}: reading when it last read this database's list of databases failed (out of shared memory). ${N_LOST}` });
+    resetLane(); lane.slotActive = 'false'; lane.slotStates = ['false', 'absent'];
+    lane.listReads = '{"since": null}';
+    expect((await removeCopyLogin(bot(), A, false)).error).toBe(`The manager can't confirm whether a machine still uses the login ${A}: reading when it last read this database's list of databases failed (the database answered in a form the manager does not read). ${N_LOST}`);
+  });
+
+  it('a streaming login with a read: one question, the stream one, with the read sentence and the read names where no address row names it', async () => {
+    lane.slotActive = 'true';
+    lane.client = '10.0.0.9';
+    lane.listReads = nReads([{ ...N_READ, agoSeconds: 4 * 86400 }]);
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: false, needsConfirm: true, error: `The machine with the login ${A} streams from this database now (SMDB Test on y.example.net). Its manager last read this database's list of databases 4 days ago (2026-12-12 20:00 UTC). Removing its login ends that stream, drops its slot and takes its address off the list: its copy stops following this database, and other machines stop listing it within an hour. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?` });
+  });
+
+  it('a streaming login whose record is unreadable: the stream question as before, naming the client address', async () => {
+    lane.slotActive = 'true';
+    lane.client = '10.0.0.9';
+    lane.rules.push({ match: READS_CALL, code: 1, err: 'ERROR:  out of shared memory\n' });
+    expect((await removeCopyLogin(bot(), A, false)).error).toBe(`The machine with the login ${A} streams from this database now (10.0.0.9). Removing its login ends that stream, drops its slot and takes its address off the list: its copy stops following this database, and other machines stop listing it within an hour. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`);
+  });
+
+  const READ_ROW_DELETE = `IF to_regclass('smdb_manager.list_reads') IS NOT NULL THEN\n    DELETE FROM smdb_manager.list_reads WHERE login = '${A}';`;
+  it('confirm true reads nothing of the record and removes, deleting its row only after the login is dropped', async () => {
+    lane.listReads = nReads([N_READ]);
+    expect(await removeCopyLogin(bot(), A, true)).toEqual({ success: true, text: DONE });
+    expect(callOf(READS_CALL)).toBeUndefined();
+    expect(callOf(`DELETE FROM smdb_manager.addresses WHERE slot = '${SA}'`)!.args).not.toContain('list_reads');
+    const rowAt = indexOf(READ_ROW_DELETE);
+    expect(rowAt).toBeGreaterThan(indexOf(`DROP ROLE IF EXISTS "${A}"`));
+    expect(lane.calls[rowAt].args).toContain('-U dbm_meta -d smdb');
+  });
+
+  it('a Remove that stops at DROP ROLE keeps the login\'s recorded read', async () => {
+    lane.listReads = nReads([N_READ]);
+    lane.rules.push({ match: 'DROP ROLE IF EXISTS', code: 1, err: `ERROR:  role "${A}" cannot be dropped because some objects depend on it\nDETAIL:  1 object in database smdb\n` });
+    expect((await removeCopyLogin(bot(), A, true)).success).toBe(false);
+    expect(indexOf(`DROP ROLE IF EXISTS "${A}"`)).toBeGreaterThan(-1);
+    expect(callOf(READ_ROW_DELETE)).toBeUndefined();
+  });
+
+  it('pressing Remove again on a login an earlier Remove blocked goes on without the read question, its read 5 minutes old', async () => {
+    lane.listReads = nReads([N_READ]);
+    lane.roleBlocked = 'true';
+    expect(await removeCopyLogin(bot(), A, false)).toEqual({ success: true, text: DONE });
+    expect(callOf(READS_CALL)).toBeUndefined();
+    const admission = callOf("SELECT 'login|'");
+    expect(admission).toBeDefined();
+    expect(`${admission!.args} ${admission!.stdin}`).toContain("NOT r.rolcanlogin OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid AND m.roleid = pg_catalog.to_regrole('smdb_copies'))");
+  });
+
+  it('a blocked login that still streams gets the stream question', async () => {
+    lane.roleBlocked = 'true';
+    lane.slotActive = 'true';
+    lane.client = '10.0.0.9';
+    expect((await removeCopyLogin(bot(), A, false)).error).toContain(`The machine with the login ${A} streams from this database now (10.0.0.9).`);
+  });
+
+  it('a streaming login with an address row and a read: the question names the bot and the machine from the read', async () => {
+    lane.slotActive = 'true';
+    lane.client = '10.0.0.9';
+    lane.addresses = JSON.stringify([{ slot: SA, machine: 'y.example.net', host: 'a.invalid', port: 15433 }]);
+    lane.listReads = nReads([N_READ]);
+    expect((await removeCopyLogin(bot(), A, false)).error).toContain(`The machine with the login ${A} streams from this database now (SMDB Test on y.example.net). Its manager last read`);
+  });
+
+  it('the route answers the recent-read question with needsConfirm, and confirm true goes through', async () => {
+    lane.listReads = nReads([N_READ]);
+    expect(await removeRoute(A, { confirm: false })).toEqual({ status: 200, body: { success: false, needsConfirm: true, error: N_RECENT } });
+    expect(await removeRoute(A, { confirm: true })).toEqual({ status: 200, body: { success: true, text: DONE } });
+  });
+});
+
+describe('NM68 the status read gives each login its last list read', () => {
+  const logins = JSON.stringify([OWN, A, N_C].map(login => ({ login, member: true, canLogin: true, slot: null, active: null, walStatus: null, client: null })));
+  it('recorded: the start of the record, and each login\'s read, none for the own login or a login without a row', async () => {
+    lane.logins = logins;
+    lane.listReads = nReads([N_READ, { ...N_READ, login: OWN }]);
+    const live = (await getFleetReplicationStatus(bot(), { probeEndpoint: false })).live!;
+    expect(live.reads).toEqual({ state: 'recorded', since: '2026-12-01T00:00:00Z' });
+    expect(live.logins!.map(l => [l.login, l.read])).toEqual([[OWN, null], [A, { machine: 'y.example.net', bot: 'SMDB Test', at: '2026-12-12T20:00:00Z', agoSeconds: 300 }], [N_C, null]]);
+    expect(callOf(READS_CALL)!.args).toContain('-U dbm_meta -d smdb');
+  });
+  it('a missing record answers none, and a failed read answers unread with the reason; the logins still list', async () => {
+    lane.logins = logins;
+    lane.rules.push({ match: READS_CALL, code: 1, err: 'ERROR:  relation "smdb_manager.list_reads_since" does not exist\n', once: true });
+    const none = (await getFleetReplicationStatus(bot(), { probeEndpoint: false })).live!;
+    expect(none.reads).toEqual({ state: 'none' });
+    expect(none.logins!.every(l => l.read === null)).toBe(true);
+    lane.rules.push({ match: READS_CALL, code: 1, err: 'ERROR:  permission denied for table list_reads\n', once: true });
+    const unread = (await getFleetReplicationStatus(bot(), { probeEndpoint: false })).live!;
+    expect(unread.reads).toEqual({ state: 'unread', reason: 'permission denied for table list_reads' });
+    expect(unread.logins).toHaveLength(3);
+  });
+});
+
+describe('NM68 the Machine logins lines on the page and in the terminal', () => {
+  const SINCE = '2026-12-12T20:05:00Z';
+  const states = [
+    tLogin({ login: OWN, own: true, slot: null, machine: 'main.example', read: null }),
+    tLogin({ machine: null, read: { machine: 'SMDB Test', bot: 'SMDB Test', at: '2026-12-12T20:00:00Z', agoSeconds: 300 } }),
+    tLogin({ login: T_LOGIN_B, machine: null, read: { machine: 'SMDB Test', bot: 'SMDB Test', at: '2026-12-09T20:00:00Z', agoSeconds: 3 * 86400 + 60 } }),
+    tLogin({ login: N_C, slotState: 'kept', machine: null, read: null }),
+    tLogin({ login: N_D, slotState: 'active', client: '100.64.0.7', machine: 'y.example.net', read: { machine: 'y.example.net', bot: 'SMDB Test', at: '2026-12-12T19:53:00Z', agoSeconds: 720 } }),
+  ];
+  const withReads = (logins: unknown, reads: unknown) => {
+    const r = tReplication(logins) as any;
+    if (reads !== undefined) r.live.reads = reads;
+    return r;
+  };
+  const pageLines = async (logins: unknown, reads: unknown) => {
+    const p = page(['renderFleetReplication'], [{ success: true, replication: withReads(logins, reads) }]);
+    await p.ctx.renderFleetReplication('m');
+    const all = lines(p.els['fleet-replication-body'].innerHTML as string);
+    return all.slice(all.indexOf('Machine logins'), all.findIndex(l => l.startsWith('Join code:')));
+  };
+  const termLines = (logins: unknown, reads: unknown) => {
+    const all = replicationLines({ ok: true, value: { replication: withReads(logins, reads) as never } }, () => 'then').map(l => l.text);
+    return all.slice(all.indexOf('Machine logins'));
+  };
+  const expected = (since: string) => [
+    'Machine logins',
+    `main.example (${OWN}) (this machine): no slot`,
+    `SMDB Test (${A}): no slot; last read the database list 5 minutes ago`,
+    `SMDB Test (${T_LOGIN_B}): no slot; last read the database list 3 days ago`,
+    `no address listed (${N_C}): not connected; no read of the database list recorded since ${since}`,
+    `SMDB Test on y.example.net (${N_D}): streaming from 100.64.0.7; last read the database list 12 minutes ago`,
+  ];
+
+  it('the four states and the own line, with the record begun at a time', async () => {
+    expect(await pageLines(states, { state: 'recorded', since: SINCE })).toEqual(expected(new Date(SINCE).toLocaleString()));
+    expect(termLines(states, { state: 'recorded', since: SINCE })).toEqual(expected('then'));
+  });
+
+  it('the record missing or unreadable: one line under the heading, and no read part on a login without a read', async () => {
+    const two = [states[1], states[3]];
+    const tail = [`SMDB Test (${A}): no slot; last read the database list 5 minutes ago`, `no address listed (${N_C}): not connected`];
+    const none = ['Machine logins', 'This database does not record yet when each machine last read the database list.', ...tail];
+    expect(await pageLines(two, { state: 'none' })).toEqual(none);
+    expect(termLines(two, { state: 'none' })).toEqual(none);
+    const unread = ['Machine logins', 'When each machine last read the database list could not be read (permission denied for table list_reads).', ...tail];
+    expect(await pageLines(two, { state: 'unread', reason: 'permission denied for table list_reads' })).toEqual(unread);
+    expect(termLines(two, { state: 'unread', reason: 'permission denied for table list_reads' })).toEqual(unread);
+    expect(replicationLines({ ok: true, value: { replication: withReads(two, { state: 'unread', reason: 'x' }) as never } }, () => 'then').find(l => l.text.startsWith('When each machine'))!.error).toBe(true);
+  });
+
+  it('a status from an older manager, with no record at all: the lines as before', async () => {
+    const old = [tLogin({ machine: 'copy-a' })];
+    expect(await pageLines(old, undefined)).toEqual(['Machine logins', `copy-a (${A}): no slot`]);
+    expect(termLines(old, undefined)).toEqual(['Machine logins', `copy-a (${A}): no slot`]);
+  });
+
+  it('the page and the terminal give the same words at each boundary of the time', async () => {
+    for (const s of [59, 60, 119 * 60, 120 * 60, 47 * 3600, 48 * 3600]) {
+      const one = [tLogin({ read: { machine: 'm', bot: 'b', at: '2026-12-12T20:00:00Z', agoSeconds: s } })];
+      expect(await pageLines(one, { state: 'recorded', since: SINCE })).toEqual(termLines(one, { state: 'recorded', since: SINCE }));
+    }
+  });
+
+  it('the terminal\'s Remove rows name the login\'s bot and machine as the list does', () => {
+    const read = { replication: { ok: true as const, value: { replication: withReads(states, { state: 'recorded', since: SINCE }) as never } } };
+    expect(actionRows('main', read).filter(r => r.kind === 'remove-login').map(r => r.label)).toEqual([
+      `Remove the login ${A} (SMDB Test)`,
+      `Remove the login ${T_LOGIN_B} (SMDB Test)`,
+      `Remove the login ${N_C}`,
+      `Remove the login ${N_D} (SMDB Test on y.example.net)`,
+    ]);
   });
 });

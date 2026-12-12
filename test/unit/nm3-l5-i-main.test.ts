@@ -79,6 +79,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { addressTableSql, enableFleetReplication as enableInLane, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
+import { LIST_READS_DDL_SQL } from '../../src/instance/switchSql';
 import { FIXTURE_PEM } from './join-fake';
 
 const dbUrl = 'postgresql://smdb:Db-Secret,%25x@m-fleet-postgres:5432/smdb?sslmode=no-verify';
@@ -143,8 +144,8 @@ describe('Enable: the address script', () => {
     expect(addressScript()).toContain("DELETE FROM smdb_manager.addresses WHERE slot IS NULL AND NOT (host = 'new.invalid' AND port = 15432);");
   });
 
-  it('with nothing moved the grants lead to the delete of other own rows, then the insert (NM22 R10)', () => {
-    expect(addressTableSql('main.invalid', 15432, 'pem', 'main.invalid')).toContain("GRANT SELECT ON smdb_manager.addresses TO smdb_copies, dbm_work;\nDELETE FROM smdb_manager.addresses WHERE slot IS NULL AND NOT (host = 'main.invalid' AND port = 15432);\nINSERT INTO smdb_manager.addresses");
+  it('with nothing moved the grants and the list read record (NM68) lead to the delete of other own rows, then the insert (NM22 R10)', () => {
+    expect(addressTableSql('main.invalid', 15432, 'pem', 'main.invalid')).toContain("GRANT SELECT ON smdb_manager.addresses TO smdb_copies, dbm_work;\n" + LIST_READS_DDL_SQL + "DELETE FROM smdb_manager.addresses WHERE slot IS NULL AND NOT (host = 'main.invalid' AND port = 15432);\nINSERT INTO smdb_manager.addresses");
   });
 });
 

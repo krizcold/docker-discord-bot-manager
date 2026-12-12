@@ -39,14 +39,17 @@ import { certFingerprint, decodeJoinCode, sqlLiteral } from '../../src/config/jo
 import * as containerManager from '../../src/docker/containerManager';
 import { clusterPsql, runCall } from '../../src/instance/dbLogin';
 import {
-  DROP_ADDRESS_SQL, addressTakenText, addressUpsertSql, ensureCopyLogin, joinBlockedText, mainProbe, parseAddressTaken, primarySql,
+  ADDRESS_READ_SQL, DROP_ADDRESS_SQL, addressTakenText, addressUpsertSql, ensureCopyLogin, joinBlockedText, mainProbe, noteListReadSql, parseAddressTaken, primarySql,
   readAddresses, registerAddress,
 } from '../../src/instance/fleetJoin';
 import { getJoinCode, pgHbaContent, removeCopyLogin as removeInLane, renewJoinCode as renewInLane } from '../../src/instance/fleetReplication';
 import { scramSha256Verifier } from '../../src/config/secretText';
 import { fenceHbaScript, metaTransactionSql, restoreLists, runFleetDump } from '../../src/instance/fleetBackup';
 import { machineLoginsCheck, ownPeersSql } from '../../src/instance/fleetSwitch';
-import { COPY_ROLES_READ_SQL, DISABLE_CLOSE_SQL, JOIN_LOGIN, REMOVE_BLOCK_SQL, copyGroupEnsureSql, copyLogin, copySlot } from '../../src/instance/switchSql';
+import {
+  COPY_ROLES_READ_SQL, DISABLE_CLOSE_SQL, GEN_READ_SQL, JOIN_LOGIN, LIST_READS_ENSURE_SQL, REMOVE_BLOCK_SQL, copyGroupEnsureSql, copyLogin, copySlot, ensureGenerationSql,
+  machineNameOf,
+} from '../../src/instance/switchSql';
 import { InstanceConfig } from '../../src/types';
 import { enableAddressStep, enableRoleStep } from './nm22-enable';
 import { type Cluster, docker, dockerRuns, provisionedCluster } from './pg-cluster';
@@ -139,6 +142,8 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM22 the machine l
   const memberships = (name: string) => admin(`SELECT pg_get_userbyid(roleid) || '|' || admin_option || '|' || inherit_option || '|' || set_option || '|' || pg_get_userbyid(grantor) FROM pg_auth_members WHERE member = '${name}'::regrole ORDER BY 1;`);
   // Member of smdb_copies, LOGIN, no password and no setting (pg_authid).
   const blockState = (login: string) => admin(`SELECT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid AND m.roleid = 'smdb_copies'::regrole) || '|' || r.rolcanlogin || '|' || (r.rolpassword IS NULL AND NOT EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setrole = r.oid)) FROM pg_authid r WHERE r.rolname = '${login}';`);
+  // A login with a read under a day old makes Remove ask first (NM68), which these rows do not test.
+  const recentReads = (login: string) => admin(`SELECT count(*) FROM smdb_manager.list_reads WHERE login = '${login}' AND read_at > now() - interval '1 day';`, U);
   const fnAcl = (fn: string, db: string, run: (sql: string, db: string) => string = admin) => run(`SELECT pg_get_userbyid(p.proowner) || '|' || p.prosecdef || '|' || array_to_string(p.proconfig, ';') || '|' || (SELECT string_agg(pg_get_userbyid(a.grantee) || ':' || a.privilege_type, ',' ORDER BY pg_get_userbyid(a.grantee) COLLATE "C", a.privilege_type) FROM aclexplode(p.proacl) a) FROM pg_proc p WHERE p.oid = '${fn}'::regprocedure;`, db);
   const addressRows = () => admin("SELECT host || '|' || port || '|' || coalesce(slot, '') || '|' || machine FROM smdb_manager.addresses ORDER BY 1;", U).split('\n').filter(Boolean);
   const asLogin = (login: string, password: string, args: string[], container = MAIN) => {
@@ -167,7 +172,10 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM22 the machine l
     writeHba(pgHbaContent(U));
     const addresses = await enableAddressStep(MAIN, U, gateway, PORT, pem.trim(), 'main');
     expect(addresses.ok, addresses.stderr).toBe(true);
-    const copy = (letter: string) => ({
+    // The record starts two days back, so a login without a recent read is removed without NM68's question.
+    ok(main.psql('dbm_meta', "UPDATE smdb_manager.list_reads_since SET since = now() - interval '2 days';", U));
+    expect(admin("SELECT (since < now() - interval '1 day')::text FROM smdb_manager.list_reads_since;", U)).toBe('true');
+    const copy =(letter: string) => ({
       id: COPIES[letter], sanitizedName: `nm22-pg-${letter}`, displayName: `NM22 ${letter}`, titleName: `NM22 ${letter}`, status: 'stopped',
       sourceType: 'git', sourceUrl: 'https://example.invalid/fake/super-modular-discord-bot', envVars: {},
       createdAt: '2026-11-15T00:00:00.000Z', updatedAt: '2026-11-15T00:00:00.000Z', fleetLogin: { password: ownPassword(letter) },
@@ -278,6 +286,7 @@ RESET ROLE;`);
       if (callText(call).includes(endSessionsText(D))) afterBlock = blockState(D);
       return pass();
     };
+    expect(recentReads(D)).toBe('0');
     try {
       expect(await removeCopyLogin(bot(MAIN_ID), D, false)).toEqual({ success: true, text: doneText(D) });
     } finally {
@@ -491,6 +500,7 @@ CREATE AGGREGATE "${A}".json_agg(json) (SFUNC = "${A}".shadow_step, STYPE = json
     const mintedC = await ensureCopyLogin(bot(COPIES.c), code(), pem);
     expect(mintedC, JSON.stringify(mintedC)).toMatchObject({ ok: true, minted: { kind: 'created' } });
     ok(main.psql(U, `CREATE TABLE public.nm22_left (x int);\nGRANT SELECT ON public.nm22_left TO ${C};`, U));
+    expect(recentReads(C)).toBe('0');
     expect(await removeCopyLogin(bot(MAIN_ID), C, false)).toEqual({ success: false, error: `The login ${C} is blocked (it cannot log in, and other machines stop listing it within an hour), but it was not dropped: Postgres still records 1 object in database ${U}. That is a right the bot's own login granted it in the bot's database, as a grant or a default privilege, which only the bot's login can take back. Press Remove again once it is revoked.` });
     expect(blockState(C)).toBe('false|false|true');
     ok(main.psql(U, `REVOKE SELECT ON public.nm22_left FROM ${C};\nDROP TABLE public.nm22_left;`, U));
@@ -728,7 +738,8 @@ INSERT INTO smdb_manager.addresses (host, port, slot, cert, machine) VALUES
     const opens = newPassword !== JOIN_PW && asLogin(JOIN_LOGIN, newPassword, ['psql', '-qAt', '-d', sqlConn(JOIN_LOGIN), '-c', 'SELECT 1']).status === 0;
 
     expect(blockState(C)).toBe('true|true|false');
-    const remove = await underHeldAlter(C, () => removeCopyLogin(bot(MAIN_ID), C, false));
+    expect(recentReads(C)).toBe('0');
+    const remove =await underHeldAlter(C, () => removeCopyLogin(bot(MAIN_ID), C, false));
     const left = admin(`SELECT count(*) FROM pg_roles WHERE rolname = '${C}';`) === '0' ? 'dropped' : blockState(C);
 
     expect({
@@ -768,5 +779,139 @@ INSERT INTO smdb_manager.addresses (host, port, slot, cert, machine) VALUES
       .toEqual({ enable: expected, disable: expected, a: 'true|true|false', join: 'true' });
     // The closed line's count form leaves out a session that was gone already (pg_terminate_backend answers false).
     expect(admin("SELECT 'closed|' || pg_catalog.count(*) FILTER (WHERE pg_catalog.pg_terminate_backend(p, 1)) FROM (VALUES (2147483000)) v(p);")).toBe('closed|0');
+  }, 120000);
+
+  // NM68 PG-R1 to PG-R8: the list read record. They run last and in order; PG15 removed login C, PG-R1 mints it
+  // again with its own password (ownPassword('c')), and PG-R5 removes it.
+  const readRow = (login: string) => admin(`SELECT machine || '|' || bot || '|' || to_char(read_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') FROM smdb_manager.list_reads WHERE login = '${login}';`, U);
+  const meta = (sql: string, db = U) => ok(main.psql('dbm_meta', sql, db));
+  const readAsC = async () => {
+    const listed = await readAddresses(bot(COPIES.c), code(), pem);
+    expect(listed.ok, JSON.stringify(listed)).toBe(true);
+    if (listed.ok) {
+      expect(listed.addresses.some(a => a.slot === null)).toBe(true);
+      expect(listed.generation).toBeGreaterThanOrEqual(1);
+    }
+  };
+
+  it('NM68 PG-R1: the record is on the main after Enable\'s address step, note_list_read as dbm_meta with EXECUTE only to smdb_copies, and the start row', async () => {
+    expect(admin(`SELECT count(*) FROM pg_roles WHERE rolname = '${C}';`)).toBe('0');
+    // PG16's role step set the join login's password back to JOIN_PW after PG15's New join code.
+    expect(asLogin(JOIN_LOGIN, JOIN_PW, ['psql', '-qAt', '-d', sqlConn(JOIN_LOGIN), '-c', 'SELECT 1']).status).toBe(0);
+    const mintedC = await ensureCopyLogin(bot(COPIES.c), code(), pem);
+    expect(mintedC, JSON.stringify(mintedC)).toMatchObject({ ok: true, minted: { kind: 'created' } });
+    meta(ensureGenerationSql('main'));
+    expect(fnAcl('smdb_manager.note_list_read(text, text)', U)).toBe('dbm_meta|true|search_path=pg_catalog, pg_temp|dbm_meta:EXECUTE,smdb_copies:EXECUTE');
+    expect(admin("SELECT count(*) FROM smdb_manager.list_reads_since WHERE since <= now();", U)).toBe('1');
+    expect(admin("SELECT string_agg(c.relname || ':' || a.privilege_type, ',') FROM pg_class c, aclexplode(c.relacl) a WHERE c.relname IN ('list_reads', 'list_reads_since') AND c.relnamespace = 'smdb_manager'::regnamespace AND (a.grantee = 0 OR a.grantee IN ('smdb_copies'::regrole, 'smdb_join'::regrole, 'app'::regrole));", U)).toBe('');
+    // dbm_work takes the dump's snapshot and counts; COUNTS_SQL reads every table of the schema.
+    expect(ok(main.psql('dbm_work', "SELECT (SELECT count(*) FROM smdb_manager.list_reads) || '|' || (SELECT count(*) FROM smdb_manager.list_reads_since);", U))).toMatch(/^\d+\|1$/);
+  }, 120000);
+
+  it('NM68 PG-R7: psql prints the DO tag after the generation line, and readAddresses reads the list and the generation past it', async () => {
+    const r = await primarySql(bot(COPIES.c), code(), pem, 'list', ADDRESS_READ_SQL, GEN_READ_SQL, noteListReadSql(machineNameOf(bot(COPIES.c)), 'NM22 c'));
+    expect(r.ok, r.stderr).toBe(true);
+    const lines = r.stdout.trim().split('\n');
+    expect(lines[lines.length - 1]).toBe('DO');
+    expect(lines[lines.length - 2]).toMatch(/^\d+\|main\|/);
+    await readAsC();
+  }, 120000);
+
+  it('NM68 PG-R2: a read as C writes C\'s row with the main\'s clock, a second read moves it, and other roles can neither call the function nor read the table', async () => {
+    await readAsC();
+    const first = readRow(C);
+    expect(first).toMatch(/^NM22 c\|NM22 c\|\d{4}-/);
+    pause(1100);
+    await readAsC();
+    const second = readRow(C);
+    expect(second > first).toBe(true);
+    // A writes only its own row, whatever it sends.
+    ok(main.psql(A, "SELECT smdb_manager.note_list_read('as a', 'as a');", U));
+    expect(readRow(A)).toMatch(/^as a\|as a\|/);
+    expect(readRow(C)).toBe(second);
+    for (const role of [JOIN_LOGIN, U, 'dbm_work']) {
+      const call = main.psql(role, "SELECT smdb_manager.note_list_read('x', 'y');", U);
+      expect(call.status).not.toBe(0);
+      expect(call.err).toContain('ERROR:  permission denied for function note_list_read');
+    }
+    for (const role of [JOIN_LOGIN, U, A]) {
+      const sel = main.psql(role, 'SELECT count(*) FROM smdb_manager.list_reads;', U);
+      expect(sel.status).not.toBe(0);
+      expect(sel.err).toContain('ERROR:  permission denied for table list_reads');
+    }
+    const bad = main.psql(A, "SELECT smdb_manager.note_list_read('', 'y');", U);
+    expect(bad.err).toContain('smdb-read: the machine name is not 1 to 64 printable characters');
+  }, 120000);
+
+  it('NM68 PG-R4: a note that fails inside the main (EXECUTE revoked) leaves the read\'s answer as it was and writes no row; under a read-only default the exempt session still notes', async () => {
+    const before = readRow(C);
+    meta('REVOKE EXECUTE ON FUNCTION smdb_manager.note_list_read(text, text) FROM smdb_copies;');
+    try {
+      pause(1100);
+      await readAsC();
+      expect(readRow(C)).toBe(before);
+    } finally {
+      meta('GRANT EXECUTE ON FUNCTION smdb_manager.note_list_read(text, text) TO smdb_copies;');
+    }
+    admin(`ALTER DATABASE ${U} SET default_transaction_read_only = on;`);
+    try {
+      pause(1100);
+      await readAsC();
+      expect(readRow(C) > before).toBe(true);
+    } finally {
+      admin(`ALTER DATABASE ${U} RESET default_transaction_read_only;`);
+    }
+  }, 120000);
+
+  it('NM68 PG-R8 (design review finding 1): with a synchronous standby named that never connects, the read still answers at once and its note commits locally', async () => {
+    const before = readRow(C);
+    admin("ALTER SYSTEM SET synchronous_standby_names = 'nm68_nobody';");
+    admin('SELECT pg_reload_conf();');
+    pause(1000);
+    try {
+      pause(1100);
+      const started = Date.now();
+      await readAsC();
+      expect(Date.now() - started).toBeLessThan(30000);
+      expect(readRow(C) > before).toBe(true);
+    } finally {
+      admin('ALTER SYSTEM RESET synchronous_standby_names;');
+      admin('SELECT pg_reload_conf();');
+      pause(1000);
+    }
+  }, 120000);
+
+  it('NM68 PG-R3: with the function dropped (a main of an older manager), the read as C still returns the list and the generation; the tick\'s ensure makes it again and then writes nothing', async () => {
+    meta('DROP FUNCTION smdb_manager.note_list_read(text, text);');
+    await readAsC();
+    const made = ok(main.psql('dbm_meta', LIST_READS_ENSURE_SQL, U));
+    expect(made).toContain('CREATE FUNCTION');
+    expect(fnAcl('smdb_manager.note_list_read(text, text)', U)).toBe('dbm_meta|true|search_path=pg_catalog, pg_temp|dbm_meta:EXECUTE,smdb_copies:EXECUTE');
+    const rowVersion = () => admin("SELECT xmin::text FROM pg_proc WHERE oid = 'smdb_manager.note_list_read(text, text)'::regprocedure;", U);
+    const version = rowVersion();
+    expect(ok(main.psql('dbm_meta', LIST_READS_ENSURE_SQL, U))).toBe('');
+    expect(rowVersion()).toBe(version);
+  }, 120000);
+
+  it('NM68 PG-R5: Remove of C asks first after its recent read, and with confirm deletes its row with the login', async () => {
+    await readAsC();
+    const asked = await removeCopyLogin(bot(MAIN_ID), C, false);
+    expect(asked).toMatchObject({ success: false, needsConfirm: true });
+    expect(asked.error).toMatch(new RegExp(`^NM22 c uses the login ${C}; its manager last read this database's list of databases less than a minute ago \\(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\)`));
+    expect(readRow(C)).not.toBe('');
+    expect(await removeCopyLogin(bot(MAIN_ID), C, true)).toEqual({ success: true, text: doneText(C) });
+    expect(readRow(C)).toBe('');
+  }, 120000);
+
+  it('NM68 PG-R6: the restore\'s meta transaction on a fresh database makes both tables, the start row and the function', async () => {
+    admin('CREATE DATABASE nm68_r6 OWNER app;');
+    try {
+      admin('GRANT CONNECT, CREATE ON DATABASE nm68_r6 TO dbm_meta; GRANT CONNECT ON DATABASE nm68_r6 TO dbm_work;');
+      meta(`BEGIN;\n${metaTransactionSql('')}COMMIT;\n`, 'nm68_r6');
+      expect(admin("SELECT (to_regclass('smdb_manager.list_reads') IS NOT NULL)::text || '|' || (SELECT count(*) FROM smdb_manager.list_reads) || '|' || (SELECT count(*) FROM smdb_manager.list_reads_since);", 'nm68_r6')).toBe('true|0|1');
+      expect(fnAcl('smdb_manager.note_list_read(text, text)', 'nm68_r6')).toBe('dbm_meta|true|search_path=pg_catalog, pg_temp|dbm_meta:EXECUTE,smdb_copies:EXECUTE');
+    } finally {
+      admin('DROP DATABASE IF EXISTS nm68_r6 WITH (FORCE);');
+    }
   }, 120000);
 });

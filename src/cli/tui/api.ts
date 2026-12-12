@@ -1231,14 +1231,18 @@ export interface MachineLogin {
   machine?: string | null;
   address?: string | null;
   client?: string | null;
+  read?: { machine: string; bot: string; at: string; agoSeconds: number } | null;
 }
+
+/** When each machine last read the database list, as the main records it. */
+export type ListReadsState = { state: 'recorded'; since: string } | { state: 'none' } | { state: 'unread'; reason?: string };
 
 export interface ReplicationStatus {
   enabled?: boolean;
   disablingSince?: string;
   publicHost?: string;
   hostPort?: number;
-  live?: { sslOn?: boolean; slots?: ReplicationSlot[]; slotWalKeep?: string; logins?: MachineLogin[] };
+  live?: { sslOn?: boolean; slots?: ReplicationSlot[]; slotWalKeep?: string; logins?: MachineLogin[]; reads?: ListReadsState };
   reachability?: { ok?: boolean; unchecked?: boolean; error?: string; ageSeconds?: number };
   probeError?: string;
 }

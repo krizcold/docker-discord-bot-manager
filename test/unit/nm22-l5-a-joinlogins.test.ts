@@ -144,7 +144,7 @@ describe('NM22 L5 a: the status read of the machine logins', () => {
     lane.logins = JSON.stringify([noSlot]);
     lane.addresses = JSON.stringify([{ slot: OTHER_SLOT, machine: null, host: 'b.invalid', port: 15433 }]);
     expect((await status()).live!.logins).toEqual([
-      { login: OTHER, own: false, member: true, canLogin: true, slot: null, slotState: 'absent', machine: '', address: 'b.invalid:15433', client: null },
+      { login: OTHER, own: false, member: true, canLogin: true, slot: null, slotState: 'absent', machine: '', address: 'b.invalid:15433', client: null, read: null },
     ]);
   });
 

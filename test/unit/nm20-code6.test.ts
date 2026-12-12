@@ -288,6 +288,18 @@ describe('NM20 part 6: the push (R3.6, X1, Y1, Y6, Z5, U2, U7)', () => {
     expect(run('meta').input).not.toMatch(/save_order|save_acks/);
     expect(run('meta').input).toContain('INSERT INTO smdb_manager.received ');
   });
+  it('NM68: a dump with the list read record pushes: its rows are not written back, and counts and checksums leave both tables out', async () => {
+    g.meta = metaDump(entry('addresses', ADDR_COLS, [addressRow('main.example', 5433)]), GENERATION, RECEIVED,
+      entry('list_reads', 'login, machine, bot, read_at', [`smdb_copy_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ty.example.net\tSMDB Test\t${TS}`]), entry('list_reads_since', 'one_row, since', [`t\t${TS}`]));
+    fs.writeFileSync(path.join(DIR, `${FILE}.json`), JSON.stringify({ file: FILE, takenAt: 1, family: 'main', kind: 'safety', inRecovery: false, dataAt: null, dbBytes: 1, counts: { '"public"."t"': 3, 'smdb_manager.list_reads': 1, 'smdb_manager.list_reads_since': 1 }, tables: 3, rows: 5 }));
+    answers.sums = ok(`${SUM}\nchecksum|smdb_manager.list_reads|ffffffffffffffffffffffffffffffff\n`);
+    const r = await push('a', CODE);
+    expect(r.success).toBe(true);
+    expect(run('meta').input).not.toContain('INSERT INTO smdb_manager.list_reads (login, machine, bot, read_at)');
+    expect(run('meta').input).not.toContain('INSERT INTO smdb_manager.list_reads_since (one_row, since)');
+    expect(run('meta').input).not.toContain('y.example.net');
+    expect(run('meta').input).toContain('INSERT INTO smdb_manager.received ');
+  });
   it('W11, U2 part 4: the sender resets its own database as dbm_admin on postgres before the dump', async () => {
     expect((await push('a', CODE)).success).toBe(true);
     const [reset] = execs('IS_TEMPLATE false');

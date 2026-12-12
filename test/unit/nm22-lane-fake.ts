@@ -11,6 +11,8 @@ import { rolesReadAnswer } from './roles-fake';
 export interface Rule { match: string | RegExp; code?: number; out?: string; err?: string; once?: boolean; hang?: boolean }
 export interface Call { args: string; stdin: string }
 
+export const LIST_READS_OLD = '{"since" : "2026-11-01T00:00:00Z", "sinceSeconds" : 3456000, "reads" : []}';
+
 export const lane = {
   calls: [] as Call[],
   rules: [] as Rule[],
@@ -18,8 +20,9 @@ export const lane = {
   cert: FIXTURE_PEM,
   joinExists: true,
   ownExists: true,
-  /** The admission read of Remove: role exists | slot state | client. */
+  /** The admission read of Remove: role exists | blocked | slot state | client. */
   roleExists: 'true',
+  roleBlocked: 'false',
   slotActive: 'absent',
   client: '',
   /** Answers of the slot state read, in order; 'absent' once they run out. */
@@ -28,6 +31,8 @@ export const lane = {
   holders: '',
   logins: '[]',
   addresses: '[]',
+  /** NM68: the list read record's answer; by default recorded for over a day, with no read. */
+  listReads: LIST_READS_OLD,
   slots: '',
   dockerCalls: 0,
 };
@@ -40,6 +45,7 @@ export function resetLane(): void {
   lane.joinExists = true;
   lane.ownExists = true;
   lane.roleExists = 'true';
+  lane.roleBlocked = 'false';
   lane.slotActive = 'absent';
   lane.client = '';
   lane.slotStates = [];
@@ -47,6 +53,7 @@ export function resetLane(): void {
   lane.holders = '';
   lane.logins = '[]';
   lane.addresses = '[]';
+  lane.listReads = LIST_READS_OLD;
   lane.slots = '';
   lane.dockerCalls = 0;
 }
@@ -72,7 +79,7 @@ function answer(text: string): { code: number; out: string; err: string; hang?: 
   if (roles !== null) return { code: 0, out: roles, err: '' };
   if (text.includes('cat /var/lib/postgresql/data/server.crt')) return lane.cert ? { code: 0, out: lane.cert, err: '' } : { code: 1, out: '', err: 'cat: no such file' };
   if (text.includes("WHERE line LIKE '%")) return { code: 0, out: '0\n', err: '' };
-  if (text.includes("SELECT 'login|'")) return { code: 0, out: `login|${lane.roleExists}|${lane.slotActive}|${lane.client}\n`, err: '' };
+  if (text.includes("SELECT 'login|'")) return { code: 0, out: `login|${lane.roleExists}|${lane.roleBlocked}|${lane.slotActive}|${lane.client}\n`, err: '' };
   if (text.includes("SELECT 'blocked|'")) return { code: 0, out: BLOCK_OUT, err: '' };
   if (text.includes("SELECT 'renewed'")) return { code: 0, out: RENEW_OUT, err: '' };
   if (text.includes("rolname = 'smdb_join';")) return { code: 0, out: lane.joinExists ? '1\n' : '0\n', err: '' };
@@ -82,6 +89,7 @@ function answer(text: string): { code: number; out: string; err: string; hang?: 
   if (text.includes('pg_catalog.count(pg_catalog.pg_terminate_backend')) return { code: 0, out: '0\n', err: '' };
   if (text.includes("'member', EXISTS")) return { code: 0, out: `${lane.logins}\n`, err: '' };
   if (text.includes('string_agg(DISTINCT pg_catalog.pg_get_userbyid(s.setrole)')) return { code: 0, out: `${lane.holders}\n`, err: '' };
+  if (text.includes('FROM smdb_manager.list_reads_since')) return { code: 0, out: `${lane.listReads}\n`, err: '' };
   if (text.includes("current_setting('ssl')")) return { code: 0, out: `on||${lane.slots}|4096MB\n`, err: '' };
   if (text.includes("to_regclass('smdb_manager.addresses') IS NULL")) return { code: 0, out: `${lane.addresses}\n`, err: '' };
   if (text.includes('FROM pg_roles WHERE rolname')) return { code: 0, out: '1\n', err: '' };

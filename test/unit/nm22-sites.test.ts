@@ -534,10 +534,10 @@ describe('NM22 the status read lists the machine logins (3.11, R4)', () => {
     lane.addresses = JSON.stringify([{ slot: 'fleet_standby_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', machine: 'copy-b', host: 'b.invalid', port: 15433 }]);
     const s = await getFleetReplicationStatus(bot(), { probeEndpoint: false });
     expect(s.live!.logins).toEqual([
-      { login: OWN, own: true, member: true, canLogin: true, slot: null, slotState: 'absent', machine: null, address: null, client: null },
-      { login: OTHER, own: false, member: true, canLogin: true, slot: 'fleet_standby_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', slotState: 'active', machine: 'copy-b', address: 'b.invalid:15433', client: '10.0.0.7' },
-      { login: 'smdb_copy_cccccccccccccccccccccccccccccccc', own: false, member: false, canLogin: false, slot: 'fleet_standby_cccccccccccccccccccccccccccccccc', slotState: 'lost', machine: null, address: null, client: null },
-      { login: 'smdb_copy_dddddddddddddddddddddddddddddddd', own: false, member: true, canLogin: false, slot: 'fleet_standby_dddddddddddddddddddddddddddddddd', slotState: 'kept', machine: null, address: null, client: null },
+      { login: OWN, own: true, member: true, canLogin: true, slot: null, slotState: 'absent', machine: null, address: null, client: null, read: null },
+      { login: OTHER, own: false, member: true, canLogin: true, slot: 'fleet_standby_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', slotState: 'active', machine: 'copy-b', address: 'b.invalid:15433', client: '10.0.0.7', read: null },
+      { login: 'smdb_copy_cccccccccccccccccccccccccccccccc', own: false, member: false, canLogin: false, slot: 'fleet_standby_cccccccccccccccccccccccccccccccc', slotState: 'lost', machine: null, address: null, client: null, read: null },
+      { login: 'smdb_copy_dddddddddddddddddddddddddddddddd', own: false, member: true, canLogin: false, slot: 'fleet_standby_dddddddddddddddddddddddddddddddd', slotState: 'kept', machine: null, address: null, client: null, read: null },
     ]);
     expect(sqlTexts().some(t => t.includes("'member', EXISTS") && t.includes('-U dbm_admin -d postgres'))).toBe(true);
   });

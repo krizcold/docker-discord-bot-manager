@@ -420,6 +420,20 @@ export function replicaLines(r: Outcome<ReplicaAnswer> | null, when: When): DbLi
   ];
 }
 
+// readAgo in renderFleetReplication: how long ago a machine last read the database list.
+export function readAgo(seconds: number): string {
+  if (seconds < 60) return 'less than a minute ago';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 120) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`;
+  const hours = Math.floor(seconds / 3600);
+  return hours < 48 ? `${hours} hours ago` : `${Math.floor(seconds / 86400)} days ago`;
+}
+
+// loginWho in renderFleetReplication: the bot and machine of a login's last read, else its address row's machine.
+export function loginWho(l: MachineLogin): string {
+  return l.read ? (l.read.bot === l.read.machine ? l.read.bot : `${l.read.bot} on ${l.read.machine}`) : (l.machine || 'no address listed');
+}
+
 // renderFleetReplication (:2829): the main's Replication lines; the Enable form, Apply bound, Drop slot, join code and
 // Disable are M5's.
 export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }> | null, when: When): DbLine[] {
@@ -467,9 +481,19 @@ export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }>
     : !l.canLogin ? 'closed (replication was disabled)'
       : l.slotState === 'active' ? (l.client ? `streaming from ${l.client}` : 'streaming')
         : l.slotState === 'absent' ? 'no slot' : 'not connected';
+  const reads = live && live.reads;
+  const loginRead = (l: MachineLogin) => l.own ? ''
+    : l.read ? `last read the database list ${readAgo(l.read.agoSeconds)}`
+      : reads && reads.state === 'recorded' ? `no read of the database list recorded since ${when(Date.parse(reads.since))}` : '';
+  const readsLines: DbLine[] = !reads || reads.state === 'recorded' ? []
+    : reads.state === 'none' ? [tip('This database does not record yet when each machine last read the database list.')]
+      : [err(`When each machine last read the database list could not be read (${reads.reason || 'no reason given'}).`)];
   const loginLines: DbLine[] = !live ? []
     : !Array.isArray(live.logins) ? [err('The machine logins could not be read.')]
-      : [tip('Machine logins'), ...live.logins.map((l) => tip(`${l.machine || 'no address listed'} (${l.login})${l.own ? ' (this machine)' : ''}: ${loginState(l)}`))];
+      : [tip('Machine logins'), ...readsLines, ...live.logins.map((l) => {
+        const read = loginRead(l);
+        return tip(`${loginWho(l)} (${l.login})${l.own ? ' (this machine)' : ''}: ${loginState(l)}${read ? `; ${read}` : ''}`);
+      })];
   const keepTip = live && live.slotWalKeep === '-1' ? ' - WAL retention UNBOUNDED' : live && live.slotWalKeep ? ` - WAL bound ${live.slotWalKeep}` : '';
   const dbState = live ? (live.sslOn ? '' : ' - ssl not active yet, restart the instance') : rep.probeError ? ` - could not read the database (${rep.probeError})` : ' - database not running';
   return [

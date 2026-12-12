@@ -1,6 +1,6 @@
 import { Bot, LaneResult, laneName, Outcome, ProvisionBody, ReplicaStatus, ReplicationStatus, SwitchAnswer } from './api';
 import { CodeField } from './codes';
-import { DbLayout } from './dbtext';
+import { DbLayout, loginWho } from './dbtext';
 import { editField, Field, field, FieldKey, showField } from './field';
 import { wrap } from './install';
 
@@ -159,7 +159,10 @@ function mainRows(reads: ActionReads): ActionRow[] {
   }
   // Remove on every machine login but this machine's own (renderFleetReplication's Machine logins list).
   for (const l of (live && live.logins) || []) {
-    if (!l.own) rows.push({ kind: 'remove-login', label: `Remove the login ${l.login}${l.machine ? ` (${l.machine})` : ''}`, login: l.login });
+    if (!l.own) {
+      const who = loginWho(l);
+      rows.push({ kind: 'remove-login', label: `Remove the login ${l.login}${l.read || l.machine ? ` (${who})` : ''}`, login: l.login });
+    }
   }
   rows.push({ kind: 'renew-code', label: 'New join code' });
   // Disable replication (:2920).

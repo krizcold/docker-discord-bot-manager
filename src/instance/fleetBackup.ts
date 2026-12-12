@@ -35,7 +35,7 @@ import { addressTableSql } from './fleetReplication';
 import { parseAddressRows, readCopyCert, validAddress } from './fleetJoin';
 import {
   ADDRESS_DDL_SQL, COPY_GROUP, copiesInsertSql, copyGroupEnsureSql, cutAddressesSql, GENERATION_SCHEMA_SQL, GEN_READ_SQL, MetaParse, MetaRowsReader, OWN_COPIES_READ_SQL, GenRow, generationAfterRestore, generationBefore, handoverNoAddress, machineNameOf, missingTable, moveModeText, noAddressRestoreRefusal, parseGenRow, parseRestoreStateBefore, restoreStateBackSql,
-  raiseSql, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, SHARD_CAP_SET,
+  raiseSql, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET,
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import * as maintenance from './maintenance';
@@ -2589,10 +2589,10 @@ ${addressDdlSql()}${rowsScript}GRANT SELECT ON ALL TABLES IN SCHEMA smdb_manager
 
 const MANAGER_TABLES = ['generation', 'handover', 'received', 'copies', 'addresses'].map(t => `smdb_manager.${t}`);
 
-/** The save order's tables in a counts file: the restore and the push never write their rows back, so neither compares them. */
+/** The save order's tables and the list read record's in a counts file: the restore and the push never write their rows back, so neither compares them. */
 export function withoutSaveOrder<T>(rows: Record<string, T>): Record<string, T> {
   const rest = { ...rows };
-  for (const t of SAVE_ORDER_TABLES) delete rest[`smdb_manager.${t}`];
+  for (const t of [...SAVE_ORDER_TABLES, ...LIST_READ_TABLES]) delete rest[`smdb_manager.${t}`];
   return rest;
 }
 

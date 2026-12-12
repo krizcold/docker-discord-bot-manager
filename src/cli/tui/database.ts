@@ -429,7 +429,7 @@ export class DatabaseScreen {
     });
   }
 
-  // removeMachineLogin (index.html): the first call never confirms; a streaming login's RM-CONFIRM comes from the server.
+  // removeMachineLogin (index.html): the first call never confirms; the question for a login that streams, read the list within a day or whose last read can't be shown comes from the server.
   private removeLogin(login: string, confirm: boolean): void {
     void this.act(`Removing the login ${login}.`, true, async () => {
       const r = await removeMachineLogin(this.client, this.botId, login, confirm);

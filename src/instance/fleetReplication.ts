@@ -29,13 +29,15 @@ import { QUIET_ROLE_SESSION_SQL, childFailureText, probeErrorTail, redactSecrets
 import { feedStdin } from '../docker/childStdin';
 import * as fleetBackupGuards from './fleetBackupGuards';
 import * as dbLogin from './dbLogin';
+import { utcText } from './backupFiles';
 import { certFingerprint, encodeJoinCode, machineText, splitBackendUrls } from '../config/joinCode';
 import { AddressesOutcome, sendAddresses } from './fleetJoin';
 import { keepPair, keptPair, logNewPair, newPair, pairFault, PAIR_READ_SCRIPT, parsePair } from './serverCert';
 import { hasHostParam, namesDatabaseOf, readDatabaseUrl, URL_FORM } from '../config/databaseUrl';
 import {
   ADDRESS_DDL_SQL, COMMITTING_SQL, COPY_GROUP, COPY_LOGIN_RE, COPY_ROLES_READ_SQL, JOIN_LOGIN, LOGINS_READ_SQL, OWN_ADDRESS_SQL, REMOVE_BLOCK_SQL,
-  DISABLE_CLOSE_SQL, ROLE_LOCK_LIMIT_SQL, ROLE_SETTINGS_RESET_SQL, SETTINGS_HOLDERS_SQL, closedCount, copyLogin, copyLoginsLoopSql, lockedRoleWriteSql, copyRolesStepSql, copySlot, parseCopyRoles, hasPsqlStopLine, parseRemoveBlock, stoppedBeforeCommit,
+  DISABLE_CLOSE_SQL, ROLE_LOCK_LIMIT_SQL, ROLE_SETTINGS_RESET_SQL, SETTINGS_HOLDERS_SQL, closedCount,
+  LIST_READ_OF_SQL, LIST_READS_READ_SQL, ListRead, RECENT_READ_SECONDS, agoText, missingTable, parseListReads, readWho, copyLogin, copyLoginsLoopSql, lockedRoleWriteSql, copyRolesStepSql, copySlot, parseCopyRoles, hasPsqlStopLine, parseRemoveBlock, stoppedBeforeCommit,
 } from './switchSql';
 
 /** Every fleet standby's slot begins with this; the standby's manager appends its instance id (20.19 F1/F2). */
@@ -1021,6 +1023,8 @@ export interface FleetReplicationStatus {
     slotWalKeep: string;
     /** Every machine login on this main (LOGINS_READ_SQL); absent when the read failed. */
     logins?: MachineLoginStatus[];
+    /** When each machine last read the database list: recorded since a time, not recorded by this database, or unread. */
+    reads?: { state: 'recorded'; since: string } | { state: 'none' } | { state: 'unread'; reason: string };
   };
   /** Can a container on the default bridge reach the published endpoint (the
    * path a node on another host dials)? Catches firewall traps before
@@ -1158,8 +1162,13 @@ export async function getFleetReplicationStatus(
       }
     }
     status.live = { sslOn: sslOn === 'on', standbys, slots, slotWalKeep: (slotWalKeep || '').trim() };
+    const readsRun = await metaSql(fleetDb.containerName, fleetDb.db, LIST_READS_READ_SQL);
+    const reads = readsRun.ok ? parseListReads(readsRun.stdout) : undefined;
+    status.live.reads = reads ? { state: 'recorded', since: reads.since }
+      : !readsRun.ok && missingTable(readsRun.stderr) ? { state: 'none' }
+        : { state: 'unread', reason: readsRun.ok ? 'the database answered in a form the manager does not read' : sqlReason(readsRun.stderr) };
     const logins = await clusterSql(fleetDb.containerName, LOGINS_READ_SQL);
-    const parsedLogins = logins.ok ? parseLogins(logins.stdout, copyLogin(instance.id), rowOf) : null;
+    const parsedLogins = logins.ok ? parseLogins(logins.stdout, copyLogin(instance.id), rowOf, reads?.reads ?? []) : null;
     if (parsedLogins) status.live.logins = parsedLogins;
   } else {
     status.probeError = probeErrorTail(probe.stderr);
@@ -1333,8 +1342,8 @@ function sqlReason(stderr: string): string {
   return line.replace(/^psql:[^ ]*: /, '').replace(/^(ERROR|FATAL):\s+/, '').replace(/^psql: error: /, '').replace(/^error: /, '');
 }
 
-/** LOGINS_READ_SQL's list with this machine's own login and each login's address row; null for an answer of another shape. */
-function parseLogins(out: string, own: string, rowOf: (slot: string) => any): MachineLoginStatus[] | null {
+/** LOGINS_READ_SQL's list with this machine's own login, each login's address row and its recorded list read; null for an answer of another shape. */
+export function parseLogins(out: string, own: string, rowOf: (slot: string) => any, reads: ListRead[] = []): MachineLoginStatus[] | null {
   let parsed: unknown;
   try { parsed = JSON.parse(out.trim()); } catch { return null; }
   if (!Array.isArray(parsed)) return null;
@@ -1343,6 +1352,7 @@ function parseLogins(out: string, own: string, rowOf: (slot: string) => any): Ma
     if (!e || typeof e.login !== 'string' || !COPY_LOGIN_RE.test(e.login) || typeof e.member !== 'boolean' || typeof e.canLogin !== 'boolean') return null;
     const slot = typeof e.slot === 'string' ? e.slot : null;
     const row = rowOf(`fleet_standby_${e.login.slice('smdb_copy_'.length)}`);
+    const read = e.login === own ? undefined : reads.find(r => r.login === e.login);
     logins.push({
       login: e.login,
       own: e.login === own,
@@ -1353,6 +1363,7 @@ function parseLogins(out: string, own: string, rowOf: (slot: string) => any): Ma
       machine: row ? String(row.machine || '') : null,
       address: row ? `${row.host}:${row.port}` : null,
       client: typeof e.client === 'string' && e.client !== '' ? e.client : null,
+      read: read ? { machine: read.machine, bot: read.bot, at: read.readAt, agoSeconds: read.agoSeconds } : null,
     });
   }
   return logins;
@@ -1467,6 +1478,59 @@ const REMOVE_WAIT_MS = 10_000;
 const REMOVE_POLL_MS = 250;
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
+type LoginRead =
+  | { state: 'read'; read: ListRead }
+  | { state: 'none'; since: string; sinceSeconds: number }
+  | { state: 'missing' }
+  | { state: 'unread'; reason: string };
+
+/** NM68: the login's recorded list read on this database, as dbm_meta. */
+async function loginReadOf(container: string, db: string, login: string): Promise<LoginRead> {
+  const r = await metaSql(container, db, LIST_READ_OF_SQL(login));
+  if (!r.ok) return missingTable(r.stderr) ? { state: 'missing' } : { state: 'unread', reason: sqlReason(r.stderr) };
+  const parsed = parseListReads(r.stdout);
+  if (!parsed) return { state: 'unread', reason: 'the database answered in a form the manager does not read' };
+  const read = parsed.reads.find(x => x.login === login);
+  return read ? { state: 'read', read } : { state: 'none', since: parsed.since, sinceSeconds: parsed.sinceSeconds };
+}
+
+const readAtText = (read: ListRead) => `${agoText(read.agoSeconds)} (${utcText(Date.parse(read.readAt))})`;
+
+/**
+ * NM68: Remove's question before it changes anything, or null when it goes on without one: asked for a login that
+ * streams now, that read the list within RECENT_READ_SECONDS, or whose read the manager cannot show is older.
+ */
+async function removeQuestion(container: string, db: string, login: string, slot: string, streaming: boolean, client: string): Promise<string | null> {
+  const rec = await loginReadOf(container, db, login);
+  const lost = "A machine whose login is removed no longer learns this database's new addresses. Remove it?";
+  if (streaming) {
+    const listed = await metaSql(container, db, ADDRESS_BY_SLOT_SQL);
+    let machine: string | null = null;
+    if (listed.ok) {
+      try {
+        const rows = JSON.parse(listed.stdout.trim() || '[]');
+        const row = Array.isArray(rows) ? rows.find((r: any) => r && r.slot === slot) : null;
+        if (row && row.machine) machine = String(row.machine);
+      } catch { /* the client address names it */ }
+    }
+    const where = rec.state === 'read' ? readWho(rec.read) : (machine ?? (client || 'a local socket'));
+    const readLine = rec.state === 'read' ? ` Its manager last read this database's list of databases ${readAtText(rec.read)}.` : '';
+    return `The machine with the login ${login} streams from this database now (${where}).${readLine} Removing its login ends that stream, drops its slot and takes its address off the list: its copy stops following this database, and other machines stop listing it within an hour. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`;
+  }
+  if (rec.state === 'read') {
+    if (rec.read.agoSeconds >= RECENT_READ_SECONDS) return null;
+    return `${readWho(rec.read)} uses the login ${login}; its manager last read this database's list of databases ${readAtText(rec.read)}, so that machine most likely still uses this database. Removing its login stops those reads: that machine no longer learns this database's new addresses, and only its own Database window shows the error. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?`;
+  }
+  if (rec.state === 'none') {
+    if (rec.sinceSeconds >= RECENT_READ_SECONDS) return null;
+    return `This database has recorded when each machine last read its list of databases only since ${utcText(Date.parse(rec.since))}, so the manager can't confirm whether a machine still uses the login ${login}. ${lost}`;
+  }
+  if (rec.state === 'missing') {
+    return `This database does not record yet when each machine last read its list of databases, so the manager can't confirm whether a machine still uses the login ${login}. ${lost}`;
+  }
+  return `The manager can't confirm whether a machine still uses the login ${login}: reading when it last read this database's list of databases failed (${rec.reason}). ${lost}`;
+}
+
 /**
  * Remove a machine's login (3.7 as R4, R18 and R31 give it): blocked first in one transaction, then its sessions
  * ended, its slot dropped, its address row deleted, what it owns dropped, and the role dropped. Each step is
@@ -1496,24 +1560,18 @@ async function removeInLane(instance: InstanceConfig, login: string, confirm: bo
   const slot = `fleet_standby_${login.slice('smdb_copy_'.length)}`;
   const slotStateSql = `SELECT coalesce((SELECT active::text FROM pg_catalog.pg_replication_slots WHERE slot_name = '${slot}'), 'absent')`;
   const admission = await clusterSql(container, `SELECT 'login|' || (EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '${login}'))::text
+  || '|' || coalesce((SELECT (NOT r.rolcanlogin OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid AND m.roleid = pg_catalog.to_regrole('smdb_copies')))::text FROM pg_catalog.pg_roles r WHERE r.rolname = '${login}'), 'false')
   || '|' || coalesce((SELECT s.active::text FROM pg_catalog.pg_replication_slots s WHERE s.slot_name = '${slot}'), 'absent')
   || '|' || coalesce((SELECT pg_catalog.host(st.client_addr) FROM pg_catalog.pg_replication_slots s JOIN pg_catalog.pg_stat_replication st ON st.pid = s.active_pid WHERE s.slot_name = '${slot}'), '');`);
   if (!admission.ok) return { success: false, error: `The login ${login} was not removed: reading it failed (${sqlReason(admission.stderr)}); nothing was changed.` };
-  const read = /^login\|(true|false)\|(true|false|absent)\|(.*)$/.exec(admission.stdout.trim().split('\n').pop() ?? '');
+  const read = /^login\|(true|false)\|(true|false)\|(true|false|absent)\|(.*)$/.exec(admission.stdout.trim().split('\n').pop() ?? '');
   if (!read) return { success: false, error: `The login ${login} was not removed: the database answered in a form the manager does not read; nothing was changed.` };
   if (read[1] !== 'true') return unknown;
-  if (read[2] === 'true' && confirm !== true) {
-    const listed = await metaSql(container, fleetDb.db, ADDRESS_BY_SLOT_SQL);
-    let machine: string | null = null;
-    if (listed.ok) {
-      try {
-        const rows = JSON.parse(listed.stdout.trim() || '[]');
-        const row = Array.isArray(rows) ? rows.find((r: any) => r && r.slot === slot) : null;
-        if (row && row.machine) machine = String(row.machine);
-      } catch { /* the client address names it */ }
-    }
-    const where = machine ?? (read[3] || 'a local socket');
-    return { success: false, needsConfirm: true, error: `The machine with the login ${login} streams from this database now (${where}). Removing its login ends that stream, drops its slot and takes its address off the list: its copy stops following this database, and other machines stop listing it within an hour. Its manager can join again while it holds this join code; make a new join code too if that machine should stay out. Remove it?` };
+  const streaming = read[3] === 'true';
+  // A blocked login (no smdb_copies membership or no LOGIN) can no longer read the list, so its recorded read asks nothing.
+  if (confirm !== true && (streaming || read[2] !== 'true')) {
+    const asked = await removeQuestion(container, fleetDb.db, login, slot, streaming, read[4]);
+    if (asked) return { success: false, needsConfirm: true, error: asked };
   }
 
   const blockedTail = !fleetDb.replication ? 'It is blocked: it cannot log in. Press Remove again to finish.'
@@ -1609,6 +1667,12 @@ END $$;`);
     }
     return stepFailed('dropping the login', sqlReason(dropped.stderr));
   }
+  // A failure here leaves a row for a role that is gone; note_list_read deletes those on the next read.
+  await metaSql(container, fleetDb.db, `DO $$ BEGIN
+  IF to_regclass('smdb_manager.list_reads') IS NOT NULL THEN
+    DELETE FROM smdb_manager.list_reads WHERE login = '${login}';
+  END IF;
+END $$;`);
   return { success: true, text: `Removed the login ${login}: its sessions were ended, its slot dropped, its address taken off the list and what it owned dropped. A machine that holds this database's join code can join again; New join code stops that.` };
 }
 

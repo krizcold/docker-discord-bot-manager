@@ -584,6 +584,103 @@ export function parseCopyRoles(out: string): CopyRolesKey[] | null {
   return keys as CopyRolesKey[];
 }
 
+/** NM68: when each machine login last read the database list, written only through note_list_read, and when this database began recording that. */
+export const LIST_READS_DDL_SQL = `CREATE TABLE IF NOT EXISTS smdb_manager.list_reads (
+  login text PRIMARY KEY CHECK (login ~ '^smdb_copy_[0-9a-f]{32}$'), machine text NOT NULL, bot text NOT NULL,
+  read_at timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS smdb_manager.list_reads_since (
+  one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row), since timestamptz NOT NULL DEFAULT now());
+INSERT INTO smdb_manager.list_reads_since (one_row) VALUES (true) ON CONFLICT (one_row) DO NOTHING;
+GRANT SELECT ON smdb_manager.list_reads, smdb_manager.list_reads_since TO dbm_work;
+CREATE OR REPLACE FUNCTION smdb_manager.note_list_read(p_machine text, p_bot text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE v_login text := session_user;
+BEGIN
+  IF v_login !~ '^smdb_copy_[0-9a-f]{32}$' OR NOT pg_catalog.pg_has_role(v_login, 'smdb_copies', 'MEMBER') THEN
+    RAISE EXCEPTION 'smdb-read: % is not a machine login', v_login;
+  END IF;
+  IF p_machine IS NULL OR p_machine !~ '^[ -~]{1,64}$' THEN RAISE EXCEPTION 'smdb-read: the machine name is not 1 to 64 printable characters'; END IF;
+  IF p_bot IS NULL OR p_bot !~ '^[ -~]{1,64}$' THEN RAISE EXCEPTION 'smdb-read: the bot name is not 1 to 64 printable characters'; END IF;
+  DELETE FROM smdb_manager.list_reads r WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE p.rolname = r.login);
+  INSERT INTO smdb_manager.list_reads AS r (login, machine, bot, read_at) VALUES (v_login, p_machine, p_bot, pg_catalog.now())
+    ON CONFLICT (login) DO UPDATE SET machine = EXCLUDED.machine, bot = EXCLUDED.bot, read_at = EXCLUDED.read_at;
+END $f$;
+REVOKE ALL ON FUNCTION smdb_manager.note_list_read(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION smdb_manager.note_list_read(text, text) TO smdb_copies;
+`;
+
+/** NM68: the tick's ensure on stdin, as dbm_meta: the record made only when part of it is missing and the database is not in recovery. */
+export const LIST_READS_ENSURE_SQL = `SELECT NOT pg_catalog.pg_is_in_recovery() AND (pg_catalog.to_regclass('smdb_manager.list_reads') IS NULL
+  OR pg_catalog.to_regclass('smdb_manager.list_reads_since') IS NULL
+  OR pg_catalog.to_regprocedure('smdb_manager.note_list_read(text, text)') IS NULL) AS smdb_reads_missing \\gset
+\\if :smdb_reads_missing
+BEGIN;
+CREATE SCHEMA IF NOT EXISTS smdb_manager;
+GRANT USAGE ON SCHEMA smdb_manager TO smdb_copies;
+${LIST_READS_DDL_SQL}COMMIT;
+\\endif
+`;
+
+const UTC_TEXT = (col: string) => `pg_catalog.to_char(${col} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
+const AGO_SECONDS = (col: string) => `GREATEST(0, pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.now() - ${col})))::bigint`;
+
+function listReadsSql(where: string): string {
+  return `SELECT pg_catalog.json_build_object(
+  'since', (SELECT ${UTC_TEXT('since')} FROM smdb_manager.list_reads_since),
+  'sinceSeconds', (SELECT ${AGO_SECONDS('since')} FROM smdb_manager.list_reads_since),
+  'reads', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('login', login, 'machine', machine, 'bot', bot,
+      'readAt', ${UTC_TEXT('read_at')}, 'agoSeconds', ${AGO_SECONDS('read_at')}) ORDER BY login), '[]'::json)
+    FROM smdb_manager.list_reads${where}));`;
+}
+
+/** NM68: every recorded list read with the start of the record, as one JSON line; a missing table answers psql's error (missingTable). */
+export const LIST_READS_READ_SQL = listReadsSql('');
+
+/** NM68: LIST_READS_READ_SQL for one machine login. */
+export function LIST_READ_OF_SQL(login: string): string {
+  return listReadsSql(` WHERE login = '${machineLoginOnly(login)}'`);
+}
+
+export interface ListRead { login: string; machine: string; bot: string; readAt: string; agoSeconds: number }
+export interface ListReads { since: string; sinceSeconds: number; reads: ListRead[] }
+
+const UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const secondsOnly = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+/** LIST_READS_READ_SQL's line; undefined for an answer of another shape. */
+export function parseListReads(text: string): ListReads | undefined {
+  const line = text.trim().split('\n').map(l => l.trim()).filter(Boolean).pop() ?? '';
+  let parsed: any;
+  try { parsed = JSON.parse(line); } catch { return undefined; }
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.since !== 'string' || !UTC_RE.test(parsed.since)
+    || !secondsOnly(parsed.sinceSeconds) || !Array.isArray(parsed.reads)) return undefined;
+  const reads: ListRead[] = [];
+  for (const r of parsed.reads) {
+    if (!r || typeof r.login !== 'string' || !COPY_LOGIN_RE.test(r.login) || typeof r.machine !== 'string' || typeof r.bot !== 'string'
+      || typeof r.readAt !== 'string' || !UTC_RE.test(r.readAt) || !secondsOnly(r.agoSeconds)) return undefined;
+    reads.push({ login: r.login, machine: r.machine, bot: r.bot, readAt: r.readAt, agoSeconds: r.agoSeconds });
+  }
+  return { since: parsed.since, sinceSeconds: parsed.sinceSeconds, reads };
+}
+
+/** NM68: a read within this many seconds makes Remove ask first. */
+export const RECENT_READ_SECONDS = 86400;
+
+/** How long ago a read was, in the words the page, the terminal and Remove's question share. */
+export function agoText(seconds: number): string {
+  if (seconds < 60) return 'less than a minute ago';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 120) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`;
+  const hours = Math.floor(seconds / 3600);
+  if (hours < 48) return `${hours} hours ago`;
+  return `${Math.floor(seconds / 86400)} days ago`;
+}
+
+/** The bot and machine a list read names: the bot alone when the two are the same. */
+export function readWho(read: { machine: string; bot: string }): string {
+  return read.bot === read.machine ? read.bot : `${read.bot} on ${read.machine}`;
+}
+
 /** 3.4 with R10: the address table and the two functions a machine login writes its own row through, run as dbm_meta inside the caller's transaction. */
 export const ADDRESS_DDL_SQL = `CREATE SCHEMA IF NOT EXISTS smdb_manager;
 CREATE TABLE IF NOT EXISTS smdb_manager.addresses (
@@ -633,7 +730,7 @@ REVOKE ALL ON FUNCTION smdb_manager.set_copy_address(text, integer, text, text),
 GRANT EXECUTE ON FUNCTION smdb_manager.set_copy_address(text, integer, text, text), smdb_manager.drop_copy_address() TO smdb_copies;
 GRANT USAGE ON SCHEMA smdb_manager TO smdb_copies;
 GRANT SELECT ON smdb_manager.addresses TO smdb_copies, dbm_work;
-`;
+${LIST_READS_DDL_SQL}`;
 
 /** The main's own row (slot NULL), every other main row taken off first: a database has one main (R10). */
 export function OWN_ADDRESS_SQL(host: string, port: number, certPem: string, machine: string): string {
@@ -1125,7 +1222,10 @@ const META_ORDER: MetaTable[] = ['generation', 'handover', 'received', 'copies',
 const META_KEYS: Record<MetaTable, string[]> = { generation: ['one_row'], handover: ['one_row'], received: ['push_id'], copies: ['slot'], addresses: ['host', 'port'] };
 /** The save order's tables: a dump's rows of them are read past and never written back (decision 7, the raise rewrites the order). */
 export const SAVE_ORDER_TABLES = ['save_order', 'save_acks'] as const;
-const COPY_RE = /^COPY smdb_manager\.(generation|handover|received|copies|addresses|save_order|save_acks) \(([a-z_, ]+)\) FROM stdin;$/;
+/** NM68's list read record: a dump's rows of it are read past, and the restore and the push start it again empty. */
+export const LIST_READ_TABLES = ['list_reads', 'list_reads_since'] as const;
+const PASSED_TABLES: readonly string[] = [...SAVE_ORDER_TABLES, ...LIST_READ_TABLES];
+const COPY_RE = /^COPY smdb_manager\.(generation|handover|received|copies|addresses|save_order|save_acks|list_reads|list_reads_since) \(([a-z_, ]+)\) FROM stdin;$/;
 const ENTRY_RE = /^-- (?:Data for )?Name: (.+?); Type: (.+?); Schema: ([^;]+)(?:;|$)/;
 const TIME_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?[+-](\d{2})(?::(\d{2})(?::(\d{2}))?)?$/;
 const COPY_ESCAPES: Record<string, number> = { b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
@@ -1254,7 +1354,7 @@ export function metaRowsSql(rows: MetaRows): string {
 
 /**
  * X1 rule 2 with Y1, Y2 and Y5, fed while the dump is read: only the five tables' COPY blocks are read, the save
- * order's two blocks are passed over unread, every other line is ignored, and the first problem refuses. No addresses row refuses: one longer than 64 KiB is dropped as it
+ * order's two blocks and the list read record's two are passed over unread, every other line is ignored, and the first problem refuses. No addresses row refuses: one longer than 64 KiB is dropped as it
  * is read, and kept addresses rows have their own 4 MiB, outside the other tables' 16 MiB.
  */
 export class MetaRowsReader {
@@ -1381,7 +1481,7 @@ export class MetaRowsReader {
     this.entry = null;
     if (this.seen.has(m[1])) return this.fail(`line ${n}: smdb_manager.${m[1]} has a second block of rows`);
     this.seen.add(m[1]);
-    if ((SAVE_ORDER_TABLES as readonly string[]).includes(m[1])) {
+    if (PASSED_TABLES.includes(m[1])) {
       this.passing = m[1];
       return;
     }

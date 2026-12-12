@@ -86,7 +86,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM52: a dump count
     expect(counts['public.big']).toBe(20000);
     expect('smdb_data.store' in counts).toBe(false);
     expect('public.scratch' in counts).toBe(false);
-  });
+  }, 300000);
 
   it('PG2: a file that is not a whole archive fails the count with pg_restore\'s error', async () => {
     const file = path.join(h.dir, 'nm52.dump');

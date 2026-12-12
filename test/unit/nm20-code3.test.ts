@@ -181,7 +181,7 @@ import { reconcileMaintenance, resetMaintenanceState } from '../../src/instance/
 import { decodeJoinCode } from '../../src/config/joinCode';
 import { scramSha256Verifier } from '../../src/config/secretText';
 import { logCollectors } from '../../src/build/logCollector';
-import { LOGINS_READ_SQL, copyLogin } from '../../src/instance/switchSql';
+import { LIST_READS_READ_SQL, LOGINS_READ_SQL, copyLogin } from '../../src/instance/switchSql';
 
 const C = 'bot1-fleet-postgres';
 const U = 'smdb';
@@ -796,11 +796,12 @@ describe("fleetReplication's other statements by login (R3.3, R4)", () => {
   beforeEach(() => arrange({ fleetDb: { ...fleetDb, replication } }));
   const logins = () => h.psql.map(p => `${p.login}@${p.db}${p.pins ? '+pins' : ''}`);
 
-  it('getFleetReplicationStatus: the probe as dbm_admin on postgres, the address rows as dbm_meta', async () => {
+  it('getFleetReplicationStatus: the probe as dbm_admin on postgres, the address rows and the list reads as dbm_meta', async () => {
     const s = await fleetReplication.getFleetReplicationStatus(bot(), { probeEndpoint: false });
     expect(s.live?.sslOn).toBe(true);
-    expect(logins()).toEqual(['dbm_admin@postgres', 'dbm_meta@smdb+pins', 'dbm_admin@postgres']);
-    expect(h.psql[2].sql).toBe(LOGINS_READ_SQL);
+    expect(logins()).toEqual(['dbm_admin@postgres', 'dbm_meta@smdb+pins', 'dbm_meta@smdb+pins', 'dbm_admin@postgres']);
+    expect(h.psql[2].sql).toBe(LIST_READS_READ_SQL);
+    expect(h.psql[3].sql).toBe(LOGINS_READ_SQL);
   });
 
   it('dropFleetSlot splits the slot drop (dbm_admin on postgres) from the address delete (dbm_meta)', async () => {

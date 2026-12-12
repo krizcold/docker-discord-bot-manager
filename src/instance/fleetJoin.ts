@@ -424,13 +424,30 @@ export function parseAddressRows(text: string): JoinAddress[] {
   }
 }
 
+const hexText = (value: string) => `pg_catalog.convert_from(pg_catalog.decode('${Buffer.from(machineText(value), 'utf-8').toString('hex')}', 'hex'), 'UTF8')`;
+
+/** NM68: the note of this read on the main; its commit never waits for a synchronous standby and its errors are swallowed, so the read's answer is unchanged. */
+export function noteListReadSql(machine: string, bot: string): string {
+  return `DO $$ BEGIN
+  PERFORM pg_catalog.set_config('synchronous_commit', 'local', true);
+  PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+  BEGIN
+    IF pg_catalog.to_regprocedure('smdb_manager.note_list_read(text, text)') IS NOT NULL THEN
+      PERFORM smdb_manager.note_list_read(${hexText(machine)}, ${hexText(bot)});
+    END IF;
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+END $$;`;
+}
+
 /** J7 and F2: the main's address list, rows with a malformed field left out, and its generation (absent when the answer holds none). */
 export async function readAddresses(instance: InstanceConfig, code: JoinCode, pem: string): Promise<{ ok: true; addresses: JoinAddress[]; generation?: number } | { ok: false; reason: string }> {
-  const r = await primarySql(instance, code, pem, 'list', ADDRESS_READ_SQL, GEN_READ_SQL);
+  const r = await primarySql(instance, code, pem, 'list', ADDRESS_READ_SQL, GEN_READ_SQL, noteListReadSql(machineNameOf(instance), instance.displayName || ''));
   // A main that never switched has no generation table; the list was read before that error.
   const noGen = !r.ok && !r.timedOut && /relation "smdb_manager\.generation" does not exist/.test(r.stderr);
   if (!r.ok && !noGen) return { ok: false, reason: clientReason(r, CLIENT_TIMEOUT_MS, code) };
   const lines = r.stdout.trim().split('\n');
+  if (lines.length > 1 && lines[lines.length - 1].trim() === 'DO') lines.pop();
   const row = noGen ? null : /^\d+\|/.test(lines[lines.length - 1]) ? parseGenRow(lines.pop() ?? '') : undefined;
   try {
     const parsed = JSON.parse(lines.join('\n').trim() || '[]');

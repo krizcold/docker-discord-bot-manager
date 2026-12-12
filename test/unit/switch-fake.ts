@@ -457,11 +457,11 @@ function child(answer: () => Answer | Promise<Answer>, onInput?: (text: string) 
   c.stdin.on('finish', async () => {
     onInput?.(input);
     const a = await answer.call(null);
-    setTimeout(() => {
+    setImmediate(() => {
       c.stdout.end(a.stdout);
       c.stderr.end(a.stderr);
-      setTimeout(() => c.emit('close', a.code), 1);
-    }, 1);
+      setImmediate(() => c.emit('close', a.code));
+    });
   });
   return c;
 }

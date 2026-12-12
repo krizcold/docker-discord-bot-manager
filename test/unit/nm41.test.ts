@@ -35,6 +35,7 @@ import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance
 import * as containerManager from '../../src/docker/containerManager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import { COPY, copyFixture, fake, fakeJoin, freshDb, h, mainFixture, registryFile, resetHarness, seedDbs, stored, writeRegistry } from './switch-harness';
+import { TEST_WAIT_MS } from './wait';
 
 const NOTHING = '; nothing was changed';
 const DUMP = 'pre-receive-2026-10-28T12-00-00-000Z.dump';
@@ -295,7 +296,7 @@ describe('NM41: Cancel under a record with no address', () => {
     fake.dbs['a-pg'].deleteLsn = '0/5000010';
     let reads = 0;
     fake.dbs['a-pg'].onSlotRead = () => { if (++reads === 2) fake.dbs['a-pg'].slots.slot_c.replay = '0/5000010'; };
-    SWITCH_TIMING.catchUpMs = 2000;
+    SWITCH_TIMING.catchUpMs = TEST_WAIT_MS;
     expect(await cancelHandOver('a')).toEqual({ success: true, text: X_OK });
     expect(stored('a').fleetDb.handover).toBeUndefined();
     expect(fake.dbs['a-pg'].generation?.generation).toBe(3);
@@ -1107,7 +1108,7 @@ describe('NM41 fix 3', () => {
       gone();
       let reads = 0;
       fake.dbs['a-pg'].onSlotRead = () => { if (++reads === 3) fake.dbs['a-pg'].slots.slot_c = { active: true, state: 'streaming', replay: '0/5000000' }; };
-      SWITCH_TIMING.catchUpMs = 2000;
+      SWITCH_TIMING.catchUpMs = TEST_WAIT_MS;
       const r = await handOver('a', 'slot_c');
       expect(r.success).toBe(true);
       expect(reads).toBeGreaterThanOrEqual(3);

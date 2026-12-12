@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { pollUntil } from './wait';
+import { pollUntil, TEST_WAIT_MS, TIME_SCALE } from './wait';
 
 // NM50: a database a lane starts only to dump it before it destroys it starts under the write fence. The lanes run
 // for real (decommission, the stale-primary re-seed of a rejoin), with the real registry and the real
@@ -265,7 +265,8 @@ let provisions = 0;
 let generations = 0;
 
 // The lanes' shell scripts run through sh on a temp folder, several per row; a busy Windows desktop takes seconds each.
-vi.setConfig({ testTimeout: 30_000 });
+const ROW_MS = 30_000 * TIME_SCALE;
+vi.setConfig({ testTimeout: ROW_MS });
 
 beforeEach(() => {
   certSource.fetch = fixtureCert;
@@ -759,9 +760,12 @@ describe('NM50 decommission starts the database under the fence', () => {
 });
 
 describe('NM50 the rejoin (stale-primary re-seed) starts the old main under the fence', () => {
+  /** The lane runs those sh scripts too, so the waits of one row together end by its start plus its limit, less TEST_WAIT_MS so the wait's own error shows first. */
+  let end = 0;
+  beforeEach(() => { end = performance.now() + ROW_MS - TEST_WAIT_MS; });
   const settled = async () => {
-    await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked || containerManager.getBot('a')?.fleetDbReplicaSeed?.committed, 10);
-    await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked, 10);
+    await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked || containerManager.getBot('a')?.fleetDbReplicaSeed?.committed, 10, end - performance.now());
+    await pollUntil(() => containerManager.getBot('a')?.fleetDbReplicaSeed?.parked, 10, end - performance.now());
     return containerManager.getBot('a')!;
   };
   const start = () => reseedStalePrimary(containerManager.getBot('a')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'), 'standby.invalid', 5440, true);

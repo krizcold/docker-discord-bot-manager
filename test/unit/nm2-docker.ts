@@ -55,7 +55,7 @@ const countsText = (counts: Record<string, number>) => Object.entries(counts).ma
 function execFileFake(_cmd: string, args: string[], optsOrCb: unknown, maybeCb?: unknown): any {
   const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as Cb;
   docker.calls.push(args);
-  const answer = (a: Answer) => a.hang ? undefined : setTimeout(() => (a.ok ? cb(null, a.stdout ?? '', a.stderr ?? '') : cb(Object.assign(new Error(a.stderr || 'failed'), { code: 1 }), a.stdout ?? '', a.stderr ?? 'failed')), 1);
+  const answer = (a: Answer) => a.hang ? undefined : setImmediate(() => (a.ok ? cb(null, a.stdout ?? '', a.stderr ?? '') : cb(Object.assign(new Error(a.stderr || 'failed'), { code: 1 }), a.stdout ?? '', a.stderr ?? 'failed')));
   const over = docker.overrides.find(o => o.match(args));
   if (over) return answer(typeof over.answer === 'function' ? over.answer() : over.answer);
   const line = args.join(' ');
@@ -90,7 +90,7 @@ function spawnFake(cmd: string, args: string[]): any {
     closed = true;
     child.stdout.end(out);
     child.stderr.end(err);
-    setTimeout(() => child.emit('close', code), 2);
+    setImmediate(() => child.emit('close', code));
   };
   child.kill = () => { close(null); return true; };
   if (cmd !== 'docker') return child;

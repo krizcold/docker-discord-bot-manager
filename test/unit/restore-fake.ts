@@ -324,7 +324,7 @@ function tocChild(args: string[]): any {
   setTimeout(() => {
     child.stdout.end(out);
     child.stderr.end(failing ? 'pg_restore: error: input file does not appear to be a valid archive' : '');
-    setTimeout(() => child.emit('close', failing ? claimDb.tocCode : 0), 2);
+    setImmediate(() => child.emit('close', failing ? claimDb.tocCode : 0));
   }, 2);
   return child;
 }
@@ -344,11 +344,11 @@ function part5Child(failing: boolean, out: string, fed: (text: string) => void):
   child.stdin.on('data', (d: Buffer) => { text += d.toString(); });
   child.stdin.on('finish', () => {
     fed(text);
-    setTimeout(() => {
+    setImmediate(() => {
       child.stdout.end(failing ? '' : out);
       child.stderr.end(failing ? claimDb.fail5Text : '');
-      setTimeout(() => child.emit('close', failing ? 1 : 0), 2);
-    }, 2);
+      setImmediate(() => child.emit('close', failing ? 1 : 0));
+    });
   });
   return child;
 }

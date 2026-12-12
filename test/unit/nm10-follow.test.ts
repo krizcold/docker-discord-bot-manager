@@ -9,10 +9,16 @@ vi.mock('../../src/instance/fleetBackup', async (o) => (await import('./migrate-
 vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate-fake')).fleetReplicaMock(await o()));
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
+import { TEST_WAIT_MS } from './wait';
 import { laneDone, resumeMigrations, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { fastTiming, getJob, http, m, noAnswer, refusal, resetMigrate, seedBot, seedSharer, COMPANION_URL, UNREADABLE, FLEET_DB, MG_DONE_OPEN, MG_DONE_UNSURE, MG_FENCE_WAIT, MG_NOT_AGAIN, MG_P_FENCE, MG_P_OPEN, MG_SHARERS_RUN, MG_SHARERS_STAY, MG_SHARERS_UNSURE, MG_SEARCH_WAIT } from './migrate-fake';
 
 beforeEach(() => { resetMigrate(); fastTiming(MIGRATE_TIMING); });
+
+/** Holds the follow's park off until the bot's one start, so a slow turn between two silent GETs cannot skip the start's window; the start puts the fast bound back. */
+let fastParkMs = 0;
+function parkAfterStart(): void { fastParkMs = MIGRATE_TIMING.silentParkMs; MIGRATE_TIMING.silentParkMs = TEST_WAIT_MS; }
+const startedNow = () => { MIGRATE_TIMING.silentParkMs = fastParkMs; };
 
 const DEST = { host: 'b1-fleet-postgres', port: 5432, database: 'smdb' };
 const rec = () => m.bots.b1.migrate;
@@ -151,7 +157,8 @@ describe('D: following the job', () => {
     m.bot.down = true;
     m.bots.b1.migrate = { to: 'postgres', from: 'file', destination: 'b1-fleet-postgres:5432/smdb', companion: true, jobId: 'mgr-a', jobIds: ['mgr-a'], posted: true, started: 1, kept: 0, phase: 'waiting', resumeAt: 'following', loginOpened: false, sharers: [], sharersStopped: [], openedAt: 'x' };
     let starts = 0;
-    m.start = () => { starts++; return { success: true }; };
+    parkAfterStart();
+    m.start = () => { starts++; startedNow(); return { success: true }; };
     const realRunning = m.app;
     m.app = new Proxy(realRunning, { get: (t, k) => (k === 'b1' ? starts === 0 && m.events.includes('GET') ? false : t[k as string] : t[k as string]) }) as any;
     await runMigration('b1', 'postgres', 'press');
@@ -169,7 +176,8 @@ describe('D: following the job', () => {
     const mark = m.events.length;
     m.bot.down = true;
     let starts = 0;
-    m.start = () => { starts++; return { success: true }; };
+    parkAfterStart();
+    m.start = () => { starts++; startedNow(); return { success: true }; };
     const realRunning = m.app;
     m.app = new Proxy(realRunning, { get: (t, k) => (k === 'b1' ? starts === 0 && m.events.slice(mark).includes('GET') ? false : t[k as string] : t[k as string]) }) as any;
     await runMigration('b1', 'file', 'press');
@@ -512,7 +520,8 @@ describe('D: following the job', () => {
     const mark = m.events.length;
     m.bot.down = true;
     let starts = 0;
-    m.start = () => { starts++; m.bot.down = false; return { success: true }; };
+    parkAfterStart();
+    m.start = () => { starts++; startedNow(); m.bot.down = false; return { success: true }; };
     const real = m.app;
     m.app = new Proxy(real, { get: (t, k) => (k === 'b1' ? starts === 0 && m.events.slice(mark).includes('GET') ? false : t[k as string] : t[k as string]) }) as any;
     resumeMigrations();

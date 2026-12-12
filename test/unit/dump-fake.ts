@@ -51,7 +51,7 @@ function holderChild(args: string[]): any {
     closed = true;
     child.stdout.end();
     child.stderr.end();
-    setTimeout(() => child.emit('close', code), 1);
+    setImmediate(() => child.emit('close', code));
   };
   child.kill = () => { holder.killed++; close(null); return true; };
   child.stdin.on('data', (d: Buffer) => { text += d.toString(); });

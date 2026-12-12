@@ -4,9 +4,10 @@ import { defineConfig } from 'vitest/config';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
-// 4 when the mutation gate reruns a mutant alone (mutation/runner.mjs), so a
-// rerun that times out means the mutant hangs the tests, not that the machine
-// was slow. A limit a test or hook sets itself is not scaled.
+// The mutation gate gives its runs the scale it was started with, and a mutant
+// rerun alone four times that (mutation/runner.mjs), so a rerun that times out
+// means the mutant hangs the tests, not that the machine was slow. A limit a
+// test or hook sets itself is not scaled.
 const timeScale = Math.max(1, Number(process.env.SMDB_TEST_TIME_SCALE) || 1);
 
 export default defineConfig({

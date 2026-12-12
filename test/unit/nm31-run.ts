@@ -130,7 +130,7 @@ export async function childProcessMock(real: typeof import('child_process'), fsR
       const a = run.psql ? await run.psql(call) : { code: 1, stderr: 'no psql answer set' };
       child.stdout.end(a.stdout ?? '');
       child.stderr.end(a.stderr ?? '');
-      setTimeout(() => child.emit('close', a.code), 1);
+      setImmediate(() => child.emit('close', a.code));
     });
     return child;
   };
@@ -148,7 +148,7 @@ export async function childProcessMock(real: typeof import('child_process'), fsR
       const over = run.execOverrides.find(o => o.match(command));
       const a = over ? (typeof over.answer === 'function' ? await over.answer() : over.answer) : builtIn(command, fsReal);
       if (a.hang) return;
-      setTimeout(() => (a.ok ? cb?.(null, a.stdout ?? '', a.stderr ?? '') : cb?.(Object.assign(new Error(a.stderr || 'failed'), { code: 1, stderr: a.stderr ?? '' }), a.stdout ?? '', a.stderr ?? '')), 1);
+      setImmediate(() => (a.ok ? cb?.(null, a.stdout ?? '', a.stderr ?? '') : cb?.(Object.assign(new Error(a.stderr || 'failed'), { code: 1, stderr: a.stderr ?? '' }), a.stdout ?? '', a.stderr ?? '')));
     })();
     return child;
   };

@@ -17,7 +17,7 @@ active mutant travels in `__STRYKER_ACTIVE_MUTANT__`.
 | keys.mjs | (library) how a file and a mutant are named across passes; unit/mutationRanges.test.ts |
 | targets.mjs | (Stryker reporter) which mutant ids a later pass runs tests for, and Stryker's own time for each run with no mutant; unit/mutationRunner.test.ts |
 | tree.mjs | (library) the fingerprint of the tree a run reads and of the packages it loads, taken before the plan and before the verdict; unit/mutationRanges.test.ts |
-| ../vitest.config.ts | the factor on the config's test and hook limits: 4 in a rerun alone and in the run with no mutant after the reruns (a limit a test or hook sets itself is not scaled) |
+| ../vitest.config.ts | the factor on the config's test and hook limits: the SMDB_TEST_TIME_SCALE the gate was started with (default 1) in pass A, its run with no mutant included, and four times it in a rerun alone and in the run with no mutant after the reruns (a limit a test or hook sets itself is not scaled) |
 
 Rows of the three unit files that load Stryker skip where test/node_modules lacks it (a link to another checkout's
 install); linux_mgr.sh installs the test packages from the lockfile and runs them all.
@@ -163,14 +163,15 @@ checks every tracked file git does not name by its content.
    written-out name, run. A test that reaches them another way (any require, a file read, a child process) does not.
    There is no coverage analysis: every mutant runs those tests.
 2. **Reruns alone (a2).** A gating mutant that timed out in pass A, or whose run there failed only on the machine's
-   texts (below), reruns with pass A's tests, one mutant at a time, with four times the config's test and hook limits
-   (20 s and 40 s) and Stryker a larger budget (four times what those tests take with no mutant, plus a minute). It
-   counts as killed when the rerun fails a test, whatever the failure says, or times out alone: a test or its
-   beforeEach or afterEach hook past its scaled limit, or the whole run past the budget. The scaled limits are below the
-   budget's one minute, so a hung test times out by its own limit and the rerun leaves its report; a mutant that only
-   slows several tests, each within its limit, past the budget counts as killed too. Each confirmed timeout is listed
-   with its replacement, to check. One that survives the rerun is a survivor. A mutant the gate never reran (it
-   stopped first) is inconclusive.
+   texts (below), reruns with pass A's tests, one mutant at a time, with four times pass A's test and hook limits
+   (20 s and 40 s at the gate's default scale 1, and that times the scale the gate was started with) and Stryker a
+   larger budget (four times what those tests take with no mutant, plus a minute times the gate's scale). It counts as
+   killed when the rerun fails a test, whatever the failure says, or times out alone: a test or its beforeEach or
+   afterEach hook past its scaled limit, or the whole run past the budget. The scaled limits are below the budget's
+   fixed part at any scale, so a hung test or hook times out by its own limit and the rerun leaves its report. A
+   mutant that only slows several tests, each within its limit, past the budget counts as killed too. Each confirmed
+   timeout is listed with its replacement, to check. One that survives the rerun is a survivor. A mutant the gate
+   never reran (it stopped first) is inconclusive.
 3. **A run with no mutant after the reruns.** When a rerun counted a kill or a timeout, the same tests run once more
    with no mutant, the way the reruns ran them: a Stryker run of its own over the reruns' spans, in a fresh sandbox of
    the tree, with the same code made and none of it active, which ends after its run with no mutant (`dryRunOnly`). If

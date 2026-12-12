@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { pastBudget, strykerClock } from '../mutation/control.mjs';
+import { CHILD_TEST_MS } from './wait';
 
 // The command every mutant run executes (mutation/runner.mjs), against a
 // stand-in for vitest that records how it was called and fails when it is
@@ -45,7 +46,7 @@ function runner(fake: { script: string; out: string }, confirm: string, env: Nod
     encoding: 'utf8',
     env: {
       ...process.env, SMDB_MUTATION_VITEST: fake.script, SMDB_MUTATION_FILES: '["src/a.ts"]', SMDB_MUTATION_OUT: fake.out,
-      SMDB_MUTATION_CONFIRM: confirm, SMDB_MUTATION_RUN: '', __STRYKER_ACTIVE_MUTANT__: '7', ...env,
+      SMDB_MUTATION_CONFIRM: confirm, SMDB_MUTATION_RUN: '', __STRYKER_ACTIVE_MUTANT__: '7', SMDB_TEST_TIME_SCALE: '', ...env,
     },
   });
 }
@@ -60,7 +61,7 @@ describe('a mutant run', () => {
     expect(calls[0].args).toEqual(expect.arrayContaining(['related', '../src/a.ts', '--run', '--bail=1', '--no-cache', '--maxWorkers=1']));
     expect(fs.existsSync(path.join(fake.out, '7-fast.log'))).toBe(true);
     expect(runner(fakeVitest(false), '').status).toBe(0);
-  });
+  }, CHILD_TEST_MS);
 
   it('refuses to run without the files and the report dir the gate sets', () => {
     const fake = fakeVitest(false);
@@ -70,7 +71,7 @@ describe('a mutant run', () => {
       expect(run.stderr).toContain('runner.mjs is run by touched.mjs');
     }
     expect(fake.read()).toEqual([]);
-  });
+  }, CHILD_TEST_MS);
 
   it.runIf(process.platform === 'win32')('names a command line too long to start vitest in the run\'s log', () => {
     const fake = fakeVitest(false);
@@ -79,7 +80,7 @@ describe('a mutant run', () => {
     expect(runner(fake, '', { SMDB_MUTATION_FILES: JSON.stringify(files) }).status).toBe(1);
     expect(fs.readFileSync(path.join(fake.out, '7-fast.log'), 'utf8')).toMatch(/^runner\.mjs could not start vitest: /);
     expect(fake.read()).toEqual([]);
-  });
+  }, CHILD_TEST_MS);
 
   it('reruns pass A\'s tests with four times the time', () => {
     const fake = fakeVitest(false);
@@ -88,7 +89,15 @@ describe('a mutant run', () => {
     expect(calls.map(call => call.project)).toEqual(['fast']);
     expect(calls[0]).toMatchObject({ scale: '4', mutant: '7' });
     expect(calls[0].args).toEqual(expect.arrayContaining(['related', '--bail=1']));
-  });
+  }, CHILD_TEST_MS);
+
+  it('gives every run the time scale the gate was started with, and a rerun four times it', () => {
+    const fake = fakeVitest(false);
+    for (const [confirm, mutant] of [['', 'none'], ['', '7'], ['1', '7']]) {
+      expect(runner(fake, confirm, { SMDB_TEST_TIME_SCALE: '2', __STRYKER_ACTIVE_MUTANT__: mutant }).status).toBe(0);
+    }
+    expect(fake.read().map(call => call.scale)).toEqual(['2', '2', '8']);
+  }, CHILD_TEST_MS);
 
   it('leaves the time of a run with no mutant, which the run after the reruns is held to, and only of one', () => {
     const fake = fakeVitest(false);
@@ -113,7 +122,7 @@ describe('a mutant run', () => {
     const took = fs.readFileSync(path.join(fake.out, 'dry-ms.txt'), 'utf8');
     expect(took).toMatch(/^\d+$/);
     expect(Number(took)).toBeLessThan(300_000);
-  });
+  }, CHILD_TEST_MS);
 });
 
 describe('a pass on some of the mutants Stryker made', () => {
@@ -127,7 +136,7 @@ describe('a pass on some of the mutants Stryker made', () => {
     expect(fake.read().map(call => call.mutant)).toEqual(['3']);
     expect(runner(fake, '', { SMDB_MUTATION_RUN: path.join(fake.out, 'missing.json') }).status).toBe(0);
     expect(fake.read().map(call => call.mutant)).toEqual(['3', '7']);
-  });
+  }, CHILD_TEST_MS);
 
   it.runIf(stryker)('learns from Stryker\'s plan which mutant ids those are, by file, mutator, replacement and place', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-plan-'));
@@ -144,7 +153,7 @@ describe('a pass on some of the mutants Stryker made', () => {
       ({ plan: 'Run', mutant: { id, fileName: path.join(root, 'src', 'a.ts'), mutatorName: 'EqualityOperator', replacement, location: { start: { line, column: 2 }, end: { line, column: 8 } } } });
     new Reporter().onMutationTestingPlanReady({ mutantPlans: [planned('1', 'a >= 0', 9), planned('2', 'a <= 0', 9), planned('3', 'a >= 0', 10)] });
     expect(JSON.parse(fs.readFileSync(run, 'utf8'))).toEqual(['1']);
-  });
+  }, CHILD_TEST_MS);
 
   it.runIf(stryker)("leaves, in every pass, Stryker's own time for the run with no mutant, which each rerun's budget is built from", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-timing-'));
@@ -154,7 +163,7 @@ describe('a pass on some of the mutants Stryker made', () => {
     vi.stubEnv('SMDB_MUTATION_OUT', dir);
     new Reporter().onDryRunCompleted({ result: {}, timing: { net: 30_012, overhead: 41 }, capabilities: {} });
     expect(JSON.parse(fs.readFileSync(path.join(dir, 'dry-timing.json'), 'utf8'))).toEqual({ net: 30_012, overhead: 41 });
-  });
+  }, CHILD_TEST_MS);
 });
 
 describe('the run with no mutant after the reruns', () => {
@@ -241,14 +250,14 @@ describe('the gate', () => {
     expect(gate.indexOf("if (process.env.SMDB_MUTATION_THROWAWAY !== '1') {")).toBeGreaterThan(0);
     expect(gate.indexOf("if (process.env.SMDB_MUTATION_THROWAWAY !== '1') {")).toBeLessThan(gate.indexOf("await import('./ranges.mjs')"));
     expect(gate.indexOf("if (process.env.SMDB_MUTATION_THROWAWAY !== '1') {")).toBeLessThan(gate.indexOf('const testPackages = '));
-  });
+  }, CHILD_TEST_MS);
 
   it.runIf(ownPackages)('ends NO RESULT, exit 2, when git cannot list the tree', () => {
     const run = spawnSync(process.execPath, [path.join(root, 'test', 'mutation', 'touched.mjs'), '--concurrency', '1'],
       { cwd: root, encoding: 'utf8', env: { ...gateEnv, GIT_DIR: path.join(os.tmpdir(), `smdb-no-git-${process.pid}`) } });
     expect(run.status).toBe(2);
     expect(run.stdout).toMatch(/^Verdict: NO RESULT \(the gate could not read the tree: /m);
-  });
+  }, CHILD_TEST_MS);
 
   // The gate copied to a root of its own.
   const copyGate = (copy: string) => {
@@ -277,7 +286,7 @@ describe('the gate', () => {
     const run = spawnSync(process.execPath, [path.join(copy, 'test', 'mutation', 'touched.mjs')], { cwd: copy, encoding: 'utf8', env: gateEnv });
     expect(run.status, run.stderr).toBe(2);
     expect(run.stdout).toMatch(/^Verdict: NO RESULT \(the gate could not make \.stryker-tmp, where Stryker puts its sandboxes: /m);
-  });
+  }, CHILD_TEST_MS);
 
   it.runIf(stryker)('ends NO RESULT, exit 2, naming the path, in a checkout whose path Stryker reads as a glob', () => {
     const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-globroot-'));
@@ -292,7 +301,7 @@ describe('the gate', () => {
     expect(run.status, run.stderr).toBe(2);
     expect(run.stdout).toMatch(/^Verdict: NO RESULT \(the checkout's path, .*\/manager \[old\], does not match itself read as a glob, as Stryker reads it: /m);
     expect(fs.existsSync(path.join(copy, '.stryker-tmp'))).toBe(false);
-  });
+  }, CHILD_TEST_MS);
 
   it.runIf(stryker)('ends NO RESULT, exit 2, naming the path, in a checkout whose path holds the text node_modules', () => {
     const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-nmroot-'));
@@ -307,7 +316,7 @@ describe('the gate', () => {
     expect(run.status, run.stderr).toBe(2);
     expect(run.stdout).toMatch(/^Verdict: NO RESULT \(the checkout's path, .*\/node_modules_old\/manager, holds the text node_modules, as given or as its real path, /m);
     expect(fs.existsSync(path.join(copy, '.stryker-tmp'))).toBe(false);
-  });
+  }, CHILD_TEST_MS);
 
   // Root reads a file whatever its mode, and linux_mgr.sh runs as root: there the row skips.
   it.runIf(stryker && process.getuid?.() !== 0)('refuses, exit 2, a --mutate file that exists but cannot be read, rather than crash', () => {
@@ -340,7 +349,7 @@ describe('the gate', () => {
     expect(run.stderr).toMatch(/^--mutate cannot take src\/x\.ts: it could not be read \(E[A-Z]+\)$/m);
     // The sandboxes' dir ignores itself from before the first tree print, which comes before this refusal.
     expect(fs.readFileSync(path.join(copy, '.stryker-tmp', '.gitignore'), 'utf8')).toBe('*\n');
-  });
+  }, CHILD_TEST_MS);
 
   it('ends NO RESULT, exit 2, when test/node_modules is a link, before it loads a package through it, and says to remove the link first', () => {
     const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-linked-'));
@@ -367,7 +376,7 @@ describe('the gate', () => {
     expect(fs.readdirSync(empty)).toEqual(['kept']);
     expect(() => fs.rmSync(empty)).toThrow();
     expect(fs.readdirSync(empty)).toEqual(['kept']);
-  });
+  }, CHILD_TEST_MS);
 
   it('ends NO RESULT, exit 2, on stdout with every other verdict, when the test packages are missing', () => {
     const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-noinstall-'));
@@ -376,7 +385,7 @@ describe('the gate', () => {
     const run = spawnSync(process.execPath, [path.join(copy, 'test', 'mutation', 'touched.mjs')], { cwd: copy, encoding: 'utf8', env: gateEnv });
     expect(run.status, run.stderr).toBe(2);
     expect(run.stdout).toMatch(/^Verdict: NO RESULT \(the gate could not load: .*; run npm ci in test\/, adding --include=dev where a config or NODE_ENV=production leaves dev packages out\)$/m);
-  });
+  }, CHILD_TEST_MS);
 
   it('takes its tree print before it reads a file: the --mutate checks and the plan', () => {
     const gate = fs.readFileSync(path.join(root, 'test', 'mutation', 'touched.mjs'), 'utf8');
@@ -420,7 +429,7 @@ describe('the gate under an old node', () => {
       { encoding: 'utf8', timeout: 30_000, env: { ...process.env, SMDB_TEST_NODE: 'node', SMDB_MUTATION_RELAUNCHED: '' } });
     expect(run.status).toBe(2);
     expect(run.stderr).toContain(`SMDB_TEST_NODE (node) runs v${version}`);
-  });
+  }, CHILD_TEST_MS);
 });
 
 describe('the time limits', () => {
@@ -438,15 +447,19 @@ describe('the time limits', () => {
     }
   });
 
-  // mutation/README.md: a hung test in a pass A rerun times out by its own scaled limit before the run's budget
-  // (factor times its run with no mutant, plus timeoutMS) ends the run, so the rerun leaves its report.
-  it('let a hung test in a pass A rerun time out by its own limit before the run\'s budget', async () => {
-    vi.stubEnv('SMDB_TEST_TIME_SCALE', '4');
-    vi.resetModules();
-    const config = (await import('../vitest.config')).default as { test: { testTimeout: number; hookTimeout: number } };
-    const { PASSES } = await import('../mutation/passes.mjs');
-    expect(config.test.testTimeout).toBeLessThan(PASSES.a2.timeoutMS);
-    expect(config.test.hookTimeout).toBeLessThan(PASSES.a2.timeoutMS);
+  // mutation/README.md: at any gate scale, a hung test or hook in a pass A rerun times out by its own scaled limit
+  // before the run's budget (factor times its run with no mutant, plus timeoutMS) ends it, so the rerun leaves its report.
+  it('let a hung test in a pass A rerun time out by its own limit before the run\'s budget, at any scale the gate starts with', async () => {
+    for (const scale of [1, 2, 3]) {
+      vi.stubEnv('SMDB_TEST_TIME_SCALE', String(scale));
+      vi.resetModules();
+      const { PASSES } = await import('../mutation/passes.mjs');
+      vi.stubEnv('SMDB_TEST_TIME_SCALE', String(4 * scale));
+      vi.resetModules();
+      const config = (await import('../vitest.config')).default as { test: { testTimeout: number; hookTimeout: number } };
+      expect(config.test.testTimeout, String(scale)).toBeLessThan(PASSES.a2.timeoutMS);
+      expect(config.test.hookTimeout, String(scale)).toBeLessThan(PASSES.a2.timeoutMS);
+    }
   });
 });
 
@@ -467,7 +480,7 @@ describe('the Stryker options', () => {
       expect(options.mutator?.excludedMutations ?? [], name).toEqual([]);
       expect(options.buildCommand, name).toBeUndefined();
     }
-  });
+  }, CHILD_TEST_MS);
 
   it('run the reruns one at a time, as their run with no mutant is', async () => {
     const { PASSES } = await import('../mutation/passes.mjs');

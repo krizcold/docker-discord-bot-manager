@@ -1,10 +1,11 @@
 // The command every Stryker pass runs (touched.mjs sets the files and the
 // report dir in the env; Stryker adds the active mutant). It runs vitest's fast
 // tier on the tests that import the mutated files (every file the gate mutates,
-// in every run), stopping at the first failed test. A rerun alone
-// (SMDB_MUTATION_CONFIRM=1) gives the config's test and hook limits four times
-// their time (SMDB_TEST_TIME_SCALE, read by vitest.config.ts); a limit a test
-// sets itself is not scaled. Vitest's output goes to files, one JSON report and
+// in every run), stopping at the first failed test. Every run of a pass, the
+// one with no mutant included, gets the time scale the gate was started with
+// (SMDB_TEST_TIME_SCALE, default 1, read by vitest.config.ts), and a rerun alone
+// (SMDB_MUTATION_CONFIRM=1) four times it; a limit a test sets itself is not
+// scaled. Vitest's output goes to files, one JSON report and
 // one log per run, because Stryker buffers what a command prints with Node's
 // 1 MB exec limit and an overflow would end the run and count as a kill.
 import { spawnSync } from 'child_process';
@@ -18,6 +19,7 @@ const testDir = path.join(root, 'test');
 // SMDB_MUTATION_VITEST: a test's stand-in for vitest (unit/mutationRunner.test.ts).
 const vitest = process.env.SMDB_MUTATION_VITEST || path.join(testDir, 'node_modules', 'vitest', 'vitest.mjs');
 const confirm = process.env.SMDB_MUTATION_CONFIRM === '1';
+const scale = Math.max(1, Number(process.env.SMDB_TEST_TIME_SCALE) || 1);
 /** @type {string[]} */
 const files = JSON.parse(process.env.SMDB_MUTATION_FILES ?? '[]').map((/** @type {string} */ file) => path.join(root, file));
 const out = process.env.SMDB_MUTATION_OUT ?? '';
@@ -37,7 +39,7 @@ function fast(args) {
     const run = spawnSync(process.execPath, [vitest, ...args, '--bail=1', '--no-cache', '--maxWorkers=1', '--project', 'fast', '--reporter=json', `--outputFile=${base}.json`], {
       cwd: testDir,
       stdio: ['ignore', log, log],
-      env: { ...process.env, SMDB_TEST_TIME_SCALE: confirm ? '4' : '1' },
+      env: { ...process.env, SMDB_TEST_TIME_SCALE: String(confirm ? 4 * scale : scale) },
     });
     // A command line past the platform's limit, for one, starts nothing: say so where the report points.
     if (run.error) fs.writeSync(log, `runner.mjs could not start vitest: ${run.error.message}\n`);

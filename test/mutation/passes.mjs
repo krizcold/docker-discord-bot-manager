@@ -23,9 +23,12 @@ export const COMMON = {
   logLevel: /** @type {import('@stryker-mutator/api/core').LogLevel} */ ('warn'),
 };
 
+// The gate's time scale, read as runner.mjs reads it: a rerun's own test and hook limits scale with it, so its budget does too.
+const scale = Math.max(1, Number(process.env.SMDB_TEST_TIME_SCALE) || 1);
+
 export const PASSES = {
   a: { checkers: ['typescript'], timeoutMS: 10_000, timeoutFactor: 2 },
-  a2: { checkers: [], concurrency: 1, timeoutMS: 60_000, timeoutFactor: 4 },
+  a2: { checkers: [], concurrency: 1, timeoutMS: 60_000 * scale, timeoutFactor: 4 },
 };
 
 // The run with no mutant after pass a2 is bound above the largest budget a rerun can have (control.mjs).

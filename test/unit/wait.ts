@@ -11,11 +11,14 @@ export const TIMER_EARLY_MS = 10;
 
 const realNow = performance.now.bind(performance);
 
-/** Polls `cond` every `intervalMs` until it holds, and throws once TEST_WAIT_MS of real time (a clock fake timers do not replace) has passed without it. */
-export async function pollUntil(cond: () => unknown, intervalMs = 10): Promise<void> {
-  const end = realNow() + TEST_WAIT_MS;
+/** The limit of a case whose own work starts node or loads Stryker cold, which a loaded machine can stretch past the config's 5 s. */
+export const CHILD_TEST_MS = 30_000 * TIME_SCALE;
+
+/** Polls `cond` every `intervalMs` until it holds, and throws once `withinMs` of real time (a clock fake timers do not replace) has passed without it; a file that sets a longer test limit passes its own bound. */
+export async function pollUntil(cond: () => unknown, intervalMs = 10, withinMs = TEST_WAIT_MS): Promise<void> {
+  const end = realNow() + withinMs;
   while (!cond()) {
-    if (realNow() >= end) throw new Error(`[Wait] the condition did not hold within ${TEST_WAIT_MS} ms: ${cond.toString()}`);
+    if (realNow() >= end) throw new Error(`[Wait] the condition did not hold within ${Math.round(withinMs)} ms: ${cond.toString()}`);
     await new Promise((r) => setTimeout(r, intervalMs));
   }
 }

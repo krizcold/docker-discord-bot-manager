@@ -63,6 +63,7 @@ import {
 } from '../../src/instance/fleetJoin';
 import { COPY_SESSION_OPTIONS } from '../../src/instance/dbLogin';
 import { fakeJoin, FIXTURE_FP, FIXTURE_PEM } from './join-fake';
+import { pollUntil } from './wait';
 
 const PW = 'supersecretpw1';
 
@@ -119,9 +120,13 @@ describe('client argv and image pull', () => {
   it('on timeout the container is removed by name, then the CLI is killed', async () => {
     h.autoClose = false;
     void runPrimaryClient('n2', { password: PW }, [], 'psql', [], 20);
-    await wait(80);
+    const kill = h.children[0].kill;
+    let rmsAtKill = -1;
+    kill.mockImplementation(() => { rmsAtKill = h.execCalls.length; return true; });
+    await pollUntil(() => kill.mock.calls.length > 0);
     expect(h.execCalls).toEqual([{ cmd: 'docker', args: ['rm', '-f', 'n2'], opts: undefined }]);
-    expect(h.children[0].kill).toHaveBeenCalledWith('SIGKILL');
+    expect(rmsAtKill).toBe(1);
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
   });
 
   it('a spawn error resolves with the fixed text and stops the timer', async () => {

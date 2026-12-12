@@ -147,6 +147,7 @@ import { admitNewStart, putBack } from '../../src/instance/keptData';
 import { joinOwed, joinOwedText, startsFromOff } from '../../src/instance/switchSql';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { docker, fakeJoin, fakeJoinCode, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
+import { TEST_WAIT_MS } from './wait';
 
 const REGISTRY = path.join(h.dir, 'instances.json');
 const STORE = path.join(h.dir, 'bots', 'a', 'env', 'storage.json');
@@ -299,6 +300,7 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
 
   it('a copy that answers only after its container started', async () => {
     docker.copy = null;
+    COPY_WAIT.ms = TEST_WAIT_MS;
     let up = false;
     h.onEvent = e => { if (e === 'copy-up') up = true; else if (e === 'copy-facts' && up) docker.copy = 'true|streaming|7001|1|0/4000000'; };
     await pasted();

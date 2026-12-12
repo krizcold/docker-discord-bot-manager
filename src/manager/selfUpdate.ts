@@ -15,7 +15,7 @@
  */
 import { execFile } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
-import { readLogTail, stripLogStamps } from '../docker/dockerClient';
+import { logEntryCount, readLogTail, stripLogStamps } from '../docker/dockerClient';
 import { randomUUID, createHash } from 'crypto';
 import { promisify } from 'util';
 import * as fs from 'fs';
@@ -114,8 +114,19 @@ async function helperLogs(): Promise<string> {
     if (r.status !== 0) throw new Error(r.stderr.trim() || `docker ${args[0]} failed`);
     return { stdout: r.stdout, stderr: r.stderr };
   });
-  if ('entries' in read && read.damaged) return read.entries.map((e) => stripLogStamps(e.message)).join('\n');
+  if ('entries' in read && read.damaged) {
+    const out = read.entries.filter((e) => e.stream === 'stdout');
+    return [damagedHelperLogText(read.damaged.readable, out.reduce((sum, e) => sum + logEntryCount(e), 0)), ...out.map((e) => stripLogStamps(e.message))].join('\n');
+  }
   try { return await dockerOut(['logs', HELPER]); } catch { return ''; }
+}
+
+function damagedHelperLogText(readable: number, shown: number): string {
+  const head = "The update helper's log file has a damaged entry, which a power loss or crash can leave. Docker can't read across it";
+  if (readable === 0) return `${head}, and no readable entry had been written after it when the manager read the log.`;
+  const after = `At least ${readable === 1 ? '1 entry was' : `${readable} entries were`} written after it`;
+  if (shown === 0) return `${head}, so only output written after it can be read. ${after}, and none of the ones the manager read is on its standard output.`;
+  return `${head}, so only output written after it can be read. ${after}; of the ones the manager read, the ${shown} on its standard output ${shown === 1 ? 'follows' : 'follow'}.`;
 }
 
 function upHint(composeFile: string): string {
@@ -649,7 +660,7 @@ async function doManagerUpdate(
     throw new Error(failMsg(await helperLogs()));
   }
   if (status !== '' && status !== 'exited' && status !== 'dead') {
-    const last = (await helperLogs()).split('\n').pop() || 'no output yet';
+    const last = (await helperLogs()).split('\n').filter((l) => l.trim()).pop() ?? 'no output yet';
     const message = `The recreate is still running (${last}); this page reconnects when it finishes.`;
     emit(`[Update] ${message}`, 'warning');
     onPending(newHead, message, { composeFile: self.composeFile, imageId: newImageId });

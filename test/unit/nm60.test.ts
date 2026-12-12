@@ -38,7 +38,7 @@ function answer(args: string[]): { stdout: string; stderr: string } {
   const log = h.logs[args[args.length - 1]];
   if (!log) return { stdout: '', stderr: '' };
   const at = args.indexOf('--tail');
-  const k = at < 0 ? Infinity : Number(args[at + 1]);
+  const k = at < 0 || Number(args[at + 1]) < 0 ? Infinity : Number(args[at + 1]);
   const total = log.pre.length + (log.damaged ? 1 : 0) + log.post.length;
   const start = Math.max(0, total - k);
   const lines = !log.damaged ? [...log.pre, ...log.post].slice(start)
@@ -394,7 +394,6 @@ describe('NM60 fourth round: docker stamps partial entries alike, and the counts
     update();
     const last = await selfUpdate.readLastUpdate();
     expect(last?.message).toContain('line e7');
-    expect(last?.message).toContain('line e9');
     expect(last?.message).not.toContain('2026-12-01T');
   });
 
@@ -404,13 +403,147 @@ describe('NM60 fourth round: docker stamps partial entries alike, and the counts
   });
 
   it('a note does not count the CLI\'s unstamped lines as the container\'s lines', async () => {
-    writeBot(['c-dmg', 'c-a', 'c-b']);
+    writeBot(['c-dmg', 'c-a', 'c-b', 'c-c']);
     const at = (h0: number, i: number, msg: string): Line => ({ ts: `2026-12-01T${String(h0).padStart(2, '0')}:00:${String(i).padStart(2, '0')}Z`, msg });
-    h.logs['c-dmg'] = { pre: Array.from({ length: 5 }, (_, i) => at(7, i, `old ${i}`)), post: Array.from({ length: 32 }, (_, i) => at(8, i, `dmg ${i}`)), damaged: true, cliErr: 'WARNING: the docker CLI said something' };
-    h.logs['c-a'] = { pre: Array.from({ length: 34 }, (_, i) => at(9, i, `a ${i}`)), post: [], damaged: false };
-    h.logs['c-b'] = { pre: Array.from({ length: 34 }, (_, i) => at(10, i, `b ${i}`)), post: [], damaged: false };
+    h.logs['c-dmg'] = { pre: Array.from({ length: 5 }, (_, i) => at(7, i, `old ${i}`)), post: Array.from({ length: 23 }, (_, i) => at(8, i, `dmg ${i}`)), damaged: true, cliErr: 'WARNING: the docker CLI said something' };
+    for (const [n, c] of ['c-a', 'c-b', 'c-c'].entries()) h.logs[c] = { pre: Array.from({ length: 25 }, (_, i) => at(9 + n, i, `${c} ${i}`)), post: [], damaged: false };
+    const res = await containerManager.getBotLogs('b1', 97);
+    expect(res.logs).toHaveLength(97);
+    expect(res.logs!.some((l) => l.includes('WARNING'))).toBe(false);
+    expect(res.logs!.some((l) => l.includes('dmg 0'))).toBe(false);
+    expect(res.notes![0]).toContain('At least 23 entries were written after it, and the last 22 (from 2026-12-01T08:00:01Z) are shown.');
+  });
+});
+
+describe('NM63 second round', () => {
+  const update = () => fs.writeFileSync(path.join(h.dir, 'manager-update.json'), JSON.stringify({ opId: 'op1', state: 'pending', bootId: 'earlier', target: 'b'.repeat(40) }));
+  const helperHead = "The update helper's log file has a damaged entry, which a power loss or crash can leave. Docker can't read across it, so only output written after it can be read.";
+  const at = (h0: number, i: number, msg: string): Line => ({ ts: `2026-12-01T${String(h0).padStart(2, '0')}:00:${String(i).padStart(2, '0')}Z`, msg });
+
+  it('a damaged helper log with no readable stdout entry says none of the ones read is on stdout', async () => {
+    h.logs['dbm-self-update'] = { pre: range(0, 6), post: [{ ...e(7), err: true }, { ...e(8), err: true }], damaged: true };
+    update();
+    const last = await selfUpdate.readLastUpdate();
+    expect(last?.message).toContain(`${helperHead} At least 2 entries were written after it, and none of the ones the manager read is on its standard output.`);
+    expect(last?.message).not.toContain('line e');
+  });
+
+  it('a damaged helper log with one stdout entry says it follows', async () => {
+    h.logs['dbm-self-update'] = { pre: range(0, 6), post: [e(7), { ...e(8), err: true }], damaged: true };
+    update();
+    const last = await selfUpdate.readLastUpdate();
+    expect(last?.message).toContain(`${helperHead} At least 2 entries were written after it; of the ones the manager read, the 1 on its standard output follows.\nline e7\n`);
+  });
+
+  it('a helper line whose own text holds a docker-style stamp counts as one entry', async () => {
+    const bot: Line = { ts: ts(8), msg: '2026-12-01T08:00:00.000Z INFO started' };
+    h.logs['dbm-self-update'] = { pre: range(0, 6), post: [e(7), bot], damaged: true };
+    update();
+    const last = await selfUpdate.readLastUpdate();
+    expect(last?.message).toContain(`${helperHead} At least 2 entries were written after it; of the ones the manager read, the 2 on its standard output follow.\nline e7\n`);
+    expect(dockerClient.logEntryCount({ timestamp: bot.ts, message: bot.msg })).toBe(1);
+  });
+
+  it('a note counts the entries of a split line when fewer entries are shown than were readable', async () => {
+    writeBot(['c-dmg', 'c-a', 'c-b', 'c-c', 'c-d']);
+    const post: Line[] = [
+      ...Array.from({ length: 16 }, (_, i) => at(8, i, `dmg ${i}`)),
+      { ...at(8, 16, 'c1'), partial: true }, { ...at(8, 17, 'c2'), partial: true }, at(8, 18, 'c3'),
+    ];
+    h.logs['c-dmg'] = { pre: Array.from({ length: 5 }, (_, i) => at(7, i, `old ${i}`)), post, damaged: true };
+    for (const [n, c] of ['c-a', 'c-b', 'c-c', 'c-d'].entries()) h.logs[c] = { pre: Array.from({ length: 20 }, (_, i) => at(9 + n, i, `${c} ${i}`)), post: [], damaged: false };
+    const res = await containerManager.getBotLogs('b1', 96);
+    expect(res.logs).toHaveLength(96);
+    expect(res.logs!.some((l) => l.includes('dmg 0'))).toBe(false);
+    expect(res.notes![0]).toContain('At least 19 entries were written after it, and the last 18 (from 2026-12-01T08:00:01Z) are shown.');
+  });
+});
+
+describe('NM63 the fourth review\'s lows', () => {
+  const update = () => fs.writeFileSync(path.join(h.dir, 'manager-update.json'), JSON.stringify({ opId: 'op1', state: 'pending', bootId: 'earlier', target: 'b'.repeat(40) }));
+  const helperHead = "The update helper's log file has a damaged entry, which a power loss or crash can leave. Docker can't read across it";
+  const cli = 'WARNING: the docker CLI said something';
+
+  it('an unstamped CLI line opening stderr keeps its place and lets the stamped entries merge by time', async () => {
+    h.logs.c1 = { pre: range(0, 6), post: [{ ...e(7), err: true }, e(8), e(9)], damaged: true, cliErr: cli, cliFirst: true };
+    expect(await dockerClient.getContainerLogs('c1', 100)).toEqual({
+      entries: [{ timestamp: null, message: cli, stream: 'stderr' }, entryOf({ ...e(7), err: true }), entryOf(e(8)), entryOf(e(9))],
+      damaged: { readable: 3, since: ts(7) },
+    });
+  });
+
+  it('since is the smallest stamp of the readable entries', async () => {
+    const back: Line = { ts: '2026-12-01T10:00:04Z', msg: 'line back' };
+    h.logs.c1 = { pre: range(0, 6), post: [e(7), back, e(9)], damaged: true };
+    const read = await dockerClient.getContainerLogs('c1', 100);
+    expect(read).toEqual({ entries: [entryOf(e(7)), entryOf(back), entryOf(e(9))], damaged: { readable: 3, since: back.ts } });
+  });
+
+  it('a note counts docker entries, so a readable split line shown whole reads as shown whole', async () => {
+    writeBot(['c-dmg']);
+    const at = (h0: number, i: number): string => `2026-12-01T${String(h0).padStart(2, '0')}:00:${String(i).padStart(2, '0')}Z`;
+    const post: Line[] = [
+      ...Array.from({ length: 30 }, (_, i) => ({ ts: at(8, i), msg: `dmg ${i}` })),
+      { ts: at(8, 30), msg: 'c1', partial: true }, { ts: at(8, 31), msg: 'c2', partial: true }, { ts: at(8, 32), msg: 'c3' },
+    ];
+    h.logs['c-dmg'] = { pre: Array.from({ length: 5 }, (_, i) => ({ ts: at(7, i), msg: `old ${i}` })), post, damaged: true };
     const res = await containerManager.getBotLogs('b1', 100);
-    expect(res.logs).toHaveLength(100);
-    expect(res.notes![0]).toContain('At least 32 entries were written after it, and the last 31 (from 2026-12-01T08:00:01Z) are shown.');
+    expect(res.logs).toHaveLength(31);
+    expect(res.notes).toEqual([`c-dmg: ${dockerClient.damagedLogNotice({ readable: 33, since: at(8, 0) })}`]);
+  });
+
+  it('the readable-0 notice stays true while the stream shows new lines', () => {
+    expect(dockerClient.damagedLogNotice({ readable: 0, since: null })).toBe("This container's log file has a damaged entry, which a power loss or crash can leave. Docker can't read across it, and no readable entry had been written after it when the manager read the log, so no earlier entry is shown. A new container starts a new log file.");
+  });
+
+  it('a damaged log whose newest entry is empty reads damaged, with the empty entry as the mark', async () => {
+    h.logs.c1 = { pre: range(0, 6), post: [e(7), e(8), { ts: ts(9), msg: '' }], damaged: true };
+    expect(await dockerClient.getContainerLogs('c1', 100)).toEqual({
+      entries: [entryOf(e(7)), entryOf(e(8)), { timestamp: ts(9), message: '', stream: 'stdout' }], damaged: { readable: 3, since: ts(7) },
+    });
+  });
+
+  it('a clean log whose newest entry is empty reads as before, with the same two reads', async () => {
+    h.logs.c1 = { pre: [...range(0, 8), { ts: ts(9), msg: '' }], post: [], damaged: false };
+    expect(await dockerClient.getContainerLogs('c1', 100)).toEqual({ entries: [...entriesOf(0, 8), { timestamp: null, message: ts(9), stream: 'stdout' }] });
+    expect(tails()).toEqual(['1', '100']);
+  });
+
+  it('a damaged helper log with nothing readable after the damage says so', async () => {
+    h.logs['dbm-self-update'] = { pre: range(0, 6), post: [], damaged: true };
+    update();
+    const last = await selfUpdate.readLastUpdate();
+    expect(last?.message).toContain(`${helperHead}, and no readable entry had been written after it when the manager read the log.\n`);
+    expect(last?.message).not.toContain('line e6');
+  });
+
+  it('a damaged helper log shows only its stdout entries, after a line that counts them', async () => {
+    h.logs['dbm-self-update'] = { pre: range(0, 6), post: [e(7), { ...e(8), err: true }, e(9)], damaged: true, cliErr: cli };
+    update();
+    const last = await selfUpdate.readLastUpdate();
+    expect(last?.message).toContain(`${helperHead}, so only output written after it can be read. At least 3 entries were written after it; of the ones the manager read, the 2 on its standard output follow.\nline e7\nline e9\n`);
+    expect(last?.message).not.toContain('line e8');
+    expect(last?.message).not.toContain('WARNING');
+  });
+
+  it('getBotLogs does not show a CLI line as a damaged container\'s line', async () => {
+    writeBot(['c-dmg']);
+    h.logs['c-dmg'] = { ...damagedModel(), cliErr: cli };
+    const res = await containerManager.getBotLogs('b1');
+    expect(res.logs).toEqual(range(7, 9).map((l) => `[${l.ts}] [c-dmg] ${l.msg}`));
+  });
+
+  it('a damaged log whose newest entry is a run of partial chunks sharing one stamp still reads damaged', async () => {
+    h.logs.c1 = { pre: range(0, 6), post: [e(7), { ts: ts(8), msg: 'c1', partial: true }, { ts: ts(9), msg: 'c2', partial: true }, { ts: ts(10), msg: 'c3' }], damaged: true };
+    expect(await dockerClient.getContainerLogs('c1', 100)).toEqual({
+      entries: [entryOf(e(7)), { timestamp: ts(8), message: `c1${ts(8)} c2${ts(8)} c3`, stream: 'stdout' }], damaged: { readable: 4, since: ts(7) },
+    });
+  });
+
+  it('a negative tail reaches docker as before with a valid buffer', async () => {
+    h.logs.c1 = { pre: range(0, 9), post: [], damaged: false };
+    expect(await dockerClient.getContainerLogs('c1', -100)).toEqual({ entries: entriesOf(0, 9) });
+    expect(h.reads).toEqual([['logs', '--tail', '-100', '--timestamps', 'c1']]);
+    expect(h.buffers).toEqual([1024 * 1024]);
   });
 });

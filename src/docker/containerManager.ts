@@ -6342,7 +6342,7 @@ export async function getBotLogs(botId: string, tail = 100): Promise<{ success: 
   if (containerIds.length === 0) return { success: false, error: 'Bot has no containers' };
 
   try {
-    const allLogs: Array<{ text: string; container: string; timestamp: string | null }> = [];
+    const allLogs: Array<{ text: string; container: string; timestamp: string | null; entries: number }> = [];
     const unread: string[] = [];
     const damaged: Array<{ container: string; d: { readable: number; since: string | null } }> = [];
     let read = 0;
@@ -6355,7 +6355,8 @@ export async function getBotLogs(botId: string, tail = 100): Promise<{ success: 
         read++;
         if (logEntries.damaged) damaged.push({ container: containerName, d: logEntries.damaged });
         for (const e of logEntries.entries) {
-          allLogs.push({ text: `[${e.timestamp ?? 'time unknown'}] [${containerName}] ${e.message}`, container: containerName, timestamp: e.timestamp });
+          if (logEntries.damaged && e.timestamp === null) continue;
+          allLogs.push({ text: `[${e.timestamp ?? 'time unknown'}] [${containerName}] ${e.message}`, container: containerName, timestamp: e.timestamp, entries: dockerClient.logEntryCount(e) });
         }
       } catch (err) {
         console.warn(`[ContainerManager] Failed to get logs from container ${containerId}:`, err);
@@ -6371,7 +6372,8 @@ export async function getBotLogs(botId: string, tail = 100): Promise<{ success: 
     const restart = await restartRecreatesContainers(botId);
     const notes = damaged.map(({ container, d }) => {
       const mine = shown.filter((l) => l.container === container && l.timestamp !== null);
-      return `${container}: ${dockerClient.damagedLogNotice(d, { restart, shown: { count: mine.length, since: mine[0]?.timestamp ?? null } })}`;
+      const count = mine.reduce((sum, l) => sum + l.entries, 0);
+      return `${container}: ${dockerClient.damagedLogNotice(d, { restart, shown: { count, since: mine[0]?.timestamp ?? null } })}`;
     });
     return { success: true, logs: shown.map((l) => l.text), notes };
   } catch (error) {

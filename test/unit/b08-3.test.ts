@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const h = vi.hoisted(() => ({
   repo: '', head: '', newHead: '', fetchFails: false, calls: [] as string[][],
   want: '' as string, stack: [] as string[], imageIds: {} as Record<string, string>,
-  helper: '' as string, helperExit: 0, build: true as boolean, hashArgs: [] as string[], runningImage: '', helperErr: '',
+  helper: '' as string, helperExit: 0, build: true as boolean, hashArgs: [] as string[], runningImage: '', helperErr: '', helperLog: null as null | ((args: string[]) => string),
 }));
 
 vi.mock('../../src/casaos/detector', () => ({ getDeploymentMode: async () => 'docker' }));
@@ -41,7 +41,8 @@ vi.mock('child_process', async (importOriginal) => {
   const execFile = (cmd: string, args: string[], _opts: unknown, cb: (e: unknown, r?: unknown, r2?: unknown) => void) => {
     if (cmd === 'docker') {
       const viaExec = (args[0] === 'inspect' && args.length === 2) || args[0] === 'logs';
-      const r = viaExec ? { status: 0, stdout: String(execSync(`docker ${args.join(' ')}`)), stderr: '' } : spawnSync(cmd, args);
+      const r = args[0] === 'logs' && h.helperLog ? { status: 0, stdout: h.helperLog(args), stderr: '' }
+        : viaExec ? { status: 0, stdout: String(execSync(`docker ${args.join(' ')}`)), stderr: '' } : spawnSync(cmd, args);
       queueMicrotask(() => cb(r.status === 0 ? null : Object.assign(new Error(r.stderr), { stderr: r.stderr }), r.stdout, r.stderr));
       return;
     }
@@ -127,6 +128,7 @@ beforeEach(() => {
   h.hashArgs = [];
   h.runningImage = '';
   h.helperErr = '';
+  h.helperLog = null;
 });
 
 afterEach(() => {
@@ -248,6 +250,22 @@ describe('the recreate helper', () => {
     expect(outcome?.state).toBe('pending');
     expect(outcome?.message).toContain('The recreate is still running (Container dbm-caddy Recreate)');
     expect((await mod.readLastUpdate())?.state).toBe('pending');
+  });
+
+  it('a running helper whose damaged log ends in an empty stdout entry shows its last line with text', async () => {
+    h.newHead = B;
+    const pre = ['2026-12-01T10:00:00Z old 0', '2026-12-01T10:00:01Z old 1', '2026-12-01T10:00:02Z old 2'];
+    const post = ['2026-12-01T10:00:07Z Container dbm-caddy Recreated', '2026-12-01T10:00:08Z '];
+    h.helperLog = (args) => {
+      const start = Math.max(0, pre.length + 1 + post.length - Number(args[args.indexOf('--tail') + 1]));
+      return (start > pre.length ? post.slice(start - pre.length - 1) : pre.slice(start)).join('\n');
+    };
+    const mod = await load();
+    const realPush = h.calls.push.bind(h.calls);
+    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run') h.helper = 'running'; return realPush(...items); };
+    const { outcome } = await update(mod);
+    expect(outcome?.state).toBe('pending');
+    expect(outcome?.message).toContain('The recreate is still running (Container dbm-caddy Recreated)');
   });
 });
 

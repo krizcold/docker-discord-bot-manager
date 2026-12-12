@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 // NM20 part 3: where provisionRoles runs (the start, the start lane, the maintenance check, Enable, the join code) and
 // fleetReplication's statements by login. docker is a fake that answers psql by its SQL and records the login; the
@@ -229,6 +230,10 @@ const arrange = (over: Record<string, unknown> = {}) => {
   writeRegistry(record(over));
 };
 const bot = () => containerManager.getBot(botId)!;
+const lanes = trackLanes();
+const enableFleetReplication = lanes.wrap(fleetReplication.enableFleetReplication);
+const disableFleetReplication = lanes.wrap(fleetReplication.disableFleetReplication);
+lanes.settleAfterEach(['b1', ENABLE_ID], { after: () => { vi.restoreAllMocks(); } });
 
 let warned: string[] = [];
 beforeEach(() => {
@@ -244,7 +249,6 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation((m: unknown) => { warned.push(String(m)); });
   vi.spyOn(console, 'log').mockImplementation(() => {});
 });
-afterEach(() => { vi.restoreAllMocks(); });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 describe('startFleetDbSidecar (O2, O3, R3.1, R3.4)', () => {
@@ -311,7 +315,7 @@ describe('startFleetDbSidecar (O2, O3, R3.1, R3.4)', () => {
 
 describe('the start lane (C23, C24, R3.4)', () => {
   it('C23, L1: databaseReady asks over 127.0.0.1, then the ensure and the provisioning run', async () => {
-    const r = await containerManager.startBot('b1');
+    const r = await lanes.tracked(containerManager.startBot('b1'));
     expect(r.success).toBe(true);
     expect(h.shell.filter(c => c.includes('pg_isready'))).toEqual([`docker exec "${C}" pg_isready -h 127.0.0.1 -U "${U}" -d "${DB}"`]);
     expect(h.events).toEqual(['ensure', 'roles', 'roles']);
@@ -321,14 +325,14 @@ describe('the start lane (C23, C24, R3.4)', () => {
   it('C24: a failure is logged as PV-LOG and the start answers success', async () => {
     arrange({ fleetDb: { ...fleetDb, password: undefined } });
     h.roles = [BOT_MISSING];
-    const r = await containerManager.startBot('b1');
+    const r = await lanes.tracked(containerManager.startBot('b1'));
     expect(r.success).toBe(true);
     expect(warned).toContain(PV_LOG(PV_NOPASS));
   });
 
   it('the ensure fails: no provisioning', async () => {
     ensure().mockImplementation(async () => ({ ok: false, cls: 'other', error: 'refused' }));
-    await containerManager.startBot('b1');
+    await lanes.tracked(containerManager.startBot('b1'));
     expect(reads()).toBe(0);
   });
 
@@ -336,7 +340,7 @@ describe('the start lane (C23, C24, R3.4)', () => {
     Object.assign(containerManager.START_DB_READY, { deadlineMs: 30, pauseMs: 1 });
     h.notReady = true;
     logCollectors.get('b1').clear();
-    const r = await containerManager.startBot('b1');
+    const r = await lanes.tracked(containerManager.startBot('b1'));
     expect(r.success).toBe(true);
     expect(r.warning).toBe(LANE_NOANSWER);
     expect(logCollectors.get('b1').getLogs().map(l => l.message)).toContain(`[Start] ${LANE_NOANSWER}`);
@@ -532,7 +536,7 @@ describe('Enable (EN-ROLES, L4, ruling 5)', () => {
     arrange({ fleetDb: { ...fleetDb, replication } });
     h.env = { DATABASE_URL: `postgresql://${U}:${encodeURIComponent(PW)}@${C}:5432/${DB}?sslmode=no-verify` };
   });
-  const enable = () => fleetReplication.enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
+  const enable = () => enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
   const isRead = (sql: string) => sql.includes('pg_catalog.pg_is_in_recovery()::text,') || sql.includes("'owner|'");
 
   it('L4: a failure answers EN-ROLES and nothing else runs: no fence read, role, ssl, pg_hba or certificate change', async () => {
@@ -623,7 +627,7 @@ describe('A2-1, Invariant A: no join code, move code or Enable while dbm_admin k
   it('Enable: no replication change while dbm_admin keeps its password; set up once the second provisioning confirms', async () => {
     botId = ENABLE_ID;
     arrange({ fleetDb: { ...fleetDb, password: undefined, replication } });
-    const enable = () => fleetReplication.enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
+    const enable = () => enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
     h.roles = [ADMIN_PW, ADMIN_PW, ADMIN_PW, ADMIN_PW];
     expect(await enable()).toEqual({ success: false, error: EN_ROLES(PV_CONFIRM_PW) });
     expect(h.psql.some(p => p.sql.includes('ALTER SYSTEM') || p.sql.includes('ROLE smdb_join LOGIN'))).toBe(false);
@@ -648,7 +652,7 @@ describe('A2-1, Invariant A: no join code, move code or Enable while dbm_admin k
     arrange({ fleetDb: { ...fleetDb, password: undefined, replication } });
     h.env = { DATABASE_URL: `postgresql://x:other-pw@elsewhere.invalid:5432/other,postgresql://${U}:${URL_PW}@${C}:5432/${DB}` };
     h.roles = [ADMIN_PW, ADMIN_PW, ADMIN_PW];
-    const r = await fleetReplication.enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
+    const r = await enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
     expect(r.success).toBe(true);
     expect(bot().fleetDb!.password).toBe(URL_PW);
     expect(ran(STEP8)).toBeGreaterThanOrEqual(0);
@@ -692,7 +696,7 @@ describe('Fix 7d: the V3 fill in provisionManagedRoles (A4-1, A4-2)', () => {
   const RECORD_CHANGED = `the bot's database record changed while its roles were set up, so the password the role ${U} accepts was not recorded; the next check reads the new record`;
   const KEPT = (detail?: string) => `dbm_admin keeps its password because no password is on record for the role ${U}${detail ? ` (${detail})` : ''}`;
   const KEPT_LOST = "dbm_admin keeps its password because the bot's database password on record no longer decrypts";
-  const enable = () => fleetReplication.enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
+  const enable = () => enableFleetReplication(bot(), 'main.invalid', 15432, 4096, { offerAddresses: false });
   beforeEach(() => {
     arrange({ fleetDb: V3 });
     h.env = { DATABASE_URL: `postgresql://${U}:${URL_PW}@${C}:5432/${DB}` };
@@ -819,7 +823,7 @@ describe("fleetReplication's other statements by login (R3.3, R4)", () => {
 
   it('disableFleetReplication runs every statement as dbm_admin on postgres', async () => {
     h.env = { DATABASE_URL: `postgresql://${U}:${encodeURIComponent(PW)}@${C}:5432/${DB}?sslmode=no-verify` };
-    const r = await fleetReplication.disableFleetReplication(bot());
+    const r = await disableFleetReplication(bot());
     expect(r.success).toBe(true);
     expect(new Set(logins())).toEqual(new Set(['dbm_admin@postgres']));
   });

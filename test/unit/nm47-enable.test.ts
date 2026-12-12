@@ -1,6 +1,7 @@
 // NM47: Enable keeps the main's server certificate for the same address, uses the kept pair when the database lacks it,
 // and says a new one was installed only when the certificate changed. The real Enable and registry run; docker is faked.
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -26,7 +27,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
-import { disableFleetReplication, enableFleetReplication, ensureLocalTls, getJoinCode } from '../../src/instance/fleetReplication';
+import { disableFleetReplication as disableInLane, enableFleetReplication as enableInLane, ensureLocalTls, getJoinCode } from '../../src/instance/fleetReplication';
 import { decodeJoinCode } from '../../src/config/joinCode';
 import { pairFault, type ServerPair } from '../../src/instance/serverCert';
 import { disk, fpOf, put, resetDisk, selfSigned } from './cert-fake';
@@ -46,6 +47,10 @@ const write = (kept?: ServerPair, repl: Record<string, unknown> | undefined = re
   } } }));
 };
 const bot = () => containerManager.getBot(ID)!;
+const lanes = trackLanes();
+const disableFleetReplication = lanes.wrap(disableInLane);
+const enableFleetReplication = lanes.wrap(enableInLane);
+lanes.settleAfterEach([ID]);
 const enable = (host = HOST) => enableFleetReplication(bot(), host, 15432);
 const installed = (): ServerPair => ({ cert: disk.vols[VOL]['server.crt'], key: disk.vols[VOL]['server.key'] });
 const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

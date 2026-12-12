@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -110,12 +111,7 @@ const writeRegistry = (extra: Record<string, unknown> = {}): void => {
 };
 
 const bot = () => containerManager.getBot('b1b1b1b1-0000-4000-8000-000000000001')!;
-const lanes = new Set<Promise<unknown>>();
-const tracked = <T>(run: Promise<T>): Promise<T> => {
-  lanes.add(run);
-  run.then(() => lanes.delete(run), () => lanes.delete(run));
-  return run;
-};
+const { tracked, settleAfterEach } = trackLanes();
 const enable = () => tracked(enableFleetReplication(bot(), 'primary.invalid', 15432));
 const disableFleetReplication = (inst: Parameters<typeof disableInLane>[0]) => tracked(disableInLane(inst));
 let openGate: (() => void) | null = null;
@@ -138,15 +134,10 @@ beforeEach(() => {
   h.gate = null;
 });
 
-// A case that failed or timed out may leave its lane running with the busy slot claimed; the next case waits for it.
-afterEach(async () => {
+settleAfterEach(['b1b1b1b1-0000-4000-8000-000000000001'], { openGate: () => {
   openGate?.();
   openGate = null;
-  await Promise.allSettled([...lanes]);
-  const wasBusy = fleetBackupGuards.isFleetBackupBusy('b1b1b1b1-0000-4000-8000-000000000001');
-  fleetBackupGuards.releaseFleetBackupBusy('b1b1b1b1-0000-4000-8000-000000000001');
-  expect(wasBusy).toBe(false);
-});
+} });
 
 afterAll(() => {
   fs.rmSync(h.dir, { recursive: true, force: true });

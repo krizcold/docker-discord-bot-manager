@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -74,9 +75,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
-import { disableFleetReplication, enableFleetReplication } from '../../src/instance/fleetReplication';
+import { disableFleetReplication as disableInLane, enableFleetReplication as enableInLane } from '../../src/instance/fleetReplication';
 import * as fleetReplica from '../../src/instance/fleetReplica';
-const { adoptPromotedReplica } = fleetReplica;
+const lanes = trackLanes();
+const disableFleetReplication = lanes.wrap(disableInLane);
+const enableFleetReplication = lanes.wrap(enableInLane);
+const adoptPromotedReplica = lanes.wrap(fleetReplica.adoptPromotedReplica);
+lanes.settleAfterEach(['b1b1b1b1-0000-4000-8000-000000000001']);
 
 const dbUrl = 'postgresql://smdb:Db-Secret-0123456789@bot1-fleet-postgres:5432/smdb';
 const fleetDb = { containerName: 'bot1-fleet-postgres', user: 'smdb', db: 'smdb', volume: 'bot1-fleet-postgres-data', password: 'Db-Secret-0123456789' };

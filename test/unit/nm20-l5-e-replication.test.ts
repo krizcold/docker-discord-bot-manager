@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -111,7 +112,7 @@ vi.mock('../../src/casaos/detector', async (importOriginal) => ({
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 // fleetReplication loads first: dbLogin imports it back, and a module loaded inside dbLogin's mock factory gets the real dbLogin.
-import { dropFleetSlot, enableFleetReplication, getJoinCode, provisionManagedRoles, provisionTarget } from '../../src/instance/fleetReplication';
+import { dropFleetSlot, enableFleetReplication as enableInLane, getJoinCode, provisionManagedRoles, provisionTarget } from '../../src/instance/fleetReplication';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
@@ -136,6 +137,9 @@ const writeRegistry = (extra: Record<string, unknown> = {}): void => {
   } } }));
 };
 const bot = () => containerManager.getBot('m')!;
+const lanes = trackLanes();
+const enableFleetReplication = lanes.wrap(enableInLane);
+lanes.settleAfterEach(['m'], { after: () => { vi.restoreAllMocks(); } });
 const OK = { ok: true, wrote: [] };
 const ADMIN_LEFT = 'the roles did not read back as set (dbm_admin still has a password)';
 const JC_ROLES = (why: string) => `The bot's database login could not be confirmed as limited to its own database (${why}), so no join code was made`;
@@ -148,7 +152,6 @@ beforeEach(() => {
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
   fs.mkdirSync(path.join(h.dir, 'bots', 'm', 'env'), { recursive: true });
 });
-afterEach(() => { vi.restoreAllMocks(); });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 describe('provisionTarget: the Database URL passwords are candidates only when no password is recorded', () => {

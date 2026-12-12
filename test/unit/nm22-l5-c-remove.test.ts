@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -34,7 +35,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
-import { removeCopyLogin } from '../../src/instance/fleetReplication';
+import { removeCopyLogin as removeInLane } from '../../src/instance/fleetReplication';
 import { lane, resetLane } from './nm22-lane-fake';
 
 const ID = '0f1e2d3c-4b5a-4968-8776-655443322110';
@@ -45,6 +46,9 @@ const fleetDb = { containerName: 'm-fleet-postgres', user: 'smdb', db: 'smdb', v
 const replication = { role: 'smdb_join', password: 'Join-Secret-0123456789', hostPort: 15432, publicHost: 'main.invalid', certHost: 'main.invalid', slotWalKeepMb: 4096 };
 
 const bot = () => containerManager.getBot(ID)!;
+const lanes = trackLanes();
+const removeCopyLogin = lanes.wrap(removeInLane);
+lanes.settleAfterEach([ID]);
 const callOf = (needle: string) => lane.calls.find(c => `${c.args} ${c.stdin}`.includes(needle));
 const stepText = (step: string, reason: string) => `The login ${A} was not removed completely: ${step} failed (${reason}). It is blocked: it cannot log in, other machines stop listing it within an hour, and this database ends its open sessions within 5 minutes. Press Remove again to finish.`;
 const DONE = `Removed the login ${A}: its sessions were ended, its slot dropped, its address taken off the list and what it owned dropped. A machine that holds this database's join code can join again; New join code stops that.`;

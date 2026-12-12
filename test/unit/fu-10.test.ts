@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 import { TEST_WAIT_MS } from './wait';
 import * as vm from 'vm';
 
@@ -99,6 +100,8 @@ const writeRegistry = (extra: Record<string, unknown> = {}): void => {
 };
 const bot = () => containerManager.getBot('b1b1b1b1-0000-4000-8000-000000000001')!;
 const hbaWrites = () => h.calls.filter(c => c.args.join(' ').includes('pg_hba.conf'));
+const lanes = trackLanes();
+lanes.settleAfterEach(['b1b1b1b1-0000-4000-8000-000000000001']);
 
 beforeEach(() => {
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
@@ -117,7 +120,7 @@ afterAll(() => {
 describe('B19-1h: a Disable keeps the non-TLS lines an Enable kept where the next start can narrow them', () => {
   it('moves keptPlain to the database record and says how many addresses stay', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, replication: { ...replication, keptPlain: ['10.5.0.7'] } } });
-    const res = await fleetReplication.disableFleetReplication(bot());
+    const res = await lanes.tracked(fleetReplication.disableFleetReplication(bot()));
     expect(res.success).toBe(true);
     expect(bot().fleetDb!.replication).toBeUndefined();
     expect(bot().fleetDb!.keptPlain).toEqual(['10.5.0.7']);
@@ -127,7 +130,7 @@ describe('B19-1h: a Disable keeps the non-TLS lines an Enable kept where the nex
 
   it('records nothing kept when the Enable kept no line', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, replication } });
-    const res = await fleetReplication.disableFleetReplication(bot());
+    const res = await lanes.tracked(fleetReplication.disableFleetReplication(bot()));
     expect(res.success).toBe(true);
     expect(bot().fleetDb!.keptPlain).toBeUndefined();
     expect(res.plainClientsKept).toBeUndefined();
@@ -135,7 +138,7 @@ describe('B19-1h: a Disable keeps the non-TLS lines an Enable kept where the nex
 
   it('narrows the lines at the next start once no kept client connects without TLS', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, keptPlain: ['10.5.0.7'] } });
-    const warning = await fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001');
+    const warning = await lanes.tracked(fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001'));
     expect(warning).toBeNull();
     expect(hbaWrites()[0].stdin).toBe(fleetReplication.pgHbaContent('smdb'));
     expect(bot().fleetDb!.keptPlain).toBeUndefined();
@@ -145,7 +148,7 @@ describe('B19-1h: a Disable keeps the non-TLS lines an Enable kept where the nex
   it('keeps a line while its client still connects without TLS', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, keptPlain: ['10.5.0.7', '10.5.0.8'] } });
     h.plainClients = '10.5.0.7';
-    const warning = await fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001');
+    const warning = await lanes.tracked(fleetReplication.narrowKeptPlainHba('b1b1b1b1-0000-4000-8000-000000000001'));
     expect(warning).toMatch(/still connect to the database without TLS/);
     expect(hbaWrites()[0].stdin).toMatch(/^host +all +all +10\.5\.0\.7\/32 +scram-sha-256$/m);
     expect(hbaWrites()[0].stdin).not.toMatch(/10\.5\.0\.8/);
@@ -154,7 +157,7 @@ describe('B19-1h: a Disable keeps the non-TLS lines an Enable kept where the nex
 
   it('a re-Enable carries the kept addresses into the posture and leaves none on the database record', async () => {
     writeRegistry({ fleetDb: { ...fleetDb, keptPlain: ['10.5.0.7'] } });
-    const res = await fleetReplication.enableFleetReplication(bot(), 'primary.invalid', 15432, undefined);
+    const res = await lanes.tracked(fleetReplication.enableFleetReplication(bot(), 'primary.invalid', 15432, undefined));
     expect(res.success).toBe(true);
     expect(hbaWrites()[0].stdin).toMatch(/^host +all +all +10\.5\.0\.7\/32 +scram-sha-256$/m);
     expect(bot().fleetDb!.replication!.keptPlain).toEqual(['10.5.0.7']);

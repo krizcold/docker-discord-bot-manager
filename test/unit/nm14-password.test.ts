@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
@@ -114,9 +115,9 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { decodeJoinCode } from '../../src/config/joinCode';
 import { scramSha256Verifier, verifierAccepts } from '../../src/config/secretText';
-import { disableFleetReplication, enableFleetReplication, fleetDbShape, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
+import { disableFleetReplication as disableInLane, enableFleetReplication as enableInLane, fleetDbShape, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
 import { composeJoinCode } from '../../src/instance/fleetSwitch';
-import { adoptPromotedReplica } from '../../src/instance/fleetReplica';
+import { adoptPromotedReplica as adoptInLane } from '../../src/instance/fleetReplica';
 import { FIXTURE_PEM, fakeJoinRecord } from './join-fake';
 
 const ROLE_PW = 'Db-Secret-0123456789';
@@ -149,6 +150,13 @@ const editRecord = (fn: (db: any) => void): void => {
 };
 const rawRecord = () => JSON.parse(fs.readFileSync(REGISTRY, 'utf-8')).instances[ID].fleetDb;
 const bot = () => containerManager.getBot(ID)!;
+const lanes = trackLanes();
+const disableFleetReplication = lanes.wrap(disableInLane);
+const enableFleetReplication = lanes.wrap(enableInLane);
+const adoptPromotedReplica = lanes.wrap(adoptInLane);
+// The adopt ends in Enable, which makes this machine's own login from the bot's id (a uuid in production).
+const ADOPT_ID = '5e7a9c1b-3d4f-4b60-8c2d-4e6f8a0b1c2d';
+lanes.settleAfterEach(['m', MAIN_ID, 'b1', ADOPT_ID], { after: () => { vi.restoreAllMocks(); } });
 const setUrl = (url: string) => envManager.setEnvVars(ID, { DATA_BACKEND_URL: url });
 const urlNow = () => envManager.getEnvVars(ID).DATA_BACKEND_URL;
 const sidecar = (pw: string) => `postgresql://smdb:${encodeURIComponent(pw)}@m-fleet-postgres:5432/smdb?sslmode=no-verify`;
@@ -188,7 +196,6 @@ beforeEach(() => {
   fs.mkdirSync(path.join(h.dir, 'bots', MAIN_ID, 'env'), { recursive: true });
   fs.mkdirSync(path.join(h.dir, 'bots', 'b1', 'env'), { recursive: true });
 });
-afterEach(() => { vi.restoreAllMocks(); });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 // Enable reads whether a write fence stands before it checks the password; that read changes nothing.
@@ -648,8 +655,6 @@ describe('V3: the adopt records a password the copy\'s role accepts', () => {
     user: 'smdb', db: 'smdb',
   };
   const REG_B1 = path.join(h.dir, 'instances.json');
-  // The adopt ends in Enable, which makes this machine's own login from the bot's id (a uuid in production).
-  const ADOPT_ID = '5e7a9c1b-3d4f-4b60-8c2d-4e6f8a0b1c2d';
   let id = 'b1';
   beforeEach(() => { id = 'b1'; });
   const writeB1 = (extra: Record<string, unknown> = {}) => fs.writeFileSync(REG_B1, JSON.stringify({ instances: { [id]: {

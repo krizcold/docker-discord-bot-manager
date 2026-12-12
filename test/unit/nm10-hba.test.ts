@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 // NM10 round 6: the migration's pg_hba lines on files, the readers that meet them, and Enable and Disable keeping a
 // Database URL that names another database (W2). b19-1's fake docker, with h.hba answering the fence line reads of
@@ -111,7 +112,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as fleetReplication from '../../src/instance/fleetReplication';
-import { enableFleetReplication, disableFleetReplication } from '../../src/instance/fleetReplication';
+import { enableFleetReplication as enableInLane, disableFleetReplication as disableInLane } from '../../src/instance/fleetReplication';
 import { fenceMigrateSource, fenceStartWarning, liftMigrateFence, liftMigrateFenceScript, migrateFenceHbaScript, FENCE_PGDATA } from '../../src/instance/fleetBackup';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { runOnDataDir, FENCED_HBA, MANAGED_HBA, ownedFencedHba } from './fence-fake';
@@ -138,6 +139,10 @@ const writeRegistry = (extra: Record<string, unknown> = {}): void => {
 };
 
 const bot = () => containerManager.getBot('b1b1b1b1-0000-4000-8000-000000000001')!;
+const lanes = trackLanes();
+const enableFleetReplication = lanes.wrap(enableInLane);
+const disableFleetReplication = lanes.wrap(disableInLane);
+lanes.settleAfterEach(['b1b1b1b1-0000-4000-8000-000000000001']);
 const enable = () => enableFleetReplication(bot(), 'primary.invalid', 15432);
 const ran = (re: RegExp) => h.calls.filter(c => re.test(`${c.args.join(' ')}\n${c.stdin}`));
 const storedUrl = () => envManager.getEnvVars('b1b1b1b1-0000-4000-8000-000000000001').DATA_BACKEND_URL;

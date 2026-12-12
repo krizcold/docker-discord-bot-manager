@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -48,11 +49,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
-import { disableFleetReplication, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
+import { disableFleetReplication as disableInLane, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
 
 const botDir = path.join(tmp.dir, 'bots', 'b1b1b1b1-0000-4000-8000-000000000001');
 const fakeUrl = 'postgresql://smdb:fake-pass@bot1-fleet-postgres:5432/smdb?sslmode=no-verify';
 const replication = { role: 'replicator', password: 'fake', hostPort: 5433, publicHost: 'h', certHost: 'h' };
+const lanes = trackLanes();
+const disableFleetReplication = lanes.wrap(disableInLane);
+lanes.settleAfterEach(['b1b1b1b1-0000-4000-8000-000000000001']);
 
 const writeRegistry = (sourceUrl = 'https://example.invalid/fake/super-modular-discord-bot'): void => {
   fs.writeFileSync(path.join(tmp.dir, 'instances.json'), JSON.stringify({

@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -124,10 +125,16 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { decodeJoinCode } from '../../src/config/joinCode';
 import { scramSha256Verifier, verifierAccepts } from '../../src/config/secretText';
-import { disableFleetReplication, enableFleetReplication, fleetDbShape, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
+import { disableFleetReplication as disableInLane, enableFleetReplication, fleetDbShape, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
 import { composeJoinCode } from '../../src/instance/fleetSwitch';
-import { adoptPromotedReplica, fleetDbPasswordFallback } from '../../src/instance/fleetReplica';
+import { adoptPromotedReplica as adoptInLane, fleetDbPasswordFallback } from '../../src/instance/fleetReplica';
 import { FIXTURE_PEM, fakeJoinRecord } from './join-fake';
+
+const lanes = trackLanes();
+const adoptPromotedReplica = lanes.wrap(adoptInLane);
+const disableFleetReplication = lanes.wrap(disableInLane);
+// The adopt ends in Enable, which makes this machine's own login from the bot's id (a uuid in production).
+const ADOPT_ID = '3c9e1d2a-5b6f-4a70-9e81-2d3c4b5a6f70';
 
 const ROLE_PW = 'Db-Secret-0123456789';
 const REC_PW = 'Record-Pw-0123456789';
@@ -192,7 +199,7 @@ beforeEach(() => {
   fs.mkdirSync(path.join(h.dir, 'bots', 'm', 'env'), { recursive: true });
   fs.mkdirSync(path.join(h.dir, 'bots', 'b1', 'env'), { recursive: true });
 });
-afterEach(() => { vi.restoreAllMocks(); });
+lanes.settleAfterEach(['m', 'b1', ADOPT_ID], { after: () => { vi.restoreAllMocks(); } });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 // Enable reads whether a write fence stands before it checks the password; that read changes nothing.
@@ -243,8 +250,6 @@ describe('L5: the adopt\'s candidates', () => {
     primaryHost: 'primary.invalid', primaryPort: 5433, publicHost: 'standby.invalid', hostPort: 5440, certHost: 'standby.invalid',
     user: 'smdb', db: 'smdb',
   };
-  // The adopt ends in Enable, which makes this machine's own login from the bot's id (a uuid in production).
-  const ADOPT_ID = '3c9e1d2a-5b6f-4a70-9e81-2d3c4b5a6f70';
   let id = 'b1';
   beforeEach(() => { id = 'b1'; });
   const writeB1 = () => fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [id]: {

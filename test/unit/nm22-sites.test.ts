@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -42,7 +43,8 @@ import * as envManager from '../../src/env/manager';
 import { QUIET_ROLE_SESSION_SQL, verifierAccepts } from '../../src/config/secretText';
 import { decodeJoinCode, machineText } from '../../src/config/joinCode';
 import {
-  addressTableSql, disableFleetReplication, enableFleetReplication, getFleetReplicationStatus, getJoinCode, pgHbaContent, renewJoinCode,
+  addressTableSql, disableFleetReplication as disableInLane, enableFleetReplication as enableInLane, getFleetReplicationStatus, getJoinCode, pgHbaContent,
+  renewJoinCode as renewInLane,
 } from '../../src/instance/fleetReplication';
 import {
   ADDRESS_DDL_SQL, COPY_ROLES_SQL, MEMBERSHIP_REPAIR_SQL, OWN_ADDRESS_SQL, ROLE_SETTINGS_RESET_SQL, SETTINGS_REPAIR_SQL, copyLoginsLoopSql,
@@ -74,6 +76,11 @@ const writeRegistry = (db: Record<string, unknown> = { ...fleetDb, replication }
   h.loginWrites = [];
 };
 const bot = () => containerManager.getBot(ID)!;
+const lanes = trackLanes();
+const disableFleetReplication = lanes.wrap(disableInLane);
+const enableFleetReplication = lanes.wrap(enableInLane);
+const renewJoinCode = lanes.wrap(renewInLane);
+lanes.settleAfterEach([ID]);
 const stdinOf = (needle: string) => lane.calls.find(c => c.stdin.includes(needle))?.stdin ?? '';
 const verifierAfter = (text: string, prefix: string) => new RegExp(`${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^']*'(SCRAM-SHA-256\\$[^']+)'`).exec(text)?.[1] ?? '';
 

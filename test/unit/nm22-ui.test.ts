@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
@@ -43,7 +44,7 @@ import { createBotRoutes } from '../../src/webui/routes/bots';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { COPY_SESSION_OPTIONS } from '../../src/instance/dbLogin';
-import { getJoinCode, removeCopyLogin, renewJoinCode } from '../../src/instance/fleetReplication';
+import { getJoinCode, removeCopyLogin as removeInLane, renewJoinCode as renewInLane } from '../../src/instance/fleetReplication';
 import { REMOVE_BLOCK_SQL, ROLE_SETTINGS_RESET_SQL } from '../../src/instance/switchSql';
 import { lane, resetLane } from './nm22-lane-fake';
 import http from 'http';
@@ -68,6 +69,10 @@ const fleetDb = { containerName: 'm-fleet-postgres', user: 'smdb', db: 'smdb', v
 const replication = { role: 'smdb_join', password: 'Join-Secret-0123456789', hostPort: 15432, publicHost: 'main.invalid', certHost: 'main.invalid', slotWalKeepMb: 4096 };
 
 const bot = () => containerManager.getBot(ID)!;
+const lanes = trackLanes();
+const removeCopyLogin = lanes.wrap(removeInLane);
+const renewJoinCode = lanes.wrap(renewInLane);
+lanes.settleAfterEach([ID]);
 const block = () => lane.calls.find(c => c.stdin.includes("SELECT 'blocked|'"));
 const callOf = (needle: string | RegExp) => lane.calls.find(c => typeof needle === 'string' ? `${c.args} ${c.stdin}`.includes(needle) : needle.test(`${c.args} ${c.stdin}`));
 const indexOf = (needle: string | RegExp) => { const c = callOf(needle); return c ? lane.calls.indexOf(c) : -1; };
@@ -348,7 +353,7 @@ const route = async (method: 'get' | 'post' | 'delete', routePath: string, param
   const res: any = { statusCode: 200 };
   res.status = (c: number) => { res.statusCode = c; return res; };
   res.json = (b: unknown) => { res.body = b; return res; };
-  await handlerOf(method, routePath)({ params, query, body }, res);
+  await lanes.tracked(Promise.resolve(handlerOf(method, routePath)({ params, query, body }, res)));
   return { status: res.statusCode, body: res.body };
 };
 const LOGIN_ROUTE = '/:id/fleet-replication/logins/:login';

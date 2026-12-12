@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 // NM22 parts 4 and 5 against a real Postgres 16 (section 9's PG1 to PG14; PG15 and PG16 from code review 1). Skipped on Windows and
 // without docker; the main session runs it on Linux.
@@ -41,7 +42,7 @@ import {
   DROP_ADDRESS_SQL, addressTakenText, addressUpsertSql, ensureCopyLogin, joinBlockedText, mainProbe, parseAddressTaken, primarySql,
   readAddresses, registerAddress,
 } from '../../src/instance/fleetJoin';
-import { getJoinCode, pgHbaContent, removeCopyLogin, renewJoinCode } from '../../src/instance/fleetReplication';
+import { getJoinCode, pgHbaContent, removeCopyLogin as removeInLane, renewJoinCode as renewInLane } from '../../src/instance/fleetReplication';
 import { scramSha256Verifier } from '../../src/config/secretText';
 import { fenceHbaScript, metaTransactionSql, restoreLists, runFleetDump } from '../../src/instance/fleetBackup';
 import { machineLoginsCheck, ownPeersSql } from '../../src/instance/fleetSwitch';
@@ -64,6 +65,10 @@ const PORT = 40000 + (process.pid % 20000);
 const HBA = '/var/lib/postgresql/data/pg_hba.conf';
 const uid = (c: string) => `${c.repeat(8)}-${c.repeat(4)}-4${c.repeat(3)}-8${c.repeat(3)}-${c.repeat(12)}`;
 const MAIN_ID = uid('e');
+const lanes = trackLanes();
+const removeCopyLogin = lanes.wrap(removeInLane);
+const renewJoinCode = lanes.wrap(renewInLane);
+lanes.settleAfterEach([MAIN_ID]);
 const MAIN_OWN_PW = 'nm22-pg-own-main';
 const COPIES: Record<string, string> = { a: uid('a'), b: uid('b'), c: uid('c'), d: uid('d'), f: uid('f') };
 const A = copyLogin(COPIES.a);

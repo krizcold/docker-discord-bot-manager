@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 import { TEST_WAIT_MS } from './wait';
 
 type Answer = string | { stderr: string } | { stdout: string; stderr: string } | undefined;
@@ -90,7 +91,7 @@ import * as dbLogin from '../../src/instance/dbLogin';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import { certSource } from '../../src/instance/fleetJoin';
 import { codeFor, fixtureCert, roleVerifierAnswer } from './join-fake';
-import { disableFleetReplication, dropFleetSlot, enableFleetReplication, fenceLinesRefusal, getFleetReplicationStatus } from '../../src/instance/fleetReplication';
+import { disableFleetReplication as disableInLane, dropFleetSlot, enableFleetReplication as enableInLane, fenceLinesRefusal, getFleetReplicationStatus } from '../../src/instance/fleetReplication';
 
 const MISSING = 'psql: error: connection to server on socket failed: FATAL:  role "dbm_admin" does not exist';
 const SUPER = 'SELECT rolsuper::text FROM pg_roles WHERE rolname = current_user';
@@ -108,6 +109,10 @@ const writeInstances = (records: Record<string, Record<string, unknown>>) => {
   fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances }));
 };
 const writeInstance = (record: Record<string, unknown>) => writeInstances({ b1: record });
+const lanes = trackLanes();
+const disableFleetReplication = lanes.wrap(disableInLane);
+const enableFleetReplication = lanes.wrap(enableInLane);
+lanes.settleAfterEach(['b1', 'b1b1b1b1-0000-4000-8000-000000000001']);
 const callsWith = (marker: string) => h.calls.filter(a => a.some(x => x.includes(marker)));
 /** The roles the manager's role was made over (CREATE ROLE runs as the bot role). */
 const creators = () => callsWith('CREATE ROLE "dbm_admin"').map(a => a[a.indexOf('-U') + 1]);
@@ -193,7 +198,7 @@ describe('NM1 L5: fleetReplica logins as dbm_admin', () => {
       if (sql.includes('pg_authid')) return roleVerifierAnswer('pw');
       return '';
     });
-    await fleetReplica.adoptPromotedReplica(containerManager.getBot('b1')!);
+    await lanes.tracked(fleetReplica.adoptPromotedReplica(containerManager.getBot('b1')!));
     for (const setting of ['primary_conninfo', 'primary_slot_name', 'synchronous_standby_names', 'default_transaction_read_only']) {
       expect(callsWith(`ALTER SYSTEM RESET ${setting};`)[0]).toEqual(CLUSTER(`ALTER SYSTEM RESET ${setting};`));
     }
@@ -228,12 +233,16 @@ describe("NM1 L5: reseedStalePrimary's identity read", () => {
       vi.spyOn(containerManager, 'startFleetDbSidecar').mockImplementation(async () => ({ success: true })),
       vi.spyOn(containerManager, 'retireFleetDbSidecar').mockImplementation(async () => ({ success: true }) as any),
     ];
+    let free: Promise<void> = Promise.resolve();
     try {
-      const r = await fleetReplica.reseedStalePrimary(containerManager.getBot('b1')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/smdb'),
-        'standby.invalid', 5440, true);
+      const call = lanes.tracked(fleetReplica.reseedStalePrimary(containerManager.getBot('b1')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/smdb'),
+        'standby.invalid', 5440, true));
+      free = lanes.tracked(call.then(() => lanes.untilFree('b1'), () => lanes.untilFree('b1')));
+      const r = await call;
       expect(r.success, r.error).toBe(true);
       await vi.waitFor(() => expect(containerManager.getBot('b1')?.fleetDbReplicaSeed?.parked).toBe(true), TEST_WAIT_MS);
     } finally {
+      await free;
       spies.forEach(s => s.mockRestore());
     }
     return containerManager.getBot('b1')!.fleetDbReplicaSeed!.lastError!;

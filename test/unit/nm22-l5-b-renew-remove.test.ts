@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -65,7 +66,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { QUIET_ROLE_SESSION_SQL } from '../../src/config/secretText';
-import { getFleetReplicationStatus, removeCopyLogin, renewJoinCode } from '../../src/instance/fleetReplication';
+import { getFleetReplicationStatus, removeCopyLogin as removeInLane, renewJoinCode as renewInLane } from '../../src/instance/fleetReplication';
 import { ROLE_SETTINGS_RESET_SQL, lockedRoleWriteSql } from '../../src/instance/switchSql';
 import * as fleetBackupGuards from '../../src/instance/fleetBackupGuards';
 import { lane, resetLane } from './nm22-lane-fake';
@@ -92,6 +93,10 @@ const writeRegistry = (db: Record<string, unknown> | null = { ...fleetDb, replic
   h.loginWrites = [];
 };
 const bot = (id = ID) => containerManager.getBot(id)!;
+const lanes = trackLanes();
+const removeCopyLogin = lanes.wrap(removeInLane);
+const renewJoinCode = lanes.wrap(renewInLane);
+lanes.settleAfterEach([ID]);
 const renewCall = () => lane.calls.find(c => c.stdin.includes("SELECT 'renewed'"))!;
 const probes = () => lane.calls.filter(c => c.args.includes('postgres:16-alpine')).length;
 

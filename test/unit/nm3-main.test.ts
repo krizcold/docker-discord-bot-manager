@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trackLanes } from './lanes';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -77,7 +78,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { decodeJoinCode } from '../../src/config/joinCode';
-import { disableFleetReplication, dropFleetSlot, enableFleetReplication, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
+import { disableFleetReplication as disableInLane, dropFleetSlot, enableFleetReplication as enableInLane, getFleetReplicationStatus, getJoinCode } from '../../src/instance/fleetReplication';
 import { FIXTURE_FP, FIXTURE_PEM } from './join-fake';
 
 const dbUrl = 'postgresql://smdb:Db-Secret,%25x@m-fleet-postgres:5432/smdb?sslmode=no-verify';
@@ -91,6 +92,10 @@ const writeRegistry = (extra: Record<string, unknown> = {}): void => {
   } } }));
 };
 const bot = () => containerManager.getBot('aaaaaaaa-0000-4000-8000-00000000000a')!;
+const lanes = trackLanes();
+const disableFleetReplication = lanes.wrap(disableInLane);
+const enableFleetReplication = lanes.wrap(enableInLane);
+lanes.settleAfterEach(['aaaaaaaa-0000-4000-8000-00000000000a']);
 const stmtIndex = (needle: string) => h.sql.findIndex(s => s.includes(needle));
 
 beforeEach(() => {

@@ -607,7 +607,7 @@ describe('NM50 decommission starts the database under the fence', () => {
     expect(r.error).toMatch(FENCE_IN_VOLUME);
     expect(r.error).not.toMatch(/stays on/);
     expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/^Whenever the database runs from the volume bot-a-pgdata, it is READ-ONLY and refuses every connection but the manager's, so the bot cannot reach it: a decommission stopped and left its write fence written there; running the decommission again takes it over/);
-    const started = /but replaces the data with the dump's\. The hand lift runs in the database container, so start the database first; a restore starts it itself/;
+    const started = /but replaces the data with the dump's\. A restore starts the database itself/;
     expect(r.error).toMatch(started);
     expect(fleetBackup.getFleetFenceStuck('a')).toMatch(started);
     fencedFiles(/^decommission:\d+$/);

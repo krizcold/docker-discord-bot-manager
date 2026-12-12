@@ -91,6 +91,11 @@ vi.mock('../../src/instance/fleetReplication', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetReplication')>()),
   provisionManagedRoles: async () => ({ ok: true, wrote: [] }),
 }));
+// NM67: an order that starts the database reads it for a write fence; this file's database has none.
+vi.mock('../../src/instance/fleetBackup', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/instance/fleetBackup')>()),
+  fenceStartWarning: async () => null,
+}));
 vi.mock('../../src/instance/dbLogin', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/dbLogin')>()),
   readWriteFence: async () => ({ ok: true, on: false }),

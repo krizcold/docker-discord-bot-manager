@@ -358,6 +358,15 @@ export interface FleetBackupAlert {
   dmRepeat?: true;                    // the bot had already posted this key
 }
 
+/** A stuck write fence warning as the manager last set it, when, what set it, and the database it is about. */
+export interface FleetFenceStuckEntry {
+  text: string;
+  at: string;
+  /** read: a read found the fence; left: the manager left it; may-have-left: a failed undo or a lift that cannot tell. */
+  source: 'read' | 'left' | 'may-have-left';
+  db: { containerName: string; user: string; db: string; volume: string };
+}
+
 export interface FleetRestoreNotice {
   file: string;
   text: string;
@@ -407,7 +416,8 @@ export interface InstanceConfig {
   projectVolumes?: string[];          // every {project}_ volume this instance's deployed composes have declared (union over deploys)
   projectVolumesUnverified?: boolean; // a deploy or Remove found its compose unreadable, so projectVolumes may be incomplete
   fleetRestoreError?: FleetRestoreNotice; // a restore's notice, the time it was written, and whether it leaves the data in doubt; Running is refused while it stands
-  fleetBackup?: FleetBackupConfig;     // backup schedule; absent = defaults
+  fleetFenceStuck?: Record<string, FleetFenceStuckEntry>; // each database's stuck write fence warning, by container name, kept across a manager restart
+  fleetBackup?: FleetBackupConfig;    // backup schedule; absent = defaults
   fleetBackupTests?: Partial<Record<BackupFamily, FleetBackupTests>>; // the daily test restore of each family
   fleetBackupAlerts?: Record<string, FleetBackupAlert>; // standing backup alerts by <family>:<dumps|test>
   fleetBackupStarts?: Partial<Record<BackupFamily, number>>; // when the scheduler first found each family to back up

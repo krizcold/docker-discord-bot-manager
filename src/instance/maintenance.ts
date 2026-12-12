@@ -446,9 +446,40 @@ interface Outcome {
   startFail?: string;
   stopFail?: string;
   dbUpAloneFail?: string;
+  /** The warnings of this pass's bot start other than its write fence read, as a Start shows them. */
+  startWarnings?: string[];
+  /** The newest write fence read after a start in this pass: its warning, or null when it found none. */
+  fenceRead?: string | null;
   app: boolean | null;
   settled: boolean;
   savedByBot: MaintenanceRecord['savedByBot'];
+}
+
+function addStartWarning(o: Outcome, warning: string | null | undefined): void {
+  if (!warning) return;
+  const list = o.startWarnings ?? (o.startWarnings = []);
+  if (!list.includes(warning)) list.push(warning);
+}
+
+/** A bot start's warning goes in as two parts: its write fence read replaces any earlier one of this pass. */
+function addBotStartWarning(o: Outcome, r: containerManager.LaneResult): void {
+  if (r.fenceRead === undefined) { addStartWarning(o, r.warning); return; }
+  o.fenceRead = r.fenceRead;
+  const w = r.warning ?? '';
+  const read = r.fenceRead ?? '';
+  addStartWarning(o, read && w === read ? null : read && w.endsWith(`; ${read}`) ? w.slice(0, -read.length - 2) : w);
+}
+
+async function readFenceAfterStart(o: Outcome, botId: string): Promise<void> {
+  const read = await fleetBackup.fenceStartWarning(botId).catch(() => undefined);
+  if (read !== undefined) o.fenceRead = read;
+}
+
+function withStartWarnings(text: string, o: Outcome): string {
+  const all = [...(o.startWarnings ?? []), ...(o.fenceRead ? [o.fenceRead] : [])];
+  if (!all.length) return text;
+  const joined = all.join('; ');
+  return `${text} ${joined.charAt(0).toUpperCase()}${joined.slice(1)}${/[.!?]$/.test(joined) ? '' : '.'}`;
 }
 
 function hookClause(h: HookOutcome | undefined): string {
@@ -777,6 +808,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
       if (await dbLogin.sidecarRunning(target!.container) !== true) {
         const up = await containerManager.startFleetDbSidecar(botId);
         if (!up.success) { o.dbFail = `the database did not start (${up.error})`; continue; }
+        await readFenceAfterStart(o, botId);
       }
       await ensureRole();
     } else if (step === 'order') {
@@ -892,11 +924,13 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
       if (await dbLogin.sidecarRunning(target!.container) === true) continue;
       const r = await containerManager.startFleetDbSidecar(botId);
       if (!r.success) o.dbUpAloneFail = r.error || 'no reason given';
+      else await readFenceAfterStart(o, botId);
     } else if (step === 'start') {
       if (o.dbFail) continue;
       const r = await containerManager.startBotInOp(botId, OP);
       if (r.success || r.error === 'Bot is already running') o.started = true;
       else o.startFail = r.error || 'no reason given';
+      if (r.success) addBotStartWarning(o, r);
     }
   }
   if (mode === 'retry' && stopped && fullPlan.includes('db-up-alone') && await dbLogin.sidecarRunning(target!.container) !== true) o.dbDownAfterStop = true;
@@ -934,7 +968,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
       if (!o.verdict && o.finalFail === undefined) o.finalFail = 'the read did not run in this pass';
     }
     o.settled = o.baseSettled && (!needsVerdict || !!o.verdict);
-    const { text, reason } = orderText(o);
+    const { text: orderLine, reason } = orderText(o);
+    const text = withStartWarnings(orderLine, o);
     rec.settled = o.settled;
     if (reason) rec.lastError = reason;
     else delete rec.lastError;

@@ -20,7 +20,7 @@ import {
   CreateInstanceRequest, CreateDockerImageInstanceRequest, UpdateInstanceRequest,
   DetectionResult, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
-  FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice,
+  FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
@@ -495,11 +495,21 @@ function refuseBrokenRegistry(registry: InstanceRegistry): void {
   if (brokenRegistryLoads.has(registry)) throw new Error(registryFault() || `The instance registry (instances.json) cannot be read, so nothing was saved. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
 }
 
+function brokenRegistryError(): Error {
+  return new Error(`The instance registry (instances.json) cannot be read, so nothing was saved: a save would erase every bot it lists. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
+}
+
+/** The record a set or clear changes (undefined: a clear has nothing to remove); throws on a broken registry or a set with no record. */
+function recordToUpdate(registry: InstanceRegistry, botId: string, isSet: boolean): InstanceConfig | undefined {
+  if (brokenRegistryLoads.has(registry)) throw brokenRegistryError();
+  const instance = registry.instances[botId];
+  if (!instance && isSet) throw new Error(`the bot ${botId} is not in the instance registry, so nothing was saved`);
+  return instance;
+}
+
 function saveRegistrySync(registry: InstanceRegistry): void {
   const state = storeFileState(REGISTRY_FILE);
-  if (brokenRegistryLoads.has(registry) || state.kind === 'broken') {
-    throw new Error(`The instance registry (instances.json) cannot be read, so nothing was saved: a save would erase every bot it lists. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
-  }
+  if (brokenRegistryLoads.has(registry) || state.kind === 'broken') throw brokenRegistryError();
   try {
     const instances: InstanceRegistry['instances'] = {};
     for (const [id, inst] of Object.entries(registry.instances)) {
@@ -554,7 +564,8 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
   return true; // never (re)started under readiness tracking: do not gate
 }
 
-export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[] };
+/** fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran. */
+export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null };
 
 // A transient status with no live op was left by an op whose closing write was
 // refused, or one that died with the manager while the boot reset could not
@@ -1523,12 +1534,26 @@ export function deployedComposeEnvValues(botId: string, keys: string[], activeOn
 /** Set or clear a failed restore's notice. Throws when the registry cannot be saved. */
 export function updateInstanceFleetRestoreError(botId: string, notice: InstanceConfig['fleetRestoreError'] | null): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, !!notice);
   if (!instance) return;
   if (!notice && !instance.fleetRestoreError) return;
   if (notice) instance.fleetRestoreError = notice;
   else delete instance.fleetRestoreError;
   instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+}
+
+/** Set or clear one database's stuck write fence warning, by its container name. Throws when the registry cannot be saved. */
+export function updateInstanceFleetFenceStuck(botId: string, containerName: string, entry: FleetFenceStuckEntry | null): void {
+  const registry = loadRegistry();
+  const instance = recordToUpdate(registry, botId, !!entry);
+  if (!instance) return;
+  if (!entry && !instance.fleetFenceStuck?.[containerName]) return;
+  const all = { ...(instance.fleetFenceStuck ?? {}) };
+  if (entry) all[containerName] = entry;
+  else delete all[containerName];
+  if (Object.keys(all).length > 0) instance.fleetFenceStuck = all;
+  else delete instance.fleetFenceStuck;
   saveRegistry(registry);
 }
 
@@ -4803,7 +4828,8 @@ async function startBotImpl(botId: string, migrateLane = false): Promise<LaneRes
       result.warning = result.warning ? `${result.warning}; ${noAnswer}` : noAnswer;
     } else if (getBot(botId)?.fleetDb) {
       // Imported here: fleetBackup imports this module.
-      const fenced = await (await import('../instance/fleetBackup')).fenceStartWarning(botId).catch(() => null);
+      const fenced = await (await import('../instance/fleetBackup')).fenceStartWarning(botId).catch(() => undefined);
+      if (fenced !== undefined) result.fenceRead = fenced;
       if (fenced) {
         logCollectors.get(botId).addLog(`[Start] ${fenced}`, 'warning');
         result.warning = result.warning ? `${result.warning}; ${fenced}` : fenced;

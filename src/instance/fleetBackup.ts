@@ -21,7 +21,7 @@ import * as containerManager from '../docker/containerManager';
 import * as envManager from '../env/manager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
-import { ContainerInfo, InstanceConfig, FleetBackupConfig, BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetDbHandover, FleetRestoreNotice, JoinAddress } from '../types';
+import { ContainerInfo, InstanceConfig, FleetBackupConfig, BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetDbHandover, FleetFenceStuckEntry, FleetRestoreNotice, JoinAddress } from '../types';
 import {
   ALERT_AFTER_MS, ArchiveCountReader, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, isRecoveryConflict, STDERR_KEEP, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
   RECORDED_COUNTS, ScheduledKind, stampOf, strayTrimVictims, testDue, trimVictims, UPLOADED_COUNTS, uploadedDumpMeta, utcText, validateDumpMeta,
@@ -39,7 +39,7 @@ import {
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import * as maintenance from './maintenance';
-import { busy, destroyLaneWayOut, FENCE_HBA_COUNT_SQL, HAND_LIFT, FENCE_HBA_OWNER_SQL, FENCE_OWNER_FILE, FENCE_OWNER_FILE_SQL, FENCE_OWNER_TAG, FenceLane, fenceOwnerLane, fenceOwnerText, parseFenceOwner, WRITE_FENCE_MARK } from './fleetBackupGuards';
+import { busy, destroyLaneWayOut, FENCE_HBA_COUNT_SQL, HAND_LIFT, NEEDS_RUNNING, FENCE_HBA_OWNER_SQL, FENCE_OWNER_FILE, FENCE_OWNER_FILE_SQL, FENCE_OWNER_TAG, FenceLane, fenceOwnerLane, fenceOwnerText, parseFenceOwner, WRITE_FENCE_MARK } from './fleetBackupGuards';
 
 const TICK_INTERVAL_MS = 60 * 1000; // 1 minute
 const DUMP_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
@@ -98,19 +98,86 @@ function scrubbed(botId: string, text: string): string {
 // database still DUMPS successfully, so the nightly dump's success would wipe
 // a warning parked in the shared slot while the fence still stands.
 // One warning per database (the primary and its copy are fenced apart), keyed by container name.
-const fenceStuck: Map<string, Map<string, { text: string; db: RestoreFleetDb }>> = new Map();
-function setStuck(botId: string, db: RestoreFleetDb, text: string): void {
+// Saved in the instance's record; carried: loaded at start and not read since; unread: why a later check did not read it.
+type StuckEntry = FleetFenceStuckEntry & { carried?: true; unread?: 'unchecked' | 'failed' };
+const fenceStuck: Map<string, Map<string, StuckEntry>> = new Map();
+const stuckRecorded: Set<string> = new Set();
+let stuckLoadPending = false;
+const stuckKey = (botId: string, containerName: string) => `${botId}\n${containerName}`;
+function saveStuck(botId: string, containerName: string, entry: FleetFenceStuckEntry | null, atLoad = false): void {
+  const key = stuckKey(botId, containerName);
+  try {
+    containerManager.updateInstanceFleetFenceStuck(botId, containerName, entry);
+    if (entry) stuckRecorded.add(key);
+    else stuckRecorded.delete(key);
+  } catch (err) {
+    if (!entry && !stuckRecorded.has(key)) return;
+    const what = entry ? 'could not be saved, so a manager restart drops it'
+      : atLoad ? 'could not be removed from the instance registry; the manager drops it again at its next start'
+      : 'could not be removed from the instance registry, so after a manager restart it shows again until the database is read';
+    console.error(`[FleetBackup] ${botId}: the write fence warning of ${containerName} ${what} (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+function setStuck(botId: string, db: RestoreFleetDb, text: string, source: FleetFenceStuckEntry['source']): void {
   const entries = fenceStuck.get(botId) ?? new Map();
-  entries.set(db.containerName, { text: scrubbed(botId, text), db });
+  const entry: FleetFenceStuckEntry = { text: scrubbed(botId, text), at: new Date().toISOString(), source, db: { containerName: db.containerName, user: db.user, db: db.db, volume: db.volume } };
+  entries.set(db.containerName, entry);
   fenceStuck.set(botId, entries);
+  saveStuck(botId, db.containerName, entry);
 }
 function clearStuck(botId: string, containerName: string): void {
   const entries = fenceStuck.get(botId);
-  if (!entries) return;
-  entries.delete(containerName);
-  if (entries.size === 0) fenceStuck.delete(botId);
+  if (entries) {
+    entries.delete(containerName);
+    if (entries.size === 0) fenceStuck.delete(botId);
+  }
+  saveStuck(botId, containerName, null);
 }
 const isStuck = (botId: string, containerName: string) => fenceStuck.get(botId)?.has(containerName) === true;
+
+/** Loads the warnings saved before a restart, each shown as last read until the database is read again. */
+function loadStuckFences(): void {
+  if (containerManager.registryFault()) { stuckLoadPending = true; return; }
+  stuckLoadPending = false;
+  for (const instance of containerManager.getAllBots()) {
+    for (const [name, saved] of Object.entries(instance.fleetFenceStuck ?? {})) {
+      if (isStuck(instance.id, name)) continue;
+      stuckRecorded.add(stuckKey(instance.id, name));
+      if (instance.fleetDb?.containerName !== name && instance.fleetDbReplica?.containerName !== name) { saveStuck(instance.id, name, null, true); continue; }
+      if (!wholeStuckEntry(name, saved)) {
+        console.error(`[FleetBackup] ${instance.id}: the saved write fence warning of ${name} was dropped: it is not a whole warning for that database`);
+        saveStuck(instance.id, name, null, true);
+        continue;
+      }
+      const entries = fenceStuck.get(instance.id) ?? new Map();
+      const unchecked = containerManager.newDatabaseUnchecked(instance);
+      entries.set(name, { text: saved.text, at: saved.at, source: saved.source, db: { ...saved.db }, carried: true, ...(unchecked ? { unread: 'unchecked' as const } : {}) });
+      fenceStuck.set(instance.id, entries);
+    }
+  }
+}
+
+function wholeStuckEntry(name: string, saved: unknown): saved is FleetFenceStuckEntry {
+  const e = saved as Partial<FleetFenceStuckEntry> | null;
+  const db = e?.db;
+  return !!e && typeof e.text === 'string' && typeof e.at === 'string' && (e.source === 'read' || e.source === 'left' || e.source === 'may-have-left')
+    && !!db && db.containerName === name && typeof db.user === 'string' && typeof db.db === 'string' && typeof db.volume === 'string';
+}
+
+/** A warning loaded at start: what the manager knew, and when, before it restarted; then whether it can read it now. */
+function carriedStuckText(entry: StuckEntry): string {
+  const parsed = Date.parse(entry.at);
+  const at = Number.isFinite(parsed) ? `at ${utcText(parsed)}` : 'at a time the record does not say';
+  const did = entry.source === 'read' ? 'found' : entry.source === 'left' ? 'left' : 'may have left';
+  const since = `The manager ${did} this write fence ${at} and has not read the database since it restarted`;
+  if (entry.unread === 'unchecked') {
+    return `${since}. It can't confirm whether the fence still stands: its regular check does not read this bot's databases until the database of the bot's new start passes its start checks. The warning it saved: ${entry.text}`;
+  }
+  if (entry.unread === 'failed') {
+    return `${since}. The database runs, but the manager can't confirm whether the fence still stands: its fence settings could not be read. The warning it saved: ${entry.text}`;
+  }
+  return `${since} (it reads it again once the database runs): ${entry.text}`;
+}
 
 type RestoreNotice = FleetRestoreNotice;
 type AsWas = FleetRestoreNotice['asWas'];
@@ -219,7 +286,7 @@ export function restoreNoticePastDrop(botId: string, file: string): boolean {
 
 /** The write fences a lane left on, one text per database; null when none. */
 export function getFleetFenceStuck(botId: string): string | null {
-  return Array.from(fenceStuck.get(botId)?.values() ?? [], e => e.text).join('; ') || null;
+  return Array.from(fenceStuck.get(botId)?.values() ?? [], e => (e.carried ? carriedStuckText(e) : e.text)).join('; ') || null;
 }
 
 /** A held backup slot or op lock, named; null when neither is held. A shutdown and a self-update wait on these, bounded. */
@@ -555,7 +622,7 @@ export async function writeStartFence(botId: string, fleetDb: RestoreFleetDb, ow
   if (r.ok) return null;
   const undoFailed = r.stdout.includes('undo-failed');
   if (undoFailed) {
-    setStuck(botId, fleetDb, `The database may be READ-ONLY or refuse the bot's connections whenever it runs from the volume ${fleetDb.volume}: the write fence of ${fenceOwnerText(owner)} could not be written into it before the start, and putting its files back failed too, so a layer of it may stand there; ${holderRemedy(owner)}`);
+    setStuck(botId, fleetDb, `The database may be READ-ONLY or refuse the bot's connections whenever it runs from the volume ${fleetDb.volume}: the write fence of ${fenceOwnerText(owner)} could not be written into it before the start, and putting its files back failed too, so a layer of it may stand there; ${holderRemedy(owner)}`, 'may-have-left');
   }
   const left = undoFailed ? "; putting the volume's files back failed too, so a layer of it may stand in the volume"
     : r.stdout.includes('undone') ? '; the files it had changed were put back' : '';
@@ -580,12 +647,12 @@ export function startFenceMayWrite(layers: FenceState | null, owner: string): bo
 export function keptLaneFence(botId: string, fleetDb: RestoreFleetDb, lane: string, remedy: string, inVolume = false): string {
   if (inVolume) {
     const fenced = "it is READ-ONLY and refuses every connection but the manager's, so the bot cannot reach it";
-    const started = '. The hand lift runs in the database container, so start the database first; a restore starts it itself';
-    setStuck(botId, fleetDb, `Whenever the database runs from the volume ${fleetDb.volume}, ${fenced}: ${lane} stopped and left its write fence written there; ${remedy}${started}`);
+    const started = '. A restore starts the database itself';
+    setStuck(botId, fleetDb, `Whenever the database runs from the volume ${fleetDb.volume}, ${fenced}: ${lane} stopped and left its write fence written there; ${remedy}${started}`, 'left');
     return `; the write fence of ${lane} stays written in the volume ${fleetDb.volume}: whenever the database runs from it, ${fenced}; ${remedy}${started}`;
   }
   const state = "the database is READ-ONLY and refuses every connection but the manager's, so the bot cannot reach it";
-  setStuck(botId, fleetDb, `${capitalized(state)}: ${lane} stopped and left its write fence on; ${remedy}`);
+  setStuck(botId, fleetDb, `${capitalized(state)}: ${lane} stopped and left its write fence on; ${remedy}`, 'left');
   return `; the write fence of ${lane} stays on, so ${state}; ${remedy}`;
 }
 
@@ -708,7 +775,7 @@ const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(
 function holderRemedy(owner: string | null): string {
   const lane = fenceOwnerLane(owner);
   if (!lane) return `if nothing should hold it, ${HAND_LIFT}`;
-  if (lane === 'migrate') return `no open migration holds it, so a restore of a dump into this database lifts it (a restore takes over every write fence line), or remove the lines ending in ${WRITE_FENCE_MARK} from pg_hba.conf by hand, then run SELECT pg_reload_conf()`;
+  if (lane === 'migrate') return `no open migration holds it, so a restore of a dump into this database lifts it (a restore takes over every write fence line), or remove the lines ending in ${WRITE_FENCE_MARK} from pg_hba.conf by hand, then run SELECT pg_reload_conf(); ${NEEDS_RUNNING}`;
   if (lane === 'reseed' || lane === 'decommission') return destroyLaneWayOut(lane);
   return 'running that lane again lifts it';
 }
@@ -750,11 +817,11 @@ async function liftAndTrack(botId: string, fleetDb: RestoreFleetDb, owner: strin
     return result;
   }
   if (result === 'held') {
-    setStuck(botId, fleetDb, capitalized(heldText(held, lane)));
+    setStuck(botId, fleetDb, capitalized(heldText(held, lane)), 'read');
     return result;
   }
   const heldNote = held.readOnly || held.hba ? `; and ${heldText(held, lane)}` : '';
-  setStuck(botId, fleetDb, stuckLiftText(result, lane, fleetDb.volume, failedRemedy) + heldNote);
+  setStuck(botId, fleetDb, stuckLiftText(result, lane, fleetDb.volume, failedRemedy) + heldNote, result === 'unknown' ? 'may-have-left' : 'left');
   return result;
 }
 
@@ -1022,9 +1089,13 @@ function migrationOwnLines(instance: InstanceConfig | null, layers: FenceState):
 
 /** The Start warning while the fence's pg_hba lines stand on the instance's database, or when they cannot be read; null when they do not. */
 export async function fenceStartWarning(botId: string): Promise<string | null> {
-  const db = containerManager.getBot(botId)?.fleetDb;
+  const instance = containerManager.getBot(botId);
+  const db = instance?.fleetDb;
   if (!db) return null;
+  const stuck = fenceStuck.get(botId)?.get(db.containerName);
   const layers = await fenceLayers(db);
+  if (stuck?.carried) await refreshCarried(botId, instance!, stuck, layers);
+  else if (stuck && noLayer(layers) && fenceStuck.get(botId)?.get(db.containerName) === stuck) clearStuck(botId, db.containerName);
   if (!layers) return "The manager can't confirm the database has no write fence on it: its fence settings could not be read, and a fence left on refuses the bot's connections";
   if (!layers.hba) return null;
   if (migrationOwnLines(containerManager.getBot(botId), layers)) return null;
@@ -1045,22 +1116,30 @@ async function seedStuckFences(): Promise<void> {
       const copyDb = { containerName: copy.containerName, user: copy.user, db: copy.db ?? 'postgres', volume: copy.volume };
       const onCopy = await fenceLayers(copyDb);
       await dropStaleOwner(instance.id, copyDb, onCopy);
-      if (anyLayer(onCopy)) {
-        const recovery = await readDocker(dbLogin.clusterPsql(copy.containerName, 'SELECT pg_is_in_recovery()').args);
-        const inRecovery = recovery.ok ? recovery.stdout.trim() : '';
-        const remedy = inRecovery === 't' ? 're-seeding this copy on its Database modal clears it'
-          : inRecovery === 'f' ? `this copy is promoted and the Database modal does not re-seed a promoted copy, so ${HAND_LIFT}`
-            : 'whether this copy is still a standby could not be read: re-seeding on its Database modal clears a standby, and a promoted copy is lifted only by hand';
-        setStuck(instance.id, copyDb, `${fencedState(onCopy, 'The copy')}: a write fence is on (${ownersText(onCopy)}); ${remedy}`);
-      }
+      if (anyLayer(onCopy)) setStuck(instance.id, copyDb, await copyFenceText(copyDb, onCopy), 'read');
     }
     const db = instance.fleetDb;
     if (!db || isStuck(instance.id, db.containerName) || containerManager.newDatabaseUnchecked(containerManager.getBot(instance.id))) continue;
     if (!await isContainerRunning(db.containerName)) continue;
     const layers = await fenceLayers(db);
     await dropStaleOwner(instance.id, db, layers);
-    if (anyLayer(layers) && !migrationOwnLines(instance, layers)) setStuck(instance.id, db, `${fencedState(layers, 'The database')} (a write fence was not lifted); ${await seededFenceRemedy(instance, db, layers)}`);
+    if (anyLayer(layers) && !migrationOwnLines(instance, layers)) setStuck(instance.id, db, await mainFenceText(instance, db, layers), 'read');
   }
+}
+
+/** The warning for layers read on a copy: whether it is still a standby decides who lifts them. */
+async function copyFenceText(copyDb: RestoreFleetDb, layers: FenceState): Promise<string> {
+  const recovery = await readDocker(dbLogin.clusterPsql(copyDb.containerName, 'SELECT pg_is_in_recovery()').args);
+  const inRecovery = recovery.ok ? recovery.stdout.trim() : '';
+  const remedy = inRecovery === 't' ? 're-seeding this copy on its Database modal clears it'
+    : inRecovery === 'f' ? `this copy is promoted and the Database modal does not re-seed a promoted copy, so ${HAND_LIFT}`
+      : 'whether this copy is still a standby could not be read: re-seeding on its Database modal clears a standby, and a promoted copy is lifted only by hand';
+  return `${fencedState(layers, 'The copy')}: a write fence is on (${ownersText(layers)}); ${remedy}`;
+}
+
+/** The warning for layers read on the main's database. */
+async function mainFenceText(instance: InstanceConfig, db: RestoreFleetDb, layers: FenceState): Promise<string> {
+  return `${fencedState(layers, 'The database')} (a write fence was not lifted); ${await seededFenceRemedy(instance, db, layers)}`;
 }
 
 /** Whether the fence setting is saved in postgresql.auto.conf, so a restart re-applies it; null when that cannot be read. */
@@ -1118,17 +1197,41 @@ async function reprobeStuckFences(): Promise<void> {
   }
   for (const [id, entries] of Array.from(fenceStuck.entries())) {
     const instance = containerManager.getBot(id);
-    if (!instance) { fenceStuck.delete(id); continue; }
-    if (containerManager.newDatabaseUnchecked(instance)) continue;
-    for (const { db } of Array.from(entries.values())) {
+    if (!instance) {
+      if (!containerManager.registryFault()) fenceStuck.delete(id);
+      continue;
+    }
+    if (containerManager.newDatabaseUnchecked(instance)) {
+      for (const entry of Array.from(entries.values())) {
+        if (entry.carried) entry.unread = 'unchecked';
+      }
+      continue;
+    }
+    for (const entry of Array.from(entries.values())) {
+      const { db } = entry;
       // A database the instance no longer records is gone, and its warning with it.
       if (instance.fleetDb?.containerName !== db.containerName && instance.fleetDbReplica?.containerName !== db.containerName) { clearStuck(id, db.containerName); continue; }
-      if (!await isContainerRunning(db.containerName)) continue;
+      if (!await isContainerRunning(db.containerName)) { delete entry.unread; continue; }
       const layers = await fenceLayers(db);
       await dropStaleOwner(id, db, layers);
-      if (noLayer(layers)) clearStuck(id, db.containerName);
+      if (entry.carried) await refreshCarried(id, instance, entry, layers);
+      else if (noLayer(layers) && fenceStuck.get(id)?.get(db.containerName) === entry) clearStuck(id, db.containerName);
     }
   }
+}
+
+/** A carried warning after a fresh read of its database: replaced by what the read found, cleared when it found none. */
+async function refreshCarried(botId: string, instance: InstanceConfig, entry: StuckEntry, layers: FenceState | null): Promise<void> {
+  const { db } = entry;
+  // A lane may have set or cleared the warning during the reads.
+  const current = () => fenceStuck.get(botId)?.get(db.containerName) === entry;
+  if (!current()) return;
+  if (!layers) { entry.unread = 'failed'; return; }
+  delete entry.unread;
+  const isCopy = instance.fleetDbReplica?.containerName === db.containerName;
+  if (noLayer(layers) || (!isCopy && migrationOwnLines(instance, layers))) { clearStuck(botId, db.containerName); return; }
+  const text = isCopy ? await copyFenceText(db, layers) : await mainFenceText(instance, db, layers);
+  if (current()) setStuck(botId, db, text, 'read');
 }
 
 export type BackupEntry = {
@@ -1738,6 +1841,7 @@ function alertConditions(instance: InstanceConfig, now: number): backupCheck.Ale
 async function runFleetBackupTick(): Promise<void> {
   const fault = containerManager.registryFault();
   if (fault) { console.warn(`[FleetBackup] Tick skipped: ${fault}`); return; }
+  if (stuckLoadPending) loadStuckFences();
   await reprobeStuckFences();
   const ids = containerManager.getAllBots().map(b => b.id);
   const first = ids.length > 0 ? dumpRotation++ % ids.length : 0;
@@ -2783,7 +2887,7 @@ async function restoreLocked(
       // A strip that landed stays in the file, so a failed second strip does not undo it.
       const keeps: FenceLift[] = result === 'stripped' ? ['failed', 'unreloaded', 'locked', 'unknown']
         : result === 'unreloaded' ? ['failed', 'locked', 'unknown'] : [];
-      if (keeps.includes(retry)) setStuck(botId, fleetDb, stuckLiftText(result, 'a restore', fleetDb.volume, retryLift));
+      if (keeps.includes(retry)) setStuck(botId, fleetDb, stuckLiftText(result, 'a restore', fleetDb.volume, retryLift), 'left');
       else result = retry;
     }
     fenced = false;
@@ -2873,7 +2977,7 @@ async function restoreLocked(
       ? `the pre-restore dump ${steps.preRestoreDump} holds the database as it was`
       : 'no pre-restore dump was taken, because the database was missing');
     const again = isLane ? againText : 'with the bot in Maintenance or Off, restore a dump again';
-    setStuck(botId, fleetDb, `The database is READ-ONLY: a restore of ${file} failed (${reason}), so its write fence stays on${access}; ${again} (${back})`);
+    setStuck(botId, fleetDb, `The database is READ-ONLY: a restore of ${file} failed (${reason}), so its write fence stays on${access}; ${again} (${back})`, 'left');
     return `${reason}. ${runs}The write fence stays on${kept}, so nothing writes to ${guards}${access}; ${again}: ${back}`;
   };
 
@@ -3501,6 +3605,11 @@ export function startFleetBackupScheduler(): void {
     console.error('[FleetBackup] Test-restore leftover removal error:', err);
   });
 
+  try {
+    loadStuckFences();
+  } catch (err) {
+    console.error('[FleetBackup] The saved write fence warnings could not be read:', err);
+  }
   seedStuckFences().catch(err => {
     console.error('[FleetBackup] Stuck-fence seed error:', err);
   });

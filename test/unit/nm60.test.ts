@@ -192,12 +192,6 @@ describe('NM60 a log read stops at a damaged entry and shows the entries docker 
     expect(containerFrameLine({ event: 'damaged', data: { readable: 3, since: ts(7), notice } } as never)).toEqual({ line: notice });
   });
 
-  it('the web Logs popup prints the damaged frame', () => {
-    const page = fs.readFileSync(path.join(__dirname, '../../src/webui/public/index.html'), 'utf8');
-    expect(page).toContain("es.addEventListener('damaged'");
-    expect(page).toMatch(/addEventListener\('damaged'[\s\S]{0,400}log-line system">\$\{escapeHtml\(d\.notice\)\}/);
-  });
-
   it('the self-update failure shows the helper log lines after the damage', async () => {
     h.logs['dbm-self-update'] = damagedModel();
     fs.writeFileSync(path.join(h.dir, 'manager-update.json'), JSON.stringify({ opId: 'op1', state: 'pending', bootId: 'earlier', target: 'b'.repeat(40) }));

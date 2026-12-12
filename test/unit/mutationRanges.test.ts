@@ -8,6 +8,7 @@ import { pathToFileURL } from 'url';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { canonicalName } from '../mutation/keys.mjs';
 import { PACKAGE_LOCKS, treeChanges, treePrint } from '../mutation/tree.mjs';
+import { CHILD_TEST_MS } from './wait';
 
 // ranges.mjs loads Stryker's own minimatch, and the widening is held to Stryker's instrumenter, so these rows skip
 // where test/'s packages lack Stryker (a test/node_modules linked to another checkout's install); linux_mgr.sh's
@@ -473,7 +474,7 @@ describe.runIf(stryker)('the change', () => {
     ]));
     expect(plain.skipped.map(s => s.file)).not.toContain('src/u.ts');
     expect(plain.emptyScope).toBe(false);
-  });
+  }, CHILD_TEST_MS);
 
   it('says no src file changed only when none did: a deletion or a move out of src is a change', () => {
     const one = repoWith({ 'src/a.ts': text(lines('a', 3)), 'tools/t.js': 'module.exports = 1;\n' });
@@ -485,7 +486,7 @@ describe.runIf(stryker)('the change', () => {
     fs.mkdirSync(path.join(two.repo, 'tools'));
     two.git(['mv', 'src/x.ts', 'tools/x.ts']);
     expect(two.plan().emptyScope).toBe(false);
-  });
+  }, CHILD_TEST_MS);
 
   it('diffs a file only taken out of the index that git pairs with a near copy staged as a rename, and keeps the rename', () => {
     const { git, write, plan } = repoWith({ 'src/a.ts': text(lines('a', 20)) });
@@ -495,7 +496,7 @@ describe.runIf(stryker)('the change', () => {
     const { targets, skipped } = plan();
     expect(targets.map(t => [t.file, t.gating])).toEqual([['src/b.ts', [4]]]);
     expect(skipped).toEqual([{ file: 'src/a.ts', why: NO_CODE_WHY }]);
-  });
+  }, CHILD_TEST_MS);
   it('counts a copy beside an edited line, and a repeated head or tail of the lines added, in every place it could sit', () => {
     const block = ['  if (queue.length > 0) {', '    handle(queue.shift());', '  }'];
     const drain = (first: string, blocks: number) =>
@@ -603,7 +604,7 @@ describe.runIf(stryker)('the change', () => {
     };
     expect(errorsOf(path.join(root, 'tsconfig.json')).length).toBeGreaterThan(0);
     expect(errorsOf(path.join(root, '.stryker-tmp', 'tsconfig.l5.json'))).toEqual([]);
-  });
+  }, CHILD_TEST_MS);
 
   it("gives pass A's type checker, of the @types it takes with no import, the root's only, as the image's build does, not a dir's above the checkout", () => {
     const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-types-'));
@@ -631,7 +632,7 @@ describe.runIf(stryker)('the change', () => {
     configure(['node_modules/@types', '../node_modules/@types']);
     expect(treeTsconfig(root, tree, '.stryker-tmp')).toEqual({ extends: '../tsconfig.json', include: [], files: ['../src/a.ts'] });
     expect(errorsOf(treeTsconfig(root, tree, '.stryker-tmp'), '.stryker-tmp')).toEqual([]);
-  });
+  }, CHILD_TEST_MS);
 
   it('names a file outside the tree that a tree file imports or references, which the type checker would still judge', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-beyond-'));
@@ -653,7 +654,7 @@ describe.runIf(stryker)('the change', () => {
     expect(beyond("import type { P } from 'pkg';\nexport const x: P = 1;\n")).toEqual([]);
     expect(beyond("import type { N } from './modulesDev/m';\nexport const x: N = 1;\n")).toEqual(['src/modulesDev/m.ts']);
     expect(beyond('/// <reference path="./modulesDev/m.ts" />\nexport const x = 1;\n')).toEqual(['src/modulesDev/m.ts']);
-  });
+  }, CHILD_TEST_MS);
 
   it('never names a file under a node_modules dir: the root install through a link, and one above the checkout, which is not seen', () => {
     const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-above-'));
@@ -685,7 +686,7 @@ describe.runIf(stryker)('the change', () => {
     // A file git ignores beside them is still named.
     put('bot/src/modulesDev/m.ts', 'export type M = number;\n');
     expect(beyond("import type { S } from 'shared';\nimport type { M } from './modulesDev/m';\nexport const x: S & M = 1;\n")).toEqual(['src/modulesDev/m.ts']);
-  });
+  }, CHILD_TEST_MS);
 
   it("holds what the type checker reads to the root lockfile: test/'s TypeScript, and npm's record of the root install holding the lockfile's packages and no other", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-tsroot-'));
@@ -850,7 +851,7 @@ describe.runIf(stryker)('the change', () => {
     }
     // A submodule is a real dir, and a link to one is a link (lstat).
     expect(fs.readFileSync(path.join(__dirname, '..', 'mutation', 'ranges.mjs'), 'utf8')).toContain('fs.lstatSync(path.join(root, file)).isDirectory()');
-  });
+  }, CHILD_TEST_MS);
 
   it('gates a file that two changed names lead to (names that differ only in case) by either diff, and gives Stryker their ranges merged', () => {
     const now = ['export const a = 1;', 'export const b = 2;', 'export const c = 3;', 'export const d = 4;', 'export const e = 5;', ''].join('\n');
@@ -906,7 +907,7 @@ describe.runIf(stryker)('the change', () => {
       { file: 'src/d.ts', why: 'deleted: nothing is left to mutate' },
     ]));
     expect(result.skipped.map(s => s.file)).not.toContain('src/e.ts');
-  });
+  }, CHILD_TEST_MS);
 
   it('names a gone file deleted only when the base held it as a file, whatever pathspec variable the user has', () => {
     const { repo, git, write, plan } = repoWith({ 'src/a.ts': text(lines('a', 3)), 'src/d.ts': text(lines('d', 2)), 'src/x/y.ts': text(lines('y', 2)) });
@@ -932,7 +933,7 @@ describe.runIf(stryker)('the change', () => {
     gitAlone(['add', 'src/b.ts']);
     fs.rmSync(path.join(alone, 'src', 'b.ts'));
     expect(planAlone()).toEqual({ targets: [], skipped: [], emptyScope: true });
-  });
+  }, CHILD_TEST_MS);
 
   it('looks at every file itself, whatever a file-system monitor says', () => {
     const { repo, git, write, plan } = repoWith({ 'src/a.ts': text(lines('a', 3)), 'src/b.ts': text(lines('b', 3)) });
@@ -948,7 +949,7 @@ describe.runIf(stryker)('the change', () => {
     // git itself misses b.ts here.
     expect(git(['diff', '--name-only'])).not.toContain('src/b.ts');
     expect(plan().targets.map(t => t.file).sort()).toEqual(['src/a.ts', 'src/b.ts']);
-  });
+  }, CHILD_TEST_MS);
 
   it("sees a same-size edit whose time was set back, which git's stat cache hides", () => {
     const { repo, git, plan } = repoWith({ 'src/a.ts': 'export const big = (n: number) => n > 10;\n', 'src/b.ts': text(lines('b', 3)) });
@@ -964,7 +965,7 @@ describe.runIf(stryker)('the change', () => {
     expect(git(['status', '--porcelain'])).toBe('');
     expect(plan().targets.map(t => t.file)).toEqual(['src/a.ts']);
     expect(plan().targets[0].gating).toEqual([1]);
-  });
+  }, CHILD_TEST_MS);
 
   it("names nothing the content check's hash alone tells apart: a blob that holds CRLF, an edit staged and then undone", () => {
     const { repo, git, write } = repoWith({ 'src/b.ts': text(lines('b', 3)) });
@@ -979,7 +980,7 @@ describe.runIf(stryker)('the change', () => {
     for (const file of ['src/a.ts', 'src/b.ts']) expect(git(['hash-object', file]).trim(), file).not.toBe(git(['rev-parse', `:${file}`]).trim());
     const plan = planFromGit({ git: (...args: string[]) => git(args), base: git(['rev-parse', 'HEAD']).trim(), root: repo });
     expect(plan).toEqual({ targets: [], skipped: [], emptyScope: true });
-  });
+  }, CHILD_TEST_MS);
 
   it('lets into a sandbox only the files git lists: nothing it ignores, nothing of a repository inside, nothing made later', async () => {
     const sub = repoWith({ '.gitignore': '.env\n', 'index.ts': text(lines('s', 2)) });

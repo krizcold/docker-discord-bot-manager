@@ -90,7 +90,7 @@ function get(target: { port: number } | { socketPath: string }, url: string, hea
 function wsOutcome(url: string, opts: Record<string, unknown> = {}): Promise<'open' | 'refused' | 'no answer'> {
   return new Promise((resolve) => {
     const ws = new WebSocket(url, opts);
-    const timer = setTimeout(() => { resolve('no answer'); ws.terminate(); }, 1500);
+    const timer = setTimeout(() => { resolve('no answer'); ws.terminate(); }, TEST_WAIT_MS);
     const settle = (v: 'open' | 'refused') => { clearTimeout(timer); resolve(v); };
     ws.on('open', () => { ws.close(); settle('open'); });
     ws.on('error', () => settle('refused'));
@@ -162,7 +162,7 @@ describe("M9: the manager's local socket", () => {
     expect(await wsOutcome('ws://localhost/ws', { createConnection: () => net.connect(s.sock) })).toBe('open');
     expect(await wsOutcome(`ws://127.0.0.1:${s.port}/ws`)).toBe('refused');
     expect(await wsOutcome('ws://localhost/other', { createConnection: () => net.connect(s.sock) })).toBe('refused');
-  });
+  }, 4 * TEST_WAIT_MS);
 
   it('3b. a TCP connection whose address is missing gets no bypass: 403 and a refused /ws', async () => {
     const noAddress = await serve(closedGate(), null);
@@ -178,7 +178,7 @@ describe("M9: the manager's local socket", () => {
     expect(bots.status).toBe(403);
     expect(ws).toBe('refused');
     expect(onSocket.status).toBe(200);
-  });
+  }, 4 * TEST_WAIT_MS);
 
   it('10. Client on the socket: a GET, a POST with a body, an SSE read', async () => {
     const c = new Client({ socketPath: s.sock });

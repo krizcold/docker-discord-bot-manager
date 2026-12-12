@@ -15,6 +15,7 @@
  */
 import { execFile } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
+import { readLogTail, stripLogStamps } from '../docker/dockerClient';
 import { randomUUID, createHash } from 'crypto';
 import { promisify } from 'util';
 import * as fs from 'fs';
@@ -108,6 +109,12 @@ async function helperRunning(): Promise<boolean> {
 }
 
 async function helperLogs(): Promise<string> {
+  const read = await readLogTail(HELPER, 1000, async (args, maxBuffer) => {
+    const r = await dockerCall(args, { timeout: DOCKER_READ_MS, maxBuffer });
+    if (r.status !== 0) throw new Error(r.stderr.trim() || `docker ${args[0]} failed`);
+    return { stdout: r.stdout, stderr: r.stderr };
+  });
+  if ('entries' in read && read.damaged) return read.entries.map((e) => stripLogStamps(e.message)).join('\n');
   try { return await dockerOut(['logs', HELPER]); } catch { return ''; }
 }
 
@@ -222,7 +229,7 @@ async function gitAsync(args: string[], opts: { writes?: boolean; termAfterMs?: 
 }
 
 /** One docker CLI call off the event loop. A read passes a timeout; a call that changes the stack passes none. */
-function dockerCall(args: string[], opts: { timeout?: number; cwd?: string } = {}): Promise<{ status: number; stdout: string; stderr: string }> {
+function dockerCall(args: string[], opts: { timeout?: number; cwd?: string; maxBuffer?: number } = {}): Promise<{ status: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFileGuarded('docker', args, { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
       const timedOut = !!err && (err as { killed?: boolean }).killed === true;

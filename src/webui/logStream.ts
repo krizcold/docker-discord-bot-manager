@@ -1,5 +1,5 @@
 import { startProcess } from '../docker/processStart';
-import { parseDockerLogLine } from '../docker/dockerClient';
+import { damagedLogNotice, parseDockerLogLine, readLogTail } from '../docker/dockerClient';
 
 interface SseRes {
   readonly writable: boolean;
@@ -17,11 +17,34 @@ interface SseReq {
  * line has none). When docker logs exits, an `end` frame with its exit code closes the
  * stream, so a client stops instead of reconnecting into a second tail.
  */
-export function pipeContainerLogs(req: SseReq, res: SseRes, containerName: string, lines: number, follow: boolean): void {
+export function pipeContainerLogs(
+  req: SseReq, res: SseRes, containerName: string, lines: number, follow: boolean,
+  restartRecreates: () => Promise<boolean> = async () => false,
+): void {
   const send = (event: string, data: unknown) => {
     if (res.writable) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
+  let gone = false;
+  const leave = () => { gone = true; };
+  req.on('close', leave);
+  req.on('error', leave);
+  res.on('close', leave);
+
+  void readLogTail(containerName, lines).then(async (read) => {
+    let tail = lines;
+    if ('entries' in read && read.damaged) {
+      const restart = await restartRecreates().catch(() => false);
+      if (gone) return;
+      send('damaged', { ...read.damaged, notice: damagedLogNotice(read.damaged, { restart }) });
+      tail = read.damaged.readable;
+    }
+    if (gone) return;
+    streamTail(req, res, send, containerName, tail, follow);
+  });
+}
+
+function streamTail(req: SseReq, res: SseRes, send: (event: string, data: unknown) => void, containerName: string, lines: number, follow: boolean): void {
   const args = ['logs', '--timestamps', '--tail', String(lines)];
   if (follow) args.splice(1, 0, '-f');
   args.push(containerName);

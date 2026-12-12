@@ -6330,7 +6330,7 @@ async function buildGitInstanceHeld(
 
 // ─── Logs & Stats ───
 
-export async function getBotLogs(botId: string, tail = 100): Promise<{ success: boolean; logs?: string[]; error?: string; unanswered?: true }> {
+export async function getBotLogs(botId: string, tail = 100): Promise<{ success: boolean; logs?: string[]; notes?: string[]; error?: string; unanswered?: true }> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: 'Bot not found' };
 
@@ -6342,8 +6342,9 @@ export async function getBotLogs(botId: string, tail = 100): Promise<{ success: 
   if (containerIds.length === 0) return { success: false, error: 'Bot has no containers' };
 
   try {
-    const allLogs: string[] = [];
+    const allLogs: Array<{ text: string; container: string; timestamp: string | null }> = [];
     const unread: string[] = [];
+    const damaged: Array<{ container: string; d: { readable: number; since: string | null } }> = [];
     let read = 0;
     for (const containerId of containerIds) {
       try {
@@ -6352,8 +6353,9 @@ export async function getBotLogs(botId: string, tail = 100): Promise<{ success: 
         if ('gone' in logEntries) continue;
         if ('error' in logEntries) { unread.push(`${containerName}: ${logEntries.error}`); continue; }
         read++;
-        for (const e of logEntries) {
-          allLogs.push(`[${e.timestamp ?? 'time unknown'}] [${containerName}] ${e.message}`);
+        if (logEntries.damaged) damaged.push({ container: containerName, d: logEntries.damaged });
+        for (const e of logEntries.entries) {
+          allLogs.push({ text: `[${e.timestamp ?? 'time unknown'}] [${containerName}] ${e.message}`, container: containerName, timestamp: e.timestamp });
         }
       } catch (err) {
         console.warn(`[ContainerManager] Failed to get logs from container ${containerId}:`, err);
@@ -6363,10 +6365,29 @@ export async function getBotLogs(botId: string, tail = 100): Promise<{ success: 
       return { success: false, unanswered: true, error: `could not read logs from docker: ${unread.join('; ')}` };
     }
     if (read === 0) return { success: false, error: 'the recorded containers no longer exist and docker runs none for this bot' };
-    allLogs.sort();
-    return { success: true, logs: allLogs.slice(-tail) };
+    allLogs.sort((a, b) => (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
+    const shown = allLogs.slice(-tail);
+    if (damaged.length === 0) return { success: true, logs: shown.map((l) => l.text) };
+    const restart = await restartRecreatesContainers(botId);
+    const notes = damaged.map(({ container, d }) => {
+      const mine = shown.filter((l) => l.container === container && l.timestamp !== null);
+      return `${container}: ${dockerClient.damagedLogNotice(d, { restart, shown: { count: mine.length, since: mine[0]?.timestamp ?? null } })}`;
+    });
+    return { success: true, logs: shown.map((l) => l.text), notes };
   } catch (error) {
     return { success: false, error: String(error) };
+  }
+}
+
+export async function restartRecreatesContainers(botId: string): Promise<boolean> {
+  const instance = getBot(botId);
+  // A bot not recorded as running may skip compose down on Restart, and up -d then reuses its exited container.
+  if (!instance || instance.status !== 'running') return false;
+  try {
+    if ((await getDeploymentMode()) === 'casaos') return fs.existsSync(resolveComposePath(botId, resolveAppName(botId)));
+    return fs.existsSync(path.join(getBotDir(botId), 'docker-compose.yml'));
+  } catch {
+    return false;
   }
 }
 

@@ -939,7 +939,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         res.status(result.unanswered ? 503 : 400).json({ success: false, error: result.error });
         return;
       }
-      res.json({ success: true, logs: result.logs });
+      res.json({ success: true, logs: result.logs, ...(result.notes ? { notes: result.notes } : {}) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
@@ -1007,7 +1007,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
     res.write(`event: connected\ndata: ${JSON.stringify({ message: `Connected to ${containerName} logs` })}\n\n`);
 
-    pipeContainerLogs(req, res, containerName, lines, req.query.follow !== '0');
+    pipeContainerLogs(req, res, containerName, lines, req.query.follow !== '0', () => containerManager.restartRecreatesContainers(bot.id));
   });
 
   /**

@@ -307,6 +307,7 @@ export function buildFrameLine(frame: Frame): { line?: string; key?: string; end
 export function containerFrameLine(frame: Frame): { line?: string; end?: StreamEnd } {
   const d = frame.data as Record<string, unknown> | null;
   if (frame.event === 'log') return { line: typeof d?.log === 'string' ? d.log : '' };
+  if (frame.event === 'damaged') return typeof d?.notice === 'string' ? { line: d.notice } : {};
   if (frame.event === 'end') {
     if (d?.code === 0) return { end: { ok: true, text: 'docker logs exited; the stream ended.' } };
     const reason = typeof d?.error === 'string' ? d.error : `exit code ${d?.code ?? 'unknown'}`;

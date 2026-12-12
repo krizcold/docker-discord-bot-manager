@@ -4,15 +4,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const h = vi.hoisted(() => ({ calls: [] as string[][], script: '' }));
 
 // A fake docker CLI: `logs` runs h.script through sh, so a test sets what docker
-// prints and the code it exits with.
+// prints and the code it exits with; the stream's probe reads answer an empty log.
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
+  const execFile = (_c: string, args: string[], opts: any, cb?: any) => {
+    h.calls.push(args);
+    (typeof opts === 'function' ? opts : cb)(null, { stdout: '', stderr: '' });
+  };
   const spawn = (cmd: string, args: string[]) => {
     h.calls.push(args);
     if (cmd !== 'docker' || args[0] !== 'logs') throw new Error(`unexpected spawn ${cmd} ${args[0]}`);
     return real.spawn('sh', ['-c', h.script]);
   };
-  return { ...real, spawn };
+  return { ...real, execFile, spawn };
 });
 
 import { pipeContainerLogs } from '../../src/webui/logStream';
@@ -63,8 +67,11 @@ describe('B10-1 container log stream', () => {
   it('asks docker for timestamps, and follows only when told to', async () => {
     await run('true', true);
     await run('true', false);
-    expect(h.calls[0]).toEqual(['logs', '-f', '--timestamps', '--tail', '50', 'c1']);
-    expect(h.calls[1]).toEqual(['logs', '--timestamps', '--tail', '50', 'c1']);
+    const probes = [['logs', '--tail', '1', '--timestamps', 'c1'], ['logs', '--tail', '50', '--timestamps', 'c1']];
+    expect(h.calls).toEqual([
+      ...probes, ['logs', '-f', '--timestamps', '--tail', '50', 'c1'],
+      ...probes, ['logs', '--timestamps', '--tail', '50', 'c1'],
+    ]);
   });
 
   it('a line split across two reads arrives as one line, and a last line without newline is kept', async () => {

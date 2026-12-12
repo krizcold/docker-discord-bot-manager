@@ -15,6 +15,7 @@ vi.mock('child_process', async (importOriginal) => {
   const execFile = (_cmd: string, args: string[], opts: any, cb?: any) => {
     const done = typeof opts === 'function' ? opts : cb;
     if (args[0] === 'inspect') return done(null, 'false\n', '');
+    if (args[0] === 'logs') return done(null, { stdout: h.logs, stderr: '' });
     done(null, '', '');
   };
   const exec = (_cmd: string, opts: any, cb?: any) => {

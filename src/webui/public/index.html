@@ -4689,6 +4689,19 @@
         }
       });
 
+      es.addEventListener('damaged', (event) => {
+        let d = {};
+        try { d = JSON.parse(event.data) || {}; } catch {}
+        if (typeof d.notice !== 'string') return;
+        const html = `<div class="log-line system">${escapeHtml(d.notice)}</div>`;
+        if (!logsState.logHistory[containerName]) logsState.logHistory[containerName] = [];
+        logsState.logHistory[containerName].push(html);
+        if (logsState.selectedContainer === containerName) {
+          viewer.insertAdjacentHTML('beforeend', html);
+          if (logsState.autoScroll) viewer.scrollTop = viewer.scrollHeight;
+        }
+      });
+
       es.addEventListener('end', (event) => {
         es.close();
         if (logsState.eventSource === es) logsState.eventSource = null;

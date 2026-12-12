@@ -390,22 +390,152 @@ export function parseDockerLogLine(line: string): { timestamp: string | null; me
   return m ? { timestamp: m[1], message: m[2] } : { timestamp: null, message: line };
 }
 
+function dockerTimeParts(ts: string): [number, number] | null {
+  const m = ts.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/);
+  if (!m) return null;
+  const ms = Date.parse(m[1] + m[3]);
+  return isNaN(ms) ? null : [ms / 1000, Number((m[2] ?? '').padEnd(9, '0'))];
+}
+
+export function compareDockerTimes(a: string, b: string): number | null {
+  const pa = dockerTimeParts(a);
+  const pb = dockerTimeParts(b);
+  if (!pa || !pb) return null;
+  return pa[0] !== pb[0] ? pa[0] - pb[0] : pa[1] - pb[1];
+}
+
+export interface LogTail {
+  entries: LogEntry[];
+  damaged?: { readable: number; since: string | null };
+}
+
+export function damagedLogNotice(
+  d: { readable: number; since: string | null },
+  o: { restart?: boolean; shown?: { count: number; since: string | null } } = {}
+): string {
+  const head = "This container's log file has a damaged entry, which a power loss or crash can leave. Docker can't read across it";
+  const next = o.restart ? 'Restart the bot from the manager to start a new log file.' : 'A new container starts a new log file.';
+  if (d.readable === 0) return `${head}, and no readable entry was written after it, so no earlier entry is shown. ${next}`;
+  const from = (since: string | null) => (since ? ` (from ${since})` : '');
+  const after = `At least ${d.readable === 1 ? '1 entry was' : `${d.readable} entries were`} written after it`;
+  const shown = o.shown && o.shown.count < d.readable ? o.shown : null;
+  if (!shown) return `${head}, so only entries written after it are shown. ${after}${d.since ? `; the first one read is from ${d.since}` : ''}. ${next}`;
+  if (shown.count === 0) return `${head}, so only entries written after it can be read. ${after}, and none of them is among the lines shown. ${next}`;
+  const last = shown.count === 1 ? `the last one${from(shown.since)} is` : `the last ${shown.count}${from(shown.since)} are`;
+  return `${head}, so only entries written after it can be read. ${after}, and ${last} shown. ${next}`;
+}
+
+export interface LogRead { stdout: string; stderr: string }
+export type LogReader = (args: string[], maxBuffer: number) => Promise<LogRead>;
+
+// Docker cuts output into entries of at most 16 KiB (moby copier.go defaultBufSize), plus the stamp and newline.
+const LOG_ENTRY_MAX_BYTES = 16 * 1024 + 64;
+export const logReadBuffer = (k: number): number => k * LOG_ENTRY_MAX_BYTES + 1024 * 1024;
+
+async function readDockerLogs(args: string[], maxBuffer: number): Promise<LogRead> {
+  try {
+    const { stdout, stderr } = await execFileAsync('docker', args, { encoding: 'utf8', timeout: 30000, maxBuffer });
+    return { stdout, stderr };
+  } catch (error: any) {
+    if (error.stderr) throw new Error(`Docker command failed: ${error.stderr.toString()}`);
+    throw error;
+  }
+}
+
+interface RawLine { line: string; stream: 'stdout' | 'stderr' }
+
+const logLines = (output: string): string[] => output.trim().split('\n').filter(line => line.trim());
+
+function mergeStreams(read: LogRead): RawLine[] {
+  const chunks = (text: string, stream: RawLine['stream']) => {
+    const out: Array<{ time: string | null; lines: RawLine[] }> = [];
+    for (const line of logLines(text)) {
+      const time = parseDockerLogLine(line).timestamp;
+      if (time || out.length === 0) out.push({ time, lines: [] });
+      out[out.length - 1].lines.push({ line, stream });
+    }
+    return out;
+  };
+  const a = chunks(read.stdout, 'stdout');
+  const b = chunks(read.stderr, 'stderr');
+  const merged: RawLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    const ta = a[i]?.time;
+    const tb = b[j]?.time;
+    const takeB = i >= a.length || (j < b.length && !!ta && !!tb && (compareDockerTimes(tb, ta) ?? 0) < 0);
+    merged.push(...(takeB ? b[j++] : a[i++]).lines);
+  }
+  return merged;
+}
+
+// A line over 16 KiB is stored as partial entries without newlines, so one printed line carries one stamp per entry.
+const LOG_STAMPS = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))(?: |$)/g;
+
+export const stripLogStamps = (message: string): string => message.replace(LOG_STAMPS, '');
+
+function newestStamp(lines: RawLine[]): string | null {
+  let best: string | null = null;
+  for (const l of lines) {
+    for (const m of l.line.matchAll(LOG_STAMPS)) {
+      if (!best || (compareDockerTimes(m[1], best) ?? 0) > 0) best = m[1];
+    }
+  }
+  return best;
+}
+
+const isStamped = (l: RawLine): boolean => parseDockerLogLine(l.line).timestamp !== null;
+
+function cleanAgainst(lines: RawLine[], newest: RawLine): boolean {
+  const stamped = lines.filter(isStamped);
+  if (stamped.some(l => l.stream === newest.stream && l.line.includes(newest.line))) return true;
+  if (stamped.length === 0) return false;
+  const a = newestStamp(stamped);
+  const b = parseDockerLogLine(newest.line).timestamp;
+  const order = a && b ? compareDockerTimes(a, b) : null;
+  return order === null || order >= 0;
+}
+
+const toEntry = (l: RawLine): LogEntry => ({ ...parseDockerLogLine(l.line), stream: l.stream });
+const stdoutEntries = (lines: RawLine[]): LogEntry[] => lines.filter(l => l.stream === 'stdout').map(toEntry);
+
+export async function readLogTail(container: string, n: number, run: LogReader = readDockerLogs): Promise<LogTail | DockerReadFailure> {
+  const read = async (k: number) => mergeStreams(await run(['logs', '--tail', String(k), '--timestamps', container], logReadBuffer(k)));
+  try {
+    if (!(n > 1)) return { entries: stdoutEntries(await read(n)) };
+    let newest = await read(1);
+    let full = await read(n);
+    if (newest.length === 0 && full.length > 0) {
+      newest = await read(1);
+      full = await read(n);
+    }
+    if (newest.length === 0) return full.some(isStamped) ? { entries: [], damaged: { readable: 0, since: null } } : { entries: stdoutEntries(full) };
+    const mark = newest.filter(isStamped).pop();
+    if (!mark || (full.length > 0 && !full.some(isStamped)) || cleanAgainst(full, mark)) return { entries: stdoutEntries(full) };
+    let lo = 1;
+    let best = newest;
+    let hi = n;
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      const got = await read(mid);
+      if (cleanAgainst(got, mark)) { lo = mid; best = got; } else hi = mid;
+    }
+    const entries = best.map(toEntry);
+    return { entries, damaged: { readable: lo, since: entries.find(x => x.timestamp)?.timestamp ?? null } };
+  } catch (error) {
+    return dockerReadFailure(error);
+  }
+}
+
 /**
  * Get container logs; a failure says whether docker answered that the container is gone.
  */
 export async function getContainerLogs(
   containerId: string,
   tail = 100
-): Promise<LogEntry[] | DockerReadFailure> {
-  try {
-    const output = execDocker(['logs', '--tail', String(tail), '--timestamps', containerId]);
-
-    if (!output) return [];
-
-    return output.split('\n').filter(line => line.trim()).map(line => ({ ...parseDockerLogLine(line), stream: 'stdout' as const }));
-  } catch (error) {
-    return dockerReadFailure(error);
-  }
+): Promise<LogTail | DockerReadFailure> {
+  return readLogTail(containerId, tail);
 }
 
 /**

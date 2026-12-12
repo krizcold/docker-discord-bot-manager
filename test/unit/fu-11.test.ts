@@ -7,7 +7,9 @@ const h = vi.hoisted(() => ({ logs: '' }));
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
   const execFileSync = (_f: string, args: string[]) => (args[0] === 'logs' ? h.logs : '');
-  const mod = { ...real, execFileSync };
+  const execFile = (_f: string, args: string[], opts: any, cb?: any) =>
+    (typeof opts === 'function' ? opts : cb)(null, { stdout: args[0] === 'logs' ? h.logs : '', stderr: '' });
+  const mod = { ...real, execFile, execFileSync };
   return { ...mod, default: mod };
 });
 
@@ -19,10 +21,10 @@ describe('FU-11 B10-1t a log line docker did not stamp carries no time', () => {
   it('getContainerLogs leaves an unstamped line without a time and keeps docker\'s time on a stamped one', async () => {
     h.logs = '2026-10-22T00:00:00.000000000Z hello\na continued line';
     const entries = await dockerClient.getContainerLogs('c-app');
-    expect(entries).toEqual([
+    expect(entries).toEqual({ entries: [
       { timestamp: '2026-10-22T00:00:00.000000000Z', message: 'hello', stream: 'stdout' },
       { timestamp: null, message: 'a continued line', stream: 'stdout' },
-    ]);
+    ] });
   });
 });
 

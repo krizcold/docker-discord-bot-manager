@@ -7,7 +7,7 @@ import { runningContainers } from './shell';
 import { DeleteExit, DeleteScreen } from './botdelete';
 import { WebAuthExit, WebAuthScreen } from './webauth';
 import { isForwardDelete } from './field';
-import { clock, copyText, dataText, lastBackupText, listHeader, listRow, statusText, updateText, versionText, webPageText, webPortText } from './format';
+import { clock, copyText, dataText, lastBackupText, listHeader, listRow, statusCheckedText, statusText, updateText, versionText, webPageText, webPortText } from './format';
 import { codeScreen, CodeShown, PASTE_OFF, PASTE_ON, PasteReader } from './codes';
 import { ConfigEditor, ConfigExit, ConfigOptions } from './configedit';
 import { DatabaseExit, DatabaseOptions, DatabaseScreen } from './database';
@@ -1099,6 +1099,7 @@ export function createApp(ink: InkApi) {
           ['Web page', webPageText(bot)],
           ...(webPort ? [['Web port', webPort]] : []),
         ].flatMap(([label, value]) => fieldLines(label, value, innerWidth(size.columns)));
+        body.push(...wrap(statusCheckedText(bot, t), innerWidth(size.columns), '  '));
         if (readFailed) body.push('', readFailed, `The values above were read at ${clock(session.list.readAt ?? t)}.`);
         // A route's text can be longer than the notice line; it goes under the values, whole, before the badge lines.
         const longNotice = !!notice && notice.length > innerWidth(size.columns);

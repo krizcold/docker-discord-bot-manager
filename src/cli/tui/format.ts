@@ -36,6 +36,16 @@ export function lastBackupText(bot: Bot, now: number, detail = false): string {
   return stamps.length ? ago(Math.max(...stamps), now) : '-';
 }
 
+// Three idle reconcile intervals: older than this, the status is not current.
+export const STATUS_CHECK_STALE_MS = 90_000;
+
+export function statusCheckedText(bot: Bot, now: number): string {
+  if (!bot.statusCheckedAt) return 'status unknown: not yet checked';
+  const at = Date.parse(bot.statusCheckedAt);
+  const up = bot.servicesUp && bot.servicesUp.length ? ` (up: ${bot.servicesUp.join(', ')})` : '';
+  return `${now - at > STATUS_CHECK_STALE_MS ? 'status unknown: ' : ''}last checked ${clock(at)}${up}`;
+}
+
 export function statusText(bot: Bot): string {
   const status = bot.status || '-';
   return bot.activeOp ? `${status} (${bot.activeOp})` : status;

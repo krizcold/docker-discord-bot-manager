@@ -7,6 +7,9 @@ export interface Bot {
   status?: string;
   sourceType?: string;
   activeOp?: string | null;
+  /** Served by the list (containerManager getReconcileRead): when the manager last read the bot's containers; null before the first check. */
+  statusCheckedAt?: string | null;
+  servicesUp?: string[] | null;
   fleetDb?: FleetDbView | null;
   fleetDbReplica?: { copyCleared?: boolean; takeover?: unknown; slot?: string } | null;
   fleetDbReplicaSeed?: { phase?: string } | null;

@@ -1827,7 +1827,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** DELETE /api/bots/:id/fleet-replication/logins/:login - Remove a machine's login ({ confirm } once it streams). */
+  /** DELETE /api/bots/:id/fleet-replication/logins/:login - Remove a machine's login ({ confirm } when it streams, read the database list within 24 h, or its record can't show it did not). */
   router.delete('/:id/fleet-replication/logins/:login', async (req: Request, res: Response) => {
     if (refusedWhileMigrating(res, req.params.id, 'db')) return;
     try {

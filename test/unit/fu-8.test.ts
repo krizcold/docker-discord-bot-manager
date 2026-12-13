@@ -51,6 +51,7 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { TEST_WAIT_MS } from './wait';
 
 const REGISTRY = path.join(tmp.dir, 'instances.json');
 const fleetDb = { containerName: 'bot-a-postgres', user: 'app', db: 'app', volume: 'bot-a-pgdata' };
@@ -150,16 +151,22 @@ describe('B20-1t: the backup tick skips while its previous run is in flight', ()
     fb.startFleetBackupScheduler();
     spy.mockRestore();
     try {
+      // The start-up is quiet once both seeds are set and the leftover listing has run its last read.
+      await vi.waitFor(() => {
+        expect(fb.getFleetFenceStuck('a')).not.toBeNull();
+        expect(fb.getFleetFenceStuck('s')).not.toBeNull();
+        expect(h.calls.some(c => c.args[0] === 'volume' && c.args[1] === 'ls')).toBe(true);
+      }, { timeout: TEST_WAIT_MS, interval: 5 });
       await settle();
-      expect(fb.getFleetFenceStuck('a')).not.toBeNull();
       h.answer = (args) => args[0] === 'inspect' ? 'hang' : { stdout: '' };
       const afterSeed = h.calls.length;
       tick();
+      await vi.waitFor(() => { expect(h.calls.length).toBeGreaterThan(afterSeed); }, { timeout: TEST_WAIT_MS, interval: 5 });
       await settle();
       const afterFirst = h.calls.length;
-      expect(afterFirst).toBe(afterSeed + 1);
+      expect(h.calls.slice(afterSeed).map(c => c.args[0])).toEqual(['inspect']);
       tick();
-      await settle();
+      await new Promise<void>((r) => { realSetTimeout(r, 100); });
       expect(h.calls.length).toBe(afterFirst);
     } finally {
       fb.stopFleetBackupScheduler();

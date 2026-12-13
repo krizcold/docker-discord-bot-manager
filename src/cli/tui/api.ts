@@ -55,6 +55,8 @@ export interface Bot {
   keptStartVariant?: 'main' | 'copy' | 'folder' | null;
   keptNoAdminOff?: boolean;
   fleetJoin?: unknown;
+  /** Served by the list (containerManager getReconcileRead): the services docker runs for the bot; null before the first check. */
+  containersLive?: string[] | null;
 }
 
 /** A kept set (src/types/index.ts KeptDataSet), with the fields its line names. */

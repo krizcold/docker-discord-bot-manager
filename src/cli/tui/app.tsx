@@ -159,7 +159,8 @@ function confirmText(kind: ActionKind, bot: Bot): string[] {
   const name = botName(bot);
   const action = kind === 'stop' ? 'stop' : kind === 'update' ? 'update' : kind === 'apply' ? 'apply' : 'restart';
   const warning = heldWarningText(bot, action);
-  const head = kind === 'stop' ? [`Stop ${name}?`, '', 'The bot goes offline until it is started again.']
+  const head = kind === 'stop' && stopsLiveContainers(bot) ? [`Stop ${name}?`, '', `Docker still runs ${bot.containersLive!.join(', ')} for this bot; Stop takes the bot's containers down.`]
+    : kind === 'stop' ? [`Stop ${name}?`, '', 'The bot goes offline until it is started again.']
     : kind === 'update' ? [`Update ${name}?`, '', 'The bot is recreated from its source.']
       : kind === 'apply' ? [`Apply the pending change to ${name}?`, '', 'Only the containers whose definition changed are recreated.']
         : [`Restart ${name}?`, '', 'The bot goes offline while its containers restart.'];
@@ -175,6 +176,15 @@ const CANCELLED: Partial<Record<ActionKind, (name: string) => string>> = {
 
 export function canDismissCut(bot: Bot): boolean {
   return !!bot.cutOp && !bot.activeOp;
+}
+
+// A bot whose recorded status is neither running nor starting while docker still runs its containers: S stops them.
+export function stopsLiveContainers(bot: Bot): boolean {
+  return bot.status !== 'running' && bot.status !== 'starting' && Array.isArray(bot.containersLive) && bot.containersLive.length > 0;
+}
+
+export function offersStop(bot: Bot): boolean {
+  return bot.status === 'running' || bot.status === 'starting' || stopsLiveContainers(bot);
 }
 
 export function canApply(bot: Bot, busy: boolean): boolean {
@@ -218,7 +228,7 @@ function botKeys(bot: Bot, busy: boolean, hasRun: boolean, canHandOff: boolean, 
   const keys: string[] = [];
   if (canApply(bot, busy)) keys.push('A Apply');
   if (!busy) {
-    keys.push(bot.status === 'running' || bot.status === 'starting' ? 'S Stop' : 'S Start', 'R Restart', 'B Build');
+    keys.push(offersStop(bot) ? 'S Stop' : 'S Start', 'R Restart', 'B Build');
     if (bot.sourceType !== 'docker-image') keys.push('U Update');
   }
   if (hasRun) keys.push('P Progress');
@@ -976,7 +986,7 @@ export function createApp(ink: InkApi) {
         if (heldWarningText(bot, 'apply')) askConfirm('apply');
         else act('apply');
       } else if (k === 's') {
-        if (bot.status === 'running' || bot.status === 'starting') askConfirm('stop');
+        if (offersStop(bot)) askConfirm('stop');
         else if (startOffRefusal(bot)) go({ notice: startOffRefusal(bot) });
         else act('start');
       } else if (k === 'r') askConfirm('restart');

@@ -169,6 +169,39 @@ export async function containerState(containerName: string): Promise<'running' |
   return s === 'running' || s === 'restarting' ? 'running' : 'stopped';
 }
 
+export type PortRead = { ports: string[] } | { gone: true } | { error: string };
+
+/** The host ports a container publishes for 5432/tcp, from its own definition; gone when the container does not exist. */
+export async function publishedPorts(containerName: string): Promise<PortRead> {
+  const r = await docker(['container', 'inspect', '-f', '{{json .HostConfig.PortBindings}}', containerName]);
+  if (!r.ok) return gone(r.err) ? { gone: true } : { error: r.err || 'docker gave no reason' };
+  let bindings: unknown;
+  try {
+    bindings = JSON.parse(r.out);
+  } catch {
+    return { error: r.out ? `docker answered ${r.out.slice(0, 80)}` : 'docker answered nothing' };
+  }
+  if (bindings === null) return { ports: [] };
+  if (typeof bindings !== 'object' || Array.isArray(bindings)) return { error: `docker answered ${r.out.slice(0, 80)}` };
+  const list = (bindings as Record<string, unknown>)['5432/tcp'];
+  const ports = (Array.isArray(list) ? list : []).map((b: any) => String(b?.HostPort ?? '')).filter(Boolean);
+  return { ports: [...new Set(ports)].sort() };
+}
+
+/** The host ports a compose service publishes for container port 5432. */
+export function filePorts(svc: any): string[] {
+  const out = new Set<string>();
+  for (const p of Array.isArray(svc?.ports) ? svc.ports : []) {
+    if (typeof p === 'string' || typeof p === 'number') {
+      const m = /^(?:.*:)?([^:]+):5432(?:\/tcp)?$/.exec(String(p));
+      if (m) out.add(m[1]);
+    } else if (p && typeof p === 'object' && Number(p.target) === 5432 && (p.protocol ?? 'tcp') === 'tcp' && p.published !== undefined) {
+      out.add(String(p.published));
+    }
+  }
+  return [...out].sort();
+}
+
 /** The server version of a database image, read from the image's own server binary; null when docker did not answer. */
 export async function serverVersion(ref: string): Promise<string | null> {
   const server = ENGINES[imageRepository(ref)]?.server;
@@ -278,6 +311,13 @@ export const REPLICATION_REASON = 'the replication settings';
 export const RESERVED_REASON = "the manager's 4 reserved connections";
 export const WRITTEN_REASON = 'the database service written for its volume';
 export const portReason = (port: string, opened: boolean) => `the replication port ${port}, ${opened ? 'opened' : 'closed'}`;
+
+/** `otherReasons`: what the container is recreated for anyway, which also applies the port its file names. */
+export function unknownPortLine(containerName: string, error: string, running: boolean, otherReasons?: string): string {
+  const head = `[Database] The manager can't confirm the port the database container ${containerName} publishes (${error}), so the replication port is not a reason to restart it`;
+  if (otherReasons) return `${head}; its restart to apply ${otherReasons} also applies the port its compose file names`;
+  return `${head} and it was ${running ? 'left running' : 'left as it was'}`;
+}
 
 export function restartLine(containerName: string, reason: string): string {
   return `[Database] Restarting the database container ${containerName} to apply ${reason}; the bots that use it lose their connection until it answers`;

@@ -105,6 +105,18 @@ function compose(args: string[]): string {
   return '';
 }
 
+/** HostConfig.PortBindings as docker prints it for a container compose created from these ports. */
+function portBindings(ports: unknown): string {
+  const out: Record<string, Array<{ HostIp: string; HostPort: string }>> = {};
+  for (const p of Array.isArray(ports) ? ports : []) {
+    const parts = String(p).split(':');
+    const [target, proto = 'tcp'] = parts.pop()!.split('/');
+    const host = parts.pop() ?? '';
+    (out[`${target}/${proto}`] ??= []).push({ HostIp: parts.pop() ?? '', HostPort: host });
+  }
+  return JSON.stringify(out);
+}
+
 /** The answer of one docker call, by its arguments; throws docker's error text. */
 export function answer(args: string[]): string {
   fake.calls.push(args.join(' '));
@@ -128,6 +140,7 @@ export function answer(args: string[]): string {
     if (format === '{{.Image}}') return c.imageId;
     if (format === '{{.State.Status}}') return c.state;
     if (format.includes('com.docker.compose.service')) return c.service;
+    if (format === '{{json .HostConfig.PortBindings}}') return portBindings(JSON.parse(c.def).ports);
     return '';
   }
   if (a0 === 'inspect' && args.includes('{{.State.Running}}')) {

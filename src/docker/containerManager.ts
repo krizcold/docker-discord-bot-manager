@@ -4487,7 +4487,7 @@ function deleteComposeEnv(env: any, key: string): boolean {
  * `privateFile` is for the manager's own bot-dir copy; the CasaOS metadata copy
  * keeps the platform's mode. Returns why the sync failed, or null.
  */
-export function syncComposeEnvVars(instance: InstanceConfig, composePath: string, privateFile = false, portChanges?: Record<string, string>): string | null {
+export function syncComposeEnvVars(instance: InstanceConfig, composePath: string, privateFile = false, syncedPorts?: Set<string>): string | null {
   if (!fs.existsSync(composePath)) return null;
 
   // Outside the catch-all: an undecryptable store must refuse the start before
@@ -4553,11 +4553,8 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
       ? Object.keys(services).find(k => services[k] && typeof services[k] === 'object' && services[k].container_name === instance.fleetDb!.containerName)
       : undefined;
     const dbSvc = dbKey ? services[dbKey] : undefined;
-    const portsBefore: Record<string, string[]> = {};
-    for (const k of [dbKey, 'fleet-postgres-replica']) {
-      if (k && services[k] && typeof services[k] === 'object') portsBefore[k] = (Array.isArray(services[k].ports) ? services[k].ports : []).map(String);
-    }
     if (dbSvc && typeof dbSvc === 'object') {
+      syncedPorts?.add(dbKey!);
       const repl = instance.fleetDb?.replication;
       const ports = Array.isArray(dbSvc.ports) ? dbSvc.ports.filter((p: unknown) =>
         !(typeof p === 'string' && p.endsWith(':5432'))) : [];
@@ -4567,6 +4564,7 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
     }
     const replicaSvc = services['fleet-postgres-replica'];
     if (replicaSvc && typeof replicaSvc === 'object' && instance.fleetDbReplica) {
+      syncedPorts?.add('fleet-postgres-replica');
       if (instance.fleetDbReplica.publicHost && instance.fleetDbReplica.hostPort) replicaSvc.ports = [`${instance.fleetDbReplica.hostPort}:5432`];
       else delete replicaSvc.ports;
     }
@@ -4574,16 +4572,6 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
     // on this start; an adopted copy keeps the service key under fleetDb.
     const unrecordedReplica = !!replicaSvc && typeof replicaSvc === 'object' && !instance.fleetDbReplica
       && !(instance.fleetDb && replicaSvc.container_name === instance.fleetDb.containerName);
-    if (portChanges) {
-      for (const [k, before] of Object.entries(portsBefore)) {
-        const after = (Array.isArray(services[k]?.ports) ? services[k].ports : []).map(String);
-        if (before.join(',') === after.join(',')) continue;
-        const opened = after.find((p: string) => p.endsWith(':5432') && !before.includes(p));
-        const closed = before.find((p: string) => p.endsWith(':5432') && !after.includes(p));
-        const port = (opened ?? closed ?? '').replace(/:5432$/, '');
-        portChanges[k] = dbPin.portReason(port, !!opened);
-      }
-    }
 
     capServiceLogs(services);
     let yaml = YAML.stringify(compose, { lineWidth: 0 });
@@ -5063,7 +5051,7 @@ function deployedServiceSplit(botId: string, composePath: string): { compose: an
  * The up of an app lane. A project with database services the manager wrote brings them up first without
  * recreating a running one, recreates only one whose restart is owed, then brings the app's services up alone.
  */
-async function upProjectKeepingDatabase(botId: string, composePath: string, appName: string, casaos: boolean, emit: EmitFn, portChanges: Record<string, string>): Promise<void> {
+async function upProjectKeepingDatabase(botId: string, composePath: string, appName: string, casaos: boolean, emit: EmitFn, syncedPorts: Set<string>): Promise<void> {
   const progress = (msg: string, key?: string) => emit(`[Compose] ${msg}`, 'info', key);
   const up = async (services?: string[], flags?: string[], verify = true) => {
     if (casaos) {
@@ -5096,10 +5084,28 @@ async function upProjectKeepingDatabase(botId: string, composePath: string, appN
         labels = true;
       } else if (stored < dbPin.DB_DEFINITION_VERSION) owe(c.key, [dbPin.DEFINITION_REASON]);
     }
-    if (portChanges[c.key]) owe(c.key, [portChanges[c.key]]);
   }
   const states = new Map<string, Awaited<ReturnType<typeof dbPin.containerState>>>();
   for (const c of companions) states.set(c.key, await dbPin.containerState(c.containerName));
+  const portReasons = new Map<string, string>();
+  const unknownPorts = new Map<string, string>();
+  for (const c of companions) {
+    if (!syncedPorts.has(c.key) || states.get(c.key) === 'missing') continue;
+    const port = await portRestartReason(c.containerName, compose.services[c.key]);
+    if (!port) continue;
+    if ('error' in port) unknownPorts.set(c.key, port.error);
+    else {
+      portReasons.set(c.key, port.reason);
+      owe(c.key, [port.reason]);
+    }
+  }
+  for (const c of companions) {
+    const error = unknownPorts.get(c.key);
+    if (error === undefined) continue;
+    const line = dbPin.unknownPortLine(c.containerName, error, states.get(c.key) === 'running', reasons.get(c.key)?.join(' and '));
+    console.warn(line);
+    emit(line, 'warning');
+  }
   let pinned = false;
   for (const c of companions) {
     // Only a container this up creates or recreates takes the file's image; a kept one keeps its own.
@@ -5125,7 +5131,7 @@ async function upProjectKeepingDatabase(botId: string, composePath: string, appN
     const ready = await dbPin.engineReady(c.containerName, dbPin.imageRepository(compose.services[c.key].image ?? c.image), { user: rec?.user, db: rec?.db }, { readyMs: START_DB_READY.deadlineMs, pauseMs: START_DB_READY.pauseMs, tryMs: START_DB_READY.tryMs });
     if (ready === false) {
       // A port reason is never stored: the deployed file already holds the new port.
-      const left = why.filter(r => r !== portChanges[c.key]);
+      const left = why.filter(r => r !== portReasons.get(c.key));
       const line = `[Database] The database container ${c.containerName} did not answer within ${Math.round(START_DB_READY.deadlineMs / 1000)} seconds of its start${left.length > 0 ? `, so ${left.join(' and ')} stays owed and the next start restarts it again` : ''}`;
       console.warn(line);
       emit(line, 'warning');
@@ -5138,6 +5144,20 @@ async function upProjectKeepingDatabase(botId: string, composePath: string, appN
     }
   }
   if (apps.length > 0) await up(apps, ['--no-deps', '--remove-orphans']);
+}
+
+/**
+ * Why an existing database container must be recreated for its published port: the port the container publishes for
+ * 5432 differs from the one its deployed service names. The error when docker does not say what the container publishes.
+ */
+async function portRestartReason(containerName: string, svc: any): Promise<{ reason: string } | { error: string } | null> {
+  const read = await dbPin.publishedPorts(containerName);
+  if ('gone' in read) return null;
+  if ('error' in read) return { error: read.error };
+  const named = dbPin.filePorts(svc);
+  if (named.join(',') === read.ports.join(',')) return null;
+  const opened = named.find(p => !read.ports.includes(p));
+  return { reason: dbPin.portReason(opened ?? read.ports[0], opened !== undefined) };
 }
 
 /**
@@ -5167,7 +5187,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
   };
   let unrecorded: string | null = null;
   const notApplied: string[] = [];
-  const portChanges: Record<string, string> = {};
+  const syncedPorts = new Set<string>();
 
   try {
     emit(`[Start] Starting ${instance.displayName}...`, 'system');
@@ -5197,7 +5217,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       const composePath = resolveComposePath(botId, appName);
 
       // Sync env vars into compose before deploy (env changes after build)
-      const envErr = syncComposeEnvVars(latestInstance, composePath, false, portChanges);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, false, syncedPorts);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       try {
         await writeComposeEnvFile(appName, buildEffectiveEnv(latestInstance), (msg) => emit(msg, 'info'));
@@ -5213,7 +5233,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       emit(`[Start] Starting containers (${appName})...`, 'info');
       updateBotStatus(botId, 'starting');
 
-      await upProjectKeepingDatabase(botId, composePath, appName, true, emit, portChanges);
+      await upProjectKeepingDatabase(botId, composePath, appName, true, emit, syncedPorts);
 
       await new Promise(resolve => setTimeout(resolve, 3000));
 
@@ -5244,7 +5264,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
 
       // Sync env into the compose (covers post-build env edits) + a .env file for
       // ${VAR} / env_file services, then deploy the full compose (multi-service).
-      const envErr = syncComposeEnvVars(latestInstance, composePath, true, portChanges);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, true, syncedPorts);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       const dotenvErr = writeDockerEnvFile(botDir, buildEffectiveEnv(latestInstance));
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
@@ -5259,7 +5279,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       emit(`[Start] Starting containers (${appName})...`, 'info');
       updateBotStatus(botId, 'starting');
 
-      await upProjectKeepingDatabase(botId, composePath, appName, false, emit, portChanges);
+      await upProjectKeepingDatabase(botId, composePath, appName, false, emit, syncedPorts);
       const verify = await dockerClient.verifyComposeProjectRunning(appName, 15000);
       if (!verify.allRunning) {
         throw new Error(`Containers did not reach running state: ${verify.problems.join('; ')}`);
@@ -5404,7 +5424,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
   }
   let unrecorded: string | null = null;
   const notApplied: string[] = [];
-  const portChanges: Record<string, string> = {};
+  const syncedPorts = new Set<string>();
 
   try {
     emit(`[Start] Starting ${instance.displayName}...`, 'system');
@@ -5427,7 +5447,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       capComposeFileLogs(composePath);
 
       const latestInstance = getBot(botId) || instance;
-      const envErr = syncComposeEnvVars(latestInstance, composePath, false, portChanges);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, false, syncedPorts);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       try {
         await writeComposeEnvFile(appName, buildEffectiveEnv(latestInstance), (msg) => emit(msg, 'info'));
@@ -5441,7 +5461,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       // Re-apply edited config files so config changes take effect on start.
       await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied);
 
-      await upProjectKeepingDatabase(botId, composePath, appName, true, emit, portChanges);
+      await upProjectKeepingDatabase(botId, composePath, appName, true, emit, syncedPorts);
 
       await new Promise(resolve => setTimeout(resolve, 3000));
       emit('[PCS] Fixing post-deploy ownership...', 'info');
@@ -5453,7 +5473,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
     } else {
       const composePath = path.join(botDir, 'docker-compose.yml');
       const latestInstance = getBot(botId) || instance;
-      const envErr = syncComposeEnvVars(latestInstance, composePath, true, portChanges);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, true, syncedPorts);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       const dotenvErr = writeDockerEnvFile(botDir, buildEffectiveEnv(latestInstance));
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
@@ -5465,7 +5485,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       fixDockerBotOwnership(botDir, (msg) => emit(msg, 'info'));
       emit(`[Start] Starting containers (${appName})...`, 'info');
       updateBotStatus(botId, 'starting');
-      await upProjectKeepingDatabase(botId, composePath, appName, false, emit, portChanges);
+      await upProjectKeepingDatabase(botId, composePath, appName, false, emit, syncedPorts);
       const verify = await dockerClient.verifyComposeProjectRunning(appName, 15000);
       if (!verify.allRunning) {
         throw new Error(`Containers did not reach running state: ${verify.problems.join('; ')}`);

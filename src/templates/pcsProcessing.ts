@@ -1395,7 +1395,7 @@ const FLEET_POSTGRES_COMMAND = ['postgres', '-c', 'reserved_connections=4'];
 export function addFleetPostgresService(
   composeContent: string,
   bot: BotConfig,
-  db: { containerName: string; volume: string; password: string; user: string; db: string },
+  db: { containerName: string; volume: string; password: string; user: string; db: string; image?: string },
   opts: { mode?: DeploymentMode } = {}
 ): string {
   let compose: Record<string, unknown>;
@@ -1413,7 +1413,7 @@ export function addFleetPostgresService(
   const appSvcName = getAppServiceName(compose);
 
   services[serviceName] = {
-    image: 'postgres:16-alpine',
+    image: db.image || 'postgres:16-alpine',
     container_name: db.containerName,
     restart: 'unless-stopped',
     cpu_shares: 10,
@@ -1509,7 +1509,7 @@ function dropDependency(services: Record<string, Record<string, unknown>>, servi
 export function addFleetPostgresReplicaService(
   composeContent: string,
   bot: BotConfig,
-  replica: { containerName: string; volume: string; hostPort?: number; user?: string; db?: string },
+  replica: { containerName: string; volume: string; hostPort?: number; user?: string; db?: string; image?: string },
   opts: { mode?: DeploymentMode } = {}
 ): string {
   let compose: Record<string, unknown>;
@@ -1526,7 +1526,7 @@ export function addFleetPostgresReplicaService(
   const volumeKey = 'fleet-postgres-replica-data';
 
   services[serviceName] = {
-    image: 'postgres:16-alpine',
+    image: replica.image || 'postgres:16-alpine',
     container_name: replica.containerName,
     restart: 'unless-stopped',
     cpu_shares: 10,

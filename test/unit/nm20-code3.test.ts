@@ -59,6 +59,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (i < 0) {
       h.other.push(args.join(' '));
       if (args[0] === 'inspect') return { code: 0, out: `${h.running}\n`, err: '' };
+      if (args[0] === 'container' && args[1] === 'inspect' && args.includes('{{.State.Status}}')) return { code: 0, out: h.running === 'true' ? 'running\n' : 'exited\n', err: '' };
       if (args[0] === 'ps') return { code: 0, out: '', err: '' };
       if (args.includes('cat') && args.join(' ').includes('server.crt')) return { code: 0, out: FIXTURE_PEM, err: '' };
       return { code: 0, out: '', err: '' };
@@ -369,7 +370,8 @@ describe('the provisioning target and RES-LOW', () => {
     h.roles = [LOW_RESERVED, LOW_RESERVED, LOW_RESERVED, LOW_RESERVED];
     expect(await fleetReplication.provisionManagedRoles(bot(), { reread: true })).toEqual({ ok: true, wrote: [], reserved: 3 });
     await fleetReplication.provisionManagedRoles(bot(), { reread: true });
-    expect(warned).toEqual(["[Database] res-low-pg: reserved_connections is 3, below the 4 the manager's logins need; the next start after a build recreates the database container with it"]);
+    expect(warned).toEqual(["[Database] res-low-pg: reserved_connections is 3, below the 4 the manager's logins need; the next start of the bot restarts the database container with it"]);
+    expect(bot().fleetDb?.restartOwed).toBe("the manager's 4 reserved connections");
     arrange({ fleetDb: { ...fleetDb, containerName: 'res-ok-pg' } });
     await fleetReplication.provisionManagedRoles(bot(), { reread: true });
     expect(warned).toHaveLength(1);

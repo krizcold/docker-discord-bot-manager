@@ -148,6 +148,10 @@ vi.mock('child_process', async (importOriginal) => {
         if (line.includes('{{.State.Restarting}}')) return done(true, `${st.running} ${st.running && st.restarting}\n`);
         return done(true, st.running ? 'true\n' : 'false\n');
       }
+      if (args[0] === 'container' && args[1] === 'inspect' && line.includes('{{.State.Status}}') && args[args.length - 1] === 'bot-a-postgres') {
+        if (st.running === null) return done(false, '', 'Cannot connect to the Docker daemon');
+        return done(true, st.running ? (st.restarting ? 'restarting\n' : 'running\n') : 'exited\n');
+      }
       if (args[0] === 'stop' && args[args.length - 1] === 'bot-a-postgres') {
         st.log.push('stop');
         st.running = false;

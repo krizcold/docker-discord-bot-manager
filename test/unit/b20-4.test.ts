@@ -26,6 +26,7 @@ const h = vi.hoisted(() => {
 const fail = (stderr: string): Error => Object.assign(new Error(stderr), { stderr });
 const volumeAnswer = (args: string[]): string => {
   if (args.join(' ').startsWith('image inspect')) throw fail('Error: No such image: x');
+  if (args[0] === 'container' && args[1] === 'inspect' && args.includes('{{.State.Status}}')) throw fail(`Error response from daemon: No such container: ${args[args.length - 1]}`);
   if (args[0] === 'volume' && (args[1] === 'inspect' || args[1] === 'rm')) {
     const name = args[args.length - 1];
     if (!h.volumes.has(name)) throw fail(`Error: No such volume: ${name}`);

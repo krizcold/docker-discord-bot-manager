@@ -58,6 +58,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (i < 0) {
       h.other.push(args.join(' '));
       if (args[0] === 'inspect') return { code: 0, out: `${h.running}\n`, err: '' };
+      if (args[0] === 'container' && args[1] === 'inspect' && args.includes('{{.State.Status}}')) return { code: 0, out: h.running === 'true' ? 'running\n' : 'exited\n', err: '' };
       if (args[0] === 'ps') return { code: 0, out: '', err: '' };
       if (args.includes('cat') && args.join(' ').includes('server.crt')) return { code: 0, out: FIXTURE_PEM, err: '' };
       return { code: 0, out: '', err: '' };

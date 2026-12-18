@@ -89,7 +89,7 @@ export function mountRead(args: string[]): string {
 
 /** The built-in exec answers: compose up makes the service's container and, without --no-start, starts it; pg_isready answers for a running one; rm -f removes. */
 function builtIn(command: string, fsReal: typeof import('fs')): ExecAnswer {
-  const up = /^docker compose -f "([^"]+)" -p "[^"]+" up (-d|--no-start) ([A-Za-z0-9._-]+)$/.exec(command);
+  const up = /^docker compose -f "([^"]+)" -p "[^"]+" up (-d|--no-start)(?: --no-recreate| --force-recreate)? ([A-Za-z0-9._-]+)$/.exec(command);
   if (up) {
     const text = fsReal.readFileSync(up[1], 'utf-8');
     const block = text.split(/\n(?=  \S)/).find(b => b.startsWith(`  ${up[3]}:`));

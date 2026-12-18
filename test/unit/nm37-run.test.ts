@@ -128,7 +128,9 @@ async function press() {
 
 const isCreate = (a: string[]) => a[0] === 'sh' && a[1].endsWith(' up --no-start fleet-postgres');
 const isStart = (a: string[]) => a[0] === 'sh' && a[1].endsWith(' up -d fleet-postgres');
-const isInspect = (a: string[]) => a[0] === 'container' && a[1] === 'inspect';
+// NM72's state reads ({{.State.Status}}) pick how the database container is brought up, and its image read ({{.Image}}) pins
+// the tag before the up; they are not mount reads.
+const isInspect = (a: string[]) => a[0] === 'container' && a[1] === 'inspect' && a[3] !== '{{.State.Status}}' && a[3] !== '{{.Image}}';
 const isStop = (a: string[]) => a[0] === 'stop' && a[a.length - 1] === CONTAINER;
 const count = (pred: (a: string[]) => boolean) => docker.calls.filter(pred).length;
 const WRITES = ['role', 'roles', 'generation'];

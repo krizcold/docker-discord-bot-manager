@@ -70,6 +70,12 @@ vi.mock('child_process', async (importOriginal) => {
       return ids.join('\n');
     }
     if (line.startsWith('docker ps')) return runs.map(s => `${project}-${s}-1`).join('\n');
+    const status = /^container inspect -f \{\{\.State\.Status\}\} (\S+)$/.exec(line);
+    if (status) {
+      const at = Object.entries(d.running).flatMap(([p, services]) => services.filter(s => `${p}-${s}` === status[1]).map(s => d.states[p]?.[s] ?? 'running'));
+      if (!at.length) throw fail(`Error response from daemon: No such container: ${status[1]}`);
+      return `${at[0]}\n`;
+    }
     if (line.startsWith('docker inspect --format "{{json .Config.Env}}"')) {
       const id = line.split(' ').pop() ?? '';
       if (d.inspectFail.includes(id)) throw fail('Error: No such object');
@@ -77,7 +83,7 @@ vi.mock('child_process', async (importOriginal) => {
       const env = d.envOf[id] ?? (d.inspect.length ? d.inspect.shift()! : d.appEnv[p] ?? d.appEnv[Object.keys(d.appEnv)[0]] ?? {});
       return JSON.stringify(Object.entries(env).map(([k, v]) => `${k}=${v}`));
     }
-    const up = /^docker compose -f "[^"]+" -p "([^"]+)" up -d (\S+)$/.exec(line);
+    const up = /^docker compose -f "[^"]+" -p "([^"]+)" up -d(?: --no-recreate| --force-recreate)? (\S+)$/.exec(line);
     if (up) {
       if (d.dbUpFail) throw fail(d.dbUpFail);
       d.running[up[1]] = Array.from(new Set([...(d.running[up[1]] ?? []), up[2]]));
@@ -127,12 +133,18 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
   pullImage: async () => {},
   buildImage: async () => { d.builds++; },
-  composeUp: async (composePath: string, appName: string) => {
-    d.ups.push(appName);
-    d.seq.push(`up:${appName}`);
+  // NM72: an app lane brings the database services up alone first, then the app's services with --remove-orphans.
+  composeUp: async (composePath: string, appName: string, _p?: unknown, opts: { services?: string[]; flags?: string[] } = {}) => {
     const fs = require('fs') as typeof import('fs');
     const YAML = require('yaml');
-    const services = Object.keys(YAML.parse(fs.readFileSync(composePath, 'utf-8'))?.services ?? {});
+    const all = Object.keys(YAML.parse(fs.readFileSync(composePath, 'utf-8'))?.services ?? {});
+    if (opts.services && !opts.flags?.includes('--remove-orphans')) {
+      d.running[appName] = Array.from(new Set([...(d.running[appName] ?? []), ...opts.services]));
+      return;
+    }
+    d.ups.push(appName);
+    d.seq.push(`up:${appName}`);
+    const services = opts.services ? Array.from(new Set([...(d.running[appName] ?? []).filter(s => all.includes(s)), ...opts.services])) : all;
     d.running[appName] = services;
     d.appEnv[appName] = appServiceEnv(composePath);
   },
@@ -141,6 +153,11 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
     d.downs.push(appName);
     d.seq.push(`down:${appName}`);
     d.running[appName] = [];
+  },
+  composeRemoveServices: async (_composePath: string, appName: string, services: string[]) => {
+    if (d.downFail) throw new Error(d.downFail);
+    d.seq.push(`rm:${appName}`);
+    d.running[appName] = (d.running[appName] ?? []).filter(s => !services.includes(s));
   },
   stopContainer: async (name: string) => {
     d.seq.push(`stop:${name}`);

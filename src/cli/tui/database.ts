@@ -1,6 +1,6 @@
 import { Client } from '../client';
 import {
-  ActionResult, BackupEntry, Bot, botName, decommissionDb, dismissRestoreNotice, FleetBackupStatus, Outcome, readConnections, readFleetBackups,
+  ActionResult, BackupEntry, Bot, botName, decommissionDb, previewDbImage, updateDbImage, dismissRestoreNotice, FleetBackupStatus, Outcome, readConnections, readFleetBackups,
   cancelSeed, dropReplicationSlot, finishRetire, joinFleet, provisionReplica, ProvisionBody, readJoinCode, readMaintenance, readMemory, readReplica, readReplication,
   readRestorePreview, readSwitch, removeReplica, ReplicationStatus, reseedCopy, restoreBackup, saveBackupConfig, setReplication,
   laneCall, lanePath, LaneResult, rejoinCopy, removeMachineLogin, renewJoinCode, KeptAnswer, keptDelete, keptKeep, keptNewStart, keptPutBack,
@@ -18,7 +18,7 @@ import { CodeField, CodeShown, JOIN_CODE_NOTES, joinCodeFailure } from './codes'
 import { Dialog } from './dialog';
 import { FieldKey } from './field';
 import {
-  connectionLineText, copyInText, DbLayout, DbLine, DECOMMISSION_LINES, decommissionOutcome, DISMISS_LINES, dismissOutcome, emptyBackupsText,
+  connectionLineText, copyInText, DbLayout, DbLine, dbImageLines, dbImageOutcome, DECOMMISSION_LINES, decommissionOutcome, DISMISS_LINES, dismissOutcome, emptyBackupsText,
   restoreConfirmLines, restoreOutcome, restoreSharersText, RESTORE_TIP, scheduleOutcome, fleetBackupErrorLines, formatBackupSize, hostDataRoot, hostPathLines, layoutOf,
   memoryLineText, moveOutText, placeText, replicaLines, replicationLines, seedBannerLines, stateLineText, switchLines, timeIn, When,
   keptAgainQuestion, keptDataLines, keptDeleteQuestion, keptDoing, keptKeepQuestion, keptOpName, keptOutcome, keptPutBackQuestion, keptStartQuestion,
@@ -1041,6 +1041,10 @@ export class DatabaseScreen {
       });
       return undefined;
     }
+    if (k === 'u' && (main || !!bot?.fleetDbReplica)) {
+      this.updateImage(main ? 'main' : 'standby');
+      return undefined;
+    }
     if (main && k === 'k') {
       this.ask(DECOMMISSION_LINES, 'Y Decommission', () => {
         void this.act('Decommissioning the database.', false, async () => decommissionOutcome(await decommissionDb(this.client, this.botId)));
@@ -1064,6 +1068,23 @@ export class DatabaseScreen {
     }
     this.changed();
     return undefined;
+  }
+
+  /** U: the database image step; it reads the versions first, then asks before anything restarts. */
+  private updateImage(which: 'main' | 'standby'): void {
+    void this.act('Reading the newest database image on this machine.', false, async () => {
+      const r = await previewDbImage(this.client, this.botId, which);
+      if (r.ok !== true) return dbImageOutcome(r);
+      if (r.value.success !== true) return { ok: false, text: r.value.error || 'The database image could not be read' };
+      if (r.value.same) return { ok: true, text: `The database container ${r.value.container ?? ''} already runs the newest postgres:16-alpine on this machine; nothing was restarted.` };
+      const lines = dbImageLines(r.value);
+      return {
+        lost: { ok: true, text: 'The screen closed before the question; nothing was restarted.' },
+        ask: () => this.ask(lines, 'Y Update', () => {
+          void this.act('Updating the database image.', false, async () => dbImageOutcome(await updateDbImage(this.client, this.botId, which)));
+        }),
+      };
+    });
   }
 
   private backupLines(inner: number, out: Line[], bot: Bot, list: BackupEntry[]): void {
@@ -1232,6 +1253,7 @@ export class DatabaseScreen {
         ...(main ? ['Space Backups', 'Left/Right Hour'] : []),
         ...(main && bot.fleetBackup?.restoreError ? ['X Dismiss'] : []),
         ...(main ? ['K Decommission'] : []),
+        ...(main || bot.fleetDbReplica ? ['U Update database image'] : []),
         ...(main && this.replicationOn() ? ['J Join code'] : []),
         ...(this.actionRows().length > 0 ? ['A Actions'] : []),
         ...(longer ? ['PgUp/PgDn Scroll'] : []),

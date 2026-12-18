@@ -942,6 +942,25 @@ export function dismissOutcome(r: Outcome<{ success?: boolean; error?: string; d
   return res.dismissed ? { ok: true, text: 'Restore notice dismissed.' } : { ok: true, text: 'No restore notice stood, so nothing was dismissed.' };
 }
 
+// updateDatabaseImage's question, from the preview's answer; null when the step has nothing to ask.
+export function dbImageLines(p: { container?: string; from?: { image: string; version: string | null }; to?: { image: string; version: string | null }; bots?: string[]; copiesFirst?: boolean }): string[] {
+  const v = (x?: { image: string; version: string | null }) => (x ? `${x.version ? `PostgreSQL ${x.version}` : 'an unread PostgreSQL version'} (${x.image.replace(/(@sha256:[0-9a-f]{12})[0-9a-f]*$/, '$1')})` : 'an unread image');
+  const bots = p.bots && p.bots.length > 0 ? p.bots.join(', ') : 'this bot';
+  return [
+    'Update the database image?',
+    `The database container ${p.container ?? ''} moves from ${v(p.from)} to ${v(p.to)}. This restarts it: ${bots} lose${p.bots && p.bots.length === 1 ? 's' : ''} the connection to the database until it answers again. Its data stays on its volume; if it does not answer within 30 seconds, it is started again on the image it ran before.`,
+    ...(p.copiesFirst ? ['This database has copies on other machines: PostgreSQL advises updating the copies first. Each machine keeps its own image until this step runs there.'] : []),
+  ];
+}
+
+// updateDatabaseImage's outcomes.
+export function dbImageOutcome(r: Outcome<{ success?: boolean; error?: string; message?: string }>): { ok: boolean | null; text: string } {
+  if (r.ok === null) return { ok: null, text: "No answer from the manager; can't confirm whether the database image was updated. Check the bot's log before trying again." };
+  const res = r.ok === true ? r.value : { success: false, error: r.text };
+  if (res.success !== true) return { ok: false, text: res.error || 'The database image was not updated' };
+  return { ok: true, text: `${res.message ?? 'The database image step finished'}.` };
+}
+
 // decommissionFleetDb's question.
 export const DECOMMISSION_LINES = [
   'Decommission this database?',

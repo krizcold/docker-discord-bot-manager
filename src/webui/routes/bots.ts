@@ -30,6 +30,7 @@ import { memoryReading, readHostMemory } from '../../instance/memoryRoom';
 import { memorySendState } from '../../instance/memorySend';
 import * as migrate from '../../instance/migrate';
 import * as keptData from '../../instance/keptData';
+import * as dbImage from '../../instance/dbImage';
 import { loadVault, readVault, saveVault, vaultFileBroken } from './vault';
 import { getDeploymentInfo, setDeploymentMode, getDeploymentMode, DeploymentModeForcedError } from '../../casaos/detector';
 import { broadcastToClients } from '../server';
@@ -1714,6 +1715,32 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
       res.json(await fleetReplica.decommissionFleetDb(bot.id));
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /**
+   * POST /api/bots/:id/database/image - The one step that moves a database the manager wrote to the newest build of
+   * its tag on this machine (postgres:16-alpine, mongo:7, mariadb:11). Body { which: 'main' | 'standby', confirm }, or
+   * { service, confirm } for a database service with no record, by its compose key. Without confirm it pulls the tag
+   * and answers what the step restarts and the versions it moves from and to; with confirm it runs.
+   */
+  router.post('/:id/database/image', async (req: Request, res: Response) => {
+    if (refusedWhileMigrating(res, req.params.id, 'db')) return;
+    const { which, service, confirm } = (req.body || {}) as { which?: unknown; service?: unknown; confirm?: unknown };
+    if (service !== undefined && (typeof service !== 'string' || !/^[A-Za-z0-9._-]+$/.test(service))) {
+      res.status(400).json({ success: false, error: 'service must name a database service of the bot\'s compose' });
+      return;
+    }
+    const target: dbImage.DbWhich = typeof service === 'string' ? { service } : which === 'standby' ? 'standby' : 'main';
+    try {
+      if (!containerManager.getBot(req.params.id)) {
+        res.status(404).json({ success: false, error: 'Bot not found' });
+        return;
+      }
+      const answer = confirm === true ? await dbImage.updateDatabaseImage(req.params.id, target) : await dbImage.previewDatabaseImage(req.params.id, target);
+      res.status(answer.success ? 200 : 409).json(answer);
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

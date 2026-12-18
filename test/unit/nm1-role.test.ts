@@ -32,6 +32,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (h.answer) return fenced(_f, args, opts, cb);
     const done = typeof opts === 'function' ? opts : cb;
     if (args[0] === 'inspect') setImmediate(() => done(null, 'true\n', ''));
+    else if (args[0] === 'container' && args[1] === 'inspect' && args.includes('{{.State.Status}}')) setImmediate(() => done(null, 'running\n', ''));
     else setImmediate(() => done(Object.assign(new Error('docker failed'), { code: 1 }), '', 'refused'));
     return { stdin: null };
   };

@@ -62,7 +62,9 @@ async function fixture(): Promise<void> {
   run.psqlCalls.length = 0;
 }
 
-const inspects = () => docker.calls.filter(a => a[0] === 'container');
+// NM72's reads before the up (the state, for --no-recreate, and the image the tag is pinned to) are not mount reads.
+const mountRead = (a: string[]) => a[0] === 'container' && a[3] !== '{{.State.Status}}' && a[3] !== '{{.Image}}';
+const inspects = () => docker.calls.filter(mountRead);
 const ready = () => run.execCalls.filter(c => c.includes(' pg_isready '));
 const meta = () => run.psqlCalls.filter(c => c.login === 'dbm_meta');
 
@@ -112,9 +114,9 @@ describe('nm37 up: startFleetDbSidecar with the volume the caller expects', () =
     expect(await containerManager.startFleetDbSidecar('a', { dataVolume: W })).toEqual({ success: true });
     const at = (pred: (a: string[]) => boolean, from = 0) => docker.calls.findIndex((a, i) => i >= from && pred(a));
     const made = at(a => a[0] === 'sh' && a[1] === create());
-    const first = at(a => a[0] === 'container');
+    const first = at(mountRead);
     const up = at(a => a[0] === 'sh' && a[1] === start());
-    const second = at(a => a[0] === 'container', up);
+    const second = at(mountRead, up);
     const isReady = at(a => a[0] === 'sh' && a[1].includes(' pg_isready '));
     const role = at(a => a[0] === 'role');
     expect(made).toBeGreaterThanOrEqual(0);
@@ -179,7 +181,7 @@ describe('nm37 up: startFleetDbSidecar with the volume the caller expects', () =
     expect(run.execCalls).toEqual([create(), start()]);
     expect(inspects()).toEqual([INSPECT, INSPECT]);
     const runningRead = docker.calls.findIndex(a => a[0] === 'inspect' && a[2] === '{{.State.Running}}' && a[3] === CONTAINER);
-    expect(runningRead).toBeGreaterThan(docker.calls.findIndex(a => a[0] === 'container'));
+    expect(runningRead).toBeGreaterThan(docker.calls.findIndex(mountRead));
     expect(runningRead).toBeLessThan(docker.calls.findIndex(a => a[0] === 'sh' && a[1] === start()));
     expectNoWrite();
   });

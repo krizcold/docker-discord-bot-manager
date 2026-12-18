@@ -19,12 +19,15 @@ export async function deployApp(
   appName: string,
   composePath: string,
   onLog?: DockerLogFn,
-  timeoutMs: number = 300000
+  timeoutMs: number = 300000,
+  opts: { services?: string[]; flags?: string[]; verify?: boolean } = {}
 ): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
     console.log(`[CasaOS API] Deploying ${appName} from ${composePath}`);
 
-    const args = ['compose', '-p', appName, '-f', composePath, 'up', '-d', '--remove-orphans'];
+    const args = opts.services
+      ? ['compose', '-p', appName, '-f', composePath, 'up', '-d', ...(opts.flags ?? []), ...opts.services]
+      : ['compose', '-p', appName, '-f', composePath, 'up', '-d', '--remove-orphans'];
     const started = startProcess('docker', args);
     if (!started.child) {
       console.error(`[CasaOS API] Failed to spawn docker compose for ${appName}:`, started.reason);
@@ -68,6 +71,10 @@ export async function deployApp(
         return;
       }
 
+      if (opts.verify === false) {
+        resolve({ success: true });
+        return;
+      }
       // compose up exits 0 the moment the API call succeeds. Containers
       // can immediately exit on init (bad command, missing env, port clash)
       // and we'd still report success without this check.
@@ -163,6 +170,55 @@ export async function composeDown(
 
       console.error(`[CasaOS API] Failed to spawn docker compose down for ${appName}:`, err);
       resolve({ success: false, error: `Failed to start compose down: ${err.message}` });
+    });
+  });
+}
+
+/** Stop and remove the named services' containers of a compose app; its other containers are left as they are. */
+export async function composeRemoveServices(
+  appName: string,
+  composePath: string,
+  services: string[],
+  onLog?: DockerLogFn,
+  timeoutMs: number = 120000
+): Promise<{ success: boolean; error?: string }> {
+  if (services.length === 0) return { success: true };
+  return new Promise((resolve) => {
+    const args = ['compose', '-p', appName, '-f', composePath, 'rm', '-s', '-f', ...services];
+    const started = startProcess('docker', args);
+    if (!started.child) {
+      resolve({ success: false, error: `Failed to start compose rm: ${started.reason}` });
+      return;
+    }
+    const child = started.child;
+    const outputLines: string[] = [];
+    const timeout = setTimeout(() => {
+      child.kill('SIGTERM');
+      resolve({ success: false, error: `Compose rm timed out after ${Math.round(timeoutMs / 1000)}s` });
+    }, timeoutMs);
+    const onLine: DockerLogFn = (line, key) => {
+      outputLines.push(line);
+      onLog?.(line, key);
+    };
+    const out = createLineHandler(onLine);
+    const err = createLineHandler(onLine);
+    child.stdout?.on('data', out.data);
+    child.stderr?.on('data', err.data);
+    child.on('close', (code) => {
+      clearTimeout(timeout);
+      out.flush();
+      err.flush();
+      child.removeAllListeners();
+      if (code === 0) resolve({ success: true });
+      else {
+        const lastLines = outputLines.slice(-5).join('\n');
+        resolve({ success: false, error: lastLines ? `docker compose rm failed (exit code ${code}):\n${lastLines}` : `docker compose rm failed (exit code ${code})` });
+      }
+    });
+    child.on('error', (e) => {
+      clearTimeout(timeout);
+      child.removeAllListeners();
+      resolve({ success: false, error: `Failed to start compose rm: ${e.message}` });
     });
   });
 }

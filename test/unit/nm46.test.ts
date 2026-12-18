@@ -94,7 +94,9 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
   const nodePath = await import('path');
   return {
     ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
-    composeUp: async (file: string) => {
+    // NM72: the database services' own up comes first; the app's up, with --remove-orphans, is the deploy.
+    composeUp: async (file: string, _p?: string, _o?: unknown, opts: { services?: string[]; flags?: string[] } = {}) => {
+      if (opts.services && !opts.flags?.includes('--remove-orphans')) return;
       let dotenv = '';
       try { dotenv = nodeFs.readFileSync(nodePath.join(nodePath.dirname(file), '.env'), 'utf-8'); } catch { /* none */ }
       h.ups.push({ compose: nodeFs.readFileSync(file, 'utf-8'), dotenv });

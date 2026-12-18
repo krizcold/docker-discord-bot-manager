@@ -105,6 +105,7 @@ import { sanitizeName, titleizeName, resolveNames, makeUniqueName, validateName,
 import { substituteComposeNames } from '../compose/nameSubstitution';
 import YAML from 'yaml';
 import { capServiceLogs } from '../templates/logCaps';
+import * as dbPin from '../instance/dbImagePin';
 import { storeFileState, preserveCorruptCopy, corruptCopyNote, listCorruptCopies, writeFileAtomic, writeFileKeepingOwner } from '../config/storeFile';
 
 const DATA_DIR = process.env.DATA_DIR || '/data/data';
@@ -863,6 +864,48 @@ export function updateInstanceFleetDbReplication(
   return instance;
 }
 
+type CompanionRecordPatch = { image?: string; previousImage?: string; restartOwed?: string | null; definitionVersion?: number };
+
+/** One registry save of the image, owed restart or definition version on the database record or the copy's record; false when the record is gone. */
+export function updateCompanionRecord(botId: string, owner: 'fleetDb' | 'fleetDbReplica', patch: CompanionRecordPatch): boolean {
+  const registry = loadRegistry();
+  const instance = registry.instances[botId];
+  const rec = instance?.[owner];
+  if (!instance || !rec) return false;
+  const next: Record<string, unknown> = { ...rec };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    if (v === null) delete next[k];
+    else next[k] = v;
+  }
+  (instance as any)[owner] = next;
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+  return true;
+}
+
+/** Records why the next start recreates the database container; a reason already owed is kept beside the new one. */
+export function markRestartOwed(botId: string, owner: 'fleetDb' | 'fleetDbReplica', reason: string): void {
+  const before = getBot(botId)?.[owner]?.restartOwed;
+  const reasons = before ? before.split(' and ') : [];
+  if (reasons.includes(reason)) return;
+  updateCompanionRecord(botId, owner, { restartOwed: [...reasons, reason].join(' and ') });
+}
+
+/** Clears the reasons a recreate applied, keeping any added since, and records the definition version the container now has. */
+export function clearOwedRestart(botId: string, owner: 'fleetDb' | 'fleetDbReplica', applied: string | undefined): void {
+  const rec = getBot(botId)?.[owner];
+  const now = rec?.restartOwed;
+  const done = new Set(applied ? applied.split(' and ') : []);
+  const left = now ? now.split(' and ').filter(r => !done.has(r)) : [];
+  try {
+    // A record with no version takes it at the next start of the bot (upProjectKeepingDatabase).
+    updateCompanionRecord(botId, owner, { restartOwed: left.length > 0 ? left.join(' and ') : null, ...(rec?.definitionVersion !== undefined ? { definitionVersion: dbPin.DB_DEFINITION_VERSION } : {}) });
+  } catch (err) {
+    console.warn(`[Database] ${botId}: the database container was recreated, but that could not be recorded, so the next start recreates it again: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 /** Record the bot role's password for the managed database; null when the instance or its record is gone. */
 export function updateInstanceFleetDbPassword(botId: string, password: string): InstanceConfig | null {
   const registry = loadRegistry();
@@ -1295,7 +1338,11 @@ export async function writeFleetDbService(botId: string, db: FleetDbRecord): Pro
   try {
     const raw = fs.readFileSync(composePath, 'utf-8');
     const mode = await getDeploymentMode();
-    const spec = { containerName: db.containerName, volume: db.volume, password: db.password ?? '', user: db.user, db: db.db };
+    const deployedServices = (YAML.parseDocument(raw).toJSON()?.services || {}) as Record<string, any>;
+    const deployedKey = Object.keys(deployedServices).find(k => deployedServices[k]?.container_name === db.containerName);
+    const deployedImage = deployedKey ? deployedServices[deployedKey]?.image : undefined;
+    const image = db.image || (typeof deployedImage === 'string' ? deployedImage : undefined);
+    const spec = { containerName: db.containerName, volume: db.volume, password: db.password ?? '', user: db.user, db: db.db, ...(image ? { image } : {}) };
     const added = addFleetPostgresService(removeFleetDbServices(raw), { ...instance, envVars: mergedEnvVars(instance) } as any, spec, { mode });
     const compose = YAML.parseDocument(added).toJSON();
     const svc = Object.values((compose?.services || {}) as Record<string, any>).find(s => s?.container_name === db.containerName);
@@ -1304,7 +1351,13 @@ export async function writeFleetDbService(botId: string, db: FleetDbRecord): Pro
     if (db.replication) ports.push(`${db.replication.hostPort}:5432`);
     if (ports.length > 0) svc.ports = ports;
     else delete svc.ports;
+    if (deployedKey && deployedKey !== 'fleet-postgres') dbPin.renameService(compose, 'fleet-postgres', deployedKey);
     const next = YAML.stringify(compose, { lineWidth: 0 });
+    const changed = JSON.stringify(svc) !== JSON.stringify(deployedKey ? deployedServices[deployedKey] : null);
+    // A container that is gone is created from the file by the next up; one that exists keeps its old definition until a recreate.
+    if (changed && instance.fleetDb?.containerName === db.containerName && ['running', 'stopped'].includes(String(await dbPin.containerState(db.containerName)))) {
+      markRestartOwed(botId, 'fleetDb', dbPin.WRITTEN_REASON);
+    }
     if (next !== raw) rewriteComposeFile(composePath, next);
     return { success: true };
   } catch (err) {
@@ -1724,7 +1777,15 @@ export async function applyFleetDbReplicaService(botId: string): Promise<LaneRes
   let content: string;
   try {
     content = fs.readFileSync(composePath, 'utf-8');
-    rewriteComposeFile(composePath, addFleetPostgresReplicaService(content, instance as any, instance.fleetDbReplica, { mode }));
+    const replica = instance.fleetDbReplica;
+    if (!replica.image) {
+      const pin = await dbPin.resolveCompanionImage({ containerName: replica.containerName, tag: dbPin.PG_TAG });
+      if (pin.pinned) {
+        updateCompanionRecord(botId, 'fleetDbReplica', { image: pin.image, definitionVersion: dbPin.DB_DEFINITION_VERSION });
+        replica.image = pin.image;
+      } else console.warn(dbPin.unpinnedLine(replica.containerName, dbPin.PG_TAG, pin.error));
+    }
+    rewriteComposeFile(composePath, addFleetPostgresReplicaService(content, instance as any, replica, { mode }));
   } catch (err) {
     return { success: false, error: `The standby service could not be written into the deployed compose, so nothing was started: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -1769,7 +1830,15 @@ export async function attachFleetDbService(botId: string): Promise<LaneResult> {
     const services = (YAML.parseDocument(content).toJSON()?.services || {}) as Record<string, any>;
     if (Object.values(services).some(svc => svc?.container_name === spec!.containerName)) return { success: true };
     const mode = await getDeploymentMode();
-    rewriteComposeFile(composePath, addFleetPostgresService(content, { ...instance, envVars: mergedEnvVars(instance) } as any, spec, { mode }));
+    const fleetDb = getBot(botId)?.fleetDb;
+    let image = fleetDb?.image;
+    if (!image) {
+      const pin = await dbPin.resolveCompanionImage({ containerName: spec.containerName, tag: dbPin.PG_TAG });
+      image = pin.image;
+      if (pin.pinned) updateCompanionRecord(botId, 'fleetDb', { image: pin.image, definitionVersion: dbPin.DB_DEFINITION_VERSION });
+      else console.warn(dbPin.unpinnedLine(spec.containerName, dbPin.PG_TAG, pin.error));
+    }
+    rewriteComposeFile(composePath, addFleetPostgresService(content, { ...instance, envVars: mergedEnvVars(instance) } as any, { ...spec, image }, { mode }));
   } catch (err) {
     return { success: false, error: `The database service could not be written into the deployed compose, so nothing was started: ${errorText(err)}` };
   }
@@ -1802,6 +1871,46 @@ function standbyRecordNow(botId: string, snapshot: InstanceConfig): FleetDbRepli
  */
 function rewriteComposeFile(composePath: string, content: string): void {
   writeFileKeepingOwner(composePath, content);
+}
+
+/** Writes `image` into the deployed compose's service whose container is containerName; its key, file and project, or why not. */
+export function setDeployedServiceImage(botId: string, containerName: string, image: string): { composePath: string; appName: string; service: string } | { error: string } {
+  const appName = resolveAppName(botId);
+  const composePath = resolveComposePath(botId, appName);
+  try {
+    const raw = fs.readFileSync(composePath, 'utf-8');
+    const compose = YAML.parseDocument(raw).toJSON();
+    const service = Object.keys(compose?.services ?? {}).find(k => compose.services[k]?.container_name === containerName);
+    if (!service || !/^[A-Za-z0-9._-]+$/.test(service)) return { error: `the deployed compose has no service for ${containerName}` };
+    compose.services[service].image = image;
+    const next = YAML.stringify(compose, { lineWidth: 0 });
+    if (next !== raw) rewriteComposeFile(composePath, next);
+    return { composePath, appName, service };
+  } catch (err) {
+    return { error: errorText(err) };
+  }
+}
+
+/** The deployed compose's database services the manager wrote, each with the volume its data lives on; [] when there is no file. */
+export function deployedCompanions(botId: string): Array<dbPin.Companion & { volume: string | null }> {
+  const instance = getBot(botId);
+  if (!instance) return [];
+  try {
+    const compose = YAML.parseDocument(fs.readFileSync(resolveComposePath(botId, resolveAppName(botId)), 'utf-8')).toJSON();
+    return dbPin.companionServices(compose, instance).map(c => {
+      const mounts = compose.services[c.key]?.volumes;
+      const first = Array.isArray(mounts) ? mounts[0] : undefined;
+      const volume = typeof first === 'string' ? first.split(':')[0] : typeof first?.source === 'string' ? first.source : null;
+      return { ...c, volume };
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** withLoggedBotOp for a lane another module owns: the op lock and the bot's log session. */
+export function withLoggedExternalBotOp<T extends LaneResult>(botId: string, op: string, fn: () => Promise<T>): Promise<T> {
+  return withLoggedBotOp(botId, op, fn) as Promise<T>;
 }
 
 /** True when the instance has a deployed compose to attach services to. */
@@ -1838,7 +1947,11 @@ export function adoptFleetDbReplicaAsPrimary(
   }
   // The replication posture, when the caller recovered the credential the copy
   // already carries (B6 map F30): enable then keeps it instead of minting.
-  stored.fleetDb = { containerName: replica.containerName, user: replica.user, db: replica.db, volume: replica.volume, ...(password ? { password } : {}), ...(replication ? { replication } : {}) };
+  stored.fleetDb = {
+    containerName: replica.containerName, user: replica.user, db: replica.db, volume: replica.volume, ...(password ? { password } : {}), ...(replication ? { replication } : {}),
+    ...(replica.image ? { image: replica.image } : {}), ...(replica.definitionVersion !== undefined ? { definitionVersion: replica.definitionVersion } : {}),
+    restartOwed: [...new Set([...(replica.restartOwed ? replica.restartOwed.split(' and ') : []), dbPin.REPLICATION_REASON])].join(' and '),
+  };
   delete stored.fleetDbReplica;
   // A take-over from a main whose restore had not finished: the notice lands in the same save as the flip.
   if (restoreNotice) stored.fleetRestoreError = restoreNotice;
@@ -1940,13 +2053,27 @@ export async function startFleetDbSidecar(
   // replica service name until its next rebuild, so 'fleet-postgres' is not
   // a given (same reason syncComposeEnvVars keys on container_name).
   let service = 'fleet-postgres';
+  let deployedImage = '';
   try {
     const compose = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8')).toJSON();
     for (const [key, svc] of Object.entries((compose?.services || {}) as Record<string, any>)) {
       // The key rides a shell line below; a repo-authored key never gets there.
-      if (svc?.container_name === fleetDb.containerName && /^[A-Za-z0-9._-]+$/.test(key)) { service = key; break; }
+      if (svc?.container_name === fleetDb.containerName && /^[A-Za-z0-9._-]+$/.test(key)) {
+        service = key;
+        deployedImage = typeof svc.image === 'string' ? svc.image : '';
+        break;
+      }
     }
   } catch { /* default stands */ }
+  // Any up but --no-recreate on a running container may create or recreate it on the file's image, so a service still on the tag is pinned first.
+  const pinBeforeUp = async (kept: boolean) => {
+    if (kept || !deployedImage || dbPin.isDigestRef(deployedImage)) return;
+    const image = await pinDeployedCompanion(botId, { key: service, containerName: fleetDb.containerName, owner: 'fleetDb', image: deployedImage }, (msg, type) => {
+      console.warn(msg);
+      logCollectors.get(botId).addLog(msg, type);
+    });
+    if (image && !('error' in setDeployedServiceImage(botId, fleetDb.containerName, image))) deployedImage = image;
+  };
   const expected = opts.dataVolume;
   const mountStop = (volume: string) => {
     const mount = dataMountStop(dockerClient.containerMounts(fleetDb.containerName, DB_DATA_MOUNT), volume);
@@ -1955,6 +2082,8 @@ export async function startFleetDbSidecar(
   let ran: boolean | null = null;
   let keepRunning = false;
   let fenceWritten = false;
+  let owed: string | undefined;
+  let applies = false;
   let stateBefore: 'running' | 'restarting' | 'stopped' | null = null;
   // A stopped container that fails to come up holds the fence in its volume unread; a running one never loaded it.
   const fenced = () => (fenceWritten ? { fence: keepRunning ? 'files' as const : 'volume' as const } : {});
@@ -1979,13 +2108,34 @@ export async function startFleetDbSidecar(
     }
   }
   try {
+    if (opts.fence !== undefined || expected !== undefined) await pinBeforeUp(keepRunning && expected === undefined);
     if (expected !== undefined) {
       await execAsync(`docker compose -f "${composePath}" -p "${appName}" up --no-start ${service}`);
       const stop = mountStop(expected);
       if (stop) return { ...stop, started: false };
       ran = await containerRunningExact(fleetDb.containerName);
     }
-    await execAsync(`docker compose -f "${composePath}" -p "${appName}" up -d${keepRunning ? ' --no-recreate' : ''} ${service}`);
+    let mode = keepRunning ? ' --no-recreate' : '';
+    owed = fleetDb.restartOwed;
+    // A database server that starts here loads its settings and, through the plain up, the file's definition, so an
+    // owed restart is met; only a running container kept as it is still owes it.
+    applies = expected !== undefined ? ran === false : opts.fence !== undefined ? !keepRunning : true;
+    if (opts.fence === undefined && expected === undefined) {
+      // A container that is gone gets the plain up, which creates it; one docker did not answer for starts nothing.
+      const state = await dbPin.containerState(fleetDb.containerName);
+      if (state === null) return { success: false, error: 'docker did not say whether the database container runs, so nothing was started', ...fenced() };
+      if (owed && (state === 'running' || state === 'stopped')) {
+        mode = ' --force-recreate';
+        const line = dbPin.restartLine(fleetDb.containerName, owed);
+        console.log(line);
+        logCollectors.get(botId).addLog(line, 'warning');
+      } else if (!owed && state === 'running') {
+        mode = ' --no-recreate';
+        applies = false;
+      }
+      await pinBeforeUp(mode === ' --no-recreate');
+    }
+    await execAsync(`docker compose -f "${composePath}" -p "${appName}" up -d${mode} ${service}`);
   } catch (err) {
     return { success: false, error: String(err), ...fenced() };
   }
@@ -2002,6 +2152,7 @@ export async function startFleetDbSidecar(
       await new Promise(resolve => setTimeout(resolve, 1000));
       continue;
     }
+    if (owed && applies) clearOwedRestart(botId, 'fleetDb', owed);
     // Imported here: dbLogin reaches this module through fleetReplication.
     const role = await (await import('../instance/dbLogin')).ensureManagerDbRole({ container: fleetDb.containerName, user: fleetDb.user });
     if (!role.ok) console.warn(`[ContainerManager] ${botId}: the manager's database role dbm_admin could not be confirmed: ${role.error}`);
@@ -4336,7 +4487,7 @@ function deleteComposeEnv(env: any, key: string): boolean {
  * `privateFile` is for the manager's own bot-dir copy; the CasaOS metadata copy
  * keeps the platform's mode. Returns why the sync failed, or null.
  */
-export function syncComposeEnvVars(instance: InstanceConfig, composePath: string, privateFile = false): string | null {
+export function syncComposeEnvVars(instance: InstanceConfig, composePath: string, privateFile = false, portChanges?: Record<string, string>): string | null {
   if (!fs.existsSync(composePath)) return null;
 
   // Outside the catch-all: an undecryptable store must refuse the start before
@@ -4398,10 +4549,14 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
     // Keyed on the container the record names, not the service key: an adopted
     // standby keeps the replica service name until its next rebuild, and its
     // published port must keep tracking the record meanwhile.
-    const dbSvc = instance.fleetDb
-      ? (Object.values(services) as any[]).find(svc =>
-        svc && typeof svc === 'object' && svc.container_name === instance.fleetDb!.containerName)
+    const dbKey = instance.fleetDb
+      ? Object.keys(services).find(k => services[k] && typeof services[k] === 'object' && services[k].container_name === instance.fleetDb!.containerName)
       : undefined;
+    const dbSvc = dbKey ? services[dbKey] : undefined;
+    const portsBefore: Record<string, string[]> = {};
+    for (const k of [dbKey, 'fleet-postgres-replica']) {
+      if (k && services[k] && typeof services[k] === 'object') portsBefore[k] = (Array.isArray(services[k].ports) ? services[k].ports : []).map(String);
+    }
     if (dbSvc && typeof dbSvc === 'object') {
       const repl = instance.fleetDb?.replication;
       const ports = Array.isArray(dbSvc.ports) ? dbSvc.ports.filter((p: unknown) =>
@@ -4419,6 +4574,16 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
     // on this start; an adopted copy keeps the service key under fleetDb.
     const unrecordedReplica = !!replicaSvc && typeof replicaSvc === 'object' && !instance.fleetDbReplica
       && !(instance.fleetDb && replicaSvc.container_name === instance.fleetDb.containerName);
+    if (portChanges) {
+      for (const [k, before] of Object.entries(portsBefore)) {
+        const after = (Array.isArray(services[k]?.ports) ? services[k].ports : []).map(String);
+        if (before.join(',') === after.join(',')) continue;
+        const opened = after.find((p: string) => p.endsWith(':5432') && !before.includes(p));
+        const closed = before.find((p: string) => p.endsWith(':5432') && !after.includes(p));
+        const port = (opened ?? closed ?? '').replace(/:5432$/, '');
+        portChanges[k] = dbPin.portReason(port, !!opened);
+      }
+    }
 
     capServiceLogs(services);
     let yaml = YAML.stringify(compose, { lineWidth: 0 });
@@ -4695,6 +4860,20 @@ async function hasRunningContainer(botId: string, appName: string): Promise<bool
 }
 
 /** Every running container of the project, sorted; undefined when docker could not answer. */
+/** The running containers of the named services of the project, sorted; undefined when docker could not answer. */
+async function runningServiceContainerIds(appName: string, services: string[]): Promise<string[] | undefined> {
+  const ids: string[] = [];
+  try {
+    for (const service of services) {
+      const { stdout } = await execAsync(`docker ps -q --filter "label=com.docker.compose.project=${appName}" --filter "label=com.docker.compose.service=${service}"`, { timeout: 10000 });
+      ids.push(...stdout.trim().split('\n').map(line => line.trim()).filter(Boolean));
+    }
+    return ids.sort();
+  } catch {
+    return undefined;
+  }
+}
+
 async function runningProjectContainerIds(appName: string): Promise<string[] | undefined> {
   try {
     const { stdout } = await execAsync(`docker ps -q --filter "label=com.docker.compose.project=${appName}"`, { timeout: 10000 });
@@ -4867,6 +5046,117 @@ async function startBotImpl(botId: string, migrateLane = false): Promise<LaneRes
   return result;
 }
 
+/** The deployed compose's database services the manager wrote, and its other services; null when the file cannot be read. */
+function deployedServiceSplit(botId: string, composePath: string): { compose: any; companions: dbPin.Companion[]; apps: string[] } | null {
+  const instance = getBot(botId);
+  try {
+    const compose = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8')).toJSON();
+    const companions = instance ? dbPin.companionServices(compose, instance) : [];
+    const keys = new Set(companions.map(c => c.key));
+    return { compose, companions, apps: Object.keys(compose?.services ?? {}).filter(k => !keys.has(k)) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The up of an app lane. A project with database services the manager wrote brings them up first without
+ * recreating a running one, recreates only one whose restart is owed, then brings the app's services up alone.
+ */
+async function upProjectKeepingDatabase(botId: string, composePath: string, appName: string, casaos: boolean, emit: EmitFn, portChanges: Record<string, string>): Promise<void> {
+  const progress = (msg: string, key?: string) => emit(`[Compose] ${msg}`, 'info', key);
+  const up = async (services?: string[], flags?: string[], verify = true) => {
+    if (casaos) {
+      const r = await casaosApi.deployApp(appName, composePath, progress, undefined, services ? { services, flags, verify } : {});
+      if (!r.success) throw new Error(`Failed to deploy via docker compose: ${r.error || 'unknown error'}`);
+    } else {
+      await dockerClient.composeUp(composePath, appName, progress, services ? { services, flags } : {});
+    }
+  };
+  const split = deployedServiceSplit(botId, composePath);
+  const instance = getBot(botId);
+  if (!split || !instance || split.companions.length === 0) {
+    await up();
+    return;
+  }
+  const { compose, companions, apps } = split;
+  const reasons = new Map<string, string[]>();
+  const owe = (key: string, list: string[]) => reasons.set(key, [...new Set([...(reasons.get(key) ?? []), ...list])]);
+  let labels = false;
+  for (const c of companions) {
+    if (c.owner) {
+      const rec = instance[c.owner]!;
+      if (rec.restartOwed) owe(c.key, rec.restartOwed.split(' and '));
+      if (rec.definitionVersion === undefined) updateCompanionRecord(botId, c.owner, { definitionVersion: dbPin.DB_DEFINITION_VERSION });
+      else if (rec.definitionVersion < dbPin.DB_DEFINITION_VERSION) owe(c.key, [dbPin.DEFINITION_REASON]);
+    } else {
+      const stored = dbPin.definitionLabel(compose.services[c.key]);
+      if (stored === undefined) {
+        dbPin.setDefinitionLabel(compose.services[c.key], dbPin.DB_DEFINITION_VERSION);
+        labels = true;
+      } else if (stored < dbPin.DB_DEFINITION_VERSION) owe(c.key, [dbPin.DEFINITION_REASON]);
+    }
+    if (portChanges[c.key]) owe(c.key, [portChanges[c.key]]);
+  }
+  const states = new Map<string, Awaited<ReturnType<typeof dbPin.containerState>>>();
+  for (const c of companions) states.set(c.key, await dbPin.containerState(c.containerName));
+  let pinned = false;
+  for (const c of companions) {
+    // Only a container this up creates or recreates takes the file's image; a kept one keeps its own.
+    if (states.get(c.key) !== 'missing' && !reasons.has(c.key)) continue;
+    const image = await pinDeployedCompanion(botId, c, emit);
+    if (image) {
+      compose.services[c.key].image = image;
+      pinned = true;
+    }
+  }
+  if (labels || pinned) rewriteComposeFile(composePath, YAML.stringify(compose, { lineWidth: 0 }));
+  await up(companions.map(c => c.key), ['--no-deps', '--no-recreate'], false);
+  for (const c of companions) {
+    const why = reasons.get(c.key);
+    if (!why) continue;
+    if (states.get(c.key) !== 'missing') {
+      const line = dbPin.restartLine(c.containerName, why.join(' and '));
+      console.log(line);
+      emit(line, 'warning');
+      await up([c.key], ['--no-deps', '--force-recreate'], false);
+    }
+    const rec = c.owner ? instance[c.owner] : undefined;
+    const ready = await dbPin.engineReady(c.containerName, dbPin.imageRepository(compose.services[c.key].image ?? c.image), { user: rec?.user, db: rec?.db }, { readyMs: START_DB_READY.deadlineMs, pauseMs: START_DB_READY.pauseMs, tryMs: START_DB_READY.tryMs });
+    if (ready === false) {
+      // A port reason is never stored: the deployed file already holds the new port.
+      const left = why.filter(r => r !== portChanges[c.key]);
+      const line = `[Database] The database container ${c.containerName} did not answer within ${Math.round(START_DB_READY.deadlineMs / 1000)} seconds of its start${left.length > 0 ? `, so ${left.join(' and ')} stays owed and the next start restarts it again` : ''}`;
+      console.warn(line);
+      emit(line, 'warning');
+      continue;
+    }
+    if (c.owner) clearOwedRestart(botId, c.owner, rec?.restartOwed);
+    else {
+      dbPin.setDefinitionLabel(compose.services[c.key], dbPin.DB_DEFINITION_VERSION);
+      rewriteComposeFile(composePath, YAML.stringify(compose, { lineWidth: 0 }));
+    }
+  }
+  if (apps.length > 0) await up(apps, ['--no-deps', '--remove-orphans']);
+}
+
+/**
+ * The digest a deployed database service is pinned to before an up creates or recreates its container, written into
+ * the record; null when the service already names a digest, is no database image, or no digest can be had (logged).
+ */
+async function pinDeployedCompanion(botId: string, c: dbPin.Companion, emit: EmitFn): Promise<string | null> {
+  const repository = dbPin.imageRepository(c.image);
+  if (!(dbPin.DB_REPOSITORIES as readonly string[]).includes(repository) || dbPin.isDigestRef(c.image)) return null;
+  const rec = c.owner ? getBot(botId)?.[c.owner] : undefined;
+  const pin = await dbPin.resolveCompanionImage({ recorded: rec?.image, containerName: c.containerName, tag: c.image });
+  if (!pin.pinned) {
+    emit(dbPin.unpinnedLine(c.containerName, c.image, pin.error), 'warning');
+    return null;
+  }
+  if (c.owner && rec?.image !== pin.image) updateCompanionRecord(botId, c.owner, { image: pin.image });
+  return pin.image;
+}
+
 async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): Promise<LaneResult> {
   const botId = instance.id;
   const log = logCollectors.get(botId);
@@ -4877,6 +5167,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
   };
   let unrecorded: string | null = null;
   const notApplied: string[] = [];
+  const portChanges: Record<string, string> = {};
 
   try {
     emit(`[Start] Starting ${instance.displayName}...`, 'system');
@@ -4906,7 +5197,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       const composePath = resolveComposePath(botId, appName);
 
       // Sync env vars into compose before deploy (env changes after build)
-      const envErr = syncComposeEnvVars(latestInstance, composePath);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, false, portChanges);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       try {
         await writeComposeEnvFile(appName, buildEffectiveEnv(latestInstance), (msg) => emit(msg, 'info'));
@@ -4922,12 +5213,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       emit(`[Start] Starting containers (${appName})...`, 'info');
       updateBotStatus(botId, 'starting');
 
-      const deployResult = await casaosApi.deployApp(appName, composePath, (msg, key) => {
-        emit(`[Compose] ${msg}`, 'info', key);
-      });
-      if (!deployResult.success) {
-        throw new Error(`Failed to deploy via docker compose: ${deployResult.error || 'unknown error'}`);
-      }
+      await upProjectKeepingDatabase(botId, composePath, appName, true, emit, portChanges);
 
       await new Promise(resolve => setTimeout(resolve, 3000));
 
@@ -4958,7 +5244,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
 
       // Sync env into the compose (covers post-build env edits) + a .env file for
       // ${VAR} / env_file services, then deploy the full compose (multi-service).
-      const envErr = syncComposeEnvVars(latestInstance, composePath, true);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, true, portChanges);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       const dotenvErr = writeDockerEnvFile(botDir, buildEffectiveEnv(latestInstance));
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
@@ -4973,7 +5259,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       emit(`[Start] Starting containers (${appName})...`, 'info');
       updateBotStatus(botId, 'starting');
 
-      await dockerClient.composeUp(composePath, appName, (msg, key) => emit(`[Compose] ${msg}`, 'info', key));
+      await upProjectKeepingDatabase(botId, composePath, appName, false, emit, portChanges);
       const verify = await dockerClient.verifyComposeProjectRunning(appName, 15000);
       if (!verify.allRunning) {
         throw new Error(`Containers did not reach running state: ${verify.problems.join('; ')}`);
@@ -5118,6 +5404,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
   }
   let unrecorded: string | null = null;
   const notApplied: string[] = [];
+  const portChanges: Record<string, string> = {};
 
   try {
     emit(`[Start] Starting ${instance.displayName}...`, 'system');
@@ -5140,7 +5427,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       capComposeFileLogs(composePath);
 
       const latestInstance = getBot(botId) || instance;
-      const envErr = syncComposeEnvVars(latestInstance, composePath);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, false, portChanges);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       try {
         await writeComposeEnvFile(appName, buildEffectiveEnv(latestInstance), (msg) => emit(msg, 'info'));
@@ -5154,12 +5441,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       // Re-apply edited config files so config changes take effect on start.
       await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied);
 
-      const deployResult = await casaosApi.deployApp(appName, composePath, (msg, key) => {
-        emit(`[Compose] ${msg}`, 'info', key);
-      });
-      if (!deployResult.success) {
-        throw new Error(`Failed to deploy via docker compose: ${deployResult.error || 'unknown error'}`);
-      }
+      await upProjectKeepingDatabase(botId, composePath, appName, true, emit, portChanges);
 
       await new Promise(resolve => setTimeout(resolve, 3000));
       emit('[PCS] Fixing post-deploy ownership...', 'info');
@@ -5171,7 +5453,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
     } else {
       const composePath = path.join(botDir, 'docker-compose.yml');
       const latestInstance = getBot(botId) || instance;
-      const envErr = syncComposeEnvVars(latestInstance, composePath, true);
+      const envErr = syncComposeEnvVars(latestInstance, composePath, true, portChanges);
       if (envErr) notApplied.push(`environment variables (${envErr})`);
       const dotenvErr = writeDockerEnvFile(botDir, buildEffectiveEnv(latestInstance));
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
@@ -5183,7 +5465,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       fixDockerBotOwnership(botDir, (msg) => emit(msg, 'info'));
       emit(`[Start] Starting containers (${appName})...`, 'info');
       updateBotStatus(botId, 'starting');
-      await dockerClient.composeUp(composePath, appName, (msg, key) => emit(`[Compose] ${msg}`, 'info', key));
+      await upProjectKeepingDatabase(botId, composePath, appName, false, emit, portChanges);
       const verify = await dockerClient.verifyComposeProjectRunning(appName, 15000);
       if (!verify.allRunning) {
         throw new Error(`Containers did not reach running state: ${verify.problems.join('; ')}`);
@@ -5259,7 +5541,7 @@ export async function stopBotInOp(botId: string, op: string): Promise<LaneResult
 
 export const STOP_UNSEEN = 'Docker did not say whether the bot runs, so nothing was stopped';
 
-async function stopBotImpl(botId: string, emit?: EmitFn): Promise<LaneResult> {
+async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?: boolean } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: 'Bot not found' };
   let listed: string[] | null = null;
@@ -5280,6 +5562,18 @@ async function stopBotImpl(botId: string, emit?: EmitFn): Promise<LaneResult> {
     emit?.(`[Stop] Stopping containers (${appName})...`, 'info');
     let downError: string | null = null;
     let composeDownRan = false;
+    let keptNames: string[] | null = null;
+    let removedApps: string[] = [];
+    // An Update or Restart removes only the app's containers: the database services the manager wrote keep running.
+    const keptCompanions = (composePath: string) => {
+      if (!opts.keepCompanion) return null;
+      const split = deployedServiceSplit(botId, composePath);
+      if (!split || split.companions.length === 0) return null;
+      keptNames = split.companions.map(c => c.containerName);
+      removedApps = split.apps;
+      emit?.(`[Stop] Removing the bot's containers (${split.apps.join(', ')}); the database container${keptNames.length === 1 ? '' : 's'} ${keptNames.join(', ')} keep${keptNames.length === 1 ? 's' : ''} running`, 'info');
+      return split;
+    };
     const stopByName = async (names: string[]) => {
       for (const name of names) {
         try {
@@ -5296,11 +5590,14 @@ async function stopBotImpl(botId: string, emit?: EmitFn): Promise<LaneResult> {
     } else if (deploymentMode === 'casaos') {
       composeDownRan = true;
       const composePath = resolveComposePath(botId, appName);
-      const downResult = await casaosApi.composeDown(
-        appName,
-        composePath,
-        emit ? (msg, key) => emit(`[Compose] ${msg}`, 'info', key) : undefined
-      );
+      const kept = keptCompanions(composePath);
+      const downResult = kept
+        ? await casaosApi.composeRemoveServices(appName, composePath, kept.apps, emit ? (msg, key) => emit(`[Compose] ${msg}`, 'info', key) : undefined)
+        : await casaosApi.composeDown(
+          appName,
+          composePath,
+          emit ? (msg, key) => emit(`[Compose] ${msg}`, 'info', key) : undefined
+        );
       if (!downResult.success) {
         downError = String(downResult.error);
         console.warn(`[ContainerManager] Compose down failed for ${appName}: ${downResult.error}`);
@@ -5311,7 +5608,9 @@ async function stopBotImpl(botId: string, emit?: EmitFn): Promise<LaneResult> {
       if (fs.existsSync(composePath)) {
         composeDownRan = true;
         try {
-          await dockerClient.composeDown(composePath, appName);
+          const kept = keptCompanions(composePath);
+          if (kept) await dockerClient.composeRemoveServices(composePath, appName, kept.apps);
+          else await dockerClient.composeDown(composePath, appName);
         } catch (err) {
           downError = err instanceof Error ? err.message : String(err);
           console.warn(`[ContainerManager] compose down failed for ${appName}:`, err);
@@ -5335,14 +5634,19 @@ async function stopBotImpl(botId: string, emit?: EmitFn): Promise<LaneResult> {
 
     let survivors: string[] | undefined;
     if (listed) {
-      let after = await liveForStop(instance);
+      const appsLeft = async () => {
+        const names = await liveForStop(instance);
+        const kept: string[] = keptNames ?? [];
+        return names && names.filter(n => !kept.includes(n));
+      };
+      let after = await appsLeft();
       if (after && after.length > 0 && composeDownRan) {
         await stopByName(after);
-        after = await liveForStop(instance);
+        after = await appsLeft();
       }
       survivors = after ?? undefined;
     } else {
-      survivors = await runningProjectContainerIds(appName);
+      survivors = keptNames ? await runningServiceContainerIds(appName, removedApps) : await runningProjectContainerIds(appName);
     }
     if (survivors === undefined && downError !== null) {
       const unrecorded = recordStatusAfterDockerStep(botId, 'running');
@@ -5392,7 +5696,7 @@ export async function restartBot(botId: string): Promise<LaneResult> {
       console.log(`[Restart ${botId}] ${msg}`);
       log.addLog(msg, type, key);
     };
-    const stopResult = await stopBotImpl(botId, emit);
+    const stopResult = await stopBotImpl(botId, emit, { keepCompanion: true });
     if (!stopResult.success && stopResult.error !== 'Bot is not running') {
       return stopResult;
     }
@@ -5503,7 +5807,7 @@ async function pullAndRebuildAfterPreflight(botId: string, instance: InstanceCon
     }
     if (owedStart) emit('[Update] An earlier update or restart of this running bot did not finish; it is started again after this build', 'warning');
     if (instance.status === 'running') {
-      const stopResult = await stopBotImpl(botId, emit);
+      const stopResult = await stopBotImpl(botId, emit, { keepCompanion: true });
       if (!stopResult.success) return { success: false, error: `Update stopped before rebuilding: ${stopResult.error}` };
     }
 
@@ -5794,6 +6098,7 @@ async function buildDockerImageInstance(
     emit('[Fleet] Managed Postgres standby left out: its copy was cleared for a re-seed that has not finished', 'info');
   }
 
+  composeContent = await pinCompanionsForBuild(botId, composeContent, emit);
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
   writeComposeFile(botDir, composeContent);
@@ -5946,6 +6251,51 @@ function stampFleetDb(instance: InstanceConfig, record: FleetDbRecord): void {
     saveRegistry(registry);
   }
   instance.fleetDb = record;
+}
+
+/**
+ * The database services of a built compose, each written with its pinned image (the record's digest, the deployed
+ * compose's, the running container's, or the tag's) under the key its existing container carries; the records get the
+ * digest before the compose is written.
+ */
+async function pinCompanionsForBuild(botId: string, content: string, emit: EmitFn): Promise<string> {
+  const instance = getBot(botId);
+  if (!instance) return content;
+  let compose: any;
+  try {
+    compose = YAML.parseDocument(content).toJSON();
+  } catch {
+    return content;
+  }
+  const companions = dbPin.companionServices(compose, instance);
+  if (companions.length === 0) return content;
+  let deployed: Record<string, any> = {};
+  try {
+    const p = resolveComposePath(botId, resolveAppName(botId));
+    if (fs.existsSync(p)) deployed = YAML.parseDocument(fs.readFileSync(p, 'utf-8')).toJSON()?.services ?? {};
+  } catch { /* nothing deployed to carry over */ }
+  const patches: Array<['fleetDb' | 'fleetDbReplica', CompanionRecordPatch]> = [];
+  for (const c of companions) {
+    const svc = compose.services[c.key];
+    const dep = Object.entries(deployed).find(([, s]) => s?.container_name === c.containerName);
+    const rec = c.owner ? instance[c.owner] : undefined;
+    const repository = dbPin.imageRepository(c.image);
+    if ((dbPin.DB_REPOSITORIES as readonly string[]).includes(repository) && !dbPin.isDigestRef(c.image)) {
+      const pin = await dbPin.resolveCompanionImage({ recorded: rec?.image, deployed: dep?.[1]?.image, containerName: c.containerName, tag: c.image });
+      svc.image = pin.image;
+      if (!pin.pinned) emit(dbPin.unpinnedLine(c.containerName, c.image, pin.error), 'warning');
+      else if (c.owner && rec?.image !== pin.image) patches.push([c.owner, { image: pin.image }]);
+    }
+    if (!c.owner) {
+      const stored = dep ? dbPin.definitionLabel(dep[1]) : dbPin.DB_DEFINITION_VERSION;
+      if (stored !== undefined) dbPin.setDefinitionLabel(svc, stored);
+    }
+    const live = await dbPin.containerServiceKey(c.containerName);
+    const keep = live && /^[A-Za-z0-9._-]+$/.test(live) ? live : dep?.[0];
+    if (keep && keep !== c.key && !compose.services[keep]) dbPin.renameService(compose, c.key, keep);
+  }
+  for (const [owner, patch] of patches) updateCompanionRecord(botId, owner, patch);
+  return YAML.stringify(compose, { lineWidth: 0 });
 }
 
 function buildGitInstance(instance: InstanceConfig, emit: EmitFn, isCasaOS: boolean): Promise<LaneResult> {
@@ -6177,6 +6527,7 @@ async function buildGitInstanceHeld(
     emit('[Fleet] Managed Postgres standby left out: its copy was cleared for a re-seed that has not finished', 'info');
   }
 
+  composeContent = await pinCompanionsForBuild(botId, composeContent, emit);
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
   // Deliver volume dirs + user-edited config files (mode-aware).

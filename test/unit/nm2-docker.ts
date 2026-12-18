@@ -10,8 +10,8 @@ export type Answer = { ok: boolean; stdout?: string; stderr?: string; hang?: boo
 
 export interface DockerState {
   calls: string[][];
-  /** Container name -> running; null: docker cannot say. Absent: running. */
-  running: Record<string, boolean | null>;
+  /** Container name -> running (absent: running); null: docker cannot say; 'missing': docker says no such container. */
+  running: Record<string, boolean | null | 'missing'>;
   /** One answer per pg_dump spawn; an empty queue dumps. */
   dumps: Array<{ code: number; stderr?: string }>;
   dumpHold: Promise<void> | null;
@@ -63,7 +63,15 @@ function execFileFake(_cmd: string, args: string[], optsOrCb: unknown, maybeCb?:
     const name = String(args[args.length - 1]);
     const state = docker.running[name];
     if (state === null) return answer({ ok: false, stderr: 'Cannot connect to the Docker daemon' });
+    if (state === 'missing') return answer({ ok: false, stderr: `Error: No such object: ${name}` });
     return answer({ ok: true, stdout: state === false ? 'false\n' : 'true\n' });
+  }
+  if (args[0] === 'container' && args[1] === 'inspect' && args.includes('{{.State.Status}}')) {
+    const name = String(args[args.length - 1]);
+    const state = docker.running[name];
+    if (state === 'missing') return answer({ ok: false, stderr: `Error response from daemon: No such container: ${name}` });
+    if (state === null) return answer({ ok: false, stderr: 'Cannot connect to the Docker daemon' });
+    return answer({ ok: true, stdout: state === false ? 'exited\n' : 'running\n' });
   }
   if (args[0] === 'ps' && line.includes('smdb.testrestore')) return answer({ ok: true, stdout: docker.orphans.containers.map(n => `${n}\n`).join('') });
   if (args[0] === 'volume' && args[1] === 'ls') return answer({ ok: true, stdout: docker.orphans.volumes.map(n => `${n}\n`).join('') });

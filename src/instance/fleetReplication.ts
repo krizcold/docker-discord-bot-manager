@@ -18,6 +18,7 @@
  * verify-full with the cert delivered alongside it.
  */
 
+import { RESERVED_REASON, REPLICATION_REASON } from './dbImagePin';
 import { startProcess, execFileGuarded } from '../docker/processStart';
 import * as path from 'path';
 import * as containerManager from '../docker/containerManager';
@@ -283,7 +284,8 @@ export async function provisionManagedRoles(instance: InstanceConfig, opts: { re
   }
   if (r.ok && r.reserved !== undefined && r.reserved < 4 && !reservedLogged.has(t.container)) {
     reservedLogged.add(t.container);
-    console.warn(`[Database] ${t.container}: reserved_connections is ${r.reserved}, below the 4 the manager's logins need; the next start after a build recreates the database container with it`);
+    console.warn(`[Database] ${t.container}: reserved_connections is ${r.reserved}, below the 4 the manager's logins need; the next start of the bot restarts the database container with it`);
+    try { containerManager.markRestartOwed(instance.id, 'fleetDb', RESERVED_REASON); } catch (err) { console.warn(`[Database] ${t.container}: the restart it needs could not be recorded: ${err instanceof Error ? err.message : String(err)}`); }
   }
   return r;
 }
@@ -808,6 +810,7 @@ async function enableInLane(
     const now = keptUrlWhat(instance, dbEnv.url);
     if (!kept && !now) envManager.setEnvVars(instance.id, { [dbEnv.url]: `${sidecarUrl(instance, dbPassword!)}?sslmode=no-verify` });
     containerManager.updateInstanceFleetDbReplication(instance.id, replication);
+    containerManager.markRestartOwed(instance.id, 'fleetDb', REPLICATION_REASON);
     keptAtWrite = now ? urlKeptEnable(now) : kept ? URL_KEPT_CHANGED_E : null;
   } catch (err) {
     return { success: false, certRotated, error: `The database URL or the replication record could not be saved (${err instanceof Error ? err.message : String(err)}); ${changed}. Press Enable again once the store can be written` };
@@ -954,6 +957,7 @@ async function disableInLane(
     const now = keptUrlWhat(instance, dbEnv.url);
     if (!kept && !now) envManager.setEnvVars(instance.id, { [dbEnv.url]: `${sidecarUrl(instance, dbPassword!)}?sslmode=no-verify` });
     containerManager.updateInstanceFleetDbReplication(instance.id, null, keptPlain);
+    containerManager.markRestartOwed(instance.id, 'fleetDb', REPLICATION_REASON);
     keptAtWrite = now ? urlKeptDisable(now) : kept ? URL_KEPT_CHANGED_D : null;
   } catch (err) {
     // The disabling mark stays on the record, so the card shows the Disable as unfinished.

@@ -65,6 +65,10 @@ export interface FleetDbRecord {
   switchNotice?: FleetDbSwitchNotice;  // the switch-notice sent to the bot for the generation this main holds
   pushBroken?: { at: string; safetyDump: string; copies?: JoinAddress[] }; // a push replaced this database and did not finish; cleared by a finished push or a restore
   formerMain?: FleetDbFormerMain;      // the main this database took over from, with its join code (encrypted at rest)
+  image?: string;                      // the image its container runs, by repository digest (postgres@sha256:...); moved only by the image step
+  previousImage?: string;              // the image the last image step moved away from
+  restartOwed?: string;                // why the next start recreates the database container; cleared once it answers
+  definitionVersion?: number;          // DB_DEFINITION_VERSION at the last deliberate create or recreate of the container
 }
 
 export interface FleetDbFormerMain {
@@ -235,6 +239,12 @@ export interface FleetDbReplicaRecord {
   seededBy?: number;
   /** A Take over that started and has not finished. */
   takeover?: FleetDbTakeover;
+  /** The image the copy's container runs, by repository digest; moved only by the image step. */
+  image?: string;
+  previousImage?: string;
+  /** Why the next start recreates the copy's container; cleared once it answers. */
+  restartOwed?: string;
+  definitionVersion?: number;
 }
 
 export type FleetReplicaSeedPurpose = 'provision' | 'reseed-standby' | 'reseed-stale-primary';

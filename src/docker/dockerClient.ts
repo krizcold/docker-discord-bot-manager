@@ -855,9 +855,11 @@ export async function composeUp(
   composePath: string,
   projectName: string,
   onProgress?: DockerLogFn,
-  opts: { build?: boolean } = {}
+  opts: { build?: boolean; flags?: string[]; services?: string[] } = {}
 ): Promise<void> {
-  const args = ['compose', '-f', composePath, '-p', projectName, 'up', '-d', '--remove-orphans'];
+  const args = opts.services
+    ? ['compose', '-f', composePath, '-p', projectName, 'up', '-d', ...(opts.flags ?? []), ...opts.services]
+    : ['compose', '-f', composePath, '-p', projectName, 'up', '-d', '--remove-orphans'];
   if (opts.build) args.push('--build');
 
   console.log(`[Docker] Running: docker ${args.join(' ')}`);
@@ -917,6 +919,16 @@ export async function composeDown(
 ): Promise<void> {
   const args = ['compose', '-f', composePath, '-p', projectName, 'down'];
   await execDockerAsync(args, { timeout: DOCKER_STOP_CLI_MS });
+}
+
+/** Stop and remove the named services' containers of a compose project; the project's other containers are left as they are. */
+export async function composeRemoveServices(
+  composePath: string,
+  projectName: string,
+  services: string[]
+): Promise<void> {
+  if (services.length === 0) return;
+  await execDockerAsync(['compose', '-f', composePath, '-p', projectName, 'rm', '-s', '-f', ...services], { timeout: DOCKER_STOP_CLI_MS });
 }
 
 /**

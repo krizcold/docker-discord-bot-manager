@@ -19,6 +19,7 @@ import * as fleetReplica from './fleetReplica';
 import * as fleetReplication from './fleetReplication';
 import * as fleetSwitch from './fleetSwitch';
 import * as dbLogin from './dbLogin';
+import { keptRecord } from './dbImagePin';
 import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import { checkDumpInThrowaway, THROWAWAY_LABEL, Verdict } from './backupCheck';
 import { backupDir, parseDfFreeKb, stampOf, validateDumpMeta } from './backupFiles';
@@ -848,13 +849,13 @@ function newStartSwap(inst: InstanceConfig, rec: KeptOpRecord, variant: NewStart
   if (variant === 'main') {
     const db = inst.fleetDb;
     if (!db || !rec.newVolume) throw new Error('the instance no longer holds the database the record names');
-    add.db = db;
+    add.db = keptRecord(db);
     if (inst.fleetRestoreError) add.restoreNotice = inst.fleetRestoreError;
     return { add, fleetDb: { containerName: db.containerName, user: db.user, db: db.db, volume: rec.newVolume, password }, fleetRestoreError: null };
   }
   if (variant === 'copy') {
     if (!inst.fleetDbReplica) throw new Error('the instance no longer holds the live copy the record names');
-    add.copy = inst.fleetDbReplica;
+    add.copy = keptRecord(inst.fleetDbReplica);
     return { add, fleetDbReplica: null };
   }
   return { add };
@@ -1350,9 +1351,9 @@ function putBackSwap(inst: InstanceConfig, plan: PutBackPlan, kind: StoreKind, f
   if (!set) throw new Error(`the kept data ${plan.restoreId} is no longer recorded`);
   const add: KeptDataSet = {
     id: plan.asideId, keptAt: new Date(Date.now()).toISOString(), by: 'put-back', folder: folder ? plan.outDir : null,
-    ...(kind === 'db' && inst.fleetDb ? { db: inst.fleetDb } : {}),
+    ...(kind === 'db' && inst.fleetDb ? { db: keptRecord(inst.fleetDb) } : {}),
     ...(kind === 'db' && inst.fleetRestoreError ? { restoreNotice: inst.fleetRestoreError } : {}),
-    ...(kind === 'copy' && inst.fleetDbReplica ? { copy: inst.fleetDbReplica } : {}),
+    ...(kind === 'copy' && inst.fleetDbReplica ? { copy: keptRecord(inst.fleetDbReplica) } : {}),
     ...(inst.fleetJoin ? { join: inst.fleetJoin } : {}),
   };
   const swap: containerManager.KeptSwap = { add, remove: set.id };

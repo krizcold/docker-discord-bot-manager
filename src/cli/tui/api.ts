@@ -1808,6 +1808,23 @@ export async function decommissionDb(client: Client, botId: string): Promise<Out
   return { ok: true, value: r.value as { success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string } };
 }
 
+export type DbImagePreview = { success?: boolean; error?: string; container?: string; from?: { image: string; version: string | null }; to?: { image: string; version: string | null }; same?: boolean; bots?: string[]; copiesFirst?: boolean };
+export type DbImageAnswer = { success?: boolean; error?: string; message?: string; restarted?: boolean };
+
+/** POST /api/bots/:id/database/image without confirm (dbImage.ts previewDatabaseImage): pulls the tag, restarts nothing. */
+export async function previewDbImage(client: Client, botId: string, which: 'main' | 'standby'): Promise<Outcome<DbImagePreview>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/database/image`, { which }, 660_000);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as DbImagePreview };
+}
+
+/** POST /api/bots/:id/database/image with confirm (dbImage.ts updateDatabaseImage). */
+export async function updateDbImage(client: Client, botId: string, which: 'main' | 'standby'): Promise<Outcome<DbImageAnswer>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/database/image`, { which, confirm: true }, 900_000);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as DbImageAnswer };
+}
+
 /** The limits of the Bot settings routes (routes/botSettings.ts): reads, writes, and a repository add or refresh. */
 export const SETTINGS_TIMES = { readMs: 30_000, writeMs: 60_000, repoGitMs: 150_000, restoreMs: 100_000 };
 // The route answers once its own limit passes; the terminal waits that long plus the exec's start and the reply.

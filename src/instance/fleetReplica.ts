@@ -19,6 +19,8 @@ import * as envManager from '../env/manager';
 import * as fleetBackup from './fleetBackup';
 import * as fleetBackupGuards from './fleetBackupGuards';
 import * as dbLogin from './dbLogin';
+import * as dbImage from './dbImage';
+import * as dbPin from './dbImagePin';
 import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
@@ -49,7 +51,6 @@ const CLOCK_SKEW_BOUND_SECONDS = 5;
 const PGDATA = '/var/lib/postgresql/data';
 const DATA_ROOT = process.env.DATA_ROOT || '/DATA';
 const SEED_TIMEOUT_MS = 30 * 60 * 1000;
-const PULL_TIMEOUT_MS = 10 * 60 * 1000;
 /** Matches the slot reset below it: the same connection, so the same patience. */
 const PROBE_TIMEOUT_MS = 60_000;
 // Generous: volExec calls run under `docker run`, and slow disks are real.
@@ -955,12 +956,8 @@ async function assertSeedableSource(instance: InstanceConfig, intake: ValidatedI
   fs.writeFileSync(certPath, certPem.endsWith('\n') ? certPem : certPem + '\n');
   const hostCertPath = hostCertPathFor(instance.id);
 
-  const pulled = await new Promise<{ ok: boolean; stderr: string }>(resolve => {
-    execFileGuarded('docker', ['pull', 'postgres:16-alpine'], { timeout: PULL_TIMEOUT_MS }, (err, _o, stderr) => {
-      resolve({ ok: !err, stderr: String(stderr || err || '') });
-    });
-  });
-  if (!pulled.ok) throw new Error(`could not pull postgres:16-alpine: ${pulled.stderr.trim().split('\n').pop()}`);
+  const pulled = await dbImage.pullDatabaseTag(dbPin.PG_TAG);
+  if (pulled) throw new Error(dbImage.tagPullClause(dbPin.PG_TAG, pulled));
   throwIfCancelled(instance.id);
 
   let own: { login: PrimaryLogin; minted?: MintAnswer };

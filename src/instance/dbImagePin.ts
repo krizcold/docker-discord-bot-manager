@@ -153,7 +153,7 @@ export async function runningImageDigest(containerName: string, repository: stri
   return 'gone' in read ? { digest: null } : read;
 }
 
-/** The digest the tag names on this machine, pulled first only when the tag is missing. */
+/** The digest the tag names on this machine, pulled first only when the tag is missing (a missing tag names no build a pull could strip). */
 export async function tagDigest(tag: string): Promise<DigestRead> {
   const repository = imageRepository(tag);
   const first = await imageDigest(tag, repository);
@@ -163,10 +163,42 @@ export async function tagDigest(tag: string): Promise<DigestRead> {
   return imageDigest(tag, repository);
 }
 
-/** Pulls the tag whether or not it is present: the image step's one deliberate move of a tag. */
+/** Pulls the tag whether or not it is present; the manager calls it only through dbImage.pullDatabaseTag, which names the pinned databases first. */
 export async function pullTag(tag: string): Promise<string | null> {
   const r = await docker(['pull', tag], PULL_MS);
   return r.ok ? null : `could not pull ${tag}: ${r.err.split('\n').pop()}`;
+}
+
+/**
+ * Gives a pinned digest a name of its own on this machine. On containerd's image store a digest named only through a
+ * tag loses that name when the tag moves to another build; a pull by digest makes a name that survives the move.
+ */
+export async function nameDigest(ref: string): Promise<string | null> {
+  const r = await docker(['pull', '-q', ref], PULL_MS);
+  return r.ok ? null : `could not pull ${ref}: ${r.err.split('\n').pop()}`;
+}
+
+/** Whether a digest reference resolves to a local image: null when docker did not answer. */
+export async function digestResolves(ref: string): Promise<boolean | null> {
+  const r = await docker(['image', 'inspect', '-f', '{{.Id}}', ref]);
+  if (r.ok) return true;
+  return gone(r.err) ? false : null;
+}
+
+/** `named`: 'pulled' when the digest did not resolve before the pull; `resolved`: whether it resolved when the pull failed. */
+export type NameCheck = { named: 'already' | 'pulled' } | { error: string; unanswered?: boolean; resolved?: boolean };
+
+/**
+ * Names a digest by a pull by digest. Without `always`, a digest that resolves locally is left as it is. With it, the
+ * pull runs anyway: a digest named only through its tag resolves until the tag moves, and docker does not tell the two apart.
+ */
+export async function ensureDigestNamed(ref: string, opts: { always?: boolean } = {}): Promise<NameCheck> {
+  const resolves = await digestResolves(ref);
+  if (resolves === null) return { error: `docker did not answer whether ${shortDigest(ref)} is on this machine`, unanswered: true };
+  if (resolves && !opts.always) return { named: 'already' };
+  const pulled = await nameDigest(ref);
+  if (pulled) return { error: pulled, resolved: resolves };
+  return { named: resolves ? 'already' : 'pulled' };
 }
 
 /** The compose service key the existing container was created under; null when the container is gone or docker did not say. */
@@ -219,14 +251,27 @@ export function filePorts(svc: any): string[] {
   return [...out].sort();
 }
 
-/** The server version of a database image, read from the image's own server binary; null when docker did not answer. */
-export async function serverVersion(ref: string): Promise<string | null> {
-  const server = ENGINES[imageRepository(ref)]?.server;
-  if (!server) return null;
+async function versionOf(server: string, ref: string): Promise<string | null> {
   const r = await docker(['run', '--rm', '--pull', 'never', '--entrypoint', server, ref, '--version'], 60_000);
   if (!r.ok) return null;
   const m = /(\d+(?:\.\d+)*)/.exec(r.out);
   return m ? m[1] : null;
+}
+
+/**
+ * The server version of a database image, read from the image's own server binary; null when docker did not answer.
+ * With `containerName`, a digest that no longer resolves is read through the image id of that container, when that id
+ * is the digest itself (containerd's image store names an image by its index digest).
+ */
+export async function serverVersion(ref: string, containerName?: string): Promise<string | null> {
+  const server = ENGINES[imageRepository(ref)]?.server;
+  if (!server) return null;
+  const direct = await versionOf(server, ref);
+  if (direct !== null || !containerName || !isDigestRef(ref)) return direct;
+  const r = await docker(['container', 'inspect', '-f', '{{.Image}}', containerName]);
+  const id = r.ok ? r.out.split('\n')[0]?.trim() : '';
+  if (!id || id !== ref.slice(ref.indexOf('@') + 1)) return null;
+  return versionOf(server, id);
 }
 
 /** The command that asks a database server in a container whether it takes connections; null for an engine with none known. */
@@ -266,11 +311,22 @@ export async function resolveCompanionImage(opts: { recorded?: string; deployed?
   if (opts.recorded && isDigestRef(opts.recorded)) return { image: opts.recorded, pinned: true, source: 'record' };
   if (opts.deployed && isDigestRef(opts.deployed) && imageRepository(opts.deployed) === repository) return { image: opts.deployed, pinned: true, source: 'deployed' };
   const running = await runningImageDigest(opts.containerName, repository);
-  if ('digest' in running && running.digest) return { image: running.digest, pinned: true, source: 'running' };
+  if ('digest' in running && running.digest) return named({ image: running.digest, pinned: true, source: 'running' }, opts.containerName);
   if (!('gone' in running)) return { image: opts.tag, pinned: false, source: 'none', ...('error' in running ? { error: running.error } : {}) };
   const fromTag = await tagDigest(opts.tag);
-  if ('digest' in fromTag && fromTag.digest) return { image: fromTag.digest, pinned: true, source: 'tag' };
+  if ('digest' in fromTag && fromTag.digest) return named({ image: fromTag.digest, pinned: true, source: 'tag' }, opts.containerName);
   return { image: opts.tag, pinned: false, source: 'none', ...('error' in fromTag ? { error: fromTag.error } : {}) };
+}
+
+/** A new pin is named by its digest at once, so a later move of its tag cannot strip the name. */
+async function named(pin: PinResult, containerName: string): Promise<PinResult> {
+  const error = await nameDigest(pin.image);
+  if (error) console.warn(unnamedLine(containerName, pin.image, error));
+  return pin;
+}
+
+export function unnamedLine(containerName: string, image: string, error: string): string {
+  return `[Database] The image ${shortDigest(image)} of ${containerName} could not be given a name of its own on this machine (${error}); the manager tries again at its next start and before each pull that would move that tag, and until then a move of the tag by anything else can leave it without a name`;
 }
 
 export function noDigestLine(containerName: string, tag: string): string {

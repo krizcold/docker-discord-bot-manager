@@ -8,7 +8,8 @@ export const DIGEST_D = 'd'.repeat(64);
 export const DIGEST_E = 'e'.repeat(64);
 
 type Container = { project: string; service: string; image: string; imageId: string; state: 'running' | 'exited'; created: number; def: string };
-type Image = { id: string; digests: string[] };
+/** `named`: the digest references a pull by digest gave a name of their own (containerd keeps those across a tag move). */
+type Image = { id: string; digests: string[]; named?: string[] };
 
 export const fake = {
   calls: [] as string[],
@@ -19,12 +20,21 @@ export const fake = {
   unready: [] as string[],
   upFail: null as RegExp | null,
   seq: 0,
+  /**
+   * containerd's image store (Docker 29 on the fleet): a tag pull that moves the tag strips the old build's digest
+   * names except those a pull by digest named; `run --pull never` and a compose up of a missing image fail.
+   */
+  containerd: false,
+  /** What the registry serves for a pull by digest. */
+  registry: {} as Record<string, Image>,
+  /** No registry answers: every pull fails. */
+  offline: false,
   /** Answers a call before the docker fake does (psql, openssl); undefined leaves it to the fake. */
   extra: null as null | ((cmd: string, args: string[], stdin: string) => { code: number; out: string; err: string } | undefined),
 };
 
 export function resetFake(): void {
-  Object.assign(fake, { calls: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null });
+  Object.assign(fake, { calls: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false });
 }
 
 const fail = (msg: string) => Object.assign(new Error(msg), { stderr: msg, code: 1 });
@@ -33,6 +43,20 @@ function imageOf(ref: string): Image | null {
   if (fake.images[ref]) return fake.images[ref];
   for (const img of Object.values(fake.images)) if (img.id === ref || img.digests.includes(ref)) return img;
   return null;
+}
+
+/** A pull by digest: the image is kept under that reference, and the name survives a later move of its tag. */
+function nameByDigest(ref: string, img: Image): void {
+  if (!fake.images[ref]) fake.images[ref] = img;
+  for (const i of sameBuild(img)) {
+    if (!i.digests.includes(ref)) i.digests.push(ref);
+    i.named = [...new Set([...(i.named ?? []), ref])];
+  }
+}
+
+/** Every entry of one build: the tests key one build under its tag and its id. */
+function sameBuild(img: Image): Image[] {
+  return [...new Set([img, ...Object.values(fake.images).filter(i => i.id === img.id)])];
 }
 
 function tokens(cmd: string): string[] {
@@ -90,7 +114,13 @@ function compose(args: string[]): string {
     const def = JSON.stringify(svc);
     const have = fake.containers[name];
     const make = () => {
-      const img = imageOf(image);
+      let img = imageOf(image);
+      if (!img && fake.containerd && /@sha256:/.test(image)) {
+        const served = fake.offline ? undefined : fake.registry[image];
+        if (!served) throw fail(`Error response from daemon: failed to resolve reference "${image}": No such image`);
+        img = served;
+        nameByDigest(image, served);
+      }
       fake.containers[name] = { project, service: s, image, imageId: img?.id ?? `sha256:${image}`, state: flags.includes('--no-start') ? 'exited' : 'running', created: ++fake.seq, def };
     };
     if (!have) make();
@@ -162,14 +192,29 @@ export function answer(args: string[]): string {
   }
   if (a0 === 'volume' && a1 === 'inspect') throw fail(`Error: No such volume: ${args[args.length - 1]}`);
   if (a0 === 'pull') {
-    const tag = args[1];
-    if (fake.pullTo) fake.images[tag] = fake.pullTo;
-    else if (!fake.images[tag]) throw fail(`Error: pull access denied for ${tag}`);
+    const tag = args[args.length - 1];
+    if (fake.offline) throw fail(`Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp: lookup registry-1.docker.io: no such host`);
+    if (/@sha256:/.test(tag)) {
+      const img = imageOf(tag) ?? fake.registry[tag];
+      if (!img) throw fail(`Error response from daemon: manifest for ${tag} not found: manifest unknown`);
+      nameByDigest(tag, img);
+      return args.includes('-q') ? tag : '';
+    }
+    if (fake.pullTo) {
+      const old = fake.images[tag];
+      fake.images[tag] = fake.pullTo;
+      if (fake.containerd && old && old.id !== fake.pullTo.id) {
+        const build = sameBuild(old);
+        const kept = new Set(build.flatMap(i => i.named ?? []));
+        for (const i of build) i.digests = i.digests.filter(d => kept.has(d));
+      }
+    } else if (!fake.images[tag]) throw fail(`Error: pull access denied for ${tag}`);
     return '';
   }
   if (a0 === 'run' && args.includes('--version')) {
     const ref = args[args.indexOf('--version') - 1];
     const img = imageOf(ref);
+    if (!img && fake.containerd) throw Object.assign(fail(`docker: Error response from daemon: No such image: ${ref}`), { code: 125 });
     const entry = args[args.indexOf('--entrypoint') + 1];
     const v = (img && fake.versions[img.id]) || (entry === 'mongod' ? '7.0.0' : entry === 'mariadbd' ? '11.0.0' : '16.0');
     if (entry === 'mongod') return `db version v${v}\nBuild Info: {}`;

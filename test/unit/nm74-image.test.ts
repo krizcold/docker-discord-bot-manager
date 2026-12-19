@@ -91,6 +91,8 @@ describe('NM74 the image step', () => {
     fake.pullTo = NEW;
     fake.versions['sha256:new'] = '16.6';
     setRecord({ image: E_REF });
+    // The cut step pulled E by digest before it wrote the record; NM75 names it again before the tag pull.
+    fake.registry[E_REF] = NEW;
     const asked = await post({ which: 'main' });
     expect(asked.body).toMatchObject({ success: true, from: { image: D_REF, version: '16.4' }, to: { image: E_REF }, same: false });
     const from = fake.calls.length;
@@ -128,7 +130,7 @@ describe('NM74 the image step', () => {
     const from = fake.calls.length;
     const done = await post({ which: 'main', confirm: true });
     expect(done.body).toMatchObject({ success: true, restarted: true });
-    expect(pullsSince(from)).toEqual(['pull postgres:16-alpine']);
+    expect(pullsSince(from)).toEqual([`pull -q ${D_REF}`, 'pull postgres:16-alpine', `pull -q ${E_REF}`]);
   }, 30_000);
 
   it('a held backup slot refuses the question and the step with nothing pulled; the step holds the slot while it runs', async () => {

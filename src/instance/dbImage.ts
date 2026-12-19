@@ -103,14 +103,106 @@ export async function previewDatabaseImage(botId: string, which: DbWhich, opts: 
   return 'target' in moved ? moved.preview : moved;
 }
 
+/**
+ * The image the database runs, with a name of its own on this machine; an error text when it cannot be given one.
+ * With `always` (before a pull of its tag) it is pulled by digest even when it resolves, unless `named` holds it.
+ */
+async function keepNamed(t: Target, always: boolean): Promise<{ image: string } | { error: string }> {
+  const old = await currentImage(t);
+  if ('why' in old) return { error: `The manager cannot name the image the database container ${t.name} runs by a registry digest (${old.why}), so it could not start it again on that image if the new one failed; nothing was changed` };
+  const kept = await dbPin.ensureDigestNamed(old.image, { always });
+  if (!('error' in kept)) return old;
+  const image = dbPin.shortDigest(old.image);
+  const head = kept.unanswered
+    ? `The manager can't confirm that the image ${image} the database container ${t.name} runs is on this machine (${kept.error})`
+    : kept.resolved
+      ? `The image ${image} the database container ${t.name} runs could not be given a name of its own on this machine (${kept.error}), and a pull of ${t.tag} could leave it without a name`
+      : `The image ${image} the database container ${t.name} runs has no name on this machine, and a pull by its digest failed (${kept.error})`;
+  return { error: `${head}, so the manager could not start it again on that image if the new one failed; nothing was changed` };
+}
+
+/** Every database on this machine written from the tag, stopped ones and those with no container included. */
+function databasesOfTag(tag: string): Target[] {
+  const out: Target[] = [];
+  const seen = new Set<string>();
+  for (const inst of containerManager.getAllBots()) {
+    const which: DbWhich[] = ['main', 'standby', ...containerManager.deployedCompanions(inst.id).filter(c => !c.owner).map(c => ({ service: c.key }))];
+    for (const w of which) {
+      const t = targetOf(inst, w);
+      if (typeof t === 'string' || t.tag !== tag || seen.has(t.name)) continue;
+      seen.add(t.name);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+/**
+ * The digests a database is pinned to (its record's and its service's), and the one its container runs when docker
+ * names it. A database with no pin is written with the tag itself, so a move of the tag takes nothing it needs.
+ */
+async function digestsOf(t: Target): Promise<string[]> {
+  const out = new Set<string>();
+  for (const ref of [t.recorded, t.deployed]) {
+    if (ref && dbPin.isDigestRef(ref) && dbPin.imageRepository(ref) === t.repository) out.add(ref);
+  }
+  const running = await dbPin.runningImageDigest(t.name, t.repository);
+  if ('digest' in running && running.digest) out.add(running.digest);
+  return [...out];
+}
+
+/** Why a pull of a database tag was not made: a database of the tag that could not be named first, or the pull's own error. */
+export type TagPullRefusal = { unnamed: string } | { pullError: string };
+
+/**
+ * The manager's one way to pull a tag its database services are written from (dbPin.DB_TAGS). It first names, by a
+ * pull by digest, every digest of every database on this machine written from that tag, so the tag's move cannot
+ * strip them on containerd's image store, and pulls the tag only when every one of those pulls succeeded. `named`:
+ * digests already pulled by digest in this step; `pull`: a caller's own pull of the tag, answering its error text.
+ * Null when the tag was pulled.
+ */
+export async function pullDatabaseTag(tag: string, opts: { named?: ReadonlySet<string>; pull?: () => Promise<string | null> } = {}): Promise<TagPullRefusal | null> {
+  const done = new Set(opts.named ?? []);
+  for (const t of databasesOfTag(tag)) {
+    for (const ref of await digestsOf(t)) {
+      if (done.has(ref)) continue;
+      const kept = await dbPin.ensureDigestNamed(ref, { always: true });
+      if ('error' in kept) {
+        const image = `the image ${dbPin.shortDigest(ref)} of the database container ${t.name}`;
+        return {
+          unnamed: kept.unanswered
+            ? `the manager can't confirm that ${image} is on this machine (${kept.error})`
+            : kept.resolved
+              ? `${image} could not be given a name of its own on this machine (${kept.error}), and a pull of ${tag} could leave it without a name`
+              : `${image} has no name on this machine, and a pull by its digest failed (${kept.error})`,
+        };
+      }
+      done.add(ref);
+    }
+  }
+  const pulled = await (opts.pull ? opts.pull() : dbPin.pullTag(tag));
+  return pulled ? { pullError: pulled } : null;
+}
+
+/** The refusal of the image step and the daily run, without its "nothing was changed". */
+export function tagPullRefusalText(tag: string, r: TagPullRefusal): string {
+  if ('pullError' in r) return r.pullError;
+  return `${r.unnamed.charAt(0).toUpperCase()}${r.unnamed.slice(1)}, so ${tag} was not pulled: a recreate of that container could then need the registry`;
+}
+
+/** The short form of the callers that answer "could not pull <tag>: ..." for a failed pull. */
+export function tagPullClause(tag: string, r: TagPullRefusal): string {
+  return 'pullError' in r ? r.pullError : `did not pull ${tag}: ${r.unnamed}`;
+}
+
 async function readImageMove(botId: string, which: DbWhich, pull: boolean): Promise<{ preview: ImagePreview; target: Target } | { success: false; error: string }> {
   const inst = containerManager.getBot(botId)!;
   const t = targetOf(inst, which) as Target;
-  // Read before the pull: a step that cannot name the image it runs could not put the database back on it.
-  const old = await currentImage(t);
-  if ('why' in old) return { success: false, error: `The manager cannot name the image the database container ${t.name} runs by a registry digest (${old.why}), so it could not start it again on that image if the new one failed; nothing was changed` };
-  const pulled = pull ? await dbPin.pullTag(t.tag) : null;
-  if (pulled) return { success: false, error: `${pulled}; nothing was changed` };
+  // Named before the pull: a step that cannot name the image it runs could not put the database back on it.
+  const old = await keepNamed(t, pull);
+  if ('error' in old) return { success: false, error: old.error };
+  const pulled = pull ? await pullDatabaseTag(t.tag, { named: new Set([old.image]) }) : null;
+  if (pulled) return { success: false, error: `${tagPullRefusalText(t.tag, pulled)}; nothing was changed` };
   const next = await dbPin.tagDigest(t.tag);
   if (!('digest' in next) || !next.digest) {
     return { success: false, error: `${t.tag} on this machine has no registry digest${'error' in next ? ` (${next.error})` : ''}, so the manager cannot pin the database to it; nothing was changed` };
@@ -119,7 +211,7 @@ async function readImageMove(botId: string, which: DbWhich, pull: boolean): Prom
     target: t,
     preview: {
       success: true, container: t.name,
-      from: { image: old.image, version: await dbPin.serverVersion(old.image) },
+      from: { image: old.image, version: await dbPin.serverVersion(old.image, t.name) },
       to: { image: next.digest, version: await dbPin.serverVersion(next.digest) },
       same: old.image === next.digest, bots: usingBots(inst, t), copiesFirst: which === 'main' && !!inst.fleetDb?.replication,
     },
@@ -182,6 +274,8 @@ async function runImageStep(botId: string, which: DbWhich, only?: string): Promi
     say(line, 'error');
     return { success: false, error: line.replace(/^\[Database\] /, '') };
   }
+  const unnamed = await dbPin.nameDigest(to.image);
+  if (unnamed) return refuse(`The new build ${dbPin.shortDigest(to.image)} of ${t.tag} could not be given a name of its own on this machine (${unnamed}), so a later move of the tag could leave the database on an image with no name; nothing was changed`);
   say(`[Database] Updating the database image of ${t.name} from ${versionText(from.version)} (${dbPin.shortDigest(from.image)}) to ${versionText(to.version)} (${dbPin.shortDigest(to.image)}); this restarts the database container ${t.name}, and every bot that uses it loses its connection until it answers${preview.copiesFirst ? '; update the copies on the other machines first' : ''}`, 'warning');
   const previous = from.image;
   const record = (patch: { image: string; previousImage?: string }) => {
@@ -213,4 +307,50 @@ async function runImageStep(botId: string, which: DbWhich, only?: string): Promi
     : `The database container ${t.name} ${why}, and starting it again on ${versionText(from.version)} (${dbPin.shortDigest(previous)}) ${backError ? `failed (${backError})` : 'gave no answer either'}; its data stays on the volume ${t.volume}`;
   say(`[Database] ${error}`, 'error');
   return { success: false, error, restarted: true, back: backUp };
+}
+
+/** The digest each database on this machine is pinned to: the record's, else the deployed service's. */
+function pinnedDatabases(): Array<{ bot: string; container: string; image: string }> {
+  const out: Array<{ bot: string; container: string; image: string }> = [];
+  for (const inst of containerManager.getAllBots()) {
+    const seen = new Set<string>();
+    for (const rec of [inst.fleetDb, inst.fleetDbReplica]) {
+      if (rec?.image && dbPin.isDigestRef(rec.image) && !seen.has(rec.containerName)) {
+        seen.add(rec.containerName);
+        out.push({ bot: inst.displayName, container: rec.containerName, image: rec.image });
+      }
+    }
+    for (const c of containerManager.deployedCompanions(inst.id)) {
+      if (seen.has(c.containerName) || !dbPin.isDigestRef(c.image)) continue;
+      seen.add(c.containerName);
+      out.push({ bot: inst.displayName, container: c.containerName, image: c.image });
+    }
+  }
+  return out;
+}
+
+/**
+ * Gives every pinned database image a name of its own on this machine by a pull by digest, also one that resolves now
+ * only through its tag (a move of the tag on containerd's image store strips that). One line per database that had
+ * lost its name or could not be named; no container is restarted. Answers the digests it named.
+ */
+export async function repairImageNames(): Promise<Set<string>> {
+  const named = new Set<string>();
+  const checked = new Map<string, dbPin.NameCheck>();
+  for (const p of pinnedDatabases()) {
+    const r = checked.get(p.image) ?? await dbPin.ensureDigestNamed(p.image, { always: true });
+    checked.set(p.image, r);
+    const what = `the image ${dbPin.shortDigest(p.image)} of the database container ${p.container} (${p.bot})`;
+    if ('named' in r) {
+      named.add(p.image);
+      if (r.named === 'pulled') console.log(`[Database] Named ${what} again by a pull by its digest; it had no name on this machine, and nothing was restarted`);
+    } else if (r.unanswered) {
+      console.warn(`[Database] Can't confirm whether ${what} has a name on this machine: ${r.error}; nothing was pulled or restarted`);
+    } else if (r.resolved) {
+      console.warn(`[Database] A pull by the digest of ${what} failed (${r.error}), so the manager can't confirm that it has a name of its own on this machine, and a move of its tag can leave it without one; the manager tries again at its next start and before each pull that would move that tag; nothing was restarted`);
+    } else {
+      console.warn(`[Database] ${what.charAt(0).toUpperCase()}${what.slice(1)} has no name on this machine, and a pull by its digest failed (${r.error}); a recreate of that container needs the registry until it is named; nothing was restarted`);
+    }
+  }
+  return named;
 }

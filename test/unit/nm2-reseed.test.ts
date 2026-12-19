@@ -191,6 +191,18 @@ describe('NM2 D: a re-seed and a dump exclude each other', () => {
     expect(stored().fleetDbReplicaSeed).toBeUndefined();
   });
 
+  it('NM75 the seed names a pinned database of its tag by digest first; when that pull fails it does not pull the tag', async () => {
+    const pin = `postgres@sha256:${'d'.repeat(64)}`;
+    seedBot({ fleetDb: { ...PRIMARY, image: pin }, fleetDbReplica: { ...REPLICA, seededAt: Date.now() - 86400000 }, updateToken: 'tok', fleetJoin: joinRecordFor('postgresql://replicator:fakepass@primary.example:5432/app') });
+    docker.overrides.push({ match: a => a[0] === 'pull' && a.includes(pin), answer: { ok: false, stderr: 'Error response from daemon: toomanyrequests' } });
+    const { fr, guards, bot } = await load();
+    expect(await fr.reseedStandby(bot())).toEqual({ success: true, started: true });
+    await vi.waitFor(() => expect(stored().fleetDbReplicaSeed?.parked).toBe(true), TEST_WAIT_MS);
+    await vi.waitFor(() => expect(guards.isFleetBackupBusy('a')).toBe(false), TEST_WAIT_MS);
+    expect(callsWith('pull')).toEqual([['pull', '-q', pin]]);
+    expect(stored().fleetDbReplicaSeed.lastError).toContain(`did not pull postgres:16-alpine: the image postgres@sha256:${'d'.repeat(12)} of the database container ${PRIMARY.containerName} could not be given a name of its own on this machine (could not pull ${pin}: Error response from daemon: toomanyrequests), and a pull of postgres:16-alpine could leave it without a name`);
+  });
+
   // Last: the seed it starts never ends, and the op lock it holds would outlive the row.
   it('D6 a running re-seed holds the slot until it ends', async () => {
     docker.overrides.push({ match: a => a[0] === 'pull', answer: { ok: true, hang: true } });

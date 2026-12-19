@@ -181,7 +181,7 @@ describe('NM74 when the run fires', () => {
     expect(fake.calls).toEqual([]);
     expect(fs.existsSync(settingFile())).toBe(false);
     await dbImageScheduleTick(at(19, 5, 0));
-    expect(pulls()).toEqual([`pull ${PG_TAG}`]);
+    expect(pulls()).toEqual([`pull -q ${PG_OLD}`, `pull ${PG_TAG}`, `pull -q ${PG_NEW}`, `pull -q ${PG_NEW}`]);
     expect(forced()).toEqual(['a/fleet-postgres', 'b/fleet-postgres']);
     expect(file().lastRun).toMatchObject({ day: '2026-12-19', state: 'done' });
     expect(servicesOf('a')['fleet-postgres'].image).toBe(PG_NEW);
@@ -281,7 +281,7 @@ describe('NM74 skips', () => {
     setup([{ id: 'a', main: {} }, { id: 'b', main: {} }]);
     delete fake.images[PG_TAG];
     await dbImageScheduleTick(at(19, 5, 0));
-    expect(pulls()).toEqual([`pull ${PG_TAG}`]);
+    expect(pulls()).toEqual([`pull -q ${PG_OLD}`, `pull ${PG_TAG}`]);
     expect(forced()).toEqual([]);
     for (const id of ['a', 'b']) expect(resultOf(names.main(id))!.text).toBe(`${id.toUpperCase()}: ${names.main(id)} skipped: could not pull ${PG_TAG}: Error: pull access denied for ${PG_TAG}; it is tried at the next run`);
   }, 30_000);
@@ -315,6 +315,8 @@ describe('NM74 skips', () => {
         name: 'a mongo digest for a postgres target',
         prep: () => {
           fake.images['sha256:pg-old'] = { id: 'sha256:pg-old', digests: [] };
+          // NM75 names the service's pin by digest before the tag pull; the registry serves it apart from the container's image.
+          fake.registry[PG_OLD] = { id: 'sha256:pg-old-registry', digests: [PG_OLD] };
           const reg = JSON.parse(fs.readFileSync(registryPath(), 'utf-8'));
           reg.instances.a.fleetDb.image = M_OLD;
           fs.writeFileSync(registryPath(), JSON.stringify(reg));

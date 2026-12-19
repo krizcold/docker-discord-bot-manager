@@ -11,7 +11,7 @@ import { preserveCorruptCopy, corruptCopyNote, storeFileState, writeFileAtomic }
 import { dailyBoundary } from './backupFiles';
 import { isFleetBackupBusy } from './fleetBackupGuards';
 import * as dbPin from './dbImagePin';
-import { DbWhich, IMAGE_SLOT_REFUSAL, imageStepRefusal, previewDatabaseImage, updateDatabaseImage } from './dbImage';
+import { DbWhich, IMAGE_SLOT_REFUSAL, imageStepRefusal, previewDatabaseImage, pullDatabaseTag, repairImageNames, tagPullRefusalText, updateDatabaseImage } from './dbImage';
 
 const TICK_MS = 60_000;
 const HOUR_MS = 3_600_000;
@@ -183,6 +183,8 @@ interface RunCtx {
   seen: NonNullable<DbImageSetting['seen']>;
   failed: NonNullable<DbImageSetting['failed']>;
   clock: () => number;
+  /** The digests the run's start named by a pull by digest; they are not pulled again before the tag pull. */
+  named: Set<string>;
 }
 
 async function visit(item: Item, ctx: RunCtx): Promise<Visit> {
@@ -193,7 +195,8 @@ async function visit(item: Item, ctx: RunCtx): Promise<Visit> {
   const key = `${item.botId} ${item.container}`;
 
   if (!ctx.pulls.has(item.tag)) {
-    const pulled = await dbPin.pullTag(item.tag);
+    const refused = await pullDatabaseTag(item.tag, { named: ctx.named });
+    const pulled = refused ? clause(tagPullRefusalText(item.tag, refused)) : null;
     ctx.pulls.set(item.tag, pulled);
     if (!pulled) {
       const read = await dbPin.tagDigest(item.tag);
@@ -312,7 +315,7 @@ async function runDay(day: string, boundary: number, s: DbImageSetting, now: num
   const run: LastRun = { day, startedAt: new Date(now).toISOString(), state: 'running', results: [] };
   const ctx: RunCtx = {
     day, boundary, startedAt: run.startedAt, pulls: new Map(), badBuild: new Map(),
-    seen: { ...(s.seen ?? {}) }, failed: { ...(s.failed ?? {}) }, clock,
+    seen: { ...(s.seen ?? {}) }, failed: { ...(s.failed ?? {}) }, clock, named: new Set(),
   };
   const write = () => patchSetting({ lastRun: run, seen: ctx.seen, failed: ctx.failed });
   try {
@@ -338,6 +341,7 @@ async function runDay(day: string, boundary: number, s: DbImageSetting, now: num
     }
   };
   try {
+    ctx.named = await repairImageNames();
     const items = itemsOnThisMachine();
     console.log(`[DatabaseImages] The daily run started (${String(s.hour).padStart(2, '0')}:00 ${managerTimeZone()}): ${items.length} ${items.length === 1 ? 'database' : 'databases'} on this machine`);
     for (const item of items) {
@@ -416,9 +420,11 @@ export async function dbImageScheduleTick(now = Date.now()): Promise<void> {
   await runDay(day, boundary, s, now);
 }
 
-export function startDbImageSchedule(): void {
-  if (intervalHandle) return;
+/** Starts the tick, and gives every pinned database image a name of its own by a pull by digest, without waiting for it. */
+export function startDbImageSchedule(): Promise<void> {
+  if (intervalHandle) return Promise.resolve();
   console.log(`[DatabaseImages] Started (tick: ${TICK_MS / 1000}s)`);
+  const repaired = repairImageNames().then(() => undefined, err => console.warn(`[Database] The check of the database image names did not complete: ${errorText(err)}`));
   intervalHandle = setInterval(() => {
     if (ticking) return;
     ticking = true;
@@ -426,6 +432,7 @@ export function startDbImageSchedule(): void {
       console.error('[DatabaseImages] Tick error:', err);
     }).finally(() => { ticking = false; });
   }, TICK_MS);
+  return repaired;
 }
 
 export function stopDbImageSchedule(): void {

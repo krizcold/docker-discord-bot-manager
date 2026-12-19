@@ -178,7 +178,7 @@ export class ConfigFileList {
 
   /** The files whose stored copy no longer decrypts and which now hold a body; the save asks before replacing them. */
   replacing(): string[] {
-    return this.files.filter((cf) => cf.undecryptable && cf.body.trim()).map((cf) => cf.path.text.trim() || '(no path)');
+    return this.files.filter((cf) => cf.undecryptable && cf.body.trim()).map((cf) => cf.path.text.trim() || '(new file: give it a path)');
   }
 
   private index(focus: string): number {
@@ -280,7 +280,7 @@ export class ConfigFileList {
     const push = (text: string, extra: Partial<FileLine> = {}) => all.push({ text, ...extra });
     this.files.forEach((cf, i) => {
       const path = cf.path.text;
-      push(`  [${cf.enabled ? 'x' : ' '}] ${path.trim() || '(no path)'}`.slice(0, inner), { focus: `c${i}` });
+      push(`  [${cf.enabled ? 'x' : ' '}] ${path.trim() || '(new file: give it a path)'}`.slice(0, inner), { focus: `c${i}` });
       if (focus === `c${i}`) for (const t of wrapText(ENABLED_HELP, inner, '      ')) push(t);
       if (cf.inactive) for (const t of wrapText(cf.inactive, inner, '      ')) push(t);
       if (cf.template) for (const t of wrapText('Repo default, not saved yet: Save keeps it only if you change it.', inner, '      ')) push(t);

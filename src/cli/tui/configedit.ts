@@ -215,7 +215,8 @@ export class ConfigEditor {
       for (const t of wrap(text, inner)) push(t);
     };
     push(title);
-    wrapped('Files bind-mounted into the container. Saved changes are applied the next time the bot starts, so press Start (or Update / Install & Run) after saving.');
+    wrapped("Extra files the Bot Manager places inside this bot's container, for a bot that reads a file (a settings file, for example) when it starts. Saved changes reach the bot the next time it starts (S Start on the bot screen).");
+    if (this.cfg.files.length === 0) wrapped('This bot has none. Add config file adds one: you give its path inside the container and its text.');
     const c = this.config;
     // storeHealthBanner for configFiles.json.
     if (c.secretKeyProblem) wrapped(`Secrets cannot be saved: ${c.secretKeyProblem}. Fix the key file and restart the manager.`);

@@ -121,7 +121,8 @@ describe('m3 config editor: reading', () => {
     const v = await openConfig(f);
     const text = flat(v.frame());
     expect(f.paths()).toContain('GET /api/bots/b1/config');
-    expect(text).toContain('Files bind-mounted into the container. Saved changes are applied the next time the bot starts');
+    expect(text).toContain("Extra files the Bot Manager places inside this bot's container, for a bot that reads a file (a settings file, for example) when it starts. Saved changes reach the bot the next time it starts (S Start on the bot screen).");
+    expect(text).not.toContain('This bot has none.');
     expect(text).toContain('[x] /app/config.json');
     expect(text).toContain('Path [/app/config.json');
     expect(text).toContain('[ ] Writable Body 3 lines; Enter edits it in nano');
@@ -221,6 +222,18 @@ describe('m3 config editor: fields and save', () => {
     await v.press(...TO_SAVE, ENTER);
     await v.until("Config files of mybot saved. The manager has no record of the mounts the last build made, so it can't tell whether Start is enough");
     expect(putFiles(f)).toEqual([[{ path: '/app/gateway.conf', body: 'x\n', enabled: true }]]);
+    v.unmount();
+  });
+
+  it('a bot with no files says so; a new card without a path asks for one', async () => {
+    const f = base([]);
+    const v = await openConfig(f);
+    expect(flat(v.frame())).toContain('This bot has none. Add config file adds one: you give its path inside the container and its text.');
+    await v.press(ENTER);
+    const text = flat(v.frame());
+    expect(text).toContain('[x] (new file: give it a path)');
+    expect(text).not.toContain('(no path)');
+    expect(text).not.toContain('This bot has none.');
     v.unmount();
   });
 

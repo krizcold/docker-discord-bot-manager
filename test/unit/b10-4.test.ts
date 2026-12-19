@@ -128,3 +128,47 @@ describe('B10-4 Files and Console say docker did not answer when the container l
     expect(await consoleError(t)).toBe('Container does not belong to this bot');
   });
 });
+
+describe('NM77 the containers route marks the bot app container', () => {
+  const load = async (service: string | null) => {
+    vi.resetModules();
+    vi.doMock('../../src/docker/containerManager', async (orig) => ({
+      ...(await orig<any>()),
+      getBot: () => h.bot,
+      appServiceName: () => service,
+    }));
+    vi.doMock('../../src/docker/dockerClient', async (orig) => ({
+      ...(await orig<any>()),
+      listProjectContainers: async () => h.containers,
+    }));
+    const { createBotRoutes } = await import('../../src/webui/routes/bots');
+    return createBotRoutes({ clients: new Set() } as any);
+  };
+  const call = async (router: any) => {
+    const layer = router.stack.find((l: any) => l.route?.path === '/:id/containers');
+    const out: any = { status: 200, body: undefined };
+    const res: any = {
+      status(c: number) { out.status = c; return res; },
+      json(b: any) { out.body = b; return res; },
+    };
+    await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id: 'b1' }, query: {} }, res);
+    return out;
+  };
+  const rows = () => [
+    { name: 'app', state: 'running', status: 'Up', service: 'app' },
+    { name: 'appapp', state: 'running', status: 'Up', service: 'appapp' },
+    { name: 'app-db', state: 'running', status: 'Up', service: '' },
+  ];
+
+  it('marks only the container of the app service', async () => {
+    h.containers = rows();
+    const r = await call(await load('appapp'));
+    expect(r.body.containers.map((c: any) => [c.name, c.app === true])).toEqual([['app', false], ['appapp', true], ['app-db', false]]);
+  });
+
+  it('marks none when the compose cannot be read', async () => {
+    h.containers = rows();
+    const r = await call(await load(null));
+    expect(r.body.containers.some((c: any) => c.app === true)).toBe(false);
+  });
+});

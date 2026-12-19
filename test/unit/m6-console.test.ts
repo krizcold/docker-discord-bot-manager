@@ -108,6 +108,20 @@ describe('m6 console: O reads the containers', () => {
     v.unmount();
   });
 
+  it("the bot's own container comes first, marked the bot, and Enter on arrival opens it", async () => {
+    const v = await openBot(base([row('mybot'), { ...row('mybotapp', 'running', 'Up 5 minutes'), service: 'mybotapp', app: true }]));
+    await v.press('o');
+    await v.untilText('Open a shell in a container of mybot');
+    const text = flat(v.frame());
+    expect(text).toContain('> mybotapp the bot Up 5 minutes');
+    expect(text).toContain('mybot Up 2 hours');
+    expect(text.indexOf('mybotapp the bot')).toBeLessThan(text.indexOf('mybot Up 2 hours'));
+    await v.press(ENTER);
+    await v.until(() => v.shells.length === 1, 'the shell hand-off');
+    expect(v.shells[0].container).toBe('mybotapp');
+    v.unmount();
+  });
+
   it('no running container says so and opens nothing', async () => {
     const v = await openBot(base([row('mybot-bot-1', 'exited', 'Exited (1) 3 minutes ago')]));
     await v.press('o');

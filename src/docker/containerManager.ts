@@ -4723,20 +4723,26 @@ export async function runningNonSidecarContainers(botId: string): Promise<string
   return runningProjectContainersExcept(botId, sidecarName);
 }
 
+/** The bot's app service in its deployed compose: null when the compose cannot be read or names none. */
+export function appServiceName(botId: string, appName: string = resolveAppName(botId)): string | null {
+  try {
+    const composePath = resolveComposePath(botId, appName);
+    if (!fs.existsSync(composePath)) return null;
+    const compose = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8')).toJSON();
+    return getAppServiceName(compose) || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The running app container's id: null when none runs, undefined when docker
  * could not answer, which is evidence of nothing.
  */
 async function runningAppContainerId(botId: string, appName: string): Promise<string | null | undefined> {
   let filters = `--filter "label=com.docker.compose.project=${appName}"`;
-  try {
-    const composePath = resolveComposePath(botId, appName);
-    if (fs.existsSync(composePath)) {
-      const compose = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8')).toJSON();
-      const appService = getAppServiceName(compose);
-      if (appService) filters += ` --filter "label=com.docker.compose.service=${appService}"`;
-    }
-  } catch { /* fall back to the project-wide check */ }
+  const appService = appServiceName(botId, appName);
+  if (appService) filters += ` --filter "label=com.docker.compose.service=${appService}"`;
   try {
     const { stdout } = await execAsync(`docker ps -q ${filters}`, { timeout: 10000 });
     const id = stdout.trim().split('\n')[0]?.trim();

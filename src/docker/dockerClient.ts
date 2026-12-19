@@ -938,8 +938,8 @@ export async function composeRemoveServices(
  */
 export async function listProjectContainers(
   projectName: string
-): Promise<Array<{ name: string; state: string; status: string }> | null> {
-  const format = '{{.Names}}\t{{.State}}\t{{.Status}}';
+): Promise<Array<{ name: string; state: string; status: string; service: string }> | null> {
+  const format = '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.service"}}';
   let output = '';
   try {
     output = await execDockerAsync(
@@ -953,7 +953,7 @@ export async function listProjectContainers(
     .split('\n')
     .filter(line => line.trim())
     .map(line => {
-      const [name, state, status] = line.split('\t');
-      return { name, state: state || 'unknown', status: status || '' };
+      const [name, state, status, service] = line.split('\t');
+      return { name, state: state || 'unknown', status: status || '', service: (service || '').trim() };
     });
 }

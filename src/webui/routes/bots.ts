@@ -965,7 +965,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         res.status(503).json({ success: false, error: 'Docker did not answer, so the containers of this bot could not be listed' });
         return;
       }
-      res.json({ success: true, containers, appName });
+      const appService = containerManager.appServiceName(bot.id, appName);
+      res.json({ success: true, containers: containers.map(c => ({ ...c, app: !!appService && c.service === appService })), appName });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

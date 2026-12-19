@@ -1129,7 +1129,7 @@ export function createApp(ink: InkApi) {
         let at = 0;
         let atLines = 1;
         list.forEach((c, i) => {
-          const lines = wrap(`${c.name}  ${c.status || c.state}`, w, '  ');
+          const lines = wrap(`${c.name}  ${c.app ? 'the bot  ' : ''}${c.status || c.state}`, w, '  ');
           if (i === pick) {
             at = rows.length;
             atLines = lines.length;

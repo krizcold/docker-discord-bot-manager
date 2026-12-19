@@ -48,7 +48,8 @@ export function shellBanner(container: string, columns: number): string {
 
 /** The running containers of a containers answer: named, with a state that contains "run". */
 export function runningContainers(list: Container[]): Container[] {
-  return list.filter((c) => !!c && typeof c.name === 'string' && c.name !== '' && /run/i.test(String(c.state ?? '')));
+  const running = list.filter((c) => !!c && typeof c.name === 'string' && c.name !== '' && /run/i.test(String(c.state ?? '')));
+  return [...running.filter((c) => c.app === true), ...running.filter((c) => c.app !== true)];
 }
 
 /** Resolves once a line ends on the input, or the input ends. */

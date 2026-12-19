@@ -208,6 +208,8 @@ export interface Container {
   name: string;
   state: string;
   status: string;
+  service?: string;
+  app?: boolean;
 }
 
 const WAIT_MS = 120_000;

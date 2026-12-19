@@ -160,6 +160,17 @@ describe('m6 shell: the containers read', () => {
     expect(runningContainers(rows).map((c) => c.name)).toEqual(['mybot-bot-1']);
   });
 
+  it('the app container comes first and the others keep their order', () => {
+    const list = [
+      { name: 'a', state: 'running', status: 'Up' },
+      { name: 'b', state: 'exited', status: 'Exited', app: false },
+      { name: 'c', state: 'running', status: 'Up', app: false },
+      { name: 'app', state: 'running', status: 'Up', service: 'app', app: true },
+      { name: 'd', state: 'running', status: 'Up' },
+    ];
+    expect(runningContainers(list).map((c) => c.name)).toEqual(['app', 'a', 'c', 'd']);
+  });
+
   it("a refusal gives the route's text (bots.ts:939, :931, :943)", async () => {
     const f = fake().on('GET', path1, refused(503, { success: false, error: 'Docker did not answer, so the containers of this bot could not be listed' }));
     expect(await readContainers(f.client, 'b1', 1000)).toEqual({ ok: false, text: 'Docker did not answer, so the containers of this bot could not be listed' });

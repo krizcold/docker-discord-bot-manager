@@ -307,7 +307,7 @@ export function autheliaConfigHash(repoDir: string): string {
 
 export function recreateScript(project: string, composeFile: string, restartAuthelia: boolean): string {
   const compose = `docker compose -p '${project}' -f '${composeFile}'`;
-  const up = `sleep 2; ${compose} up -d --remove-orphans`;
+  const up = `sleep 2; ${compose} up -d --remove-orphans || sh ./stack-recover.sh '${project}' '${composeFile}' up -d --remove-orphans`;
   return restartAuthelia ? `${up} && { ${compose} restart authelia || exit 3; }` : up;
 }
 

@@ -49,7 +49,7 @@ BUILD_COMMIT="$(git -c safe.directory='*' rev-parse HEAD)" docker compose -f "$C
 
 lane_check
 info "Recreating..."
-docker compose -f "$COMPOSE" up -d || die "docker compose up failed."
+docker compose -f "$COMPOSE" up -d || sh ./stack-recover.sh "" "$COMPOSE" up -d || die "docker compose up failed."
 
 # compose recreates Authelia only when its image or compose config changed, not when its
 # bind-mounted files did, so restart it when the pull changed them.

@@ -5,6 +5,7 @@ import { execFileGuarded } from '../docker/processStart';
 import { switchDbStartRefusal } from './switchSql';
 import { databaseSharers } from './fleetBackup';
 import * as dbPin from './dbImagePin';
+import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import type { InstanceConfig } from '../types';
 
 /** The fleet database, its copy on this machine, or another database service the manager wrote, by its compose key. */
@@ -18,7 +19,10 @@ type Target = {
 };
 
 export type ImagePreview = { success: true; container: string; from: { image: string; version: string | null }; to: { image: string; version: string | null }; same: boolean; bots: string[]; copiesFirst: boolean };
-export type ImageAnswer = { success: boolean; error?: string; message?: string; restarted?: boolean };
+/** `back`, on a failure after a recreate: whether the database answered again on the image it ran before. */
+export type ImageAnswer = { success: boolean; error?: string; message?: string; restarted?: boolean; back?: boolean };
+
+export const IMAGE_SLOT_REFUSAL = 'A database backup, restore or replication change is running on this bot; nothing was changed';
 
 const majorOf = (v: string | null) => (v ? v.split('.')[0] : null);
 
@@ -48,8 +52,10 @@ export function imageStepRefusal(botId: string, which: DbWhich): string | null {
   if (!inst) return 'Bot not found';
   const t = targetOf(inst, which);
   if (typeof t === 'string') return t;
+  if (containerManager.isShuttingDown()) return containerManager.SHUTDOWN_REFUSAL;
   const busy = containerManager.isBotBusy(botId);
   if (busy) return `The operation '${busy}' is running on this bot; nothing was changed`;
+  if (isFleetBackupBusy(botId)) return IMAGE_SLOT_REFUSAL;
   const migrating = containerManager.migrateRefusal(botId, 'db');
   if (migrating) return migrating.error;
   if (which === 'main') {
@@ -64,13 +70,18 @@ export function imageStepRefusal(botId: string, which: DbWhich): string | null {
   return null;
 }
 
-/** The digest of the image the database runs now: the record's, the deployed service's, or the running container's. */
+/**
+ * The digest of the image the database runs now: the container's own, else the record's or the deployed service's when
+ * the container is gone or its image has no digest. A step cut after it wrote the record leaves the record ahead of
+ * the container.
+ */
 async function currentImage(t: Target): Promise<{ image: string } | { why: string }> {
-  if (t.recorded && dbPin.isDigestRef(t.recorded)) return { image: t.recorded };
-  if (t.deployed && dbPin.isDigestRef(t.deployed) && dbPin.imageRepository(t.deployed) === t.repository) return { image: t.deployed };
   const running = await dbPin.runningImageDigest(t.name, t.repository);
   if ('digest' in running && running.digest) return { image: running.digest };
-  return { why: 'gone' in running ? 'its container does not exist; start the bot first' : 'error' in running ? `docker did not answer: ${running.error}` : 'its image has no registry digest on this machine' };
+  if ('error' in running) return { why: `docker did not answer: ${running.error}` };
+  if (t.recorded && dbPin.isDigestRef(t.recorded)) return { image: t.recorded };
+  if (t.deployed && dbPin.isDigestRef(t.deployed) && dbPin.imageRepository(t.deployed) === t.repository) return { image: t.deployed };
+  return { why: 'gone' in running ? 'its container does not exist; start the bot first' : 'its image has no registry digest on this machine' };
 }
 
 function usingBots(inst: InstanceConfig, t: Target): string[] {
@@ -84,21 +95,21 @@ function usingBots(inst: InstanceConfig, t: Target): string[] {
   return names;
 }
 
-/** Pulls the database's tag and reads what the step would move from and to; nothing is restarted. */
-export async function previewDatabaseImage(botId: string, which: DbWhich): Promise<ImagePreview | { success: false; error: string }> {
+/** Pulls the database's tag (not with `pull: false`) and reads what the step would move from and to; nothing is restarted. */
+export async function previewDatabaseImage(botId: string, which: DbWhich, opts: { pull?: boolean } = {}): Promise<ImagePreview | { success: false; error: string }> {
   const refused = imageStepRefusal(botId, which);
   if (refused) return { success: false, error: refused };
-  const moved = await readImageMove(botId, which);
+  const moved = await readImageMove(botId, which, opts.pull !== false);
   return 'target' in moved ? moved.preview : moved;
 }
 
-async function readImageMove(botId: string, which: DbWhich): Promise<{ preview: ImagePreview; target: Target } | { success: false; error: string }> {
+async function readImageMove(botId: string, which: DbWhich, pull: boolean): Promise<{ preview: ImagePreview; target: Target } | { success: false; error: string }> {
   const inst = containerManager.getBot(botId)!;
   const t = targetOf(inst, which) as Target;
   // Read before the pull: a step that cannot name the image it runs could not put the database back on it.
   const old = await currentImage(t);
   if ('why' in old) return { success: false, error: `The manager cannot name the image the database container ${t.name} runs by a registry digest (${old.why}), so it could not start it again on that image if the new one failed; nothing was changed` };
-  const pulled = await dbPin.pullTag(t.tag);
+  const pulled = pull ? await dbPin.pullTag(t.tag) : null;
   if (pulled) return { success: false, error: `${pulled}; nothing was changed` };
   const next = await dbPin.tagDigest(t.tag);
   if (!('digest' in next) || !next.digest) {
@@ -127,32 +138,44 @@ function recreate(composePath: string, appName: string, service: string): Promis
  * The one deliberate move of a manager-written database's image: pulls the tag of its repository, and when it names
  * another build than the database runs, pins the service (and the record, when there is one) to it and recreates that
  * one database container. A database that does not answer within 30 seconds is put back on the image it ran before.
+ * With `only`, the tag is not pulled again and the step runs only when the tag still names that digest. The bot's
+ * backup slot is held for the whole step, so no scheduled dump runs on the database while it restarts.
  */
-export function updateDatabaseImage(botId: string, which: DbWhich): Promise<ImageAnswer> {
+export function updateDatabaseImage(botId: string, which: DbWhich, opts: { only?: string } = {}): Promise<ImageAnswer> {
   const refused = imageStepRefusal(botId, which);
   if (refused) return Promise.resolve({ success: false, error: refused });
-  return containerManager.withLoggedExternalBotOp<ImageAnswer>(botId, 'db-image', () => runImageStep(botId, which));
+  if (!claimFleetBackupBusy(botId)) return Promise.resolve({ success: false, error: IMAGE_SLOT_REFUSAL });
+  return containerManager.withLoggedExternalBotOp<ImageAnswer>(botId, 'db-image', () => runImageStep(botId, which, opts.only))
+    .finally(() => releaseFleetBackupBusy(botId));
 }
 
-async function runImageStep(botId: string, which: DbWhich): Promise<ImageAnswer> {
+async function runImageStep(botId: string, which: DbWhich, only?: string): Promise<ImageAnswer> {
   const log = containerManager.getBotLogCollector(botId);
   const say = (line: string, type: 'info' | 'warning' | 'error' | 'success' = 'info') => {
     console.log(line);
     log.addLog(line, type);
   };
-  const moved = await readImageMove(botId, which);
-  if (!('target' in moved)) {
-    say(`[Database] ${moved.error}`, 'error');
-    return { success: false, error: moved.error };
-  }
+  const refuse = (text: string): ImageAnswer => {
+    say(`[Database] ${text}`, 'error');
+    return { success: false, error: text };
+  };
+  const moved = await readImageMove(botId, which, only === undefined);
+  if (!('target' in moved)) return refuse(moved.error);
   const { preview, target: t } = moved;
   const { from, to } = preview;
+  if (only !== undefined && to.image !== only) return refuse(`${t.tag} on this machine moved to another build after its versions were read; nothing was changed`);
   const engine = dbPin.engineName(t.repository);
   const versionText = (v: string | null) => (v ? `${engine} ${v}` : `an unread ${engine} version`);
   if (preview.same) {
     const line = `[Database] The database container ${t.name} already runs the newest ${t.tag} on this machine (${versionText(to.version)}); nothing was restarted`;
     say(line, 'success');
     return { success: true, restarted: false, message: line.replace(/^\[Database\] /, '') };
+  }
+  if (dbPin.imageRepository(from.image) !== t.repository) {
+    return refuse(`The database container ${t.name} runs ${dbPin.shortDigest(from.image)}, an image of another repository than ${t.tag}, so the manager does not move it to ${t.tag}; nothing was changed`);
+  }
+  if (from.version && majorOf(from.version) !== dbPin.tagMajor(t.tag)) {
+    return refuse(`The database container ${t.name} runs ${versionText(from.version)}, and ${t.tag} is another major version, which cannot open the data in ${t.volume}; nothing was changed`);
   }
   if (majorOf(to.version) !== dbPin.tagMajor(t.tag)) {
     const line = `[Database] ${t.tag} on this machine is ${versionText(to.version)}, which cannot open the data in ${t.volume}; nothing was changed`;
@@ -189,5 +212,5 @@ async function runImageStep(botId: string, which: DbWhich): Promise<ImageAnswer>
     ? `The database container ${t.name} ${why}, so it was started again on ${versionText(from.version)} (${dbPin.shortDigest(previous)}); its data stays on the volume ${t.volume}`
     : `The database container ${t.name} ${why}, and starting it again on ${versionText(from.version)} (${dbPin.shortDigest(previous)}) ${backError ? `failed (${backError})` : 'gave no answer either'}; its data stays on the volume ${t.volume}`;
   say(`[Database] ${error}`, 'error');
-  return { success: false, error, restarted: true };
+  return { success: false, error, restarted: true, back: backUp };
 }

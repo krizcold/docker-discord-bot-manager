@@ -70,6 +70,8 @@ export interface BotSource {
   list: { bots: unknown[]; readAt: number | null; error: string | null };
   /** The running Database screen call per bot; it outlives the screen that started it. */
   dbBusy?: Map<string, { text: string; escape: boolean }>;
+  /** The zone of the manager's clock, which the backup hour is read in; null or absent when no list read named it. */
+  managerTimeZone?: string | null;
   /** A text when nothing may be sent on the bot (the Session's, while its delete runs). */
   sendBlock?(botId: string): string | null;
   /** The code field that has focus, and the call that gives it focus; a screen without them routes the field's keys itself. */
@@ -1081,7 +1083,7 @@ export class DatabaseScreen {
       return {
         lost: { ok: true, text: 'The screen closed before the question; nothing was restarted.' },
         ask: () => this.ask(lines, 'Y Update', () => {
-          void this.act('Updating the database image.', false, async () => dbImageOutcome(await updateDbImage(this.client, this.botId, which)));
+          void this.act('Updating the database image.', false, async () => dbImageOutcome(await updateDbImage(this.client, this.botId, which, r.value.to?.image)));
         }),
       };
     });
@@ -1156,7 +1158,8 @@ export class DatabaseScreen {
     sayAll(errLines);
     out.push({ text: '' });
     const hour = this.hourDraft ?? shown.hour;
-    say(`[${shown.enabled ? 'x' : ' '}] Backups    Daily backup and test restore at ${String(hour).padStart(2, '0')}:00${this.hourDraft !== null ? ' (not saved yet)' : ''}`);
+    const zone = this.source.managerTimeZone ? ` ${this.source.managerTimeZone}` : '';
+    say(`[${shown.enabled ? 'x' : ' '}] Backups    Daily backup and test restore at ${String(hour).padStart(2, '0')}:00${zone}${this.hourDraft !== null ? ' (not saved yet)' : ''}`);
     say(this.overdue('backups'));
     const r = this.got.backups;
     if (!r) say('Loading...');

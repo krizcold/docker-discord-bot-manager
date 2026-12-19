@@ -28,6 +28,7 @@ Settings: settings repos <id> | repo-add <id> <name> <url> [--branch B] [--token
           settings backup-download <id> <name> [--wait] | backup-restore-file <id> <name>.tar.gz [--wait]
 Vault:    vault list | values | set <key> <value> | update <key> <value> | rm <key>
 Manager:  manager version | manager update [--wait] | deployment | health
+          manager db-images | manager db-images-set --on|--off [--hour H] (the daily database image update, H 0-23 of the manager's clock)
 Raw:      api <METHOD> <path> [--body JSON]
           events [--filter PREFIX] [--timeout S]
           wait --get <path> --until <expr> [--interval MS] [--timeout S]

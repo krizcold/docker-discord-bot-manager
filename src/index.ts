@@ -12,6 +12,7 @@ import { syncContainerStates, resetTransientStatuses, beginShutdown, loadOpRecor
 import { seedDefaultSources } from './source/sourceManager';
 import { startSourceUpdater, stopSourceUpdater } from './source/sourceUpdater';
 import { startInstanceUpdater, stopInstanceUpdater } from './instance/instanceUpdater';
+import { startDbImageSchedule, stopDbImageSchedule } from './instance/dbImageSchedule';
 import { startFleetBackupScheduler, stopFleetBackupScheduler, waitForInFlightLanes } from './instance/fleetBackup';
 import { parkInterruptedReplicaSeeds } from './instance/fleetReplica';
 import { startFleetCopyWatch, stopFleetCopyWatch } from './instance/fleetCopyWatch';
@@ -124,6 +125,7 @@ async function main(): Promise<void> {
 
   // Start instance auto-update scheduler
   startInstanceUpdater();
+  startDbImageSchedule();
 
   // Start fleet Postgres sidecar backup scheduler
   startFleetBackupScheduler();
@@ -147,6 +149,7 @@ function shutdown(signal: string): void {
   console.log(`[Shutdown] Received ${signal}, shutting down...`);
   stopSourceUpdater();
   stopInstanceUpdater();
+  stopDbImageSchedule();
   stopFleetBackupScheduler();
   stopFleetCopyWatch();
   stopMemorySend();

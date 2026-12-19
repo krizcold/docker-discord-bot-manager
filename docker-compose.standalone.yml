@@ -43,6 +43,8 @@ services:
       DATA_DIR: /data/data
       PORT: "8080"
       DEPLOYMENT_MODE: docker        # force standalone docker mode (no CasaOS)
+      # The manager's clock (the database image, backup and auto-update hours); UTC when no TZ is set.
+      TZ: ${TZ:-UTC}
       HOST_DATA_DIR: ${HOST_DATA_DIR:?set HOST_DATA_DIR to an absolute host path (e.g. C:/dbm/data or /opt/dbm/data)}
     volumes:
       # Docker daemon socket. The manager is a Linux container, so it talks to the

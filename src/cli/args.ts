@@ -4,7 +4,7 @@
  * unless written as `--flag=value`.
  */
 
-const BOOLEAN_FLAGS = new Set(['json', 'wait', 'follow', 'scan', 'help', 'keep-data', 'delete-data', 'confirm-fleet-data', 'confirm-promoted', 'no-keep-env', 'stdin', 'token-stdin', 'clear-token']);
+const BOOLEAN_FLAGS = new Set(['json', 'wait', 'follow', 'scan', 'help', 'keep-data', 'delete-data', 'confirm-fleet-data', 'confirm-promoted', 'no-keep-env', 'stdin', 'token-stdin', 'clear-token', 'on', 'off']);
 
 export interface ParsedArgs {
   positionals: string[];

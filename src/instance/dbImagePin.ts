@@ -30,7 +30,24 @@ export function tagMajor(tag: string): string | null {
   return /:(\d+)/.exec(tag)?.[1] ?? null;
 }
 
-const COMPANION_TYPES = new Set(['fleet-database', 'fleet-database-replica', 'database']);
+/** The release series a version belongs to: the first number for PostgreSQL, the first two for MongoDB and MariaDB. */
+export function releaseSeries(repository: string, version: string): string {
+  const parts = version.split('.');
+  return (repository === 'postgres' ? parts.slice(0, 1) : parts.slice(0, 2)).join('.');
+}
+
+/** Negative when a is the older version, part by part as numbers (16.9 is older than 16.10). */
+export function compareVersions(a: string, b: string): number {
+  const x = a.split('.').map(Number);
+  const y = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+const COMPANION_TYPES =new Set(['fleet-database', 'fleet-database-replica', 'database']);
 const READ_MS = 15_000;
 const PULL_MS = 600_000;
 

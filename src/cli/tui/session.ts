@@ -56,6 +56,8 @@ export class Session {
   deploymentMode: string | null = null;
   /** BOT_PORT_BIND from the last list read; replaced on each read. */
   portBind: PortBind | null = null;
+  /** The zone of the manager's clock, from the newest list read that carried it; the bots' hours are read in it. */
+  managerTimeZone: string | null = null;
   notice: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
   held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen; settings?: BotSettingsScreen } = {};
@@ -63,8 +65,10 @@ export class Session {
   manager: ManagerReads = {
     version: { reading: false, value: null, error: null },
     deployment: { reading: false, value: null, error: null },
+    images: { reading: false, value: null, error: null },
     versionSeq: 0,
     deploySeq: 0,
+    imagesSeq: 0,
     joinPending: false,
     versionRead: null,
   };
@@ -73,6 +77,8 @@ export class Session {
   /** The deployment mode a PUT is setting, so a second Y sends nothing until it answers. */
   deploymentBusy: string | null = null;
   managerTimes = { pollMs: 5000, limitMs: 15 * 60_000, readMs: VERSION_READ_MS, deployReadMs: 15_000 };
+  /** How long after the last Left or Right the Manager screen saves the database image hour. */
+  managerHourSaveMs = 1000;
   /** The bot delete running per bot: a second Y, a reopened dialog or another key sends nothing until it answers. */
   deleting = new Map<string, string>();
   /** The last delete outcome per bot. */
@@ -194,9 +200,10 @@ export class Session {
     this.reading = true;
     const seq = ++this.listStarts;
     try {
-      const { bots, deploymentMode, portBind } = await readBotList(this.client);
+      const { bots, deploymentMode, portBind, timeZone } = await readBotList(this.client);
       this.list = { bots, readAt: this.now(), error: null };
       if (deploymentMode) this.deploymentMode = deploymentMode;
+      if (timeZone) this.managerTimeZone = timeZone;
       this.portBind = portBind;
       this.listSeq = seq;
       void this.readOrphans();

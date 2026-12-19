@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 
-const h = vi.hoisted(() => ({ started: 0, stopped: 0 }));
+const h = vi.hoisted(() => ({ started: 0, stopped: 0, dbStart: vi.fn(), dbStop: vi.fn() }));
 
 vi.mock('child_process', () => { const mod = { execSync: () => '' }; return { ...mod, default: mod }; });
 vi.mock('../../src/webui/server', () => ({ startServer: () => ({ wss: { clients: new Set() } }) }));
@@ -12,6 +12,7 @@ vi.mock('../../src/docker/containerManager', () => ({
 vi.mock('../../src/source/sourceManager', () => ({ seedDefaultSources: async () => {} }));
 vi.mock('../../src/source/sourceUpdater', () => ({ startSourceUpdater: () => {}, stopSourceUpdater: () => {} }));
 vi.mock('../../src/instance/instanceUpdater', () => ({ startInstanceUpdater: () => {}, stopInstanceUpdater: () => {} }));
+vi.mock('../../src/instance/dbImageSchedule', () => ({ startDbImageSchedule: h.dbStart, stopDbImageSchedule: h.dbStop }));
 vi.mock('../../src/instance/fleetBackup', () => ({
   startFleetBackupScheduler: () => {}, stopFleetBackupScheduler: () => {}, waitForInFlightLanes: () => new Promise(() => {}),
 }));
@@ -41,6 +42,27 @@ describe('the manager entry point', () => {
       expect(h.stopped).toBe(0);
       handlers.SIGTERM();
       expect(h.stopped).toBe(1);
+    } finally {
+      on.mockRestore();
+      exit.mockRestore();
+      log.mockRestore();
+    }
+  });
+
+  it('starts the database image schedule at boot and stops it on SIGTERM', async () => {
+    vi.resetModules();
+    h.dbStart.mockClear();
+    h.dbStop.mockClear();
+    const handlers: Record<string, (...a: unknown[]) => void> = {};
+    const on = vi.spyOn(process, 'on').mockImplementation(((ev: string, fn: any) => { handlers[ev] = fn; return process; }) as any);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await import('../../src/index');
+      await vi.waitFor(() => expect(h.dbStart).toHaveBeenCalledTimes(1), TEST_WAIT_MS);
+      expect(h.dbStop).not.toHaveBeenCalled();
+      handlers.SIGTERM();
+      expect(h.dbStop).toHaveBeenCalledTimes(1);
     } finally {
       on.mockRestore();
       exit.mockRestore();

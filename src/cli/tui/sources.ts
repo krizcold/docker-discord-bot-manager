@@ -628,7 +628,8 @@ export class SourceUpdatesScreen {
     if (row === 'auto') return `Auto-update    ${on ? 'on' : 'off'}`;
     if (row === 'interval') return `Check every    ${intervalLabel(intervalOf(b))}${on ? '' : ' (auto-update is off)'}`;
     const daily = intervalOf(b) >= DAY_MS;
-    return `Preferred hour ${hourLabel(hourOf(b))}${!on ? ' (auto-update is off)' : daily ? '' : ' (only for the 24 h interval)'}`;
+    const zone = this.session.managerTimeZone ? ` ${this.session.managerTimeZone}` : '';
+    return `Preferred hour ${hourLabel(hourOf(b))}${zone}${!on ? ' (auto-update is off)' : daily ? '' : ' (only for the 24 h interval)'}`;
   }
 
   view(width: number, room: number, frameNotice?: string): ScreenView {

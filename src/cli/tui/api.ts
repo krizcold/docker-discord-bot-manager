@@ -248,21 +248,22 @@ export async function listBots(client: Client): Promise<Bot[]> {
 export interface PortBind { bind: string; loopback: boolean }
 
 /** GET /api/bots (bots.ts:153): the bots, the deployment mode when the manager could decide it (bots.ts:242), and BOT_PORT_BIND. */
-export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploymentMode: string | null; portBind: PortBind | null }> {
+export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploymentMode: string | null; portBind: PortBind | null; timeZone: string | null }> {
   let res: CliResponse;
   try {
     res = await client.request('GET', '/api/bots');
   } catch (err) {
     throw new Error(why(err));
   }
-  const body = res.body as { success?: boolean; bots?: unknown; deploymentMode?: unknown; portBind?: { bind?: unknown; loopback?: unknown } } | null;
+  const body = res.body as { success?: boolean; bots?: unknown; deploymentMode?: unknown; portBind?: { bind?: unknown; loopback?: unknown }; timeZone?: unknown } | null;
   if (!res.ok || !body || typeof body !== 'object' || body.success === false) throw new Error(errorText(res));
   if (!Array.isArray(body.bots)) throw new Error('the answer held no bot list');
   const mode = typeof body.deploymentMode === 'string' && body.deploymentMode ? body.deploymentMode : null;
   const pb = body.portBind;
   const portBind = pb && typeof pb === 'object' && typeof pb.bind === 'string' && pb.bind && typeof pb.loopback === 'boolean'
     ? { bind: pb.bind, loopback: pb.loopback } : null;
-  return { bots: body.bots as Bot[], deploymentMode: mode, portBind };
+  const timeZone = typeof body.timeZone === 'string' && body.timeZone ? body.timeZone : null;
+  return { bots: body.bots as Bot[], deploymentMode: mode, portBind, timeZone };
 }
 
 const VERB: Record<ActionKind, string> = { start: 'start', stop: 'stop', restart: 'restart', build: 'build', update: 'update', apply: 'apply the pending change to' };
@@ -710,6 +711,35 @@ export const VERSION_READ_MS = 45_000;
 
 export function readManagerVersion(client: Client, limitMs: number): Read<ManagerVersion> {
   return read<ManagerVersion>(client, '/api/manager/version', limitMs);
+}
+
+/** One database of the daily image run (dbImageSchedule.ts RunResult). */
+export interface DbImageRunResult { botId?: string; botName?: string; container?: string; outcome?: string; text?: string }
+/** GET /api/manager/db-images (manager.ts): the daily database image update and its last run. */
+export interface DbImageSetting {
+  enabled: boolean;
+  hour: number;
+  timeZone?: string;
+  nextRunAt?: string | null;
+  running?: boolean;
+  lastRun?: { day?: string; startedAt?: string; endedAt?: string; state?: string; stopReason?: string; results?: DbImageRunResult[] } | null;
+}
+
+export function readDbImages(client: Client, limitMs: number): Read<DbImageSetting> {
+  return read<DbImageSetting>(client, '/api/manager/db-images', limitMs);
+}
+
+/** PUT /api/manager/db-images: saved with the stored setting and `running`, refused with the route's error, or unsure. */
+export async function saveDbImages(client: Client, change: { enabled?: boolean; hour?: number }, limitMs: number): Promise<
+  { kind: 'saved'; enabled: boolean; hour: number; running: boolean } | { kind: 'refused'; text: string } | { kind: 'unsure'; text: string }
+> {
+  const { status, outcome } = await send(client, 'PUT', '/api/manager/db-images', change, limitMs);
+  if (outcome.ok !== true) return { kind: 'unsure', text: outcome.text };
+  const b = outcome.value;
+  if (b.success === true && typeof b.enabled === 'boolean' && typeof b.hour === 'number') return { kind: 'saved', enabled: b.enabled, hour: b.hour, running: b.running === true };
+  const error = typeof b.error === 'string' ? b.error : '';
+  if ((status === 400 && error) || (status === 500 && error.startsWith('The setting was not saved'))) return { kind: 'refused', text: error };
+  return { kind: 'unsure', text: error || `HTTP ${status}` };
 }
 
 /** POST /api/manager/update (manager.ts:33): `{success, opId, message}` (:58), or a refusal, `inProgress` on a running update (:39, :54). No time limit. */
@@ -1818,9 +1848,9 @@ export async function previewDbImage(client: Client, botId: string, which: 'main
   return { ok: true, value: r.value as DbImagePreview };
 }
 
-/** POST /api/bots/:id/database/image with confirm (dbImage.ts updateDatabaseImage). */
-export async function updateDbImage(client: Client, botId: string, which: 'main' | 'standby'): Promise<Outcome<DbImageAnswer>> {
-  const r = await call(client, 'POST', `/api/bots/${botId}/database/image`, { which, confirm: true }, 900_000);
+/** POST /api/bots/:id/database/image with confirm (dbImage.ts updateDatabaseImage); `only` is the digest the question answered. */
+export async function updateDbImage(client: Client, botId: string, which: 'main' | 'standby', only?: string): Promise<Outcome<DbImageAnswer>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/database/image`, { which, confirm: true, ...(only ? { only } : {}) }, 900_000);
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as DbImageAnswer };
 }

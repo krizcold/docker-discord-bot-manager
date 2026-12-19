@@ -3,6 +3,8 @@
  *   GET  /api/manager/version  - current commit, whether an update is available, the running update and the last outcome
  *   GET  /api/manager/lanes    - the running lane a recreate would cut short (blocker), null when none; the update scripts ask it
  *   POST /api/manager/update   - pull + rebuild + recreate, streaming progress over /ws under the answered opId
+ *   GET  /api/manager/db-images - the daily database image update: on or off, its hour and zone, the next and last run
+ *   PUT  /api/manager/db-images - { enabled?, hour? }: saves the switch and the hour; the run's own record is kept
  */
 import { randomUUID } from 'crypto';
 import { Router, Request, Response } from 'express';
@@ -10,6 +12,7 @@ import { WebSocketServer } from 'ws';
 import { broadcastToClients } from '../server';
 import { getManagerVersion, runManagerUpdate, isUpdateInProgress, updateBlocker, updateLaneBlocker, updateRunning } from '../../manager/selfUpdate';
 import { getDeploymentMode } from '../../casaos/detector';
+import { dbImageStatus, isDbImageRunRunning, saveDbImageSetting } from '../../instance/dbImageSchedule';
 
 export function createManagerRoutes(wss: WebSocketServer): Router {
   const router = Router();
@@ -28,6 +31,39 @@ export function createManagerRoutes(wss: WebSocketServer): Router {
     } catch (err) {
       res.status(500).json({ success: false, error: String(err) });
     }
+  });
+
+  router.get('/db-images', (_req: Request, res: Response) => {
+    try {
+      const s = dbImageStatus();
+      if (!s.ok) {
+        res.status(500).json({ success: false, error: s.error });
+        return;
+      }
+      res.json({ success: true, ...s.value });
+    } catch (err) {
+      res.status(500).json({ success: false, error: String(err) });
+    }
+  });
+
+  router.put('/db-images', (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const { enabled, hour } = body;
+    const extra = Object.keys(body).filter(k => k !== 'enabled' && k !== 'hour');
+    if (extra.length > 0 || (enabled === undefined && hour === undefined)
+      || (enabled !== undefined && typeof enabled !== 'boolean')
+      || (hour !== undefined && !(Number.isInteger(hour) && (hour as number) >= 0 && (hour as number) <= 23))) {
+      res.status(400).json({ success: false, error: 'Send { enabled: true or false, hour: a whole hour from 0 to 23 }, one or both; nothing was changed' });
+      return;
+    }
+    let saved;
+    try {
+      saved = saveDbImageSetting({ enabled: enabled as boolean | undefined, hour: hour as number | undefined });
+    } catch (err) {
+      res.status(500).json({ success: false, error: `The setting was not saved: ${err instanceof Error ? err.message : String(err)}` });
+      return;
+    }
+    res.json({ success: true, enabled: saved.enabled, hour: saved.hour, running: isDbImageRunRunning() });
   });
 
   router.post('/update', async (_req: Request, res: Response) => {

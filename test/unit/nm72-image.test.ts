@@ -130,7 +130,7 @@ describe('NM72 Update database image', () => {
     const from = fake.calls.length;
     const r = await post({ which: 'main', confirm: true });
     expect(r.status).toBe(409);
-    expect(r.body).toEqual({ success: false, restarted: true, error: `The database container ${DB} did not answer within 2 seconds on PostgreSQL 16.6, so it was started again on PostgreSQL 16.4 (postgres@sha256:${'d'.repeat(12)}); its data stays on the volume ${'b1-fleet-postgres-data'}` });
+    expect(r.body).toEqual({ success: false, restarted: true, back: true, error:`The database container ${DB} did not answer within 2 seconds on PostgreSQL 16.6, so it was started again on PostgreSQL 16.4 (postgres@sha256:${'d'.repeat(12)}); its data stays on the volume ${'b1-fleet-postgres-data'}` });
     expect(forced(from)).toEqual(['up -d --no-deps --force-recreate fleet-postgres', 'up -d --no-deps --force-recreate fleet-postgres']);
     expect(services()['fleet-postgres'].image).toBe(D_REF);
     expect(stored().fleetDb.image).toBe(D_REF);

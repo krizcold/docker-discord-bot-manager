@@ -31,6 +31,7 @@ import { memorySendState } from '../../instance/memorySend';
 import * as migrate from '../../instance/migrate';
 import * as keptData from '../../instance/keptData';
 import * as dbImage from '../../instance/dbImage';
+import { isDigestRef } from '../../instance/dbImagePin';
 import { loadVault, readVault, saveVault, vaultFileBroken } from './vault';
 import { getDeploymentInfo, setDeploymentMode, getDeploymentMode, DeploymentModeForcedError } from '../../casaos/detector';
 import { broadcastToClients } from '../server';
@@ -256,7 +257,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }));
 
       const bind = botPortBind();
-      res.json({ success: true, bots: botsWithSource, deploymentMode: mode, portBind: { bind, loopback: isLoopbackBind(bind) }, ...(deploymentModeError ? { deploymentModeError } : {}) });
+      // The zone of the manager's clock, which the backup hour and the auto-update hour are read in.
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      res.json({ success: true, bots: botsWithSource, deploymentMode: mode, portBind: { bind, loopback: isLoopbackBind(bind) }, timeZone, ...(deploymentModeError ? { deploymentModeError } : {}) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
@@ -1724,13 +1727,18 @@ export function createBotRoutes(wss: WebSocketServer): Router {
    * POST /api/bots/:id/database/image - The one step that moves a database the manager wrote to the newest build of
    * its tag on this machine (postgres:16-alpine, mongo:7, mariadb:11). Body { which: 'main' | 'standby', confirm }, or
    * { service, confirm } for a database service with no record, by its compose key. Without confirm it pulls the tag
-   * and answers what the step restarts and the versions it moves from and to; with confirm it runs.
+   * and answers what the step restarts and the versions it moves from and to; with confirm it runs. `only`, the digest
+   * the question answered as `to.image`, makes the step run only on that build, without a second pull.
    */
   router.post('/:id/database/image', async (req: Request, res: Response) => {
     if (refusedWhileMigrating(res, req.params.id, 'db')) return;
-    const { which, service, confirm } = (req.body || {}) as { which?: unknown; service?: unknown; confirm?: unknown };
+    const { which, service, confirm, only } = (req.body || {}) as { which?: unknown; service?: unknown; confirm?: unknown; only?: unknown };
     if (service !== undefined && (typeof service !== 'string' || !/^[A-Za-z0-9._-]+$/.test(service))) {
       res.status(400).json({ success: false, error: 'service must name a database service of the bot\'s compose' });
+      return;
+    }
+    if (only !== undefined && (typeof only !== 'string' || !isDigestRef(only))) {
+      res.status(400).json({ success: false, error: 'only must be the image digest the question answered as to.image; nothing was changed' });
       return;
     }
     const target: dbImage.DbWhich = typeof service === 'string' ? { service } : which === 'standby' ? 'standby' : 'main';
@@ -1739,7 +1747,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         res.status(404).json({ success: false, error: 'Bot not found' });
         return;
       }
-      const answer = confirm === true ? await dbImage.updateDatabaseImage(req.params.id, target) : await dbImage.previewDatabaseImage(req.params.id, target);
+      const answer = confirm === true
+        ? await dbImage.updateDatabaseImage(req.params.id, target, typeof only === 'string' ? { only } : {})
+        : await dbImage.previewDatabaseImage(req.params.id, target);
       res.status(answer.success ? 200 : 409).json(answer);
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });

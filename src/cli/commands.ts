@@ -415,6 +415,17 @@ const HANDLERS: Record<string, Handler> = {
     emit(res, c.flags);
   },
   'manager update': (c) => managerUpdate(c),
+  'manager db-images': (c) => simple(c, 'GET', '/api/manager/db-images'),
+  'manager db-images-set': (c) => {
+    if (c.flags.on === c.flags.off) fail('give one of --on or --off', EXIT_USAGE);
+    const raw = c.flags.hour;
+    let hour: number | undefined;
+    if (raw !== undefined) {
+      hour = typeof raw === 'string' && /^\d{1,2}$/.test(raw) ? Number(raw) : NaN;
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) fail('--hour takes a whole hour from 0 to 23', EXIT_USAGE);
+    }
+    return simple(c, 'PUT', '/api/manager/db-images', { enabled: c.flags.on === true, ...(hour !== undefined ? { hour } : {}) });
+  },
   deployment: (c) => simple(c, 'GET', '/api/system/deployment'),
   health: (c) => simple(c, 'GET', '/api/health'),
 

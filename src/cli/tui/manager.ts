@@ -1,6 +1,8 @@
 import {
-  DeploymentInfo, ManagerLastUpdate, ManagerVersion, openManagerStream, postManagerUpdate, readDeployment, readManagerVersion, setDeployment,
+  DbImageSetting, DeploymentInfo, ManagerLastUpdate, ManagerVersion, openManagerStream, postManagerUpdate, readDbImages, readDeployment, readManagerVersion,
+  saveDbImages, setDeployment,
 } from './api';
+import { timeIn } from './dbtext';
 import { Dialog, DialogKey } from './dialog';
 import { wrap } from './install';
 import type { Session } from './session';
@@ -26,8 +28,11 @@ export function modeQuestion(mode: DeploymentModeName): string {
 export interface ManagerReads {
   version: { reading: boolean; value: ManagerVersion | null; error: string | null };
   deployment: { reading: boolean; value: DeploymentInfo | null; error: string | null };
+  /** GET /api/manager/db-images: the daily database image update. */
+  images: { reading: boolean; value: DbImageSetting | null; error: string | null };
   versionSeq: number;
   deploySeq: number;
+  imagesSeq: number;
   /** A read was asked to join a running update; whichever read answers last does it, so a newer read never drops it. */
   joinPending: boolean;
   /** The newest version read; an older one waits for it, so its caller sees the outcome. */
@@ -97,6 +102,68 @@ export async function readDeploy(session: Session): Promise<void> {
     ? { reading: false, value: r.value, error: null }
     : { reading: false, value: null, error: r.ok === false ? refusedText(r.text) : r.text };
   session.changed();
+}
+
+export async function readImages(session: Session): Promise<void> {
+  const m = session.manager;
+  const seq = ++m.imagesSeq;
+  m.images = { ...m.images, reading: true };
+  session.changed();
+  const r = await readDbImages(session.client, session.managerTimes.deployReadMs);
+  if (seq !== m.imagesSeq || session.isStopped) return;
+  m.images = r.ok === true
+    ? { reading: false, value: r.value, error: null }
+    : { reading: false, value: null, error: r.ok === false ? refusedText(r.text) : r.text };
+  session.changed();
+}
+
+const hourText = (h: number) => `${String(h).padStart(2, '0')}:00`;
+
+function countsLine(results: Array<{ outcome?: string }>): string {
+  const n = (o: string) => results.filter((r) => r.outcome === o).length;
+  const parts = [
+    [n('updated'), 'updated'], [n('current'), 'already current'], [n('skipped'), 'skipped'], [n('failed'), 'failed'], [n('unknown'), "can't confirm"],
+  ].filter(([c]) => (c as number) > 0).map(([c, w]) => `${c} ${w}`);
+  return parts.length ? parts.join(', ') : 'no databases on this machine';
+}
+
+/** The Database images row and its run lines; `draft` is the hour moved and not saved yet. */
+export function imageLines(reads: ManagerReads, draft: number | null): string[] {
+  const st = reads.images;
+  if (st.error !== null) return [`Could not read the database image setting: ${st.error}`];
+  const v = st.value;
+  if (!v) return [st.reading ? 'Reading the database image setting.' : 'The database image setting has not been read yet.'];
+  const zone = v.timeZone || 'UTC';
+  const when = timeIn(zone);
+  const clockOf = (iso: string | undefined) => {
+    const t = iso ? Date.parse(iso) : NaN;
+    return Number.isNaN(t) ? 'an unknown time' : when(t).split(' ')[1];
+  };
+  const hour = `${hourText(draft ?? v.hour)} ${zone}`;
+  const pending = draft !== null ? ' (not saved yet)' : '';
+  const out = v.enabled
+    ? [`[x] Database images    Daily update to the newest build of the same version at ${hour}${pending}`]
+    : [`[ ] Database images    Off: images move only with U on a bot's Database screen (daily time ${hour})${pending}`];
+  if (v.enabled && v.nextRunAt) {
+    const t = Date.parse(v.nextRunAt);
+    if (!Number.isNaN(t)) out.push(`Next run: ${when(t)}`);
+  }
+  const run = v.lastRun;
+  if (!run) {
+    out.push('Last run: none yet.');
+    return out;
+  }
+  const started = run.startedAt && !Number.isNaN(Date.parse(run.startedAt)) ? when(Date.parse(run.startedAt)) : 'an unknown time';
+  const results = Array.isArray(run.results) ? run.results : [];
+  if (run.state === 'running' && v.running) out.push(`Last run: ${started}, running.`);
+  else if (run.state === 'running') out.push(`Last run: ${started}, cut short by a manager restart; the databases it had not reached are tried at the next run.`);
+  else if (run.state === 'stopped' && run.stopReason === 'the setting was turned off during the run') {
+    out.push(`Last run: ${started}, stopped at ${clockOf(run.endedAt)} because the setting was turned off; the databases it had not reached were left as they are.`);
+  } else if (run.state === 'stopped') {
+    out.push(`Last run: ${started}, stopped at ${clockOf(run.endedAt)}: ${run.stopReason || 'no reason was recorded'}; the databases it had not reached are tried at the next run.`);
+  } else out.push(`Last run: ${started}, finished ${clockOf(run.endedAt)}: ${countsLine(results)}.`);
+  for (const r of results) if (r.text) out.push(`  ${r.text}.`);
+  return out;
 }
 
 /** Follows the running update; a follow already running is kept, so a reopened screen never starts a second one. */
@@ -332,7 +399,7 @@ export class ManagerFollow {
 }
 
 export type ManagerExit = { quit: true } | { leave: true } | undefined;
-type ManagerKey = DialogKey & { escape?: boolean; return?: boolean; end?: boolean };
+type ManagerKey = DialogKey & { escape?: boolean; return?: boolean; end?: boolean; leftArrow?: boolean; rightArrow?: boolean };
 type Stage = 'main' | 'update' | 'ask-update' | 'pick-mode' | 'ask-mode' | 'setting-mode';
 
 function when(at: string | undefined): string {
@@ -393,19 +460,82 @@ export class ManagerScreen {
   private dialog: Dialog | null = null;
   private closed = false;
   private settingMode: DeploymentModeName | null = null;
+  /** The database image hour moved with Left and Right and not saved yet. */
+  hourDraft: number | null = null;
+  private hourTimer: NodeJS.Timeout | null = null;
+  private savingImages = false;
 
   constructor(private readonly session: Session) {}
 
   open(): void {
     const s = this.session;
     void readDeploy(s);
+    void readImages(s);
     if (liveFollow(s)) this.stage = 'update';
     this.readVersion();
   }
 
   close(): void {
+    if (!this.closed && this.hourDraft !== null) this.session.notice = `The database image hour ${hourText(this.hourDraft)} was not saved.`;
     this.closed = true;
     this.dialog = null;
+    if (this.hourTimer) clearTimeout(this.hourTimer);
+    this.hourTimer = null;
+  }
+
+  private imagesShown(): DbImageSetting | null {
+    const st = this.session.manager.images;
+    return st.error === null ? st.value : null;
+  }
+
+  private async saveImages(change: { enabled?: boolean; hour?: number }): Promise<void> {
+    const s = this.session;
+    if (this.savingImages) return;
+    this.savingImages = true;
+    let text: string;
+    try {
+      const a = await saveDbImages(s.client, change, s.managerTimes.deployReadMs);
+      if (a.kind === 'saved') {
+        const cur = s.manager.images.value;
+        if (cur) {
+          s.manager.imagesSeq++;
+          s.manager.images = { reading: false, value: { ...cur, enabled: a.enabled, hour: a.hour }, error: null };
+        }
+        const zone = cur?.timeZone || 'UTC';
+        if (a.enabled) text = `Database image updates saved: on, daily at ${hourText(a.hour)} ${zone}.`;
+        else text = a.running && change.enabled === false ? 'Database image updates saved: off. The run in progress stops after the database it is working on.' : 'Database image updates saved: off.';
+      } else text = a.kind === 'refused' ? a.text : `can't confirm whether the setting was saved: ${a.text}; R reads it again.`;
+    } finally {
+      this.savingImages = false;
+    }
+    if (change.hour !== undefined && this.hourDraft === change.hour) this.hourDraft = null;
+    if (s.isStopped) return;
+    s.notice = text;
+    void readImages(s);
+    s.changed();
+  }
+
+  private moveHour(step: number): void {
+    const v = this.imagesShown();
+    if (!v) return;
+    this.hourDraft = ((this.hourDraft ?? v.hour) + step + 24) % 24;
+    this.armHour();
+    this.session.changed();
+  }
+
+  // The moved hour is saved once no save runs; until then the timer waits again.
+  private armHour(): void {
+    if (this.hourTimer) clearTimeout(this.hourTimer);
+    this.hourTimer = setTimeout(() => {
+      this.hourTimer = null;
+      if (this.closed || this.hourDraft === null) return;
+      if (this.savingImages) {
+        this.armHour();
+        return;
+      }
+      void this.saveImages({ hour: this.hourDraft });
+    }, this.session.managerHourSaveMs);
+    this.hourTimer.unref?.();
   }
 
   // A read that starts a follow shows the update view.
@@ -529,9 +659,27 @@ export class ManagerScreen {
       return undefined;
     }
     if (key.escape) return { leave: true };
+    const images = this.imagesShown();
+    if (input === ' ' && images) {
+      if (this.savingImages) {
+        s.notice = 'The database image setting is still being saved; press Space again once it answers.';
+        s.changed();
+        return undefined;
+      }
+      if (this.hourTimer) clearTimeout(this.hourTimer);
+      this.hourTimer = null;
+      const enabled = !images.enabled;
+      void this.saveImages(this.hourDraft !== null ? { enabled, hour: this.hourDraft } : { enabled });
+      return undefined;
+    }
+    if ((key.leftArrow || key.rightArrow) && images) {
+      this.moveHour(key.leftArrow ? -1 : 1);
+      return undefined;
+    }
     if (k === 'r') {
       this.readVersion();
       void readDeploy(s);
+      void readImages(s);
     } else if (k === 'u' && this.canUpdate()) {
       this.stage = 'ask-update';
       this.dialog = new Dialog(['Bot Manager', ''], (width) => wrap(UPDATE_QUESTION, width), 'Y Update manager', () => this.startUpdate());
@@ -587,12 +735,16 @@ export class ManagerScreen {
       ...versionLines(s.manager).flatMap((l) => wrap(l, width)),
       '',
       ...deploymentLines(s.manager).flatMap((l) => wrap(l, width)),
+      '',
+      ...imageLines(s.manager, this.hourDraft).flatMap((l) => wrap(l, width)),
       ...(followLine.length ? ['', ...followLine.flatMap((l) => wrap(l, width))] : []),
       ...tail,
     ];
+    const images = this.imagesShown();
     const keys = [
       ...(this.canUpdate() ? ['U Update manager'] : []),
       ...(this.canMode() ? ['D Deployment mode'] : []),
+      ...(images ? ['Space Database images', 'Left/Right Hour'] : []),
       ...(f ? ['L Update log'] : []),
       'R Read again',
       'Esc Back',

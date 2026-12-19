@@ -292,9 +292,13 @@ export function getFleetFenceStuck(botId: string): string | null {
 /** A held backup slot or op lock, named; null when neither is held. A shutdown and a self-update wait on these, bounded. */
 export function inFlightLaneBlocker(): string | null {
   const name = (id: string) => containerManager.getBot(id)?.displayName || id;
+  const ops = containerManager.activeBotOps();
+  // The image step holds the slot and its op lock; its op names it.
+  const image = ops.find(([id, op]) => op === 'db-image' && busy.has(id));
+  if (image) return `operation 'db-image' is running on ${name(image[0])}`;
   const slot = Array.from(busy)[0];
   if (slot) return `a database dump, restore or replication change is running on ${name(slot)}`;
-  const op = containerManager.activeBotOps()[0];
+  const op = ops[0];
   if (op) return `operation '${op[1]}' is running on ${name(op[0])}`;
   return null;
 }

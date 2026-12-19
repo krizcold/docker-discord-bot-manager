@@ -36,6 +36,8 @@ services:
       DATA_DIR: /data/data
       PORT: "8080"
       DEPLOYMENT_MODE: docker
+      # The manager's clock: the database image hour, the backup hour and a bot's auto-update hour are read in it.
+      TZ: ${TZ:-UTC}
       HOST_DATA_DIR: ${HOST_DATA_DIR:?set HOST_DATA_DIR to an absolute host path, e.g. /opt/dbm/data}
       # Base for per-bot HTTPS hosts (<botname>.<base>, a dedicated sub-level like dbot.<domain>) via the same Caddy;
       # usually the same value as COOKIE_DOMAIN. Set it on this stack: Authelia's one access rule covers *.<base>.

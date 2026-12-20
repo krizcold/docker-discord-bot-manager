@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
   repo: '', head: '', newHead: '', fetchFails: false, calls: [] as string[][],
   want: '' as string, stack: [] as string[], imageIds: {} as Record<string, string>,
   helper: '' as string, helperExit: 0, build: true as boolean, hashArgs: [] as string[], runningImage: '', helperErr: '', helperLog: null as null | ((args: string[]) => string),
+  helperLogFails: false,
 }));
 
 vi.mock('../../src/casaos/detector', () => ({ getDeploymentMode: async () => 'docker' }));
@@ -40,7 +41,8 @@ vi.mock('child_process', async (importOriginal) => {
   const execFile = (cmd: string, args: string[], _opts: unknown, cb: (e: unknown, r?: unknown, r2?: unknown) => void) => {
     if (cmd === 'docker') {
       const viaExec = (args[0] === 'inspect' && args.length === 2) || args[0] === 'logs';
-      const r = args[0] === 'logs' && h.helperLog ? { status: 0, stdout: h.helperLog(args), stderr: '' }
+      const r = args[0] === 'logs' && h.helperLogFails ? { status: 1, stdout: '', stderr: 'error during connect: context deadline exceeded' }
+        : args[0] === 'logs' && h.helperLog ?{ status: 0, stdout: h.helperLog(args), stderr: '' }
         : viaExec ? { status: 0, stdout: String(execSync(`docker ${args.join(' ')}`)), stderr: '' } : spawnSync(cmd, args);
       queueMicrotask(() => cb(r.status === 0 ? null : Object.assign(new Error(r.stderr), { stderr: r.stderr }), r.stdout, r.stderr));
       return;
@@ -128,6 +130,7 @@ beforeEach(() => {
   h.runningImage = '';
   h.helperErr = '';
   h.helperLog = null;
+  h.helperLogFails = false;
 });
 
 afterEach(() => {
@@ -430,6 +433,73 @@ describe('a restarted manager also reads the helper', () => {
     process.env.MANAGER_BUILD_COMMIT = B;
     h.helper = 'exited';
     expect((await (await load()).readLastUpdate())?.state).toBe('applied');
+  });
+});
+
+describe('NM80 a success message says when the helper removed a stale network endpoint', () => {
+  const RECOVERED = 'The stack came up after the stale network endpoints were removed.';
+  const NOTE = 'Docker had kept a stale network endpoint from a removed container, so the update removed it and started the stack again.';
+  const recoveredLog = () => ['Container dbm-manager Error', '==> Running docker compose up again...', `[ok] ${RECOVERED}`].join('\n');
+  const restarted = () => {
+    fs.mkdirSync(process.env.DATA_DIR as string, { recursive: true });
+    fs.writeFileSync(path.join(process.env.DATA_DIR as string, 'manager-update.json'),
+      JSON.stringify({ opId: 'op1', state: 'restarting', target: B, at: '2026-10-24T00:00:00Z', bootId: 'earlier-process', composeFile: 'docker-compose.remote.yml' }));
+    process.env.MANAGER_BUILD_COMMIT = B;
+    h.helper = 'exited';
+  };
+  const pendingThenExited = async () => {
+    h.newHead = B;
+    const mod = await load();
+    const realPush = h.calls.push.bind(h.calls);
+    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run') h.helper = 'running'; return realPush(...items); };
+    const { outcome } = await update(mod);
+    expect(outcome?.state).toBe('pending');
+    h.helper = 'exited';
+    return mod;
+  };
+
+  it('after a restart, the applied message names the recovery when the helper log has its success line', async () => {
+    restarted();
+    h.helperLog = recoveredLog;
+    expect(await (await load()).readLastUpdate()).toMatchObject({ state: 'applied', message: `Updated: the manager runs ${B.slice(0, 7)}. ${NOTE}` });
+  });
+
+  it('after a restart, the applied message is unchanged when the helper log lacks the line', async () => {
+    restarted();
+    expect(await (await load()).readLastUpdate()).toMatchObject({ state: 'applied', message: `Updated: the manager runs ${B.slice(0, 7)}.` });
+  });
+
+  it('after a restart, the applied message is unchanged when the helper log cannot be read', async () => {
+    restarted();
+    h.helperLogFails = true;
+    expect(await (await load()).readLastUpdate()).toMatchObject({ state: 'applied', message: `Updated: the manager runs ${B.slice(0, 7)}.` });
+  });
+
+  it('in the same process, a pending update judged applied names the recovery', async () => {
+    const mod = await pendingThenExited();
+    h.helperLog = recoveredLog;
+    expect(await mod.readLastUpdate()).toMatchObject({ state: 'applied', message: `Update applied without a manager restart. ${NOTE}` });
+  });
+
+  it('in the same process, a pending update judged applied is unchanged when the helper log cannot be read', async () => {
+    const mod = await pendingThenExited();
+    h.helperLogFails = true;
+    expect(await mod.readLastUpdate()).toMatchObject({ state: 'applied', message: 'Update applied without a manager restart.' });
+  });
+
+  it('an update applied without a restart names the recovery in its outcome and its last update', async () => {
+    h.newHead = B;
+    h.helperLog = recoveredLog;
+    const mod = await load();
+    const { outcome } = await update(mod);
+    expect(outcome).toEqual({ state: 'applied', message: `Update applied without a manager restart. ${NOTE}` });
+    expect((await mod.readLastUpdate())?.message).toBe(`Update applied without a manager restart. ${NOTE}`);
+  });
+
+  it('an update applied without a restart keeps its message when the helper log lacks the line', async () => {
+    h.newHead = B;
+    const { outcome } = await update(await load());
+    expect(outcome).toEqual({ state: 'applied', message: 'Update applied without a manager restart.' });
   });
 });
 

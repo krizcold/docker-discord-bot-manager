@@ -121,6 +121,14 @@ async function helperLogs(): Promise<string> {
   try { return await dockerOut(['logs', HELPER]); } catch { return ''; }
 }
 
+const RECOVERED_LINE = '[ok] The stack came up after the stale network endpoints were removed.';
+
+async function withRecoveryNote(message: string): Promise<string> {
+  const logs = await helperLogs();
+  if (!logs.split('\n').some((l) => l.trim() === RECOVERED_LINE)) return message;
+  return `${message} Docker had kept a stale network endpoint from a removed container, so the update removed it and started the stack again.`;
+}
+
 function damagedHelperLogText(readable: number, shown: number): string {
   const head = "The update helper's log file has a damaged entry, which a power loss or crash can leave. Docker can't read across it";
   if (readable === 0) return `${head}, and no readable entry had been written after it when the manager read the log.`;
@@ -195,7 +203,7 @@ export async function readLastUpdate(): Promise<LastUpdate | null> {
       if (failed) return failed;
       let running = '';
       try { running = await dockerOut(['inspect', selfContainerId(), '--format', '{{.Image}}']); } catch { /* compared below */ }
-      if (imageId && running === imageId) return judged('applied', 'Update applied without a manager restart.');
+      if (imageId && running === imageId) return judged('applied', await withRecoveryNote('Update applied without a manager restart.'));
       return judged('failed', recreateFailed(composeFile, await helperLogs()));
     }
     if (helper.status !== 'missing') return last;
@@ -215,7 +223,7 @@ export async function readLastUpdate(): Promise<LastUpdate | null> {
     if (!built) {
       return { ...last, state: 'unstamped', message: 'The manager restarted, but this build carries no commit stamp, so whether the update applied is unknown; run update.sh on the host.' };
     }
-    if (built === last.target) return { ...last, state: 'applied', message: `Updated: the manager runs ${built.slice(0, 7)}.` };
+    if (built === last.target) return { ...last, state: 'applied', message: await withRecoveryNote(`Updated: the manager runs ${built.slice(0, 7)}.`) };
     return { ...last, state: 'not-applied', message: `The manager restarted, but it runs ${built.slice(0, 7)}, not the update's target ${(last.target || '?').slice(0, 7)}.` };
   }
   return last;
@@ -655,7 +663,7 @@ async function doManagerUpdate(
     await sleep(6000);   // grace tick: a real recreate kills this process during it
     if (await runningImageId() === newImageId) {
       emit('[Update] Applied without a manager restart.', 'success');
-      return { state: 'applied', message: 'Update applied without a manager restart.' };
+      return { state: 'applied', message: await withRecoveryNote('Update applied without a manager restart.') };
     }
     throw new Error(failMsg(await helperLogs()));
   }

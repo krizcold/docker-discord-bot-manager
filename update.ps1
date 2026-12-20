@@ -72,7 +72,11 @@ if ($running -contains 'discordbotmanagerapp') {
 
 Write-Host "==> Recreating..."
 docker compose -f $compose up -d
-if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE) - see the errors above." }
+$upExit = $LASTEXITCODE
+if ($upExit -ne 0) {
+  & "$PSScriptRoot/stack-recover.ps1" -Compose $compose -UpArgs @('up', '-d')
+  if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $upExit) - see the errors above." }
+}
 
 # compose recreates Authelia only when its image or compose config changed, not when its
 # bind-mounted files did, so restart it when the pull changed them.

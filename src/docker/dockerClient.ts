@@ -63,12 +63,13 @@ function execDockerSafe(args: string[], options: { timeout?: number } = {}): boo
 /**
  * Check if Docker daemon is accessible
  */
-export async function checkDockerConnection(): Promise<boolean> {
+export async function checkDockerConnection(onError?: (error: unknown) => void): Promise<boolean> {
   try {
     execSync('docker info', { stdio: 'pipe', timeout: 5000 });
     return true;
   } catch (error) {
-    console.error('[Docker] Connection failed:', error);
+    if (onError) onError(error);
+    else console.error('[Docker] Connection failed:', error);
     return false;
   }
 }

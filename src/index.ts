@@ -7,7 +7,7 @@
 
 import { execSync } from 'child_process';
 import { startServer } from './webui/server';
-import { checkDockerConnection } from './docker/dockerClient';
+import { checkDockerAtStart } from './docker/startCheck';
 import { syncContainerStates, resetTransientStatuses, beginShutdown, loadOpRecords } from './docker/containerManager';
 import { seedDefaultSources } from './source/sourceManager';
 import { startSourceUpdater, stopSourceUpdater } from './source/sourceUpdater';
@@ -80,16 +80,7 @@ async function main(): Promise<void> {
 
   // Check Docker connection
   console.log('[Init] Checking Docker connection...');
-  const dockerConnected = await checkDockerConnection();
-
-  if (!dockerConnected) {
-    console.error('[Init] ERROR: Cannot connect to Docker daemon!');
-    console.error('[Init] Mount the Docker socket: -v /var/run/docker.sock:/var/run/docker.sock');
-    console.error('[Init] (Docker Desktop exposes the daemon at that path on Windows too).');
-    process.exit(1);
-  }
-
-  console.log('[Init] Docker connection OK');
+  await checkDockerAtStart();
 
   // A store that cannot be read (config.json, sources.json) refuses these
   // steps; the manager still starts so the web UI can name the problem.

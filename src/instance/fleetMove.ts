@@ -25,7 +25,7 @@ import {
 } from './switchSql';
 import {
   clusterSql, DbStop, ensureMainGeneration, finishUnconnectedHandover, finishWaitingHandover, handedOverNoAddress, handoverNoAddress, LaneOutcome, mainAdmission, metaSql, noticeRefusal, ownGeneration,
-  provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, sentence, setReceiveStep, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
+  provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, sentence, setReceiveStep, startHere, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
 } from './fleetSwitch';
 import { FleetDbReceive, InstanceConfig, JoinAddress } from '../types';
 
@@ -765,12 +765,13 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
   if (doneError) text += ` The manager could not record this (${doneError}); if the rebuild does not start, press Rejoin as a copy.`;
   let stopped = true;
   if (await containerManager.appContainerRunning(botId) === true) {
-    const stop = await containerManager.stopBotInOp(botId, 'push');
+    const stop = await stopBotForLane(botId, 'push');
     if (!stop.success && stop.error !== 'Bot is not running') {
       stopped = false;
       text += ` The bot here did not stop (${stop.error}); stop it, then press Rejoin as a copy.`;
     }
   }
+  if (stopped) text += ` Once this machine serves as a copy, ${await startHere(botId)}.`;
   console.log(`[Switch] ${inst.displayName}: pushed the main to ${machine} (generation ${target})`);
   return { outcome: { success: true, text }, safetyDump: file, stopped };
 }

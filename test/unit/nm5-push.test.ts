@@ -29,6 +29,7 @@ import { encodeMoveCode } from '../../src/config/joinCode';
 import { push } from '../../src/instance/fleetMove';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as containerManager from '../../src/docker/containerManager';
+import { orderPlan } from '../../src/instance/maintenance';
 import { fake, fakeJoin, freshDb, h, mainFixture, registryFile, resetHarness, stored, writeRegistry } from './switch-harness';
 
 const NOTHING = '; nothing was changed';
@@ -70,7 +71,7 @@ const destructive = () => steps.filter(s => s === 'push' || s === 'commit');
 describe('O6 Push', () => {
   it('P1: dump, intent, drop and restore, counts, checksums, commit, done, stop, rejoin', async () => {
     const r = await push('a', CODE);
-    expect(r.text).toBe(`The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}).`);
+    expect(r.text).toBe(`The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}). Once this machine serves as a copy, choose Running on the State screen to start the bot here.`);
     expect(h.events.filter(e => e.startsWith('dump:') || e.startsWith('client:') || e === 'stop-bot:push' || e === 'reseed')).toEqual(['client:probe', 'dump:pre-push-', 'client:create', 'client:meta', 'client:push', 'client:counts', 'client:sums', 'client:cap', 'client:commit', 'client:last', 'client:last-meta', 'stop-bot:push', 'reseed']);
     expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'push', phase: 'done', generation: 4, file: FILE });
     expect(h.reseedCalls[0].opts).toEqual({ dumpDone: true, safetyDump: FILE });
@@ -189,7 +190,7 @@ describe('O6 Push', () => {
 });
 
 describe('P15, P18: a push cut after the intent', () => {
-  const S_PUSH = `The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}).`;
+  const S_PUSH = `The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}). Once this machine serves as a copy, choose Running on the State screen to start the bot here.`;
   it('P15: the done write throws: S-PUSH + NOTREC-TAIL, the mark stays pushing, and Push again takes P7', async () => {
     const run = fake.run!;
     fake.run = (args, env, input) => {
@@ -198,7 +199,8 @@ describe('P15, P18: a push cut after the intent', () => {
       return r;
     };
     const r = await push('a', CODE);
-    expect(r.text).toBe(`${S_PUSH} The manager could not record this (EACCES: permission denied); if the rebuild does not start, press Rejoin as a copy.`);
+    expect(r.text).toBe(`${S_PUSH.replace(' Once this machine serves as a copy, choose Running on the State screen to start the bot here.', '')} The manager could not record this (EACCES: permission denied); if the rebuild does not start, press Rejoin as a copy. The bot here did not stop (the manager could not record that it stops the bot: EACCES: permission denied); stop it, then press Rejoin as a copy.`);
+    expect(h.events).not.toContain('stop-bot:push');
     expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'push', phase: 'pushing' });
     h.failSwitchWrite = null;
     steps.length = 0;
@@ -295,5 +297,28 @@ describe('P25 (D59): the commit runs as the manager role', () => {
     expect(commit.args).toContain('-i');
     expect(script.startsWith('SET ROLE dbm_meta;\nBEGIN;')).toBe(true);
     expect(script).not.toContain('dbm_admin');
+  });
+});
+
+describe('NM82: the push stops the bot here as a lane, so Running starts it', () => {
+  it('a running bot in Maintenance is stopped with the mark, and Running from Maintenance plans a start', async () => {
+    const r = await push('a', CODE);
+    expect(r.success).toBe(true);
+    expect(h.events).toContain('stop-bot:push');
+    expect(stored('a').laneStoppedAt).toEqual(expect.any(String));
+    const plan = orderPlan({ kind: 'database', to: 'running', fromOff: false, app: false, savedByBot: 'maintenance', hooks: true, laneStopped: stored('a').laneStoppedAt !== undefined });
+    expect('steps' in plan && plan.steps).toContain('start');
+  });
+  it('a stop that did not run leaves no mark', async () => {
+    h.stop = { success: false, error: 'Bot is not running' };
+    expect((await push('a', CODE)).success).toBe(true);
+    expect(h.events).toContain('stop-bot:push');
+    expect(stored('a').laneStoppedAt).toBeUndefined();
+  });
+  it('with the app not running and no mark, the text tells to press Start too', async () => {
+    h.app = false;
+    const r = await push('a', CODE);
+    expect(h.events).not.toContain('stop-bot:push');
+    expect(r.text.endsWith(' Once this machine serves as a copy, choose Running on the State screen, then press Start on the bot screen if the bot is still stopped.')).toBe(true);
   });
 });

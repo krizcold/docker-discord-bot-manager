@@ -747,7 +747,7 @@ export async function stopBotForLane(botId: string, op: string): Promise<{ succe
 }
 
 /** What starts the bot here once the main serves again: Running alone, or Start too when no lane stopped the bot. */
-async function startHere(botId: string): Promise<string> {
+export async function startHere(botId: string): Promise<string> {
   const inst = containerManager.getBot(botId);
   const starts = !!inst && (maintenance.maintenanceOf(inst).state === 'off' || inst.laneStoppedAt !== undefined
     || await containerManager.appContainerRunning(botId) === true);

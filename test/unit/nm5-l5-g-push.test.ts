@@ -48,7 +48,8 @@ const PUSH_ID = '0123456789abcdef01234567';
 const codeFor = (host: string, port: number) => encodeMoveCode({ ...fakeJoin({ host, port, machine: 'win.example', db: 'app', app: { user: 'app', password: 'apppw' } }), recv: { user: 'smdb_receive', password: 'recvpw', id: PUSH_ID }, recvMeta: { user: 'smdb_receive_meta', password: 'metapw' } } as any);
 const CODE = codeFor('win.example', 5440);
 const PUSH_MARK = { mode: 'push', machine: 'win.example', host: 'win.example', port: 5440, generation: 4, file: FILE, phase: 'pushing', at: '2026-10-28T12:00:00.000Z' };
-const S_PUSH = `The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}).`;
+const S_PUSH = `The database was pushed to win.example and checked: 1 tables and 3 rows, with the same counts and checksums on both. win.example is the main now (generation 4); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of win.example; a dump of its database from before the push is kept with the backups (${FILE}). Once this machine serves as a copy, choose Running on the State screen to start the bot here.`;
+const S_PUSH_START = S_PUSH.replace(' to start the bot here.', ', then press Start on the bot screen if the bot is still stopped.');
 const S_FILE = `The backup ${MOVE_FILE} is ready in this bot's backups folder. Copy only the dump to the other machine's backups folder for that bot, rename it there from pre-move-<time>.dump to moved-<time>.dump, and restore it with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
 const DSN = (db: string) => `postgresql://smdb_receive@win.example:5440/${db}?sslmode=verify-full&sslrootcert=/primary-ca.crt`;
 const META_DSN = (db: string) => `postgresql://smdb_receive_meta@win.example:5440/${db}?sslmode=verify-full&sslrootcert=/primary-ca.crt`;
@@ -263,7 +264,7 @@ describe('pushMain admit and the done step', () => {
   });
   it('the app not running: no stop', async () => {
     h.app = false;
-    expect((await push('a', CODE)).text).toBe(S_PUSH);
+    expect((await push('a', CODE)).text).toBe(S_PUSH_START);
     expect(h.events).not.toContain('stop-bot:push');
   });
   it('the stop answers that the bot is not running: no stop failure, and the rejoin runs', async () => {

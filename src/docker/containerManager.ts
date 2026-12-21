@@ -4724,7 +4724,7 @@ export async function runningNonSidecarContainers(botId: string): Promise<string
 }
 
 /** The bot's app service in its deployed compose: null when the compose cannot be read or names none. */
-export function appServiceName(botId: string, appName: string = resolveAppName(botId)): string | null {
+export function appServiceName(botId: string, appName: string): string | null {
   try {
     const composePath = resolveComposePath(botId, appName);
     if (!fs.existsSync(composePath)) return null;

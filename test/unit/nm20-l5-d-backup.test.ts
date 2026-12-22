@@ -313,6 +313,19 @@ describe('readArchiveMeta: the meta read driven through its child', () => {
   });
 });
 
+describe('readArchiveCounts: a count that runs too long', () => {
+  it('NM95 T12 137 once the limit has passed exactly says the count took more than 10 minutes', async () => {
+    let now = 1_800_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const c = child();
+    pg.override = args => (args.includes('pg_restore') && args.includes('-f') && !args.includes('--data-only') ? c : null);
+    const p = fb.readArchiveCounts(C, DUMP);
+    now += TEN_MIN;
+    c.emit('close', 137);
+    expect(await p).toEqual({ ok: false, error: 'counting its rows took more than 10 minutes' });
+  });
+});
+
 describe('writeInContainer: the restore list write', () => {
   const realSetTimeout = globalThis.setTimeout;
   let listTimers: Array<ReturnType<typeof setTimeout>> = [];

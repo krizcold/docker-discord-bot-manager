@@ -235,6 +235,113 @@ describe('NM52 the count read from pg_restore -f -', () => {
   });
 });
 
+const LIMIT = 16 * 1024 * 1024;
+const failed = (error: string) => ({ ok: false, error });
+
+describe('NM95 the count at the edges of the script', () => {
+  it('T1 a script whose last line has no line break is read to its end', () => {
+    expect(read(`${HEAD}${table('public.a')}--\n-- PostgreSQL database dump complete`)).toEqual({ ok: true, counts: { 'public.a': 0 } });
+  });
+
+  it('T2 a script cut inside a CREATE TABLE, or inside a quoted name, ended inside a statement', () => {
+    expect(read(`${HEAD}CREATE TABLE public.a (\n    id integer\n`)).toEqual(failed('the script ended inside a statement'));
+    expect(read(`${HEAD}CREATE TABLE public."a\n`)).toEqual(failed('the script ended inside a statement'));
+  });
+
+  it('T3 a script without its first lines is not a whole dump script', () => {
+    expect(read(`${table('public.a')}${TAIL}`)).toEqual(failed('pg_restore did not print a whole dump script'));
+  });
+
+  it('T4 an empty table whose COPY block is the first of the script counts 0', () => {
+    expect(read(script(table('public.e'), data('public.e', [])))).toEqual({ ok: true, counts: { 'public.e': 0 } });
+  });
+
+  it('T5 the rows of a table without columns are counted', () => {
+    const text = script('CREATE TABLE public.z (\n);\n\n', data('public.z', ['', ''], ''));
+    expect(text).toContain('\nCOPY public.z  FROM stdin;\n\n\n\\.\n');
+    expect(read(text)).toEqual({ ok: true, counts: { 'public.z': 2 } });
+  });
+
+  it('T6 a COPY line with text between the name and the columns, or after the semicolon, fails the count', () => {
+    for (const line of ['COPY public.aX (id) FROM stdin;', 'COPY public.a (id) FROM stdin; --']) {
+      expect(read(script(table('public.a'), `${line}\n1\n\\.\n\n`))).toEqual(failed(`a COPY line of the script read back as ${line}`));
+    }
+  });
+
+  it('T7 a name that is not two identifiers joined by a dot fails the count', () => {
+    expect(read(script('COPY public.1x (id) FROM stdin;\n1\n\\.\n\n'))).toEqual(failed('a statement of the script read back as COPY public.1x (id) FROM stdin;'));
+    expect(read(script('CREATE TABLE a b (\n    id integer\n);\n\n'))).toEqual(failed('a statement of the script read back as CREATE TABLE a b ('));
+  });
+
+  it('T8 a CREATE TABLE may end right after the name, by a semicolon or a line break, and by nothing else', () => {
+    expect(read(script('CREATE TABLE public.z;\n\n'))).toEqual({ ok: true, counts: { 'public.z': 0 } });
+    expect(read(script('CREATE TABLE public.y\n(\n    id integer\n);\n\n'))).toEqual({ ok: true, counts: { 'public.y': 0 } });
+    expect(read(script('CREATE TABLE public.aX (\n    id integer\n);\n\n'))).toEqual(failed('a statement of the script read back as CREATE TABLE public.aX ('));
+  });
+
+  it('T9 table data that ends with two dashes is not taken for a comment', () => {
+    const line = 'INSERT INTO public.a VALUES (1); --';
+    expect(read(script(table('public.a'), `${header('a', 'TABLE DATA', 'public')}${line}\n\n`))).toEqual(failed(`the dump holds table data that is not a COPY block: ${line}`));
+  });
+
+  it('T10 an error quotes the first 200 characters of a longer line', () => {
+    const long = 'x'.repeat(300);
+    const copy = `COPY public.a (${long}) FROM '/tmp/x';`;
+    const insert = `INSERT INTO public.a VALUES ('${long}');`;
+    const unnamed = `CREATE TABLE a (${long}`;
+    const glued = `CREATE TABLE public.aX${long} (`;
+    expect(read(script(`${copy}\n`))).toEqual(failed(`a COPY line of the script read back as ${copy.slice(0, 200)}`));
+    expect(read(script(`${header('a', 'TABLE DATA', 'public')}${insert}\n`))).toEqual(failed(`the dump holds table data that is not a COPY block: ${insert.slice(0, 200)}`));
+    expect(read(script(`${unnamed}\n`))).toEqual(failed(`a statement of the script read back as ${unnamed.slice(0, 200)}`));
+    expect(read(script(`${glued}\n`))).toEqual(failed(`a statement of the script read back as ${glued.slice(0, 200)}`));
+  });
+
+  it('T11 a character cut off by the end of the output is still read', () => {
+    const r = new ArchiveCountReader();
+    r.push(Buffer.from(script(table('public.a'), header('a', 'TABLE DATA', 'public')), 'utf-8'));
+    r.push(Buffer.from([0xc3]));
+    expect(r.end()).toEqual(failed('the dump holds table data that is not a COPY block: \ufffd'));
+  });
+
+  it('T13 the counts come sorted by table name, whatever the order in the script', () => {
+    const r = read(script(table('public.b'), table('public.a')));
+    expect(Object.keys((r as { counts: Record<string, number> }).counts)).toEqual(['public.a', 'public.b']);
+  });
+
+  it('T14 a line of 16 MB is read, and one character more fails the count', () => {
+    const line = (length: number) => `-- ${'x'.repeat(length - 3)}\n`;
+    expect(read(script(table('public.a'), line(LIMIT)))).toEqual({ ok: true, counts: { 'public.a': 0 } });
+    expect(read(script(table('public.a'), line(LIMIT + 1)))).toEqual(failed('a line of the script is longer than 16 MB'));
+  });
+
+  it('T15 a statement of 16 MB over two lines is read, and one character more fails the count', () => {
+    const start = 'CREATE TABLE public."a\nb" (';
+    const statement = (length: number) => `${start}${'x'.repeat(length - start.length)}\n    id integer\n);\n\n`;
+    expect(read(script(statement(LIMIT)))).toEqual({ ok: true, counts: { 'public."a\nb"': 0 } });
+    expect(read(script(statement(LIMIT + 1)))).toEqual(failed('a statement of the script is longer than 16 MB'));
+  });
+
+  it('T16 a column default with a semicolon at a line\'s end does not end the CREATE TABLE of a partitioned parent', () => {
+    const parent = 'CREATE TABLE public.p (\n    g text DEFAULT \'x;\n    y\'::text\n)\nPARTITION BY HASH (g);\n\n';
+    expect(read(script(parent, table('public.a')))).toEqual({ ok: true, counts: { 'public.a': 0 } });
+  });
+
+  it('T17 only the header of a table\'s data asks for a COPY block: a large object\'s data and other comments do not', () => {
+    const blob = `--\n-- Data for Name: 16400; Type: BLOB; Schema: -; Owner: app\n--\n\nSELECT pg_catalog.lo_open('16400', 131072);\n\n`;
+    const comment = '-- Name: a; Type: TABLE DATA; Schema: public; Owner: app\n\nSELECT 1;\n\n';
+    expect(read(script(table('public.a'), blob))).toEqual({ ok: true, counts: { 'public.a': 0 } });
+    expect(read(script(table('public.a'), comment))).toEqual({ ok: true, counts: { 'public.a': 0 } });
+  });
+
+  it('T18 a long row that ends like the end marker is one row when it comes one byte at a time', () => {
+    expect(read(script(table('public.a', '    t text'), data('public.a', ['ab\\\\.'], '(t)')), 1)).toEqual({ ok: true, counts: { 'public.a': 1 } });
+  });
+
+  it('T19 a script that starts with its head line, with nothing before it, is whole', () => {
+    expect(read(`-- PostgreSQL database dump\n--\n\n${table('public.a')}${TAIL}`)).toEqual({ ok: true, counts: { 'public.a': 0 } });
+  });
+});
+
 describe('NM52 the counts file read from a dump file', () => {
   it('M1 its shape is a counts file, marked as read from the file; a mark that is not true is refused', () => {
     const meta = uploadedDumpMeta(FILE, AT, CLAIM_COUNTS);
@@ -269,24 +376,38 @@ function reset(): void {
   for (const k of ['log', 'warn', 'error'] as const) logs[k].length = 0;
 }
 
+// One file call of the restore was measured waiting 51 s on a busy disk; the restore ends once the disk answers.
+const DISK_WAIT_MS = 120_000;
+let running: Promise<unknown> | null = null;
+
 beforeEach(() => {
   reset();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(AT);
   for (const k of ['log', 'warn', 'error'] as const) vi.spyOn(console, k).mockImplementation((...a: unknown[]) => { logs[k].push(a.map(String).join(' ')); });
-});
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
-afterAll(() => { fs.rmSync(tmp.dir, { recursive: true, force: true }); });
+}, DISK_WAIT_MS);
+afterEach(async () => {
+  const last = running;
+  running = null;
+  await Promise.allSettled([last]);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+}, DISK_WAIT_MS);
+afterAll(() => { fs.rmSync(tmp.dir, { recursive: true, force: true }); }, DISK_WAIT_MS);
 
 const BODY = 'PGDMP the archive';
 
 /** The file as the operator puts it in the backups folder, carried from the other manager without its counts file. */
 const place = (body = BODY) => fs.writeFileSync(path.join(DIR, FILE), body);
-const restore = (file = FILE) => fleetBackup.restoreFleetBackup('a', file);
+const restore = (file = FILE) => {
+  const run = fleetBackup.restoreFleetBackup('a', file);
+  running = run;
+  return run;
+};
 const COUNT_ARGS = ['exec', '-i', 'bot-a-postgres', 'timeout', '-s', 'KILL', '600', 'pg_restore', '-f', '-'];
 const UP_CT = '1 table(s) differ from the counts read from the dump file itself: smdb_data.meta: 1 recorded, 0 restored';
 
-describe('NM52 the restore of a placed file counts it and compares', () => {
+describe('NM52 the restore of a placed file counts it and compares', { timeout: DISK_WAIT_MS }, () => {
   it('S1 equal counts: counted by pg_restore -f - in the database container with the file on stdin, matched, marked as read from the file', async () => {
     place();
     const r = await restore();

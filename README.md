@@ -23,7 +23,7 @@ cd docker-discord-bot-manager
 |----------|---------|
 | Windows desktop | **Standalone on Windows** |
 | Local Linux machine | **Standalone on Linux** |
-| Public Linux server (VPS / Contabo) | **Server on Linux** |
+| Linux server (VPS / Contabo), with or without public web pages | **Server on Linux** |
 | Working on the manager's own code | **Development** |
 
 <details>
@@ -71,13 +71,13 @@ The same `/var/run/docker.sock` mount works as on Windows. Unlike Docker Desktop
 </details>
 
 <details>
-<summary><b>Server on Linux (public, behind MFA) -- Contabo</b></summary>
+<summary><b>Server on Linux -- Contabo</b></summary>
 
-Runs the manager on a public VPS, with the bots' web pages behind **Caddy** (automatic TLS) + **Authelia** (login + TOTP/WebAuthn MFA). The manager mounts the Docker socket (root-equivalent) and has no web page or public address: you open it with `ssh` to the server, then `sudo ./dbm.sh` in the clone. Only Caddy listens on 80/443, and every bot page passes an Authelia login (MFA by default; a setup.sh prompt can switch to password-only for prototyping). TLS works **without a domain** via sslip.io, or with your own domain.
+Runs the manager on a VPS. `setup.sh` first asks whether the bots get public web pages. Answer `n` when your bots need none: the server then runs the manager alone, opens no web port, and needs no domain, email or password. The rest of this section describes `y`, with the bots' web pages behind **Caddy** (automatic TLS) + **Authelia** (login + TOTP/WebAuthn MFA). The manager mounts the Docker socket (root-equivalent) and has no web page or public address: you open it with `ssh` to the server, then `sudo ./dbm.sh` in the clone. Only Caddy listens on 80/443, and every bot page passes an Authelia login (MFA by default; a setup.sh prompt can switch to password-only for prototyping). TLS works **without a domain** via sslip.io, or with your own domain.
 
 ### Semi-automated setup (recommended)
 
-**Before you start - provider firewall.** setup.sh configures the on-box firewall (ufw) for you, but it cannot touch your hosting provider's external firewall (Contabo control panel, cloud security groups, etc.). If your VPS has one, add these inbound accept rules first:
+**Before you start - provider firewall.** setup.sh configures the on-box firewall (ufw) for you, but it cannot touch your hosting provider's external firewall (Contabo control panel, cloud security groups, etc.). If your VPS has one, add these inbound accept rules first (without web pages, only the SSH rule):
 
 | Rule | Protocol | Port | Source |
 |---|---|---|---|
@@ -89,7 +89,7 @@ Runs the manager on a public VPS, with the bots' web pages behind **Caddy** (aut
 Add the SSH rule **before** applying the firewall to the VPS, or you will lock yourself out (SSH is also how you open the manager). 80/443 must stay open to the world: 80 serves the Let's Encrypt challenge, and nothing answers on either port except Caddy, with everything behind it gated by the Authelia MFA login. If the panel has IPv6 sources, mirror the same rules for `::/0`.
 
 ```bash
-sudo apt-get install -y git   # fresh Ubuntu server images ship without git
+sudo apt-get update && sudo apt-get install -y git   # fresh Ubuntu server images ship without git
 git clone https://github.com/krizcold/docker-discord-bot-manager.git
 cd docker-discord-bot-manager
 sudo ./setup.sh
@@ -97,7 +97,11 @@ sudo ./setup.sh
 
 A real `git clone` (not a ZIP download) is required: the manager's self-update pulls this checkout.
 
-Semi-automated: it still asks you the choices that matter - a **data directory** (Enter accepts `/opt/dbm/data`), **sslip.io or your own domain**, a **contact email**, **whether login requires MFA** (default yes; `n` = password-only, handy for prototyping), and your **admin password** - but automates the tedious/error-prone parts: it installs Docker if missing, opens the firewall (detecting your SSH port first so enabling it cannot lock you out), **generates the Authelia secrets and the argon2 password hash**, writes `.env` and `users_database.yml`, starts the stack (restarting Authelia whenever it writes a new admin hash, so the password takes effect), and registers the admin TOTP device server-side, printing its QR code at the end (see **First login** below). Re-run it any time to reconfigure (including switching sslip.io <-> a domain, or `--reset-password` / `--reset-mfa`).
+Its first question is `Should this server have web pages for its bots?` (Enter accepts yes on a new server). With `n` the only other question is the **data directory**. With `y` it asks for the **data directory** (Enter accepts `/opt/dbm/data`), **sslip.io or your own domain**, a **contact email**, **whether login requires MFA** (default yes; `n` = password-only, handy for prototyping), and your **admin password**. It does the rest itself: it installs Docker if missing, opens the firewall (detecting your SSH port first so enabling it cannot lock you out), **generates the Authelia secrets and the argon2 password hash**, writes `.env` and `users_database.yml`, starts the stack (restarting Authelia whenever it writes a new admin hash, so the password takes effect), and registers the admin TOTP device server-side, printing its QR code at the end (see **First login** below). It prints "Done." only after the manager answered and Caddy and Authelia stayed up; otherwise it names what does not work and exits with an error. Re-run it any time to reconfigure (including turning web pages on or off, switching sslip.io <-> a domain, or `--reset-password` / `--reset-mfa`).
+
+**Turning web pages on or off:** re-run `sudo ./setup.sh` and give the other answer. It builds the new stack first, then stops the manager's containers and starts the other set. The bots keep running, and the data, the certificates, the admin password and the authenticator stay. Other sites that use the web stack's network are listed first, and nothing is taken down until you confirm. A bot's web address changes at its next Update or Build.
+
+**The data directory** cannot be changed by answering another folder: while the present one holds data, setup.sh stops and prints the commands that move it.
 
 **Opening the manager:** setup.sh ends with the command: `ssh` to the server, then `cd <the clone> && sudo ./dbm.sh`. `dbm.sh` runs `docker exec`, so it needs root (hence `sudo`) or a user in the `docker` group; setup.sh adds no user to that group. There is no manager address in a browser.
 
@@ -152,7 +156,7 @@ You do **not** need any of this if you ran `setup.sh` above - these are the equi
 
 With `BOT_DOMAIN_BASE` set, a bot's web UI is published at `https://<bot-name>.<BOT_DOMAIN_BASE>` with its own cert (so Discord-OAuth bots work without a domain); the bot screen's **Web page** field shows that URL. By default each bot vhost sits behind the Authelia MFA login; a bot whose main web service ships its own auth gateway (e.g. AppShield) is detected automatically and left to protect itself. Override per bot with the bot screen's **W Web login** (Auto / Managed / Public) or `dbm bots web-auth <id> <auto|managed|public>`; the change applies on the bot's next Update or Build.
 
-**Prefer no public surface?** Use the **standalone** compose on the server instead (`docker-compose.standalone.yml`: no Caddy, no Authelia, bots' web UIs on `127.0.0.1`), open the manager with `ssh` and `./dbm.sh`, and reach a bot's page over a tunnel or VPN:
+**Prefer no public surface?** Answer `n` to the first question of `setup.sh` (it runs `docker-compose.standalone.yml`: no Caddy, no Authelia, bots' web UIs on `127.0.0.1`), open the manager with `ssh` and `sudo ./dbm.sh`, and reach a bot's page over a tunnel or VPN:
 - **Tailscale**: `tailscale up` on the VPS + your devices, optionally with a real `*.ts.net` cert via `tailscale serve`. No open ports, no domain.
 - **SSH tunnel:** `ssh -N -L 8080:127.0.0.1:<the bot's host port> user@vps` and open <http://localhost:8080>.
 
@@ -231,6 +235,7 @@ The rest of the API is on the manager's local socket, at `MANAGER_SOCKET` (the i
 |---|---|
 | Windows standalone | `.\dbm.ps1` in the clone |
 | Linux standalone | `./dbm.sh` in the clone |
+| Linux server without web pages | `ssh` to the server, then `sudo ./dbm.sh` in the clone |
 | Linux server (remote stack) | `ssh` to the server, then `sudo ./dbm.sh` in the clone |
 | Yundera | the manager's CasaOS tile: the terminal application behind the AppShield login |
 

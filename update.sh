@@ -2,7 +2,7 @@
 #
 # Update the Bot Manager in place: pull the latest code and rebuild + recreate the
 # stack. Run from the cloned repo root (the same one you ran setup.sh / compose in).
-# For the standalone (non-remote) stack, HOST_DATA_DIR must be set in the environment.
+# The standalone (non-remote) stack takes HOST_DATA_DIR from the environment, .env or the manager container.
 #
 set -uo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,11 +17,11 @@ if [ -f .env ] && grep -q '^AUTHELIA_HOST=' .env; then COMPOSE="docker-compose.r
 [ -f "$COMPOSE" ] || die "$COMPOSE not found - run this from the cloned repo root."
 info "Updating via $COMPOSE"
 
-# The standalone stack reads HOST_DATA_DIR from the shell (no .env), but sudo strips it.
-# Recover it from the running manager so `sudo ./update.sh` just works.
-if [ "$COMPOSE" = "docker-compose.standalone.yml" ] && [ -z "${HOST_DATA_DIR:-}" ]; then
+# setup.sh writes HOST_DATA_DIR into .env, which compose reads. A stack started by hand has it only in the
+# shell, and sudo strips it: recover it from the manager container so `sudo ./update.sh` just works.
+if [ "$COMPOSE" = "docker-compose.standalone.yml" ] && [ -z "${HOST_DATA_DIR:-}" ] && ! grep -q '^HOST_DATA_DIR=.' .env 2>/dev/null; then
   HOST_DATA_DIR="$(docker inspect discordbotmanagerapp --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HOST_DATA_DIR=//p' | head -n1)"
-  [ -n "$HOST_DATA_DIR" ] && export HOST_DATA_DIR || die "HOST_DATA_DIR is not set and the manager isn't running to read it from. Re-run as:  sudo HOST_DATA_DIR=/your/data/dir ./update.sh"
+  [ -n "$HOST_DATA_DIR" ] && export HOST_DATA_DIR || die "HOST_DATA_DIR is not set and there is no manager container to read it from. Re-run as:  sudo HOST_DATA_DIR=/your/data/dir ./update.sh"
 fi
 
 # Keep the locally-written admin hash; otherwise the tracked-file change blocks the pull.

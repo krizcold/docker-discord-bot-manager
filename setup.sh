@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 #
-# Bot Manager - automated public install for a Linux VPS (e.g. Contabo).
-# Stands up the manager, with the bots' web pages behind Caddy (automatic TLS) +
-# Authelia (login + MFA), from docker-compose.remote.yml. The manager itself has no
+# Bot Manager - automated install for a Linux VPS (e.g. Contabo).
+# Its first question picks the stack. With web pages for the bots: the manager, Caddy
+# (automatic TLS) and Authelia (login + MFA), from docker-compose.remote.yml. Without:
+# the manager alone, from docker-compose.standalone.yml. The manager itself has no
 # web page: open it with ssh, then sudo ./dbm.sh. Re-runnable: run it again to reconfigure, e.g. to
-# switch between sslip.io and your own domain. The manual steps in README.md remain
-# the advanced alternative; this script does exactly what they describe.
+# change that answer or switch between sslip.io and your own domain. The manual steps in
+# README.md remain the advanced alternative.
 #
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-COMPOSE_FILE="docker-compose.remote.yml"
+WEB_COMPOSE="docker-compose.remote.yml"
+LOCAL_COMPOSE="docker-compose.standalone.yml"
+MANAGER="discordbotmanagerapp"
 AUTHELIA_DIR="authelia"
 SECRETS_DIR="$AUTHELIA_DIR/secrets"
 USERS_DB="$AUTHELIA_DIR/users_database.yml"
@@ -35,11 +38,12 @@ die()  { printf '%s[x]%s %s\n'  "$c_red" "$c_off" "$*" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Bot Manager public installer (Caddy auto-TLS + Authelia MFA).
+Bot Manager server installer.
 
   Usage: sudo ./setup.sh [--reset-password] [--reset-mfa] [-h|--help]
 
-Re-run any time to reconfigure (e.g. switch sslip.io <-> your own domain).
+It first asks whether the bots get public web pages (Caddy auto-TLS + Authelia login) or none.
+Re-run any time to reconfigure (e.g. change that answer, or switch sslip.io <-> your own domain).
   --reset-password   Set a new admin password even if one is already configured.
   --reset-mfa        Register a fresh TOTP device (invalidates the old one).
 EOF
@@ -85,9 +89,218 @@ detect_public_ip() {
   return 1
 }
 
+# A new server installs its own updates in its first minutes and holds the package lock meanwhile.
+# DPkg::Lock::Timeout does not cover the lock of the package lists, so that one is waited for here.
+wait_for_apt() {
+  command -v apt-get >/dev/null 2>&1 || return 0
+  local out tries=0
+  until out="$(LC_ALL=C apt-get update -qq 2>&1)"; do
+    if ! grep -qiE 'could not get lock|unable to lock|unable to acquire' <<<"$out"; then
+      warn "apt-get update failed: $(tail -n1 <<<"$out")"
+      return 0
+    fi
+    [ "$tries" -gt 0 ] || info "The server is installing packages of its own. Waiting for it to finish (up to 10 minutes) ..."
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || die "Another program still holds the package lock after 10 minutes. Re-run this script later."
+    sleep 10
+  done
+}
+
+install_docker() {
+  local apt_conf rc=0
+  wait_for_apt
+  apt_conf="$(mktemp)"
+  printf 'DPkg::Lock::Timeout "600";\n' > "$apt_conf"
+  curl -fsSL https://get.docker.com | APT_CONFIG="$apt_conf" sh || rc=1
+  rm -f "$apt_conf"
+  return "$rc"
+}
+
+project_of() { sed -n 's/^name:[[:space:]]*//p' "$1" | head -n1; }
+containers_of() { docker ps -a --filter "label=com.docker.compose.project=$1" --format '{{.Names}}'; }
+
+# What serves its page through the web stack's network besides the stack itself.
+web_stack_guests() {
+  local nets members
+  nets="$(docker network ls --format '{{.Name}}')" || return 1
+  grep -qx dbm_remote <<<"$nets" || return 0
+  members="$(docker network inspect -f '{{range .Containers}}{{println .Name}}{{end}}' dbm_remote)" || return 1
+  grep -v '^$' <<<"$members" | grep -vxF -e "$1" || true
+}
+
+running_data_dir() {
+  docker inspect "$MANAGER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HOST_DATA_DIR=//p' | head -n1
+}
+
+# Stops when an earlier install keeps its data in another folder than the answer.
+check_data_dir() {
+  local answer="$1" held="$2"
+  [ -n "$held" ] && [ -n "$(ls -A "$held" 2>/dev/null)" ] || return 0
+  [ "$(realpath -m "$held")" != "$(realpath -m "$answer")" ] || return 0
+  say "" >&2
+  warn "This server's manager keeps its bots and their data in $held, not in $answer."
+  cat >&2 <<EOF
+    A manager started on $answer would not show those bots. To keep the folder, re-run and answer $held.
+    To move it:
+      1. Open the manager (sudo ./dbm.sh) and stop every bot.
+      2. sudo docker stop $MANAGER
+      3. sudo mkdir -p "$(dirname "$answer")" && sudo mv -T "$held" "$answer" && sudo ln -s "$answer" "$held"
+         (the link stays: the bots' files are looked up under the old name)
+      4. sudo ./setup.sh, answer $answer, then start the bots in the manager.
+EOF
+  die "Nothing was changed."
+}
+
+# Runs ufw and shows what it answered.
+ufw_do() {
+  local out rc=0
+  out="$(ufw "$@" 2>&1)" || rc=$?
+  out="$(tr '\n' ' ' <<<"$out")"
+  if [ "$rc" -eq 0 ]; then say "    ufw $*: $out"; else warn "ufw $* failed: $out"; fi
+  return "$rc"
+}
+
+setup_firewall() {
+  local ssh_ports sp rule failed=0 opened=""
+  if ! command -v ufw >/dev/null 2>&1; then
+    if [ "$WEB" -eq 1 ]; then warn "ufw not found - make sure inbound 80 + 443 are open by other means."
+    else warn "ufw not found, so this script set up no firewall on the server."; fi
+    return 0
+  fi
+  # Keep SSH reachable before flipping to default-deny. sudo strips SSH_CONNECTION,
+  # so fall back to live sshd sockets, then sshd_config.
+  ssh_ports=""
+  sp="$(printf '%s' "${SSH_CONNECTION:-}" | awk '{print $4}')"
+  case "$sp" in ''|*[!0-9]*) : ;; *) ssh_ports="$sp" ;; esac
+  if [ -z "$ssh_ports" ]; then
+    ssh_ports="$(ss -tlnpH 2>/dev/null | awk '/"sshd"/ {n=split($4,a,":"); print a[n]}' | grep -E '^[0-9]+$' | sort -un | xargs)"
+  fi
+  if [ -z "$ssh_ports" ]; then
+    ssh_ports="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' /etc/ssh/sshd_config 2>/dev/null | sort -un | xargs)"
+  fi
+  if [ -z "$ssh_ports" ]; then
+    warn "The firewall was not enabled and no port was opened: this script could not find the port SSH listens on, and enabling it could lock you out."
+    say  "    To enable it yourself, put your SSH port in place of <port>:"
+    if [ "$WEB" -eq 1 ]; then say "      sudo ufw allow <port>/tcp && sudo ufw allow 80,443/tcp && sudo ufw allow 443/udp && sudo ufw enable"
+    else say "      sudo ufw allow <port>/tcp && sudo ufw enable"; fi
+    return 0
+  fi
+  info "ufw will allow SSH on port(s): $ssh_ports (Ctrl-C now if that is wrong - the firewall enables next)."
+  for sp in $ssh_ports; do ufw_do allow "$sp/tcp" || failed=1; done
+  if [ "$failed" -eq 1 ]; then
+    warn "The firewall was not enabled and no other port was opened: ufw did not accept the SSH port, and enabling it could lock you out."
+    return 0
+  fi
+  if [ "$WEB" -eq 1 ]; then
+    for rule in 80/tcp 443/tcp 443/udp; do
+      if ufw_do allow "$rule"; then opened="$opened, $rule"; else failed=1; fi
+    done
+  fi
+  ufw_do --force enable || failed=1
+  if ! grep -qi '^Status: active' <<<"$(LC_ALL=C ufw status 2>&1)"; then
+    warn "ufw does not report itself active, so this server's firewall can't be confirmed. Look at it with: sudo ufw status"
+  elif [ "$failed" -eq 1 ]; then
+    warn "The host firewall (ufw) is active, but not every rule was accepted (see above). Allowed: SSH ($ssh_ports)$opened."
+  else
+    ok "The host firewall (ufw) is active. Allowed: SSH ($ssh_ports)$opened."
+  fi
+}
+
+# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The running
+# container's own dbm asks it, so the probe speaks that image's transport; a manager that is not running has
+# nothing to cut short.
+lane_check() {
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx discordbotmanagerapp || return 0
+  local answer
+  answer="$(docker exec discordbotmanagerapp node -e "let b;try{b=JSON.parse(require('child_process').execSync('node /app/dist/cli/dbm.js api GET /api/manager/lanes --json',{encoding:'utf8',stdio:['ignore','pipe','ignore']}));}catch(e){process.exit(2);}if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');" 2>/dev/null)" \
+    || die "The manager did not say whether a database lane is running, so the stack was not recreated. Wait and re-run, or stop the manager first (docker stop discordbotmanagerapp) and re-run."
+  [ -z "$answer" ] || die "The stack was not recreated: $answer, and a recreate would cut it short. Re-run once it ends."
+}
+
+write_env() {
+  if [ "$WEB" -eq 1 ]; then
+    cat > "$ENV_FILE" <<EOF
+HOST_DATA_DIR=$HOST_DATA_DIR
+AUTHELIA_HOST=$AUTHELIA_HOST
+COOKIE_DOMAIN=$COOKIE_DOMAIN
+ACME_EMAIL=$ACME_EMAIL
+TZ=$TZ_VAL
+BOT_DOMAIN_BASE=$BOT_DOMAIN_BASE
+ACCESS_POLICY=$ACCESS_POLICY
+EOF
+  else
+    cat > "$ENV_FILE" <<EOF
+HOST_DATA_DIR=$HOST_DATA_DIR
+TZ=$TZ_VAL
+EOF
+  fi || die "Could not write $ENV_FILE."
+  ok "Wrote $ENV_FILE"
+}
+
+# curl exits 0 only after it verified the certificate, whatever page answers behind it.
+certificate_answers() {
+  curl -sS -o /dev/null --noproxy '*' --max-time 10 --resolve "$AUTHELIA_HOST:443:127.0.0.1" "https://$AUTHELIA_HOST/" 2>/dev/null
+}
+
+check_certificate() {
+  local logs failed=0
+  info "Checking the certificate of $AUTHELIA_HOST (usually under a minute) ..."
+  for _ in $(seq 1 12); do
+    if certificate_answers; then ok "The certificate of $AUTHELIA_HOST is in place."; return 0; fi
+    # Herestrings, not printf|grep: grep -q exits at the first match and a large
+    # $logs would give printf EPIPE, failing the pipeline under pipefail.
+    logs="$(docker logs --since "$deploy_started_at" caddy 2>&1)"
+    if grep -F "$AUTHELIA_HOST" <<<"$logs" | grep -i 'certificate obtained successfully' >/dev/null; then
+      ok "Caddy obtained the certificate of $AUTHELIA_HOST."
+      return 0
+    fi
+    if grep -F "$AUTHELIA_HOST" <<<"$logs" | grep -iE 'could not get certificate|failed to obtain certificate|too many certificates already issued|no solvers available' >/dev/null; then failed=1; fi
+    sleep 5
+  done
+  if [ "$failed" -eq 1 ]; then
+    warn "Caddy could not get a certificate, so the bots' web pages do not open yet. Read why with: sudo docker logs caddy. Usual causes: 80/443 blocked by Contabo's external firewall, or DNS not pointing here."
+  else
+    warn "The certificate of $AUTHELIA_HOST can't be confirmed yet: Caddy reported neither a certificate nor an error for it. Look again in a few minutes with: sudo docker logs caddy"
+  fi
+}
+
+manager_answers() { timeout 30 docker exec "$MANAGER" node /app/dist/cli/dbm.js bots list >/dev/null 2>&1; }
+
+# Running, and not restarted within 5 seconds: a container that crashes at its start is "running" for a moment.
+stays_up() {
+  local before after
+  before="$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$1" 2>/dev/null)"
+  case "$before" in 'running '*) ;; *) return 1 ;; esac
+  sleep 5
+  after="$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$1" 2>/dev/null)"
+  [ "$before" = "$after" ]
+}
+
+wait_until() {
+  for _ in $(seq 1 24); do
+    if "$@"; then return 0; fi
+    sleep 5
+  done
+  return 1
+}
+
+check_services() {
+  local name failed=0
+  info "Asking the manager whether it works (up to a few minutes) ..."
+  if wait_until manager_answers; then ok "The manager answers."
+  else warn "The manager does not answer. Look at it with: sudo docker logs --tail 50 $MANAGER"; failed=1; fi
+  for name in "$@"; do
+    if wait_until stays_up "$name"; then ok "$name is running."
+    else warn "$name does not stay running. Look at it with: sudo docker logs --tail 50 $name"; failed=1; fi
+  done
+  [ "$failed" -eq 0 ] || die "The install is not finished: the lines above name what does not work. Re-run this script once it is fixed."
+}
+
 # ── Preflight ───────────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || die "Run as root: sudo ./setup.sh"
-[ -f "$COMPOSE_FILE" ] || die "$COMPOSE_FILE not found - run this from the cloned repo root."
+for f in "$WEB_COMPOSE" "$LOCAL_COMPOSE"; do
+  [ -f "$f" ] || die "$f not found - run this from the cloned repo root."
+done
 
 if [ -r /etc/os-release ]; then . /etc/os-release; fi
 case "${ID:-} ${ID_LIKE:-}" in
@@ -97,12 +310,13 @@ esac
 
 if ! command -v curl >/dev/null 2>&1; then
   info "Installing curl ..."
-  apt-get update -qq && apt-get install -y -qq curl ca-certificates || die "Could not install curl (needed for the Docker install + public-IP detection)."
+  wait_for_apt
+  apt-get install -y -qq -o DPkg::Lock::Timeout=600 curl ca-certificates || die "Could not install curl (needed for the Docker install + public-IP detection)."
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
   info "Docker not found - installing via get.docker.com ..."
-  curl -fsSL https://get.docker.com | sh || die "Docker installation failed."
+  install_docker || die "Docker installation failed."
   systemctl enable --now docker 2>/dev/null || true
 fi
 command -v docker >/dev/null 2>&1 || die "Docker is not installed."
@@ -124,159 +338,146 @@ if [ "$(sysctl -n vm.overcommit_memory 2>/dev/null || echo 0)" != "1" ]; then
   ok "vm.overcommit_memory=1"
 fi
 
-# ── Fresh-clone guard ─────────────────────────────────────────────────────────
-# The invariant is the storage encryption key itself: a leftover Authelia volume
-# is unreadable without the exact STORAGE_ENCRYPTION_KEY that wrote it, and a
-# missing key file gets silently regenerated further down.
-if [ ! -s "$SECRETS_DIR/STORAGE_ENCRYPTION_KEY" ]; then
-  compose_project="$(sed -n 's/^name:[[:space:]]*//p' "$COMPOSE_FILE" | head -n1)"
-  authelia_volume="${compose_project}_authelia_data"
-  if [ -n "$compose_project" ] && docker volume inspect "$authelia_volume" >/dev/null 2>&1; then
-    die "The Authelia data volume '$authelia_volume' exists from a previous install, but $SECRETS_DIR/STORAGE_ENCRYPTION_KEY is missing - a fresh key cannot read its database. Either restore the previous authelia/secrets/ directory (and .env) into this clone, or start fresh with: docker volume rm $authelia_volume"
+# ── Web pages or not ──────────────────────────────────────────────────────────
+web_containers="$(containers_of "$(project_of "$WEB_COMPOSE")")" && local_containers="$(containers_of "$(project_of "$LOCAL_COMPOSE")")" \
+  || die "Docker did not list its containers, so an earlier install can't be ruled out. Nothing was changed."
+web_default="Y"
+if [ -z "$(env_get AUTHELIA_HOST)" ] && { [ -n "$(env_get HOST_DATA_DIR)" ] || [ -n "$local_containers" ]; }; then web_default="N"; fi
+if [ "$web_default" = "Y" ]; then web_hint="[Y/n]"; else web_hint="[y/N]"; fi
+info "Some bots have web pages. To serve them, this server opens ports 80 and 443 to the internet, behind a login."
+say  "  Without web pages this script asks for no domain, email or password. You manage the bots over ssh either way."
+while :; do
+  read -rp "Should this server have web pages for its bots? $web_hint: " web_in
+  case "${web_in:-$web_default}" in
+    [Yy]|[Yy][Ee][Ss]) WEB=1; break ;;
+    [Nn]|[Nn][Oo]) WEB=0; break ;;
+    *) warn "Enter y or n." ;;
+  esac
+done
+if [ "$WEB" -eq 1 ]; then
+  COMPOSE_FILE="$WEB_COMPOSE"; OTHER_COMPOSE="$LOCAL_COMPOSE"; other_containers="$local_containers"
+else
+  COMPOSE_FILE="$LOCAL_COMPOSE"; OTHER_COMPOSE="$WEB_COMPOSE"; other_containers="$web_containers"
+  [ "$RESET_PASSWORD$RESET_MFA" = "00" ] || warn "Without web pages there is no login, so --reset-password and --reset-mfa change nothing."
+  if [ -n "$other_containers" ]; then
+    guests="$(web_stack_guests "$other_containers")" || die "Docker did not say what else uses the web stack's network, so it was not taken down. Nothing was changed."
+    if [ -n "$guests" ]; then
+      warn "These containers use the web stack's network. They keep running, but a web page they serve through it stops opening:"
+      sed 's/^/      /' <<<"$guests" >&2
+      read -rp "Take the web stack down? [y/N]: " guests_in
+      case "$guests_in" in [Yy]*) : ;; *) die "The web stack was left as it is. Nothing was changed." ;; esac
+    fi
   fi
 fi
 
-AUTHELIA_IMAGE="$(grep -oE 'authelia/authelia:[^[:space:]"]+' "$COMPOSE_FILE" | head -n1)"
-[ -n "$AUTHELIA_IMAGE" ] || die "Could not read the Authelia image tag from $COMPOSE_FILE."
-info "Pulling $AUTHELIA_IMAGE ..."
-docker pull "$AUTHELIA_IMAGE" >/dev/null 2>&1 || die "Could not pull $AUTHELIA_IMAGE (check network / registry access)."
+if [ "$WEB" -eq 1 ]; then
+  # The invariant is the storage encryption key itself: a leftover Authelia volume
+  # is unreadable without the exact STORAGE_ENCRYPTION_KEY that wrote it, and a
+  # missing key file gets silently regenerated further down.
+  if [ ! -s "$SECRETS_DIR/STORAGE_ENCRYPTION_KEY" ]; then
+    authelia_volume="$(project_of "$COMPOSE_FILE")_authelia_data"
+    if docker volume inspect "$authelia_volume" >/dev/null 2>&1; then
+      die "The Authelia data volume '$authelia_volume' exists from a previous install, but $SECRETS_DIR/STORAGE_ENCRYPTION_KEY is missing - a fresh key cannot read its database. Either restore the previous authelia/secrets/ directory (and .env) into this clone, or start fresh with: docker volume rm $authelia_volume"
+    fi
+  fi
 
-# ── Data directory (owned by the bots' PUID:PGID) ─────────────────────────────
-data_default="$(env_get HOST_DATA_DIR)"; data_default="${data_default:-$DEFAULT_DATA_DIR}"
+  AUTHELIA_IMAGE="$(grep -oE 'authelia/authelia:[^[:space:]"]+' "$COMPOSE_FILE" | head -n1)"
+  [ -n "$AUTHELIA_IMAGE" ] || die "Could not read the Authelia image tag from $COMPOSE_FILE."
+  info "Pulling $AUTHELIA_IMAGE ..."
+  docker pull "$AUTHELIA_IMAGE" >/dev/null 2>&1 || die "Could not pull $AUTHELIA_IMAGE (check network / registry access)."
+fi
+
+# ── Data directory ────────────────────────────────────────────────────────────
+saved_data_dir="$(env_get HOST_DATA_DIR)"
+manager_data_dir="$(running_data_dir)"
+# .env can name a folder that no manager was started on, so the container's folder goes first.
+data_dir_in_use="${manager_data_dir:-$saved_data_dir}"
+data_default="${data_dir_in_use:-$DEFAULT_DATA_DIR}"
 read -rp "Data directory [$data_default]: " HOST_DATA_DIR
 HOST_DATA_DIR="${HOST_DATA_DIR:-$data_default}"
 case "$HOST_DATA_DIR" in /*) : ;; *) die "Data directory must be an absolute path." ;; esac
-mkdir -p "$HOST_DATA_DIR" || die "Could not create $HOST_DATA_DIR."
-# Own the bind root only (NOT -R): the manager fixes per-bot subtree ownership itself,
-# and a recursive chown on a re-run would steal a service-owned dir (e.g. Postgres uid 999).
-chown "$PUID:$PGID" "$HOST_DATA_DIR" || die "Could not chown $HOST_DATA_DIR to $PUID:$PGID."
-ok "Data dir ready: $HOST_DATA_DIR (root owned $PUID:$PGID; per-bot files chowned at deploy)"
+check_data_dir "$HOST_DATA_DIR" "$data_dir_in_use"
 
-# ── Hostname / domain ─────────────────────────────────────────────────────────
-prev_cookie_domain="$(env_get COOKIE_DOMAIN)"
-prev_domain_base="$(env_get BOT_DOMAIN_BASE)"
-case "$prev_domain_base" in
-  ''|*.sslip.io) domain_default=1 ;;
-  *) domain_default=2 ;;
-esac
-info "How should the bots' web pages be reached over HTTPS?"
-say  "  1) sslip.io           - no domain, derived from this server's public IP (quick start)"
-say  "  2) your own domain    - sturdier certs/cookies (recommended for anything you keep)"
-while :; do
-  read -rp "Choice [$domain_default]: " domain_choice; domain_choice="${domain_choice:-$domain_default}"
-  case "$domain_choice" in 1|2) break ;; *) warn "Enter 1 or 2." ;; esac
-done
-
-if [ "$domain_choice" = "2" ]; then
-  # Re-runs default to the configured domain (never an sslip.io host). The stored
-  # COOKIE_DOMAIN carries the dbot. sub-level, so strip it (repeatedly, healing a
-  # value a pre-fix re-run doubled) - else pressing Enter yields dbot.dbot.<domain>.
-  domain_prev=""
-  case "$prev_cookie_domain" in *.sslip.io|'') : ;; *) domain_prev="$prev_cookie_domain" ;; esac
-  while :; do case "$domain_prev" in dbot.*) domain_prev="${domain_prev#dbot.}" ;; *) break ;; esac; done
-  read -rp "Base domain (e.g. example.com)${domain_prev:+ [$domain_prev]}: " BASE_DOMAIN
-  BASE_DOMAIN="${BASE_DOMAIN:-$domain_prev}"
-  [ -n "$BASE_DOMAIN" ] || die "A domain is required for option 2."
-  # Everything the system serves lives under a dedicated dbot. sub-level: the login
-  # page and every bot. One wildcard covers them all, and the rest of <domain> - apex,
-  # other subdomains, AND the session cookie - stays entirely free.
-  BOT_DOMAIN_BASE="dbot.$BASE_DOMAIN"
-  COOKIE_DOMAIN="$BOT_DOMAIN_BASE"
-  AUTHELIA_HOST="auth.$BOT_DOMAIN_BASE"
-  vps_ip="$(detect_public_ip)" || vps_ip=""
-  info "Point ONE DNS record at this server${vps_ip:+ ($vps_ip)}:"
-  say  "    A   *.$BOT_DOMAIN_BASE   -> ${vps_ip:-<server IP>}   (covers the login page and every bot; leaves $BASE_DOMAIN free)"
-  read -rp "Press Enter once DNS is set (or to continue and set it later) ... " _
-  if [ -n "$vps_ip" ]; then
-    resolved="$(getent ahostsv4 "$AUTHELIA_HOST" 2>/dev/null | awk '{print $1; exit}')"
-    if [ "$resolved" = "$vps_ip" ]; then ok "$AUTHELIA_HOST resolves to $vps_ip."
-    else warn "Could not confirm $AUTHELIA_HOST -> $vps_ip (got '${resolved:-nothing}'). If DNS is still propagating, or sits behind a proxy/floating IP, this may be fine; TLS needs it to resolve to this server."; fi
-  fi
-else
-  info "Detecting this server's public IPv4 ..."
-  vps_ip="$(detect_public_ip)" || vps_ip=""
-  [ -n "$vps_ip" ] || read -rp "Could not auto-detect. Enter this server's public IPv4: " vps_ip
-  read -rp "Public IP [$vps_ip]: " ip_in; vps_ip="${ip_in:-$vps_ip}"
-  case "$vps_ip" in *.*.*.*) : ;; *) die "Invalid IPv4: $vps_ip" ;; esac
-  dash_ip="$(printf '%s' "$vps_ip" | tr '.' '-')"
-  # sslip.io resolves any label chain, so the whole dbot. sub-level needs no record.
-  BOT_DOMAIN_BASE="dbot.$dash_ip.sslip.io"
-  COOKIE_DOMAIN="$BOT_DOMAIN_BASE"
-  AUTHELIA_HOST="auth.$BOT_DOMAIN_BASE"
-  ok "sslip.io hosts derived from $vps_ip (dotted subdomains of $COOKIE_DOMAIN)."
-  warn "sslip.io shares a global Let's Encrypt budget and is a Public-Suffix-List candidate - use a real domain for anything you keep."
-fi
-
-# ── Host firewall ─────────────────────────────────────────────────────────────
-if command -v ufw >/dev/null 2>&1; then
-  # Keep SSH reachable before flipping to default-deny. sudo strips SSH_CONNECTION,
-  # so fall back to live sshd sockets, then sshd_config.
-  ssh_ports=""
-  sp="$(printf '%s' "${SSH_CONNECTION:-}" | awk '{print $4}')"
-  case "$sp" in ''|*[!0-9]*) : ;; *) ssh_ports="$sp" ;; esac
-  if [ -z "$ssh_ports" ]; then
-    ssh_ports="$(ss -tlnpH 2>/dev/null | awk '/"sshd"/ {n=split($4,a,":"); print a[n]}' | grep -E '^[0-9]+$' | sort -un | xargs)"
-  fi
-  if [ -z "$ssh_ports" ]; then
-    ssh_ports="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' /etc/ssh/sshd_config 2>/dev/null | sort -un | xargs)"
-  fi
-  if [ -z "$ssh_ports" ]; then
-    warn "Could not detect the SSH port (no SSH_CONNECTION, no sshd socket, no sshd_config Port) - assuming 22."
-    ssh_ports="22"
-  fi
-  info "ufw will allow SSH on port(s): $ssh_ports (Ctrl-C now if that is wrong - the firewall enables next)."
-  for sp in $ssh_ports; do
-    ufw allow "$sp/tcp" >/dev/null 2>&1 || true
-  done
-  ufw allow OpenSSH >/dev/null 2>&1 || true
-  ufw allow 80/tcp  >/dev/null 2>&1 || true
-  ufw allow 443/tcp >/dev/null 2>&1 || true
-  ufw allow 443/udp >/dev/null 2>&1 || true
-  ufw --force enable >/dev/null 2>&1 || true
-  ok "Host firewall (ufw): SSH ($ssh_ports) preserved; 80/tcp, 443/tcp, 443/udp open."
-else
-  warn "ufw not found - make sure inbound 80 + 443 are open by other means."
-fi
-warn "Contabo's EXTERNAL firewall (web panel) is separate from this host. If enabled, open inbound 80 + 443 there too, or TLS will silently fail."
-
-# ── Authelia secrets (idempotent) ─────────────────────────────────────────────
-mkdir -p "$SECRETS_DIR"; chmod 700 "$SECRETS_DIR" 2>/dev/null || true
-for name in $SECRET_NAMES; do
-  f="$SECRETS_DIR/$name"
-  if [ ! -s "$f" ]; then
-    info "Generating $name ..."
-    gen_secret > "$f"
-  fi
-  chmod 600 "$f" 2>/dev/null || true
-  [ -s "$f" ] || die "Secret $name is empty - generation failed. Try: docker run --rm $AUTHELIA_IMAGE authelia crypto rand --length 64 --charset alphanumeric"
-done
-ok "Authelia secrets present and non-empty (3)."
-
-# ── Contact email + timezone ──────────────────────────────────────────────────
-email_default="$(env_get ACME_EMAIL)"
-read -rp "Contact email (Let's Encrypt + admin)${email_default:+ [$email_default]}: " ACME_EMAIL
-ACME_EMAIL="${ACME_EMAIL:-$email_default}"
-[ -n "$ACME_EMAIL" ] || die "An email is required."
 TZ_VAL="$(timedatectl show -p Timezone --value 2>/dev/null)"; [ -n "$TZ_VAL" ] || TZ_VAL="$(env_get TZ)"; [ -n "$TZ_VAL" ] || TZ_VAL="UTC"
 
-# ── Login policy: MFA (default) or password-only ─────────────────────────────
-prev_policy="$(env_get ACCESS_POLICY)"
-mfa_default="Y"; [ "$prev_policy" = "one_factor" ] && mfa_default="N"
-if [ "$mfa_default" = "Y" ]; then mfa_hint="[Y/n]"; else mfa_hint="[y/N]"; fi
-read -rp "Require an authenticator code at login (MFA)? $mfa_hint: " mfa_in
-mfa_in="${mfa_in:-$mfa_default}"
-case "$mfa_in" in
-  [Nn]*)
-    ACCESS_POLICY="one_factor"
-    warn "Password-only login: the bots' web pages then open with the password alone. Re-run setup.sh to turn MFA back on."
-    ;;
-  *) ACCESS_POLICY="two_factor" ;;
-esac
-
-# ── Admin password + users_database.yml ───────────────────────────────────────
+# ── Web pages: hostname, contact email, login ─────────────────────────────────
 need_password=0
-if [ "$RESET_PASSWORD" -eq 1 ]; then need_password=1
-elif [ ! -f "$USERS_DB" ] || grep -q 'REPLACE_WITH_GENERATED_HASH' "$USERS_DB"; then need_password=1; fi
+if [ "$WEB" -eq 1 ]; then
+  prev_cookie_domain="$(env_get COOKIE_DOMAIN)"
+  prev_domain_base="$(env_get BOT_DOMAIN_BASE)"
+  case "$prev_domain_base" in
+    ''|*.sslip.io) domain_default=1 ;;
+    *) domain_default=2 ;;
+  esac
+  info "How should the bots' web pages be reached over HTTPS?"
+  say  "  1) sslip.io           - no domain, derived from this server's public IP (quick start)"
+  say  "  2) your own domain    - sturdier certs/cookies (recommended for anything you keep)"
+  while :; do
+    read -rp "Choice [$domain_default]: " domain_choice; domain_choice="${domain_choice:-$domain_default}"
+    case "$domain_choice" in 1|2) break ;; *) warn "Enter 1 or 2." ;; esac
+  done
+
+  if [ "$domain_choice" = "2" ]; then
+    # Re-runs default to the configured domain (never an sslip.io host). The stored
+    # COOKIE_DOMAIN carries the dbot. sub-level, so strip it (repeatedly, healing a
+    # value a pre-fix re-run doubled) - else pressing Enter yields dbot.dbot.<domain>.
+    domain_prev=""
+    case "$prev_cookie_domain" in *.sslip.io|'') : ;; *) domain_prev="$prev_cookie_domain" ;; esac
+    while :; do case "$domain_prev" in dbot.*) domain_prev="${domain_prev#dbot.}" ;; *) break ;; esac; done
+    read -rp "Base domain (e.g. example.com)${domain_prev:+ [$domain_prev]}: " BASE_DOMAIN
+    BASE_DOMAIN="${BASE_DOMAIN:-$domain_prev}"
+    [ -n "$BASE_DOMAIN" ] || die "A domain is required for option 2."
+    # Everything the system serves lives under a dedicated dbot. sub-level: the login
+    # page and every bot. One wildcard covers them all, and the rest of <domain> - apex,
+    # other subdomains, AND the session cookie - stays entirely free.
+    BOT_DOMAIN_BASE="dbot.$BASE_DOMAIN"
+    COOKIE_DOMAIN="$BOT_DOMAIN_BASE"
+    AUTHELIA_HOST="auth.$BOT_DOMAIN_BASE"
+    vps_ip="$(detect_public_ip)" || vps_ip=""
+    info "Point ONE DNS record at this server${vps_ip:+ ($vps_ip)}:"
+    say  "    A   *.$BOT_DOMAIN_BASE   -> ${vps_ip:-<server IP>}   (covers the login page and every bot; leaves $BASE_DOMAIN free)"
+    read -rp "Press Enter once DNS is set (or to continue and set it later) ... " _
+    if [ -n "$vps_ip" ]; then
+      resolved="$(getent ahostsv4 "$AUTHELIA_HOST" 2>/dev/null | awk '{print $1; exit}')"
+      if [ "$resolved" = "$vps_ip" ]; then ok "$AUTHELIA_HOST resolves to $vps_ip."
+      else warn "Could not confirm $AUTHELIA_HOST -> $vps_ip (got '${resolved:-nothing}'). If DNS is still propagating, or sits behind a proxy/floating IP, this may be fine; TLS needs it to resolve to this server."; fi
+    fi
+  else
+    info "Detecting this server's public IPv4 ..."
+    vps_ip="$(detect_public_ip)" || vps_ip=""
+    [ -n "$vps_ip" ] || read -rp "Could not auto-detect. Enter this server's public IPv4: " vps_ip
+    read -rp "Public IP [$vps_ip]: " ip_in; vps_ip="${ip_in:-$vps_ip}"
+    case "$vps_ip" in *.*.*.*) : ;; *) die "Invalid IPv4: $vps_ip" ;; esac
+    dash_ip="$(printf '%s' "$vps_ip" | tr '.' '-')"
+    # sslip.io resolves any label chain, so the whole dbot. sub-level needs no record.
+    BOT_DOMAIN_BASE="dbot.$dash_ip.sslip.io"
+    COOKIE_DOMAIN="$BOT_DOMAIN_BASE"
+    AUTHELIA_HOST="auth.$BOT_DOMAIN_BASE"
+    ok "sslip.io hosts derived from $vps_ip (dotted subdomains of $COOKIE_DOMAIN)."
+    warn "sslip.io shares a global Let's Encrypt budget and is a Public-Suffix-List candidate - use a real domain for anything you keep."
+  fi
+
+  email_default="$(env_get ACME_EMAIL)"
+  read -rp "Contact email (Let's Encrypt + admin)${email_default:+ [$email_default]}: " ACME_EMAIL
+  ACME_EMAIL="${ACME_EMAIL:-$email_default}"
+  [ -n "$ACME_EMAIL" ] || die "An email is required."
+
+  prev_policy="$(env_get ACCESS_POLICY)"
+  mfa_default="Y"; [ "$prev_policy" = "one_factor" ] && mfa_default="N"
+  if [ "$mfa_default" = "Y" ]; then mfa_hint="[Y/n]"; else mfa_hint="[y/N]"; fi
+  read -rp "Require an authenticator code at login (MFA)? $mfa_hint: " mfa_in
+  mfa_in="${mfa_in:-$mfa_default}"
+  case "$mfa_in" in
+    [Nn]*)
+      ACCESS_POLICY="one_factor"
+      warn "Password-only login: the bots' web pages then open with the password alone. Re-run setup.sh to turn MFA back on."
+      ;;
+    *) ACCESS_POLICY="two_factor" ;;
+  esac
+
+  if [ "$RESET_PASSWORD" -eq 1 ]; then need_password=1
+  elif [ ! -f "$USERS_DB" ] || grep -q 'REPLACE_WITH_GENERATED_HASH' "$USERS_DB"; then need_password=1; fi
+fi
 
 if [ "$need_password" -eq 1 ]; then
   while :; do
@@ -290,6 +491,49 @@ if [ "$need_password" -eq 1 ]; then
   info "Hashing the admin password ..."
   ADMIN_HASH="$(gen_hash "$ADMIN_PW")"
   [ -n "$ADMIN_HASH" ] || die "Failed to generate the password hash."
+fi
+
+# ── Build before anything stops ───────────────────────────────────────────────
+# Compose prefers a variable of the shell to .env, so one left there must not differ from the answers.
+export HOST_DATA_DIR TZ="$TZ_VAL"
+if [ "$WEB" -eq 1 ]; then export AUTHELIA_HOST COOKIE_DOMAIN ACME_EMAIL BOT_DOMAIN_BASE ACCESS_POLICY; fi
+BUILD_COMMIT="$(git -c safe.directory='*' rev-parse HEAD 2>/dev/null || true)"; export BUILD_COMMIT
+if [ -n "$other_containers" ]; then
+  info "Preparing the new stack while the present one keeps running (this can take a few minutes) ..."
+  docker compose -f "$COMPOSE_FILE" build || die "docker compose build failed. The present stack was left as it is."
+  if [ "$WEB" -eq 1 ]; then
+    docker compose -f "$COMPOSE_FILE" pull -q caddy authelia || die "Could not download Caddy and Authelia. The present stack was left as it is."
+  fi
+fi
+
+# ── Changes ───────────────────────────────────────────────────────────────────
+lane_check
+
+mkdir -p "$HOST_DATA_DIR" || die "Could not create $HOST_DATA_DIR."
+# Own the bind root only (NOT -R): the manager fixes per-bot subtree ownership itself,
+# and a recursive chown on a re-run would steal a service-owned dir (e.g. Postgres uid 999).
+chown "$PUID:$PGID" "$HOST_DATA_DIR" || die "Could not chown $HOST_DATA_DIR to $PUID:$PGID."
+ok "Data dir ready: $HOST_DATA_DIR (root owned $PUID:$PGID; per-bot files chowned at deploy)"
+
+setup_firewall
+
+if [ "$WEB" -eq 1 ]; then
+  warn "Contabo's EXTERNAL firewall (web panel) is separate from this host. If enabled, open inbound 80 + 443 there too, or no certificate can be issued."
+
+  mkdir -p "$SECRETS_DIR"; chmod 700 "$SECRETS_DIR" 2>/dev/null || true
+  for name in $SECRET_NAMES; do
+    f="$SECRETS_DIR/$name"
+    if [ ! -s "$f" ]; then
+      info "Generating $name ..."
+      gen_secret > "$f"
+    fi
+    chmod 600 "$f" 2>/dev/null || true
+    [ -s "$f" ] || die "Secret $name is empty - generation failed. Try: docker run --rm $AUTHELIA_IMAGE authelia crypto rand --length 64 --charset alphanumeric"
+  done
+  ok "Authelia secrets present and non-empty (3)."
+fi
+
+if [ "$need_password" -eq 1 ]; then
   cat > "$USERS_DB" <<EOF
 # Single admin user for the bots' web pages behind Authelia. Generated by setup.sh.
 # 'password' is an argon2id hash; the user must stay in group 'admins'.
@@ -304,43 +548,30 @@ users:
 EOF
   chmod 600 "$USERS_DB" 2>/dev/null || true
   ok "Wrote $USERS_DB"
-else
+elif [ "$WEB" -eq 1 ]; then
   ok "Admin password already configured (use --reset-password to change it)."
 fi
 
 # Keep the locally-written admin hash from blocking future `git pull` updates.
 git -c safe.directory='*' update-index --skip-worktree authelia/users_database.yml 2>/dev/null || true
 
-# ── .env ──────────────────────────────────────────────────────────────────────
-if [ -n "$prev_cookie_domain" ] && [ "$prev_cookie_domain" != "$COOKIE_DOMAIN" ]; then
-  warn "Cookie domain changed ($prev_cookie_domain -> $COOKIE_DOMAIN): existing logins are invalidated and Caddy issues fresh certificates for the new hostnames. Old certs stay cached in the caddy_data volume (harmless); to fully reset TLS, run 'docker compose -f $COMPOSE_FILE down' and re-run this script."
+if [ "$WEB" -eq 1 ] && [ -n "$prev_cookie_domain" ] && [ "$prev_cookie_domain" != "$COOKIE_DOMAIN" ]; then
+  warn "Cookie domain changed ($prev_cookie_domain -> $COOKIE_DOMAIN): existing logins are invalidated and Caddy issues fresh certificates for the new hostnames. Old certs stay cached in the caddy_data volume (harmless)."
 fi
-cat > "$ENV_FILE" <<EOF
-HOST_DATA_DIR=$HOST_DATA_DIR
-AUTHELIA_HOST=$AUTHELIA_HOST
-COOKIE_DOMAIN=$COOKIE_DOMAIN
-ACME_EMAIL=$ACME_EMAIL
-TZ=$TZ_VAL
-BOT_DOMAIN_BASE=$BOT_DOMAIN_BASE
-ACCESS_POLICY=$ACCESS_POLICY
-EOF
-ok "Wrote $ENV_FILE"
+
+if [ -n "$other_containers" ]; then
+  info "Stopping the present stack (the bots keep running) ..."
+  # rm and not down: down also removes the networks, and a stopped bot needs them at its next start.
+  docker compose -f "$OTHER_COMPOSE" rm -s -f || die "The present stack could not be taken down, so the new one was not started. Re-run this script."
+  left="$(containers_of "$(project_of "$OTHER_COMPOSE")")" || die "Docker did not say whether the present stack is gone, so the new one was not started. Re-run this script."
+  [ -z "$left" ] || die "Containers of the present stack are left ($(xargs <<<"$left")), so the new one was not started. Re-run this script."
+fi
+write_env
 
 # ── Deploy ────────────────────────────────────────────────────────────────────
-# A recreate cuts short any database restore, dump, rescue or operation the manager is running. The running
-# container's own dbm asks it, so the probe speaks that image's transport; a manager that is not running has
-# nothing to cut short.
-lane_check() {
-  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx discordbotmanagerapp || return 0
-  local answer
-  answer="$(docker exec discordbotmanagerapp node -e "let b;try{b=JSON.parse(require('child_process').execSync('node /app/dist/cli/dbm.js api GET /api/manager/lanes --json',{encoding:'utf8',stdio:['ignore','pipe','ignore']}));}catch(e){process.exit(2);}if(!b||b.success!==true)process.exit(2);console.log(b.blocker||'');" 2>/dev/null)" \
-    || die "The manager did not say whether a database lane is running, so the stack was not recreated. Wait and re-run, or stop the manager first (docker stop discordbotmanagerapp) and re-run."
-  [ -z "$answer" ] || die "The stack was not recreated: $answer, and a recreate would cut it short. Re-run once it ends."
-}
-lane_check
 info "Starting the stack (the first build can take a few minutes) ..."
 deploy_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-BUILD_COMMIT="$(git -c safe.directory='*' rev-parse HEAD 2>/dev/null || true)" docker compose -f "$COMPOSE_FILE" up -d || die "docker compose up failed."
+docker compose -f "$COMPOSE_FILE" up -d || die "docker compose up failed, so the manager may not be running. Fix the error above and re-run this script."
 
 if [ "$need_password" -eq 1 ]; then
   # Authelia runs with watch: false and the users file is a bind mount, so a content
@@ -357,21 +588,27 @@ info "Waiting for containers to settle ..."
 sleep 6
 docker compose -f "$COMPOSE_FILE" ps || true
 
-info "Checking Caddy TLS issuance (up to 60s) ..."
-cert_state=0
-for _ in $(seq 1 12); do
-  logs="$(docker logs --since "$deploy_started_at" caddy 2>&1)"
-  # Herestrings, not printf|grep: grep -q exits at the first match and a large
-  # $logs would give printf EPIPE, failing the pipeline under pipefail.
-  if grep -qiE 'certificate obtained successfully|obtaining certificate' <<<"$logs"; then cert_state=1; break; fi
-  if grep -qiE 'could not get certificate|failed to obtain certificate|too many certificates already issued|no solvers available' <<<"$logs"; then cert_state=2; break; fi
-  sleep 5
-done
-case "$cert_state" in
-  1) ok "Caddy is obtaining / has obtained TLS certificates." ;;
-  2) warn "Caddy reported a certificate problem - run 'docker logs caddy'. Usual causes: 80/443 blocked by Contabo's external firewall, or DNS not pointing here." ;;
-  *) warn "No certificate result yet (issuance can take a little longer). Check later with 'docker logs caddy'." ;;
-esac
+if [ "$WEB" -eq 0 ]; then
+  check_services
+  cat <<EOF
+
+${c_grn}${c_bold}Done.${c_off}
+
+  Open the manager: ssh to this server, then \`cd $SCRIPT_DIR && sudo ./dbm.sh\`
+  Bots' web pages : none on the internet. A bot's page answers only on this server itself (127.0.0.1).
+
+  Reminders:
+EOF
+  if [ -n "$other_containers" ]; then
+    say "    - A bot installed earlier shows its old web address, which no longer opens, until its next Update or Build."
+    say "    - This script closed no port. If nothing else on this server uses 80 and 443, close them:"
+    say "      sudo ufw delete allow 80/tcp; sudo ufw delete allow 443/tcp; sudo ufw delete allow 443/udp"
+  fi
+  say "    - Reconfigure any time (including adding web pages): sudo ./setup.sh"
+  exit 0
+fi
+
+check_certificate
 
 # ── Admin TOTP device (registered server-side - no email round-trip) ─────────
 # Authelia gates in-UI device registration behind an emailed one-time code and this
@@ -419,6 +656,8 @@ if [ "$ACCESS_POLICY" = "two_factor" ]; then
   fi
 fi
 
+check_services caddy authelia
+
 if [ "$ACCESS_POLICY" = "two_factor" ]; then
   login_line="admin  +  your password  +  the 6-digit code from your authenticator"
   if [ -n "$totp_uri" ]; then
@@ -443,5 +682,6 @@ $mfa_line
   Reminders:
     - If TLS fails: open inbound 80 + 443 in Contabo's external firewall panel (separate from this host).
 $( [ "$domain_choice" = "2" ] && printf '    - One DNS A record covers it all: the wildcard *.dbot. -> this server (the login page and every bot live under it). No apex *. record, no other records.\n' )
-    - Reconfigure any time (including switching domain mode): sudo ./setup.sh
+    - Reconfigure any time (including switching domain mode, or turning web pages off): sudo ./setup.sh
 EOF
+if [ -n "$other_containers" ]; then say "    - A bot installed earlier gets its web address at its next Update or Build."; fi

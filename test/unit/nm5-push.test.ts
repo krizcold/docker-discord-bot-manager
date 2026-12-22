@@ -170,6 +170,16 @@ describe('O6 Push', () => {
     h.reseed = { success: false, error: 'the safety dump folder is full' };
     expect((await push('a', CODE)).text.endsWith(' Rejoining as a copy did not start: the safety dump folder is full; press Rejoin as a copy.')).toBe(true);
   });
+  it('NM83: the rejoin refusal is logged', async () => {
+    h.reseed = { success: false, error: 'the safety dump folder is full' };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await push('a', CODE);
+      expect(warn.mock.calls.map(c => String(c[0]))).toContainEqual(expect.stringMatching(/^\[Switch\] .+: rejoining as a copy of win\.example did not start: the safety dump folder is full$/));
+    } finally {
+      warn.mockRestore();
+    }
+  });
   it('P20: Push while one runs', async () => {
     await containerManager.withExternalBotOp('a', 'push', async () => {
       expect((await push('a', CODE)).text).toBe(`Operation 'push' is running on this bot; wait for it to finish${NOTHING}`);

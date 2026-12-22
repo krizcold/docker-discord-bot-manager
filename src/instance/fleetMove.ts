@@ -668,6 +668,7 @@ export async function pushMain(botId: string, moveCode: string, confirm: boolean
       const fresh = containerManager.getBot(botId);
       if (!fresh) return first;
       const re = await fleetReplica.reseedStalePrimary(fresh, joinTextOf(code), fresh.fleetDb?.replication?.publicHost, fresh.fleetDb?.replication?.hostPort, false, { dumpDone: !!safetyDump, ...(safetyDump ? { safetyDump } : {}) });
+      if (!re.success) console.warn(`[Switch] ${fresh.displayName}: rejoining as a copy of ${code.machine} did not start: ${re.error}`);
       return re.success ? first : { ...first, text: `${first.text} Rejoining as a copy did not start: ${re.error}; press Rejoin as a copy.` };
     },
   };

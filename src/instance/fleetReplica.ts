@@ -608,10 +608,12 @@ function replicaRecordFor(instance: InstanceConfig, intake: ValidatedIntake): Fl
   // The volume the last Remove replica left is reused while it exists and is not kept data; the provision asks before clearing it.
   const leftVolumes = containerManager.replicaVolumesLeft(instance);
   const last = leftVolumes[leftVolumes.length - 1]?.volume;
-  const reuse = last && dockerClient.volumeState(last) === 'exists' && !containerManager.keptVolumeReason(last) ? last : null;
+  // A main that was a taken-over copy holds its database in the copy's volume, which the retire removes.
+  const own = instance.fleetDb?.volume;
+  const reuse = last && last !== own && dockerClient.volumeState(last) === 'exists' && !containerManager.keptVolumeReason(last) ? last : null;
   return {
     containerName,
-    volume: reuse ?? (containerManager.keptVolumeReason(plain) ? `${plain}-${stampOf(Date.now())}` : plain),
+    volume: reuse ?? (plain === own || containerManager.keptVolumeReason(plain) ? `${plain}-${stampOf(Date.now())}` : plain),
     slot: slotNameFor(instance),
     primaryHost: intake.join.host,
     primaryPort: intake.join.port,

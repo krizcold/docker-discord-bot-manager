@@ -18,6 +18,8 @@ const pg = vi.hoisted(() => ({
   primary: '7001|3|0/3000000|',
   gen: '',
   genArgs: [] as string[],
+  volumes: [] as string[],
+  seeded: '',
 }));
 
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => {
@@ -58,7 +60,8 @@ vi.mock('child_process', async (importOriginal) => {
     const sql = args.join(' ');
     if (args[0] === 'inspect') return cb(null, 'true\n', '');
     if (args[0] === 'volume' && args[1] === 'inspect') {
-      return args[args.length - 1].endsWith('-fleet-postgres-replica-data') ? cb(new Error('fail'), '', 'Error: No such volume') : cb(null, '[]', '');
+      const name = args[args.length - 1];
+      return !pg.volumes.includes(name) && name.includes('-fleet-postgres-replica-data') ? cb(new Error('fail'), '', 'Error: No such volume') : cb(null, '[]', '');
     }
     if (sql.includes('ALTER SYSTEM SET default_transaction_read_only = on')) { pg.events.push('fence'); return cb(null, '0\n', ''); }
     if (sql.includes('ALTER SYSTEM RESET')) { pg.events.push('lift'); return cb(null, '', ''); }
@@ -81,6 +84,7 @@ vi.mock('child_process', async (importOriginal) => {
     child.kill = () => true;
     const isDump = args.includes('pg_dump');
     if (isDump) pg.events.push('dump');
+    if (args.includes('pg_basebackup')) { pg.events.push('seed'); pg.seeded = args.find(a => a.includes('-fleet-postgres-replica-data'))?.split(':')[0] ?? ''; }
     const identify = args.includes('IDENTIFY_SYSTEM');
     if (identify) pg.events.push('identify');
     const gen = !identify && args.includes('-At') && args.some(a => a.includes('smdb_manager.generation'));
@@ -93,7 +97,11 @@ vi.mock('child_process', async (importOriginal) => {
     return child;
   });
   const execFileSync = (cmd: string, args: string[], opts: any) => {
-    if (cmd === 'docker' && args[0] === 'volume' && args[1] === 'inspect' && args[args.length - 1].endsWith('-fleet-postgres-replica-data')) throw new Error('Error: No such volume');
+    if (cmd === 'docker' && args[0] === 'volume' && args[1] === 'inspect' && args[args.length - 1].includes('-fleet-postgres-replica-data')) {
+      const name = args[args.length - 1];
+      if (pg.volumes.includes(name)) return '[]';
+      throw new Error('Error: No such volume');
+    }
     return real.execFileSync(cmd, args, opts);
   };
   const fencedExecFile = (await import('./fence-fake')).withFence(execFile as any);
@@ -119,6 +127,8 @@ beforeEach(() => {
   pg.local = '7001|2';
   pg.primary = '7001|3|0/3000000|';
   pg.gen = '';
+  pg.volumes = [];
+  pg.seeded = '';
   fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {
     a: { id: 'a', displayName: 'a', status: 'stopped', sourceUrl: 'https://example.invalid/fake/app', fleetDb: primary, fleetBackup: { enabled: false, hour: 4, keep: 7 } },
   } }, null, 2));
@@ -240,5 +250,31 @@ describe('R23-J3: the stale-primary re-seed compares the pasted primary with thi
     const bot = await settled();
     expect(pg.events).not.toContain('retire');
     expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/this database's identity could not be read/);
+  });
+});
+
+describe('NM83: a main that was a taken-over copy rejoins as a copy in a new volume after its push', () => {
+  const OWN = 'a-fleet-postgres-replica-data';
+  const takenOver = (over: Record<string, unknown> = {}) => {
+    fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {
+      a: { id: 'a', displayName: 'a', sanitizedName: 'a', status: 'stopped', sourceUrl: 'https://example.invalid/fake/app', fleetDb: { containerName: 'a-fleet-postgres-replica', user: 'app', db: 'app', volume: OWN }, fleetBackup: { enabled: false, hour: 4, keep: 7 }, ...over },
+    } }, null, 2));
+    pg.volumes = [OWN];
+    pg.primary = '9009|1|0/3000000|';
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n1\n';
+    pushedTo('primary.invalid', { phase: 'done' });
+  };
+  const asTheHook = () => reseedStalePrimary(containerManager.getBot('a')!, codeOf({}), undefined, undefined, false, { dumpDone: true, safetyDump: 'pre-push-x.dump' });
+  it.each([
+    ['its own volume holds the plain copy name', {}],
+    ['the volume Remove replica left last is its own', { fleetDbReplicaKept: [{ volume: OWN, removedAt: '2026-12-01T00:00:00Z', held: 'cleared' }] }],
+  ])('%s: the re-seed starts without a confirm and seeds a stamped volume after the retire', async (_n, over) => {
+    takenOver(over);
+    const r = await asTheHook();
+    expect(r).toEqual({ success: true, started: true });
+    await settled();
+    expect(pg.events).toContain('retire');
+    expect(pg.events.indexOf('retire')).toBeLessThan(pg.events.indexOf('seed'));
+    expect(pg.seeded).toMatch(/^a-fleet-postgres-replica-data-./);
   });
 });

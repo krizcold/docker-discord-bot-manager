@@ -36,8 +36,8 @@ export interface CompanionDbSpec {
     url: string;
     /**
      * Backend selector the app reads, e.g. DATA_BACKEND=postgres. Operator-set:
-     * the install wizard owns the field, and the companion lifecycle never
-     * authors it. It reads it as the provisioning gate (against the merged env
+     * a new install stores `value` unless the create names another, the install
+     * wizard owns the field, and the companion lifecycle never authors it. It reads it as the provisioning gate (against the merged env
      * view) and re-asserts it in the ENV STORE ONLY when the operator's switch
      * adopts a copy they promoted, so on an adopted node it reaches the
      * container through the app's own store rather than the compose; the deployed compose carries it only where
@@ -121,6 +121,14 @@ function smdbWizardFields(): WizardEnvVar[] {
   return [
     {
       ...base,
+      group: undefined,
+      key: 'DEVS',
+      displayLabel: 'Devs',
+      description: "Discord user ids of the bot's devs; put a comma between two ids. A dev opens the bot's System panels in Discord, to update the bot and its modules and to change its settings and data. A dev also needs the Administrator permission in the bot's main server (GUILD_ID). Blank: nobody can open those panels in Discord.",
+      list: true,
+    },
+    {
+      ...base,
       key: 'FLEET_SHARD_COUNT',
       displayLabel: 'Fleet Shard Count',
       description: "Total shards across all machines. Blank = Discord's recommended count. Changing it reshards the whole bot; on a database bot, machines whose value did not change follow the database.",
@@ -176,15 +184,16 @@ function smdbWizardFields(): WizardEnvVar[] {
       key: 'NODE_NAME',
       displayLabel: 'Node Name',
       description: "A friendly name for this instance in the Fleet view (e.g. 'yundera', 'home-pc').",
-      groupHelp: 'Run one bot identity across several machines. A single standalone bot needs no changes here.',
+      groupHelp: 'Data Backend is where the bot keeps its data. The other settings are for one bot identity on several machines; a bot on one machine leaves them as they are.',
     },
     {
       ...base,
       key: smdbDbEnv.mode.key,
       displayLabel: 'Data Backend',
-      description: 'file keeps data in simple per-instance JSON files (the default). postgres uses a central database, for multi-machine fleets and big bots.',
-      defaultValue: 'file',
-      options: [{ value: 'file' }, { value: smdbDbEnv.mode.value }],
+      description: "postgres keeps the data in a database. With a blank Database URL the manager makes that database on this server, takes hourly backups of it and can restore one. file keeps the data in JSON files in the bot's data folder: no database, and none of those backups.",
+      defaultValue: smdbDbEnv.mode.value,
+      unsetValue: 'file',
+      options: [{ value: smdbDbEnv.mode.value }, { value: 'file' }],
       advanced: true,
     },
     {

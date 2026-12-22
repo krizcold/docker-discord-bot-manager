@@ -930,12 +930,22 @@ export class InstallWizard {
         ...wrap(`Compose name: ${a.sanitizedName}${note}`, inner, pad),
         ...(this.reuseText ? wrap(this.reuseText, inner, pad) : []),
         ...(this.envsOffered() ? [`${pad}Ctrl+L loads them.`] : []),
+        ...(a.reuseAvailable ? this.earlierDefaultLines(inner, pad) : []),
       ];
     }
     const lines = [`${pad}Compose name: ${namePreview(name)}`];
     if (st.kind === 'checking' && st.name === name) lines.push(`${pad}Checking the name.`);
     if (st.kind === 'failed' && st.name === name) lines.push(...wrap(st.text, inner, pad));
     return lines;
+  }
+
+  /** A kept folder may come from a bot that ran on the value the app takes when the key is not stored. */
+  private earlierDefaultLines(inner: number, pad: string): string[] {
+    return this.rows.flatMap((row) => {
+      const h = row.hint;
+      if (!h?.unsetValue || row.value.text === h.unsetValue) return [];
+      return wrap(`If the earlier bot ran on ${h.unsetValue}, choose ${h.unsetValue} under ${h.label || h.displayLabel || h.key}, or this bot will not use that data.`, inner, pad);
+    });
   }
 
   private rowLines(row: EnvRow, inner: number): Line[] {

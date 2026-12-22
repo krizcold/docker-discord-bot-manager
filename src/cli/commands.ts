@@ -6,6 +6,7 @@
 import { Client, CliResponse, SocketError } from './client';
 import { emit, printJson, fail, table, jsonMode, EXIT_OK, EXIT_ERR, EXIT_TIMEOUT, EXIT_USAGE } from './output';
 import { flagStr, flagInt } from './args';
+import { keptVolumeText, readKeptVolume } from './keptvolume';
 import { waitForEvent, pollUntil, WaitTimeoutError } from './waiter';
 
 interface Ctx {
@@ -48,6 +49,7 @@ function deleteHuman(body: unknown, keepData: boolean, keepEnv: boolean): void {
   if (dumps && typeof dumps.count === 'number') msg += `; its ${dumps.count} database ${dumps.count === 1 ? 'dump stays' : 'dumps stay'} in the manager's ${String(dumps.folder)} folder`;
   if (!keepEnv) msg += b.envDeleted === true ? '; environment values deleted' : '; deleting the environment values could not be confirmed';
   else if (b.vaulted === true) msg += '; environment values copied to the vault';
+  msg += keptVolumeText(readKeptVolume(b.dbVolumeKept), keepEnv);
   if (typeof b.warning === 'string' && b.warning) msg += `. ${b.warning}`;
   process.stdout.write(`${msg}\n`);
 }

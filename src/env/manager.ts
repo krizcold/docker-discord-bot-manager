@@ -667,7 +667,10 @@ function isEnvRequired(key: string, comment: string): boolean {
 }
 
 const SOURCE_SCAN_EXTS = new Set(['.js', '.ts', '.jsx', '.tsx', '.mjs', '.cjs', '.py', '.java', '.kt', '.go', '.rs', '.cs']);
-const SOURCE_SCAN_SKIP = new Set(['node_modules', 'dist', 'build', 'target', 'venv', '.venv', '__pycache__', 'bin', 'obj', 'vendor']);
+const SOURCE_SCAN_SKIP = new Set(['node_modules', 'dist', 'build', 'target', 'venv', '.venv', '__pycache__', 'bin', 'obj', 'vendor', 'test', 'tests', '__tests__']);
+// Only at the root: deeper down, mutation is an ordinary source folder (GraphQL).
+const SOURCE_SCAN_SKIP_AT_ROOT = new Set(['mutation']);
+const SOURCE_SCAN_TEST_FILE = /\.(test|spec)\.[^.]+$/;
 const SOURCE_SCAN_FILE_CAP = 400;
 
 // Common process-level vars that are not bot configuration; excluded from scan results.
@@ -688,10 +691,10 @@ function walkSourceFiles(root: string): { files: string[]; seen: number } {
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (!SOURCE_SCAN_SKIP.has(entry.name) && !entry.name.startsWith('.')) {
+        if (!SOURCE_SCAN_SKIP.has(entry.name) && !(dir === root && SOURCE_SCAN_SKIP_AT_ROOT.has(entry.name)) && !entry.name.startsWith('.')) {
           stack.push(path.join(dir, entry.name));
         }
-      } else if (SOURCE_SCAN_EXTS.has(path.extname(entry.name))) {
+      } else if (SOURCE_SCAN_EXTS.has(path.extname(entry.name)) && !SOURCE_SCAN_TEST_FILE.test(entry.name)) {
         seen++;
         if (out.length < SOURCE_SCAN_FILE_CAP) out.push(path.join(dir, entry.name));
       }

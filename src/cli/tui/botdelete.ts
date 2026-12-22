@@ -1,4 +1,5 @@
 import { Bot, botName, deleteBot, DeleteAnswer, DeleteDone, DeleteFlag } from './api';
+import { keptVolumeText } from '../keptvolume';
 import { Dialog, DialogKey } from './dialog';
 import { wrap } from './install';
 import type { Session } from './session';
@@ -65,6 +66,7 @@ export function deleteDoneText(done: DeleteDone, keepData: boolean, keepEnv: boo
   if (done.dbDumpsKept) msg += `; its ${done.dbDumpsKept.count} database ${done.dbDumpsKept.count === 1 ? 'dump stays' : 'dumps stay'} in the manager's ${done.dbDumpsKept.folder} folder`;
   if (!keepEnv) msg += done.envDeleted ? '; environment values deleted' : '; deleting the environment values could not be confirmed';
   else if (done.vaulted) msg += '; environment values copied to the vault';
+  msg += keptVolumeText(done.dbVolumeKept, keepEnv);
   if (done.warning) msg += `. ${done.warning}`;
   return msg;
 }

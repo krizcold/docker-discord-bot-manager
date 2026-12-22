@@ -46,6 +46,8 @@ export interface EnvFieldMeta {
    * so the browser never matches an env key by spelling.
    */
   semantic?: 'db-dsn';
+  /** What the app runs on while the key is not stored, when a new install starts on another value (defaultValue). */
+  unsetValue?: string;
   /** Why this row has no effect on this deployment; the row renders read-only and is never saved. */
   inactive?: string;
 }
@@ -336,7 +338,7 @@ export function buildBotEnvList(
       description: keepEditable ? `${d.inactive} ${d.description}`.trim() : d.description,
       required: d.required,
       sensitive,
-      value: sensitive ? '' : (isSet ? stored[d.key] : d.defaultValue),
+      value: sensitive ? '' : (isSet ? stored[d.key] : d.unsetValue ?? d.defaultValue),
       isSet,
       ...unreadable(d.key),
     });

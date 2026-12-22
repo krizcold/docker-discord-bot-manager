@@ -23,6 +23,7 @@ import * as fleetReplica from '../../instance/fleetReplica';
 import * as fleetJoin from '../../instance/fleetJoin';
 import * as fleetCopyWatch from '../../instance/fleetCopyWatch';
 import { isBackendUrlList, isMoveCode } from '../../config/joinCode';
+import { readDatabaseUrl } from '../../config/databaseUrl';
 import * as fleetSwitch from '../../instance/fleetSwitch';
 import * as fleetMove from '../../instance/fleetMove';
 import * as maintenance from '../../instance/maintenance';
@@ -31,7 +32,7 @@ import { memorySendState } from '../../instance/memorySend';
 import * as migrate from '../../instance/migrate';
 import * as keptData from '../../instance/keptData';
 import * as dbImage from '../../instance/dbImage';
-import { isDigestRef } from '../../instance/dbImagePin';
+import { containerState, isDigestRef } from '../../instance/dbImagePin';
 import { loadVault, readVault, saveVault, vaultFileBroken } from './vault';
 import { getDeploymentInfo, setDeploymentMode, getDeploymentMode, DeploymentModeForcedError } from '../../casaos/detector';
 import { broadcastToClients } from '../server';
@@ -446,6 +447,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       // bot are kept as separate recoverable versions. Saved before deleteBot
       // for crash-safety, rolled back if the deletion fails.
       let savedGroupId: string | null = null;
+      let loadEnvs = false;
       if (keepEnv) {
         // A corrupt store would vault NOTHING, and undecryptable values would
         // vault as empty strings, while the deletion goes on to destroy the
@@ -487,6 +489,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
             });
             saveVault(vault);
             savedGroupId = groupId;
+            loadEnvs = containerManager.sameNameInstallReusesDb(bot, envVars);
           }
         } catch (err) {
           // A failed vault write on the lane that promises preservation must
@@ -516,6 +519,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         }
       };
 
+      const dbUrlKey = findAppCapabilities(bot.sourceUrl)?.companionDb?.env.url;
+      const dbPassword = bot.fleetDb?.password || (dbUrlKey ? urlPassword(envManager.getEnvVars(req.params.id)[dbUrlKey]) : '');
       const envCopies = containerManager.botEnvCopies(req.params.id);
       let success: boolean;
       const notes: string[] = [];
@@ -532,11 +537,19 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }
 
       const envDeleted = !keepEnv && envCopies.every(p => !fs.existsSync(p));
+      const dbVolume = keepData ? bot.fleetDb?.volume : undefined;
+      const dbVolumeState = dbVolume ? dockerClient.volumeState(dbVolume) : 'absent';
+      if (!keepEnv && dbVolumeState !== 'absent' && dbUrlKey && dbPassword) {
+        const { envs } = recoverableEnvs(bot.sanitizedName, containerManager.getAllBots(), bot.sourceUrl);
+        const recovered = Object.fromEntries(envs.map(e => [e.key, e.value]));
+        loadEnvs = urlPassword(recovered[dbUrlKey]) === dbPassword && containerManager.sameNameInstallReusesDb(bot, recovered);
+      }
       broadcastToClients(wss, 'bot:deleted', { id: req.params.id });
       res.json({
         success: true, vaulted: savedGroupId !== null, envDeleted,
         ...(keptDataDir ? { keptDataDir } : {}),
         ...(dbDumps > 0 ? { dbDumpsKept: { count: dbDumps, folder: `backups/${req.params.id}/fleet-postgres` } } : {}),
+        ...(dbVolumeState !== 'absent' ? { dbVolumeKept: { volume: dbVolume, confirmed: dbVolumeState === 'exists', loadEnvs } } : {}),
         ...(notes.length > 0 ? { warning: notes.join(' ') } : {}),
       });
     } catch (error) {
@@ -1337,6 +1350,13 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }
       if (isMoveCode(target)) {
         res.json({ success: true, ok: false, notTested: true, error: "This is a move code, not a database address; paste it into Push the main on the Database screen of the machine that holds the main." });
+        return;
+      }
+
+      const managedDb = bot.fleetDb?.containerName || `${bot.sanitizedName}-fleet-postgres`;
+      if (findAppCapabilities(bot.sourceUrl)?.companionDb && readDatabaseUrl(target).addresses[0]?.host === managedDb.toLowerCase()
+        && await containerState(managedDb) === 'missing') {
+        res.json({ success: true, ok: false, notTested: true, error: "This is the bot's own database, and it is not running: the next Build starts it. Save, then press B Build." });
         return;
       }
 
@@ -2322,14 +2342,25 @@ function installSourceFor(sourceId: string | undefined, imageRef: string | undef
   return { sourceUrl: source.url, sourceType: 'git' };
 }
 
+/** The password in a database URL, or '' when there is none to read. */
+function urlPassword(url: string | undefined): string {
+  try {
+    return decodeURIComponent(new URL(url || '').password);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Env values recoverable for a name: the newest deleted-bot vault group with
  * that sanitized name, then the CasaOS compose file left at
  * /DATA/AppData/casaos/apps/<sanitizedName>/docker-compose.yml. Vault entries
  * win over compose when the same key exists in both; the keys the manager
- * injects are left out.
+ * injects are left out. When the newest group chose the managed database but
+ * never got its URL (its build failed), the URL comes from the newest older
+ * group that has it.
  */
-function recoverableEnvs(name: string, existingInstances: InstanceConfig[]): {
+function recoverableEnvs(name: string, existingInstances: InstanceConfig[], sourceUrl: string | null | undefined): {
   envs: Array<{ key: string; value: string; sensitive: boolean; source: 'vault' | 'compose' }>;
   sources: { vault: number; compose: number };
   vaultBroken: boolean;
@@ -2340,11 +2371,18 @@ function recoverableEnvs(name: string, existingInstances: InstanceConfig[]): {
 
   const fromVault: Record<string, string> = {};
   const vaultLoad = readVault();
-  const matchingGroup = vaultLoad.config.deletedBots
+  const groups = vaultLoad.config.deletedBots
     .filter(g => g.sanitizedName === targetSanitized)
-    .sort((a, b) => b.deletedAt - a.deletedAt)[0];
-  for (const entry of matchingGroup?.entries || []) {
+    .sort((a, b) => b.deletedAt - a.deletedAt);
+  for (const entry of groups[0]?.entries || []) {
     fromVault[entry.key] = entry.value;
+  }
+  const dbEnv = findAppCapabilities(sourceUrl)?.companionDb?.env;
+  const onDatabase = !dbEnv?.mode || (fromVault[dbEnv.mode.key] || '').trim().toLowerCase() === dbEnv.mode.value;
+  if (dbEnv && groups.length > 0 && onDatabase && !(fromVault[dbEnv.url] || '').trim()) {
+    const managedUrl = groups.flatMap(g => g.entries).find(e => e.key === dbEnv.url
+      && readDatabaseUrl(e.value).addresses[0]?.host === `${targetSanitized}-fleet-postgres`)?.value;
+    if (managedUrl) fromVault[dbEnv.url] = managedUrl;
   }
 
   const dataRoot = process.env.DATA_ROOT || '/DATA';
@@ -2407,7 +2445,7 @@ export function createValidationRoutes(): Router {
       const { uniqueName, conflicts, existingInstances, source } = target;
       const names = resolveNames(uniqueName);
       const reuse = checkFolderReuse(names.sanitizedName, existingInstances, source);
-      const recoverable = recoverableEnvs(uniqueName, existingInstances);
+      const recoverable = recoverableEnvs(uniqueName, existingInstances, source?.sourceUrl);
       const envsAvailable: boolean | 'unknown' = recoverable.envs.length > 0 ? true : recoverable.vaultBroken ? 'unknown' : false;
 
       res.json({ valid: true, errors: [], ...names, ...reuse, envsAvailable, conflicts, adjusted: uniqueName !== name, requestedName: name });
@@ -2441,7 +2479,7 @@ export function createValidationRoutes(): Router {
         res.json({ success: false, error: err instanceof Error ? err.message : String(err), envs: [] });
         return;
       }
-      res.json({ success: true, name: target.uniqueName, ...recoverableEnvs(target.uniqueName, target.existingInstances) });
+      res.json({ success: true, name: target.uniqueName, ...recoverableEnvs(target.uniqueName, target.existingInstances, target.source?.sourceUrl) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error), envs: [] });
     }

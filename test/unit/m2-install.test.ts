@@ -16,6 +16,7 @@ vi.setConfig({ testTimeout: 20_000 });
 const UP = '\u001B[A';
 const DOWN = '\u001B[B';
 const LEFT = '\u001B[D';
+const RIGHT = '\u001B[C';
 const ESC = '\u001B';
 const ENTER = '\r';
 const TAB = '\t';
@@ -318,6 +319,30 @@ describe('m2 name check', () => {
     expect(flat(v.frame())).toContain('A data folder kept under this name may hold edited copies of these files, so they start off');
     await v.press(' ');
     expect(v.frame()).toContain('[x] /app/config.json');
+    v.unmount();
+  });
+});
+
+describe('NM87 a kept data folder and the new default backend', () => {
+  const backend = envVar({ key: 'DATA_BACKEND', displayLabel: 'Data Backend', defaultValue: 'postgres', unsetValue: 'file', options: [{ value: 'postgres' }, { value: 'file' }] });
+  const HINT = 'If the earlier bot ran on file, choose file under Data Backend, or this bot will not use that data.';
+
+  it('says so while the form is on the new default, and not once file is chosen', async () => {
+    const f = base()
+      .on('GET', '/api/sources/s1/envs', repoEnvs({ vars: [backend] }))
+      .on('GET', NAME_PATH('coolbot'), nameOk('coolbot', { reuseAvailable: true, keptSource: 'acme/coolbot' }));
+    const v = await openForm(f);
+    await v.until(HINT);
+    await v.press(TAB, TAB, RIGHT);
+    await v.until('< file >');
+    expect(flat(v.frame())).not.toContain('If the earlier bot ran on file');
+    v.unmount();
+  });
+
+  it('says nothing without a kept folder', async () => {
+    const v = await openForm(base().on('GET', '/api/sources/s1/envs', repoEnvs({ vars: [backend] })));
+    await v.until('< postgres >');
+    expect(flat(v.frame())).not.toContain('If the earlier bot ran on file');
     v.unmount();
   });
 });

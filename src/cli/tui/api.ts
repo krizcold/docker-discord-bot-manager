@@ -1,4 +1,5 @@
 import { Client, CliResponse } from '../client';
+import { KeptVolume, readKeptVolume } from '../keptvolume';
 import { waitForEvent, WaitTimeoutError } from '../waiter';
 
 export interface Bot {
@@ -636,6 +637,7 @@ export interface DeleteDone {
   envDeleted: boolean;
   keptDataDir?: string;
   dbDumpsKept?: { count: number; folder: string };
+  dbVolumeKept?: KeptVolume;
   /** What the delete left for another machine's operator (deleteBot's notes, R24). */
   warning?: string;
 }
@@ -661,6 +663,7 @@ export async function deleteBot(client: Client, botId: string, keepData: boolean
     return { ok: false, text };
   }
   const dumps = b.dbDumpsKept as { count?: unknown; folder?: unknown } | undefined;
+  const dbVolumeKept = readKeptVolume(b.dbVolumeKept);
   return {
     ok: true,
     value: {
@@ -668,6 +671,7 @@ export async function deleteBot(client: Client, botId: string, keepData: boolean
       envDeleted: b.envDeleted === true,
       ...(typeof b.keptDataDir === 'string' && b.keptDataDir ? { keptDataDir: b.keptDataDir } : {}),
       ...(dumps && typeof dumps.count === 'number' && typeof dumps.folder === 'string' ? { dbDumpsKept: { count: dumps.count, folder: dumps.folder } } : {}),
+      ...(dbVolumeKept ? { dbVolumeKept } : {}),
       ...(typeof b.warning === 'string' && b.warning ? { warning: b.warning } : {}),
     },
   };
@@ -923,6 +927,7 @@ export interface EnvHint {
   group?: string;
   groupHelp?: string;
   placeholder?: string;
+  unsetValue?: string;
   inputType?: 'number';
   min?: number;
   max?: number;

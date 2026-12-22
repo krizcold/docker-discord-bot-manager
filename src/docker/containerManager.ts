@@ -698,10 +698,13 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
     console.log(`[ContainerManager] Instance ${instanceId} detected: type=${detection.type}, hasCompose=${detection.hasCompose}`);
   }
 
+  const mode = findAppCapabilities(source.url)?.companionDb?.env.mode;
+  const envVars = { ...(mode ? { [mode.key]: mode.value } : {}), ...request.envVars };
+
   // Create-time env goes through the store so sensitive values land encrypted;
   // the record keeps only the non-sensitive keys.
-  if (request.envVars && Object.keys(request.envVars).length > 0) {
-    envManager.setEnvVars(instanceId, request.envVars);
+  if (Object.keys(envVars).length > 0) {
+    envManager.setEnvVars(instanceId, envVars);
   }
 
   const instance: InstanceConfig = {
@@ -715,7 +718,7 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
     status: 'stopped',
     containerIds: [],
     updateToken,
-    envVars: withoutSensitiveKeys(request.envVars),
+    envVars: withoutSensitiveKeys(envVars),
     botType: detection?.type,
     hasDatabase: detection?.hasDatabase,
     databases: detection?.databases,
@@ -6235,7 +6238,9 @@ export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigr
     // install) locks the app out of that database.
     const state = dockerClient.volumeState(volume);
     if (state === 'exists') {
-      throw new Error(`The database volume ${volume} already exists (an earlier install under this name kept it), and a new password would not open it. Put that install's database URL back into ${spec.env.url}, or remove the volume by hand if it holds nothing to keep`);
+      const kept = `The database volume ${volume} already exists (an earlier install under this name kept it), and a new password would not open it.`;
+      if (opts.forMigrate) throw new Error(`${kept} Put that install's database URL back into ${spec.env.url}, or remove the volume by hand if it holds nothing to keep`);
+      throw new Error(`${kept} To use that database, put that install's Database URL back: on the bot screen press E Env, go to ${spec.env.url}, press Tab to move from the name to its value (the bottom line then shows Ctrl+P Vault), press Ctrl+P and pick the URL from the vault, where a Delete that kept the environment values put it. Save, and answer Y when it asks to save anyway: the database is not running before a build, so the manager cannot test it yet. Then press B Build. An install form filled with Ctrl+L (Load envs) on the Name field has it from the start. To begin with an empty database, install the bot under another name; remove the volume by hand only if it holds nothing to keep`);
     }
     if (state === 'unknown') {
       throw new Error(`Docker did not say whether the database volume ${volume} exists, so the manager can't confirm a new database password is safe to mint; try again`);
@@ -6265,6 +6270,17 @@ export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigr
 
   if (!instance.fleetDb) stampFleetDb(instance, { containerName, user: spec.user, db: spec.database, volume });
   return { containerName, volume, password, user: instance.fleetDb!.user, db: instance.fleetDb!.db };
+}
+
+/** Whether an install under the same name, given these stored env values, opens this instance's managed database again. */
+export function sameNameInstallReusesDb(instance: InstanceConfig, env: Record<string, string>): boolean {
+  const spec = findAppCapabilities(instance.sourceUrl)?.companionDb;
+  if (!spec || !instance.fleetDb) return false;
+  if (spec.env.mode && (env[spec.env.mode.key] || '').trim().toLowerCase() !== spec.env.mode.value) return false;
+  const url = (env[spec.env.url] || '').trim();
+  if (!url || isJoinCode(url) || isBackendUrlList(url)) return false;
+  return instance.fleetDb.volume === `${instance.sanitizedName}-fleet-postgres-data`
+    && readDatabaseUrl(url).addresses[0]?.host === `${instance.sanitizedName}-fleet-postgres`;
 }
 
 /** Persist the fleetDb record on the instance, in-memory and in the registry (the URL lives only in the encrypted env store). */

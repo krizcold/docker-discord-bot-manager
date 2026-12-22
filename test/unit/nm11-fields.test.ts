@@ -12,7 +12,7 @@ const row = (k: string) => fields().find(f => f.key === k);
 
 describe('NM11: the fleet shard fields', () => {
   it('lists the keys in order', () => {
-    expect(fields().map(f => f.key)).toEqual(['FLEET_SHARD_COUNT', 'FLEET_SHARD_CAPACITY', 'FLEET_TAKEOVER_SECONDS', 'FLEET_SHARD_RETURN', 'FLEET_RESHARD_OVERLAP', 'NODE_NAME', 'DATA_BACKEND', 'DATA_BACKEND_URL', 'DATA_NOTICE_CHECK']);
+    expect(fields().map(f => f.key)).toEqual(['DEVS', 'FLEET_SHARD_COUNT', 'FLEET_SHARD_CAPACITY', 'FLEET_TAKEOVER_SECONDS', 'FLEET_SHARD_RETURN', 'FLEET_RESHARD_OVERLAP', 'NODE_NAME', 'DATA_BACKEND', 'DATA_BACKEND_URL', 'DATA_NOTICE_CHECK']);
   });
   it('FLEET_SHARD_COUNT label and type', () => {
     expect(row('FLEET_SHARD_COUNT')).toMatchObject({ displayLabel: 'Fleet Shard Count', inputType: 'number', advanced: true, defaultValue: '' });

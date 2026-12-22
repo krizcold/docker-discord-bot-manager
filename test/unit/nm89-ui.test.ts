@@ -6,7 +6,7 @@ import { DatabaseScreen } from '../../src/cli/tui/database';
 import { backupStatusLines, keptOutcome, keptPutBackQuestion, keptSetLine } from '../../src/cli/tui/dbtext';
 import { botList, fake, ok } from './m2-fake';
 import { Session } from '../../src/cli/tui/session';
-import { copyBot, family, mainBot, T0 } from './m4-fake';
+import { copyBot, family, hooksBot, mainBot, T0 } from './m4-fake';
 import { TEST_WAIT_MS } from './wait';
 
 const FILE = 'daily-2026-11-14T04-00-00-000Z.dump';
@@ -27,7 +27,7 @@ async function screen(replies: Array<Record<string, unknown>>, bot = mainBot()) 
   (db as any).got.backups = { ok: true, value: { success: true, backups: [{ file: FILE, size: 1, mtime: T0 }] } };
   const text = () => db.view(100, PAGE).body.join(' ').replace(/\s+/g, ' ');
   const until = (what: string) => vi.waitFor(() => expect(text() + (db.notice ?? '')).toContain(what), { timeout: TEST_WAIT_MS, interval: 5 });
-  return { db, sent, asked, text, until, keys: () => db.view(100, PAGE).keys };
+  return { db, sent, asked, text, until, calls: f.calls, keys: () => db.view(100, PAGE).keys };
 }
 const press = (db: DatabaseScreen, input: string, key: Record<string, boolean> = {}) => { db.view(100, PAGE); (db as any).keyIn(input, key, false); };
 
@@ -96,6 +96,27 @@ describe('NM89: B makes a backup now', () => {
     expect(await run({ success: true, file: 'hourly-x.dump' })).toBe('exit 0');
     expect(await run({ success: false, error: 'no' })).toBe('exit 1');
     expect(calls).toEqual([`POST ${B}/fleet-backups/now`, `POST ${B}/fleet-backups/now`]);
+  });
+});
+
+describe('NM100: U on the Database screen', () => {
+  const IMAGE = `${B}/database/image`;
+  const KEY = 'U Update database image';
+  const posts = (calls: Array<{ method: string; path: string; body: unknown }>) => calls.filter(c => c.method === 'POST' && c.path === IMAGE).map(c => c.body);
+
+  it('does nothing and is not offered for a bot with no main database and no copy', async () => {
+    const s = await screen([], hooksBot() as any);
+    expect(s.keys()).not.toContain(KEY);
+    press(s.db, 'u');
+    expect((s.db as any).busy).toBeNull();
+    expect(posts(s.calls)).toEqual([]);
+  });
+
+  it.each([['main', mainBot()], ['standby', copyBot()]])('is offered and asks for the newest image of the %s database', async (which, bot) => {
+    const s = await screen([], bot);
+    expect(s.keys()).toContain(KEY);
+    press(s.db, 'u');
+    await vi.waitFor(() => expect(posts(s.calls)).toEqual([{ which }]), { timeout: TEST_WAIT_MS, interval: 5 });
   });
 });
 

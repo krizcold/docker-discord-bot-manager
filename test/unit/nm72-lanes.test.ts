@@ -282,6 +282,7 @@ describe('NM72 the standby and attach lanes write a digest', () => {
     const from = fake.calls.length;
     expect(await containerManager.applyFleetDbReplicaService('b1')).toEqual({ success: true });
     expect(services()['fleet-postgres-replica'].image).toBe(E_REF);
+    expect(services()['fleet-postgres-replica'].networks).toEqual(['default', 'dbm_internal']);
     expect(stored().fleetDbReplica.image).toBe(E_REF);
     expect(composeCalls(from, 'up')).toEqual(['up -d fleet-postgres-replica']);
     expect(fake.containers[REPLICA].imageId).toBe('sha256:new');

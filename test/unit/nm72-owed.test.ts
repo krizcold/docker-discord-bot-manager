@@ -289,6 +289,33 @@ describe('NM72 the owed restart', () => {
     expect(stored().fleetDb.restartOwed).toBeUndefined();
   }, 30_000);
 
+  it('NM100: a compose service key with shell characters never reaches the command line; the default key is used', async () => {
+    for (const key of ['fleet-postgres;id', '$(id)fleet-postgres']) {
+      reset();
+      databaseAnswers();
+      await runningBot();
+      const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+      c.services[key] = c.services['fleet-postgres'];
+      delete c.services['fleet-postgres'];
+      fs.writeFileSync(composeFile(), YAML.stringify(c));
+      const from = fake.calls.length;
+      const r = await containerManager.startFleetDbSidecar(ID);
+      expect(composeCalls(from, 'up'), key).toEqual(['up -d --no-recreate fleet-postgres']);
+      expect(r, key).toMatchObject({ success: false, error: expect.stringContaining('no such service: fleet-postgres') });
+    }
+  }, 60_000);
+
+  it('NM100: an image that is not text in the compose is left to docker, and the stopped database is still started', async () => {
+    await runningBot();
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    c.services['fleet-postgres'].image = 16;
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+    fake.containers[DB].state = 'exited';
+    const from = fake.calls.length;
+    expect(await containerManager.startFleetDbSidecar(ID)).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual(['up -d fleet-postgres']);
+  }, 30_000);
+
   it('a restart owed while the database container is gone is cleared by the start that creates it, with no second recreate', async () => {
     await runningBot();
     expect((await containerManager.stopBot(ID)).success).toBe(true);

@@ -57,6 +57,7 @@ vi.mock('../../src/instance/fleetReplication', async (o) => ({ ...(await o<typeo
 vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof import('../../src/instance/fleetBackup')>()), fenceStartWarning: async () => null }));
 
 import * as fs from 'fs';
+import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { DB_IMAGE_TIMING, IMAGE_SLOT_REFUSAL, updateDatabaseImage } from '../../src/instance/dbImage';
@@ -65,7 +66,7 @@ import { databaseLaneBlocker } from '../../src/instance/fleetBackup';
 import { composeCalls, fake } from './nm72-fake';
 import { botFiles, DB, D_REF, E_REF } from './nm72-bot';
 
-const { stored, services, setRecord, reset, runningBot } = botFiles(h);
+const { registryPath, stored, composeFile, services, setRecord, reset, runningBot } = botFiles(h);
 const router = createBotRoutes({ clients: new Set() } as any);
 const post = async (body: unknown): Promise<{ status: number; body: any }> => {
   const layer = (router as any).stack.find((l: any) => l.route?.path === '/:id/database/image' && l.route.methods.post);
@@ -191,6 +192,46 @@ describe('NM74 the image step', () => {
     const two = await post({ which: 'main', confirm: true });
     expect(two.body).toMatchObject({ success: false, restarted: true, back: false });
     expect(two.body.error).toContain('gave no answer either');
+  }, 30_000);
+});
+
+describe('NM100 the image step and its records', () => {
+  it('a database with no container and no recorded image moves from the image its own compose service names, not from another one', async () => {
+    const F_REF = `postgres@sha256:${'f'.repeat(64)}`;
+    fake.images['sha256:f'] = { id: 'sha256:f', digests: [F_REF] };
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    const other = { image: F_REF, container_name: 'b1-other', labels: { 'managed-by': 'discord-bot-manager', 'service-type': 'database' } };
+    fs.writeFileSync(composeFile(), YAML.stringify({ ...c, services: { other, ...c.services } }));
+    setRecord({ image: undefined });
+    delete fake.containers[DB];
+    const asked = await post({ which: 'main' });
+    expect(asked).toMatchObject({ status: 200, body: { success: true, from: { image: D_REF, version: '16.4' } } });
+  }, 30_000);
+
+  it('a bot that hosts no database is told so by the question and by the step, with no docker call', async () => {
+    const reg = JSON.parse(fs.readFileSync(registryPath(), 'utf-8'));
+    delete reg.instances.b1.fleetDb;
+    fs.writeFileSync(registryPath(), JSON.stringify(reg));
+    const from = fake.calls.length;
+    const refusal = { status: 409, body: { success: false, error: 'This bot hosts no managed database on this machine; nothing was changed' } };
+    expect(await post({ which: 'main' })).toEqual(refusal);
+    expect(await post({ which: 'main', confirm: true })).toEqual(refusal);
+    expect(fake.calls.slice(from)).toEqual([]);
+  }, 30_000);
+
+  it('a compose with no service for the database fails the step, restarts nothing and puts the record back', async () => {
+    fake.pullTo = NEW;
+    fake.versions['sha256:new'] = '16.6';
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    delete c.services['fleet-postgres'];
+    for (const s of Object.values(c.services) as any[]) if (Array.isArray(s.depends_on)) s.depends_on = s.depends_on.filter((x: string) => x !== 'fleet-postgres');
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+    const from = fake.calls.length;
+    expect(await post({ which: 'main', confirm: true })).toEqual({
+      status: 409, body: { success: false, error: `The database service could not be rewritten (the deployed compose has no service for ${DB}); nothing was restarted` },
+    });
+    expect(stored().fleetDb.image).toBe(D_REF);
+    expect(composeCalls(from, 'up')).toEqual([]);
   }, 30_000);
 });
 

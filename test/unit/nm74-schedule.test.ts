@@ -229,6 +229,7 @@ describe('NM74 the order and the hold', () => {
     expect(ready(names.copy('a'), up('fleet-postgres-replica'))).toBeLessThan(up('mongo'));
     expect(ready(names.mongo('b'), up('mongo'))).toBeLessThan(up('fleet-postgres'));
     expect(results().map(r => r.outcome)).toEqual(['updated', 'updated', 'updated']);
+    expect(stored('a').fleetDbReplica).toMatchObject({ image: PG_NEW, previousImage: PG_OLD });
   }, 30_000);
 
   it('5. a main with replication waits one day; the next day it moves; a main without replication moves at once', async () => {

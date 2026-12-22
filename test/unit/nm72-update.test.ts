@@ -68,7 +68,7 @@ import * as path from 'path';
 import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
-import { composeCalls, DIGEST_D, DIGEST_E, fake, resetFake } from './nm72-fake';
+import { answer, composeCalls, DIGEST_D, DIGEST_E, fake, resetFake } from './nm72-fake';
 import { COMPANION_URL, FLEET_DB, SMDB } from './migrate-fake';
 
 const DB = FLEET_DB.containerName;
@@ -229,3 +229,64 @@ describe('NM72 the lanes that stay as they were', () => {
     expect(fake.containers[DB]).toEqual(db);
   }, 30_000);
 });
+
+describe('NM100 what the bot log says of a Restart', () => {
+  const logged = () => {
+    const log = vi.spyOn(containerManager.getBotLogCollector('b1'), 'addLog');
+    return () => log.mock.calls.map(c => c[0]);
+  };
+  /** Docker compose prints `line` when it runs `sub`; the fake still does the work. */
+  const prints = (sub: string, line: string) => {
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'compose' && args.includes(sub) ? (answer(args), { code: 0, out: `${line}\n`, err: '' }) : undefined);
+  };
+
+  it('one app service and one database: the line names both in the singular', async () => {
+    await runningBot('fleet-postgres');
+    const texts = logged();
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(texts()).toContain(`[Stop] Removing the bot's containers (app); the database container ${DB} keeps running`);
+  }, 30_000);
+
+  it('two app services and two databases: the line lists each with a comma, in the plural', async () => {
+    await runningBot('fleet-postgres');
+    fake.images['mongo:7'] = { id: 'sha256:m1', digests: [] };
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    c.services.cache = { image: 'redis:7' };
+    c.services.mongo = { image: 'mongo:7', container_name: 'b1-mongo', labels: { 'managed-by': 'discord-bot-manager', 'service-type': 'database' } };
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+    const texts = logged();
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(texts()).toContain(`[Stop] Removing the bot's containers (app, cache); the database containers ${DB}, b1-mongo keep running`);
+  }, 30_000);
+
+  it('CasaOS: the output of the removal that keeps the database reaches the log', async () => {
+    h.mode = 'casaos';
+    await runningBot('fleet-postgres');
+    prints('rm', 'Container b1-app Removed');
+    const texts = logged();
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(texts()).toContain('[Compose] Container b1-app Removed');
+  }, 30_000);
+
+  it('CasaOS: the output of the whole-project down of a bot with no database reaches the log', async () => {
+    h.mode = 'casaos';
+    writeBot({ fleetDb: undefined, envVars: {} });
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'file' });
+    expect((await containerManager.buildBot('b1')).success).toBe(true);
+    expect((await containerManager.startBot('b1')).success).toBe(true);
+    prints('down', 'Network b1_default Removed');
+    const texts = logged();
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(texts()).toContain('[Compose] Network b1_default Removed');
+  }, 30_000);
+});
+
+// A file mode says nothing on Windows.
+it.skipIf(process.platform === 'win32')('NM100: a start of a docker-image bot makes its compose readable by the manager account only', async () => {
+  writeBot({ sourceType: 'docker-image', imageRef: 'example/bot:1', fleetDb: undefined, envVars: {} });
+  envManager.setEnvVars('b1', { DATA_BACKEND: 'file' });
+  fs.writeFileSync(composeFile(), YAML.stringify({ services: { app: { image: 'example/bot:1' } } }));
+  fs.chmodSync(composeFile(), 0o644);
+  expect((await containerManager.startBot('b1')).success).toBe(true);
+  expect(fs.statSync(composeFile()).mode & 0o777).toBe(0o600);
+}, 30_000);

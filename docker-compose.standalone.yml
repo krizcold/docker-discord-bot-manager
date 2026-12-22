@@ -2,7 +2,7 @@
 #
 # Runs the Bot Manager on a plain machine with Docker. It publishes no port and has
 # no web page: open it with ./dbm.ps1 (Windows) or ./dbm.sh (Linux) in this folder.
-# Its port answers only the bots' three hooks, over the dbm_internal network. Bots'
+# Its port answers only the bots' hooks, over the dbm_internal network. Bots'
 # web UIs bind to localhost with no login - keep it on a trusted machine. For bots
 # on a public server use the remote stack (docker-compose.remote.yml; see "Server
 # on Linux" in README.md).

@@ -1,5 +1,5 @@
 /**
- * The bots' three hooks, the only routes on the manager's network port. Each one requires the bot's own token.
+ * The bots' four hooks, the only routes on the manager's network port. Each one requires the bot's own token.
  */
 
 import crypto from 'crypto';
@@ -7,6 +7,7 @@ import express, { Express, NextFunction, Request, Response } from 'express';
 import { WebSocketServer } from 'ws';
 import * as containerManager from '../../docker/containerManager';
 import * as sourceManager from '../../source/sourceManager';
+import { recordReport, REPORT_STATES, ReportState } from '../../instance/botReport';
 import { broadcastToClients } from '../server';
 import { InstanceConfig } from '../../types';
 
@@ -69,6 +70,20 @@ function tokenBot(req: Request, res: Response): InstanceConfig | null {
   return bot;
 }
 
+const REPORT_DETAIL_MAX = 500;
+const parseReport = express.json({ limit: 4096, type: () => true });
+
+/** The report a status body holds, or the text of its refusal. */
+function readReport(body: unknown): { state: ReportState; detail?: string } | string {
+  const { state, detail } = (body ?? {}) as { state?: unknown; detail?: unknown };
+  const known = REPORT_STATES.find((s) => s === state);
+  if (!known) return `state must be one of: ${REPORT_STATES.join(', ')}`;
+  if (detail === undefined) return { state: known };
+  if (typeof detail !== 'string') return 'detail must be text';
+  if (detail.length > REPORT_DETAIL_MAX) return `detail is over ${REPORT_DETAIL_MAX} characters`;
+  return { state: known, detail };
+}
+
 export function createHookApp(wss: WebSocketServer): Express {
   const app = express();
   app.disable('x-powered-by');
@@ -91,6 +106,36 @@ export function createHookApp(wss: WebSocketServer): Express {
       containerManager.setWebUiReady(bot.id, true);
       broadcastToClients(wss, 'bot:updated', containerManager.withoutRecordSecrets(containerManager.getBot(bot.id)));
       res.json({ success: true });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  // Parsed here, after the token check: a parser on the app would read bodies of callers without a token, and the error handler below answers its 4xx as 404.
+  app.post('/api/bots/:id/status', (req: Request, res: Response) => {
+    try {
+      if (!tokenBot(req, res)) return;
+      parseReport(req, res, (err?: unknown) => {
+        try {
+          if (err) {
+            const tooLarge = (err as { type?: string }).type === 'entity.too.large';
+            res.status(400).json({ success: false, error: tooLarge ? 'The body is over 4 KB' : 'The body is not valid JSON' });
+            return;
+          }
+          // The bot can be deleted while its body arrives.
+          const bot = tokenBot(req, res);
+          if (!bot) return;
+          const report = readReport(req.body);
+          if (typeof report === 'string') {
+            res.status(400).json({ success: false, error: report });
+            return;
+          }
+          recordReport(bot.id, report.state, report.detail);
+          res.json({ success: true });
+        } catch (error) {
+          res.status(500).json({ success: false, error: String(error) });
+        }
+      });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

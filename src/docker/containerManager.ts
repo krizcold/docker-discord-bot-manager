@@ -25,6 +25,7 @@ import {
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
 import { stampOf } from '../instance/backupFiles';
+import { forgetReport } from '../instance/botReport';
 import type { AppMemory } from '../instance/memoryRoom';
 import * as dockerClient from './dockerClient';
 import { DockerLogFn } from './outputStream';
@@ -3719,6 +3720,7 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
     throw new Error(`${removed}, but its record could not be cleared: ${msg} Delete it again once the registry can be written.`);
   }
   logCollectors.remove(botId);
+  forgetReport(botId);
   // Imported here: dbLogin reaches this module through fleetReplication.
   const dbLogin = await import('../instance/dbLogin');
   for (const container of [instance.fleetDb?.containerName, instance.fleetDbReplica?.containerName]) if (container) dbLogin.forgetManagerRole(container);
@@ -3733,6 +3735,8 @@ export const deleteInstance = deleteBot;
 // ─── Status Updates ───
 
 function updateBotStatus(botId: string, status: BotStatus, containerIds?: string[] | null, started = false): void {
+  // The container that sent the last report is gone or about to be replaced.
+  if (status === 'starting' || status === 'stopped' || status === 'error') forgetReport(botId);
   const registry = loadRegistry();
   const instance = registry.instances[botId];
   if (instance) {

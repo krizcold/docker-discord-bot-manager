@@ -7,7 +7,7 @@ import { runningContainers } from './shell';
 import { DeleteExit, DeleteScreen } from './botdelete';
 import { WebAuthExit, WebAuthScreen } from './webauth';
 import { isForwardDelete } from './field';
-import { clock, copyText, dataText, lastBackupText, listHeader, listRow, statusCheckedText, statusText, updateText, versionText, webPageText, webPortText } from './format';
+import { clock, copyText, dataText, lastBackupText, listHeader, listRow, reportText, statusCheckedText, statusText, updateText, versionText, webPageText, webPortText } from './format';
 import { codeScreen, CodeShown, PASTE_OFF, PASTE_ON, PasteReader } from './codes';
 import { ConfigEditor, ConfigExit, ConfigOptions } from './configedit';
 import { DatabaseExit, DatabaseOptions, DatabaseScreen } from './database';
@@ -136,6 +136,18 @@ export function fieldLines(label: string, value: string, width: number): string[
   }
   lines.push(rest);
   return lines.map((l, i) => (i === 0 ? label.padEnd(indent) : ' '.repeat(indent)) + l);
+}
+
+/** The Bot says field, its detail cut to fit `room` lines (two at least); none for a bot with nothing to show. */
+function reportLines(bot: Bot, width: number, room: number): string[] {
+  const lines = (max?: number): string[] => {
+    const text = reportText(bot, max);
+    return text ? fieldLines('Bot says', text, width) : [];
+  };
+  const most = Math.max(room, 2);
+  let shown = lines();
+  for (let max = (bot.report?.detail ?? '').length; shown.length > most && max >= 0; max--) shown = lines(max);
+  return shown;
 }
 
 /** The window of a scrolling view: `scroll` lines up from the end, 0 follows the end. */
@@ -1087,9 +1099,9 @@ export function createApp(ink: InkApi) {
       if (state.screen === 'bot') {
         const t = now();
         const webPort = webPortText(bot, session.portBind);
+        const inner = innerWidth(size.columns);
+        const head = [['Name', name], ['Status', statusText(bot)]].flatMap(([label, value]) => fieldLines(label, value, inner));
         const body = [
-          ['Name', name],
-          ['Status', statusText(bot)],
           ['State', stateName(bot.maintenance?.state)],
           ['Data', dataText(bot, true)],
           ['Copy', copyText(bot)],
@@ -1111,6 +1123,7 @@ export function createApp(ink: InkApi) {
           body.push(`${b.danger ? '! ' : ''}${b.text}`);
           for (const part of b.title.split('\n')) if (part) body.push(...wrap(part, innerWidth(size.columns), '  '));
         }
+        body.unshift(...head, ...reportLines(bot, inner, room - head.length - body.length));
         const keys = botKeys(bot, session.busy(bot.id), !!run, canHandOff, session.deleting.has(bot.id));
         if (longNotice) return { body, keys };
         return { body, keys, notice };

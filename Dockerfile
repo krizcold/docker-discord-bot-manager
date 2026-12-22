@@ -54,7 +54,7 @@ RUN mkdir -p /data/data/bots
 # service's user 1000 must pass through it to reach the socket.
 RUN mkdir -p /run/dbm && chmod 0755 /run/dbm
 
-# The port answers only the bots' three hooks
+# The port answers only the bots' four hooks
 EXPOSE 8080
 
 # Set environment variables

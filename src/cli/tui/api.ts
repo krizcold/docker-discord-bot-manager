@@ -41,6 +41,8 @@ export interface Bot {
   hostPort?: number;
   webUiPath?: string;
   webUiReady?: boolean;
+  /** Served by the list for a bot that has reported: what it last said about itself; state null when that is too old to confirm. */
+  report?: BotReportView;
   pendingApply?: boolean;
   lane?: LaneView | null;
   cutOp?: CutOpView | null;
@@ -61,6 +63,13 @@ export interface Bot {
   fleetJoin?: unknown;
   /** Served by the list (containerManager getReconcileRead): the services docker runs for the bot; null before the first check. */
   containersLive?: string[] | null;
+}
+
+/** A bot's last report (src/instance/botReport.ts current). */
+export interface BotReportView {
+  state: 'starting' | 'online' | 'waiting' | 'held' | null;
+  detail?: string;
+  at: number;
 }
 
 /** A kept set (src/types/index.ts KeptDataSet), with the fields its line names. */

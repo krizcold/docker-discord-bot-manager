@@ -2,7 +2,7 @@
 # the public internet, behind TLS (caddy-docker-proxy) + an MFA login (Authelia).
 #
 # The manager has no web page and no public address: open it with ssh to the server,
-# then ./dbm.sh in this folder. Its port answers only the bots' three hooks, over the
+# then ./dbm.sh in this folder. Its port answers only the bots' hooks, over the
 # Docker networks; it publishes no host port. Only Caddy listens on 80/443.
 #
 # Setup: run `sudo ./setup.sh` (automates all of the below; see README "Server on Linux").

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 
-// M8 lane 2: the network port answers only the bots' three hooks, each with the bot's own token; the local socket
+// M8 lane 2: the network port answers only the bots' four hooks, each with the bot's own token; the local socket
 // carries the rest. Rows 1 to 7, 10, 11, 13 and 14 of the sheet's section 5.
 
 const h = vi.hoisted(() => {
@@ -166,29 +166,30 @@ describe('M8 lane 2: the hook port', () => {
     const spy = vi.spyOn(crypto, 'timingSafeEqual');
     try {
       const seen: number[] = [];
-      for (const [method, url] of [['GET', '/api/bots/a/updates'], ['POST', '/api/bots/a/webui-ready'], ['POST', '/api/bots/a/request-update']]) {
+      for (const [method, url] of [['GET', '/api/bots/a/updates'], ['POST', '/api/bots/a/webui-ready'], ['POST', '/api/bots/a/request-update'], ['POST', '/api/bots/a/status']]) {
         const before = spy.mock.calls.length;
         await call(hook(), method, url, { 'x-bot-token': 'wrong' });
         seen.push(spy.mock.calls.length - before);
       }
-      expect(seen).toEqual([1, 1, 1]);
+      expect(seen).toEqual([1, 1, 1, 1]);
     } finally {
       spy.mockRestore();
     }
   });
 
-  it("7. the hook app's routes are exactly the three hooks; the socket app has neither bot-only hook", () => {
+  it("7. the hook app's routes are exactly the four hooks; the socket app has no bot-only hook", () => {
     const hookRoutes = (servers.hookApp as any)._router.stack
       .filter((l: any) => l.route)
       .map((l: any) => `${Object.keys(l.route.methods).join(',').toUpperCase()} ${l.route.path}`);
     expect(hookRoutes.sort()).toEqual([
       'GET /api/bots/:id/updates',
       'POST /api/bots/:id/request-update',
+      'POST /api/bots/:id/status',
       'POST /api/bots/:id/webui-ready',
     ]);
     const socketPaths = socketRoutes().map((r) => r.path);
     expect(socketPaths.length).toBeGreaterThan(50);
-    expect(socketPaths.filter((p) => /webui-ready|request-update/.test(p))).toEqual([]);
+    expect(socketPaths.filter((p) => /webui-ready|request-update|bots\/:id\/status$/.test(p))).toEqual([]);
     expect(socketPaths).toContain('/api/bots/:id/updates');
   });
 

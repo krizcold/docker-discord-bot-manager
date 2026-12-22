@@ -51,6 +51,26 @@ export function statusText(bot: Bot): string {
   return bot.activeOp ? `${status} (${bot.activeOp})` : status;
 }
 
+// Control and format characters, lone surrogates and line separators would move the cursor or break the frame.
+const UNPRINTABLE = /[\p{C}\p{Zl}\p{Zp}\s]+/gu;
+// The frame counts one column per character; a terminal shows some characters past the Latin letters in two.
+const NOT_ASCII = /[^ -~\u00a1-\u024f]/gu;
+
+/** What the bot last said about itself, its detail cut to `max` characters; null for a bot with no report or a stopped one. */
+export function reportText(bot: Bot, max = Infinity): string | null {
+  const report = bot.report;
+  if (!report || bot.status === 'stopped') return null;
+  if (!report.state) return `can't confirm: its last report was at ${clock(report.at)}`;
+  const whole = [...(report.detail ?? '').replace(UNPRINTABLE, ' ').replace(NOT_ASCII, '?').trim()];
+  const detail = whole.length <= max ? whole.join('') : max > 0 ? `${whole.slice(0, max).join('').trimEnd()}...` : '';
+  if (report.state === 'held') {
+    const reason = detail ? `: ${detail}` : '';
+    return `held off${reason}${/[.!?]$/.test(reason) ? '' : '.'} Fix the cause, then press R Restart.`;
+  }
+  if (!detail) return report.state;
+  return `${report.state}${report.state === 'online' ? '.' : ':'} ${detail}`;
+}
+
 export function updateText(bot: Bot): string {
   if (bot.updateCantConfirm) return `can't confirm: ${bot.updateCantConfirm}`;
   if (bot.sourceType === 'docker-image') return '-';
@@ -113,9 +133,12 @@ function line(prefix: string, texts: Record<string, string>, inner: number): str
   return (prefix + layout(inner).map((c) => cell(texts[c.name], c.width)).join('').trimEnd()).slice(0, inner);
 }
 
-/** The list's Status cell: the running operation when there is one (the bot screen shows both). */
+/** The list's Status cell: the running operation when there is one (the bot screen shows both), else what keeps a running bot from its work. */
 export function listStatusText(bot: Bot): string {
-  return bot.activeOp || bot.status || '-';
+  if (bot.activeOp) return bot.activeOp;
+  if (bot.status === 'running' && bot.report?.state === 'waiting') return 'waiting';
+  if (bot.status === 'running' && bot.report?.state === 'held') return 'held off';
+  return bot.status || '-';
 }
 
 export function listHeader(inner: number): string {

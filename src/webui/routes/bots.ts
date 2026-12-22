@@ -32,6 +32,7 @@ import { memorySendState } from '../../instance/memorySend';
 import * as migrate from '../../instance/migrate';
 import * as keptData from '../../instance/keptData';
 import * as dbImage from '../../instance/dbImage';
+import * as botReport from '../../instance/botReport';
 import { containerState, isDigestRef } from '../../instance/dbImagePin';
 import { loadVault, readVault, saveVault, vaultFileBroken } from './vault';
 import { getDeploymentInfo, setDeploymentMode, getDeploymentMode, DeploymentModeForcedError } from '../../casaos/detector';
@@ -89,6 +90,14 @@ function keptStartFields(bot: InstanceConfig | null | undefined): { keptStartVar
   if (!bot || !hasAppHooks(bot)) return {};
   const variant = keptData.newStartVariantOf(bot);
   return { keptStartVariant: variant, keptNoAdminOff: variant === 'main' && maintenance.noAdminOff(maintenance.maintenanceOf(bot)) };
+}
+
+/** The bot's last report about itself; {} for a bot that never reported. */
+function reportField(botId: string): { report?: ReturnType<typeof botReport.current> } {
+  const report = botReport.current(botId);
+  if (!report) return {};
+  const detail = 'detail' in report && report.detail ? { detail: containerManager.scrubbedRecordText(botId, report.detail) } : {};
+  return { report: { ...report, ...detail } };
 }
 
 type HealthPush = { id: string } & ReturnType<typeof botHealth>;
@@ -229,6 +238,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           // Sidecar backup status (null without a managed fleet DB) and the
           // sampler's cached verdict; changes reach open tabs as bot:health.
           ...botHealth(bot),
+          ...reportField(bot.id),
           // Drives the Database button's replica surface: a node whose app
           // declares a companion database, set to that database's backend,
           // that does not host the database itself.
@@ -346,7 +356,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }
       if (!source && bot.lastBuiltCommit) updateCantConfirm = UPDATE_SOURCE_MISSING;
 
-      res.json({ success: true, bot: withActiveOp(publicBot(bot)), source, repoInfo, updateAvailable, ...(updateCantConfirm ? { updateCantConfirm } : {}) });
+      res.json({ success: true, bot: { ...withActiveOp(publicBot(bot)), ...reportField(bot.id) }, source, repoInfo, updateAvailable, ...(updateCantConfirm ? { updateCantConfirm } : {}) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

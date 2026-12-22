@@ -84,7 +84,7 @@ afterAll(() => {
     if (tagWas) run(['tag', tagWas, 'postgres:16-alpine']);
     const compose = path.join(h.dir, 'bots', ID, 'docker-compose.yml');
     if (fs.existsSync(compose)) run(['compose', '-f', compose, '-p', ID, 'down', '-v']);
-    run(['rm', '-f', DB]);
+    run(['rm', '-f', '-v', DB]);
     run(['volume', 'rm', `${ID}-fleet-postgres-data`]);
     run(['rmi', MOVED]);
     run(['rmi', `${ID}-${ID}:latest`]);

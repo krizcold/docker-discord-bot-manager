@@ -53,6 +53,7 @@ export function startCluster(spec: ClusterSpec): Cluster {
     spec.image ?? PG_IMAGE, 'postgres', ...(spec.serverArgs ?? ['-c', 'reserved_connections=4'])]);
   if (started.status !== 0) {
     docker(['rm', '-f', '-v', spec.name]);
+    docker(['volume', 'rm', '-f', volume]);
     throw new Error(`${spec.name} did not start: ${started.err}`);
   }
   let ready = false;
@@ -60,7 +61,11 @@ export function startCluster(spec: ClusterSpec): Cluster {
     ready = docker(['exec', spec.name, 'pg_isready', '-h', '127.0.0.1', '-q']).status === 0;
     if (!ready) pause(500);
   }
-  if (!ready) throw new Error(`${spec.name} did not become ready`);
+  if (!ready) {
+    docker(['rm', '-f', '-v', spec.name]);
+    docker(['volume', 'rm', '-f', volume]);
+    throw new Error(`${spec.name} did not become ready`);
+  }
   return {
     ...spec,
     psql: (role, sql, db = spec.db, env = []) =>
@@ -75,7 +80,8 @@ export function startCluster(spec: ClusterSpec): Cluster {
 /** startCluster, then provisionRoles with the record password; throws unless it confirms. */
 export async function provisionedCluster(spec: ClusterSpec): Promise<Cluster> {
   const cluster = startCluster(spec);
-  const r = await provisionRoles({ container: spec.name, user: spec.user, db: spec.db, botId: spec.name, password: spec.password, candidates: [] });
+  const r = await provisionRoles({ container: spec.name, user: spec.user, db: spec.db, botId: spec.name, password: spec.password, candidates: [] })
+    .catch(e => { cluster.remove(); throw e; });
   if (!r.ok) {
     cluster.remove();
     throw new Error(`provisionRoles did not confirm ${spec.name}: ${JSON.stringify(r)}`);

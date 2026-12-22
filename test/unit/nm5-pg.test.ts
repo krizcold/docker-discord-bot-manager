@@ -195,7 +195,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
   }, 900000);
 
   afterAll(() => {
-    for (const c of CLIENTS) run(['rm', '-f', c]);
+    for (const c of CLIENTS) run(['rm', '-f', '-v', c]);
     for (const c of [MAIN, COPY, RECV, R13, PUSHR]) run(['rm', '-f', '-v', c]);
     for (const v of [MAIN_VOL, COPY_VOL, RECV_VOL, R13_VOL, PUSHR_VOL]) run(['volume', 'rm', '-f', v]);
     run(['network', 'rm', NET]);
@@ -384,7 +384,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     waitReady(MAIN);
     expect(genOf(MAIN)!.generation).toBeLessThan(3);
     // The machine login came with the copy's own data. Its container is made again, as Update makes it.
-    expect(run(['rm', '-f', COPY]).status).toBe(0);
+    expect(run(['rm', '-f', '-v', COPY]).status).toBe(0);
     const copy = run(['run', '-d', '--name', COPY, '--network', NET, '--ip', COPY_IP, '-v', `${COPY_VOL}:/var/lib/postgresql/data`, '-v', `${certFile}:/primary-ca.crt:ro`, 'postgres:16-alpine']);
     expect(copy.status, copy.err).toBe(0);
     waitReady(COPY);

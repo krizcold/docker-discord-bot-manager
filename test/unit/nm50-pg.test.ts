@@ -54,8 +54,8 @@ function waitReady(): void {
 let net: string | null = null;
 afterAll(() => {
   if (dockerRuns) {
-    docker(['rm', '-f', WRITER]);
-    docker(['rm', '-f', name]);
+    docker(['rm', '-f', '-v', WRITER]);
+    docker(['rm', '-f', '-v', name]);
     docker(['network', 'rm', NET]);
     docker(['volume', 'rm', '-f', VOL]);
     if (net) docker(['network', 'rm', net]);
@@ -90,7 +90,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM50: the fenced s
     pause(5000);
     const log = docker(['exec', WRITER, 'cat', '/tmp/log']).out;
     const landed = docker(['exec', WRITER, 'sh', '-c', 'cat /tmp/ok 2>/dev/null | wc -l']).out.trim();
-    ok(docker(['rm', '-f', WRITER]));
+    ok(docker(['rm', '-f', '-v', WRITER]));
     expect(landed).toBe('0');
     expect(log).toContain('pg_hba.conf rejects connection');
     expect(ok(socketSql('SELECT count(*) FROM probe_rows;')).trim()).toBe('0');

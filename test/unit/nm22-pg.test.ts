@@ -197,7 +197,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM22 the machine l
 
   afterAll(() => {
     h.onCall = null;
-    for (const letter of Object.keys(COPIES)) for (const s of CLIENT_SUFFIXES) docker(['rm', '-f', `nm22-pg-${letter}-${s}`]);
+    for (const letter of Object.keys(COPIES)) for (const s of CLIENT_SUFFIXES) docker(['rm', '-f', '-v', `nm22-pg-${letter}-${s}`]);
     for (const c of [COPY_SEED, COPY, FRESH, MAIN]) docker(['rm', '-f', '-v', c]);
     for (const v of [COPY_VOL, `${FRESH}-data`, `${MAIN}-data`]) docker(['volume', 'rm', '-f', v]);
     fs.rmSync(h.dir, { recursive: true, force: true });

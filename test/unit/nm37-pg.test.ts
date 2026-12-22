@@ -62,7 +62,7 @@ let net: string | null = null;
 let onNewVolume = false;
 afterAll(() => {
   if (dockerRuns) {
-    docker(['rm', '-f', name]);
+    docker(['rm', '-f', '-v', name]);
     docker(['network', 'rm', `${id}_default`]);
     docker(['volume', 'rm', '-f', K]);
     docker(['volume', 'rm', '-f', V]);

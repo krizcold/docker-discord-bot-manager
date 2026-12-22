@@ -45,7 +45,12 @@ const record = (c: Cluster) => ({ containerName: c.name, user: c.user, db: c.db,
 /** A cluster as the pre-redesign manager made it: POSTGRES_USER is the bot role, no dbm_meta, no dbm_work; dbm_admin created over it as NX2 13.1 proposes. */
 function oldCluster(name: string): Cluster {
   const c = startCluster({ name, user: U, db: DB, password: PW, firstRole: U });
-  ok(c.psql(U, 'CREATE ROLE "dbm_admin" WITH SUPERUSER LOGIN;', 'postgres'));
+  try {
+    ok(c.psql(U, 'CREATE ROLE "dbm_admin" WITH SUPERUSER LOGIN;', 'postgres'));
+  } catch (e) {
+    c.remove();
+    throw e;
+  }
   return c;
 }
 
@@ -176,8 +181,8 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM31 part 3: the n
     clusters.push({
       name, user: U, db: DB, password: PW, psql: () => ({ status: 0, out: '', err: '' }),
       remove: () => {
-        docker(['rm', '-f', name]);
-        docker(['rm', '-f', check]);
+        docker(['rm', '-f', '-v', name]);
+        docker(['rm', '-f', '-v', check]);
         docker(['network', 'rm', `${id}_default`]);
         docker(['volume', 'rm', '-f', oldVolume]);
         docker(['volume', 'rm', '-f', newVolume]);
@@ -248,7 +253,7 @@ const KEPT_SET = '2026-11-17T12-00-00-000Z';
 /** A cluster's volume as N8 leaves a kept one: the cluster stopped as N1 stops it and its container gone, the volume kept. */
 async function keptVolumeOf(c: Cluster): Promise<string> {
   expect(await containerManager.stopContainerExact(c.name, 60)).toEqual({ ok: true });
-  ok(docker(['rm', c.name]));
+  ok(docker(['rm', '-v', c.name]));
   return `${c.name}-data`;
 }
 
@@ -275,7 +280,7 @@ async function deleteUpToRemoving(botId: string): Promise<{ answer: unknown; rec
 
 function removeScratchOf(botId: string): void {
   const n = keptScratchNames(botId);
-  for (const name of [n.helper, n.scratch, n.check]) docker(['rm', '-f', name]);
+  for (const name of [n.helper, n.scratch, n.check]) docker(['rm', '-f', '-v', name]);
   for (const name of [n.scratch, n.check]) docker(['volume', 'rm', '-f', name]);
 }
 
@@ -312,7 +317,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM31 part 5: the s
     const whole = fs.readFileSync(dumpPath);
     fs.writeFileSync(cut, whole.subarray(0, Math.floor(whole.length / 2)));
     const verdict = await checkDumpInThrowaway(n.check, botId, cut, meta.dbBytes, meta.counts);
-    docker(['rm', '-f', n.check]);
+    docker(['rm', '-f', '-v', n.check]);
     docker(['volume', 'rm', '-f', n.check]);
     expect(verdict.passed).toBe(false);
     expect(docker(['volume', 'inspect', volume]).status).toBe(0);
@@ -347,7 +352,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM31 part 5: the s
     const copyVolume = `${copyName}-data`;
     clusters.push(main, {
       name: copyName, user: U, db: DB, password: PW, psql: () => ({ status: 1, out: '', err: '' }),
-      remove: () => { docker(['rm', '-f', copyName]); docker(['volume', 'rm', '-f', copyVolume]); removeScratchOf(botId); docker(['network', 'rm', net]); },
+      remove: () => { docker(['rm', '-f', '-v', copyName]); docker(['volume', 'rm', '-f', copyVolume]); removeScratchOf(botId); docker(['network', 'rm', net]); },
     });
     ok(main.psql(U, 'CREATE TABLE kept_rows (id int PRIMARY KEY, body text); INSERT INTO kept_rows SELECT g, md5(g::text) FROM generate_series(1, 300) g;'));
     ok(docker(['exec', main.name, 'sh', '-c', 'echo "host replication dbm_admin samenet trust" >> "$PGDATA/pg_hba.conf"']));
@@ -357,7 +362,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM31 part 5: the s
     ok(docker(['run', '-d', '--name', copyName, '--network', net, '-v', `${copyVolume}:/var/lib/postgresql/data`, PG_IMAGE, 'postgres', '-c', 'reserved_connections=4']));
     waitReady(copyName);
     expect(await containerManager.stopContainerExact(copyName, 60)).toEqual({ ok: true });
-    ok(docker(['rm', copyName]));
+    ok(docker(['rm', '-v', copyName]));
     const files = volumeFiles(copyVolume);
     seedBot({
       sourceUrl: 'https://github.com/x/fully-modular-discord-bot', sanitizedName: botId,

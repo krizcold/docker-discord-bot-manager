@@ -86,7 +86,7 @@ beforeAll(() => {
 afterAll(() => {
   if (dockerRuns) {
     if (fs.existsSync(composeFile)) run(['compose', '-f', composeFile, '-p', ID, 'down', '-v']);
-    run(['rm', '-f', DB]);
+    run(['rm', '-f', '-v', DB]);
     run(['volume', 'rm', `${ID}-fleet-postgres-data`]);
     run(['rmi', `${ID}-${ID}:latest`]);
     if (madeNet) run(['network', 'rm', NET]);

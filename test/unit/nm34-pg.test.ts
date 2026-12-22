@@ -191,7 +191,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM34: the reads as
     const copyVolume = `${copyName}-data`;
     clusters.push(main, {
       name: copyName, user: U, db: DB, password: PW, psql: () => ({ status: 1, out: '', err: '' }),
-      remove: () => { docker(['rm', '-f', copyName]); docker(['volume', 'rm', '-f', copyVolume]); docker(['network', 'rm', net]); },
+      remove: () => { docker(['rm', '-f', '-v', copyName]); docker(['volume', 'rm', '-f', copyVolume]); docker(['network', 'rm', net]); },
     });
     ok(docker(['exec', main.name, 'sh', '-c', `echo "host replication ${U} samenet trust" >> "$PGDATA/pg_hba.conf"`]));
     ok(main.psql(U, 'SELECT pg_reload_conf()', 'postgres'));

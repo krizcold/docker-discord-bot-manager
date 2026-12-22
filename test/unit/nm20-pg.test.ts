@@ -435,8 +435,8 @@ INSERT INTO smdb_data.shard_nodes VALUES ('a', true, false, now()), ('b', false,
     ok(docker(['run', '--rm', '--network', NET3, '-v', `${vol}:/var/lib/postgresql/data`, '--entrypoint', 'pg_basebackup', PG_IMAGE,
       '-h', main.name, '-U', 'dbm_admin', '-D', '/var/lib/postgresql/data', '-X', 'stream', '-R', '--checkpoint=fast'], undefined, 300000));
     const copyName = `${ID3}-pg8copy`;
-    ok(docker(['run', '-d', '--name', copyName, '--network', NET3, '-v', `${vol}:/var/lib/postgresql/data`, PG_IMAGE, 'postgres', '-c', 'reserved_connections=4']));
     clusters.push({ name: copyName, user: U, db: DB, password: PW, psql: () => ({ status: 1, out: '', err: '' }), remove: () => { docker(['rm', '-f', '-v', copyName]); } });
+    ok(docker(['run', '-d', '--name', copyName, '--network', NET3, '-v', `${vol}:/var/lib/postgresql/data`, PG_IMAGE, 'postgres', '-c', 'reserved_connections=4']));
     let ready = false;
     for (let i = 0; i < 240 && !ready; i++) {
       ready = docker(['exec', copyName, 'pg_isready', '-h', '127.0.0.1', '-q']).status === 0;
@@ -490,9 +490,9 @@ ALTER DATABASE ${DB} ALLOW_CONNECTIONS false;`, 'postgres'));
       const name = `${ID3}-pg12-${run}`;
       const vol = `${name}-data`;
       volumes.push(vol);
-      ok(docker(['run', '-d', '--name', name, '-v', `${vol}:/var/lib/postgresql/data`, '-e', 'POSTGRES_USER=dbm_admin', '-e', `POSTGRES_PASSWORD=${PW}`,
-        '-e', `POSTGRES_DB=${DB}`, PG_IMAGE, 'postgres', '-c', 'reserved_connections=4']));
       try {
+        ok(docker(['run', '-d', '--name', name, '-v', `${vol}:/var/lib/postgresql/data`, '-e', 'POSTGRES_USER=dbm_admin', '-e', `POSTGRES_PASSWORD=${PW}`,
+          '-e', `POSTGRES_DB=${DB}`, PG_IMAGE, 'postgres', '-c', 'reserved_connections=4']));
         let ready = false;
         for (let i = 0; i < 30 && !ready; i++) {
           ready = docker(['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', U, '-d', DB]).status === 0;

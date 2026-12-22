@@ -44,7 +44,7 @@ afterAll(() => {
     run(['pull', '-q', pinned]);
     run(['tag', pinned, TAG]);
   }
-  run(['rm', '-f', KEEP]);
+  run(['rm', '-f', '-v', KEEP]);
 }, 180_000);
 
 describe.skipIf(!dockerRuns)('NM75: a pinned digest keeps its name across a move of its tag (Linux with docker)', () => {

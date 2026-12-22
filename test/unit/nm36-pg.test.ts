@@ -124,7 +124,7 @@ async function keptMain(tag: string, enable: boolean): Promise<{ id: string; nam
   fs.writeFileSync(composePath, addFleetPostgresService(`services:\n  app:\n    image: bot${name}:latest\n    container_name: bot${name}-app\n    volumes:\n      - ./data:/data\n`,
     containerManager.getBot(id) as any, spec, { mode: 'docker' }));
   cleanups.push(() => {
-    docker(['rm', '-f', spec.containerName]);
+    docker(['rm', '-f', '-v', spec.containerName]);
     const kept = containerManager.getBot(id)?.keptSets ?? [];
     for (const v of new Set([spec.volume, containerManager.getBot(id)?.fleetDb?.volume, ...kept.map(s => s.db?.volume)])) if (v) docker(['volume', 'rm', '-f', v]);
     docker(['network', 'rm', `${name}_default`]);

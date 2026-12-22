@@ -146,12 +146,13 @@ describe('B22-4 an update or restart cut short keeps its restart obligation', ()
     expect(res.success).toBe(true);
     expect(stored().lane).toBeUndefined();
   });
-  it('an update records wasRunning before it stops the bot', async () => {
+  it('an update records wasRunning before it builds', async () => {
     seed({ status: 'running' });
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     await containerManager.pullAndRebuild('b1');
-    const stopping = h.snapshots.find(s => s?.status === 'stopping');
-    expect(stopping?.lane).toMatchObject({ op: 'update', wasRunning: true });
+    const building = h.snapshots.find(s => s?.status === 'building');
+    expect(building?.lane).toMatchObject({ op: 'update', wasRunning: true });
+    expect(h.snapshots.some(s => s?.status === 'stopping')).toBe(false);
   });
   it('boot marks the update interrupted and the error card keeps it', () => {
     seed({ status: 'building', lane: { op: 'update', wasRunning: true, startedAt: '2026-10-24T00:00:00.000Z' } });

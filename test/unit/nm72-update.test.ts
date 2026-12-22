@@ -132,7 +132,7 @@ beforeEach(() => {
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 describe.each(['docker', 'casaos'] as const)('NM72 Update of a running bot that hosts its database (%s mode)', (mode) => {
-  it('removes only the app, keeps the database container, and pins the image the database runs', async () => {
+  it('removes no container, recreates only the app, keeps the database container, and pins the image the database runs', async () => {
     h.mode = mode;
     await runningBot();
     const db = { ...fake.containers[DB] };
@@ -141,9 +141,12 @@ describe.each(['docker', 'casaos'] as const)('NM72 Update of a running bot that 
     expect(r.success).toBe(true);
     const calls = fake.calls.slice(from).filter(c => c.startsWith('compose '));
     expect(calls.filter(c => / down( |$)/.test(c))).toEqual([]);
-    const app = appKey();
-    expect(composeCalls(from, 'rm')).toEqual([`rm -s -f ${app}`]);
-    expect(composeCalls(from, 'up')).toEqual(['up -d --no-deps --no-recreate fleet-postgres-replica', `up -d --no-deps --remove-orphans ${app}`]);
+    const [app, ...notBuilt] = appKey().split(' ');
+    expect(composeCalls(from, 'rm')).toEqual([]);
+    expect(composeCalls(from, 'up')).toEqual([
+      'up -d --no-deps --no-recreate fleet-postgres-replica', `up -d --no-deps --renew-anon-volumes --remove-orphans ${app}`,
+      ...(notBuilt.length > 0 ? [`up -d --no-deps --remove-orphans ${notBuilt.join(' ')}`] : []),
+    ]);
     expect(calls.some(c => c.includes('--force-recreate'))).toBe(false);
     expect(services()['fleet-postgres-replica'].image).toBe(`postgres@sha256:${DIGEST_D}`);
     expect(services()['fleet-postgres']).toBeUndefined();
@@ -206,8 +209,8 @@ describe('NM72 the lanes that stay as they were', () => {
     expect(db.state).toBe('running');
     const from = fake.calls.length;
     expect((await containerManager.pullAndRebuild('b1')).success).toBe(true);
-    expect(composeCalls(from, 'rm')).toEqual(['rm -s -f bot']);
-    expect(composeCalls(from, 'up')).toEqual(['up -d --no-deps --no-recreate mongo', 'up -d --no-deps --remove-orphans bot']);
+    expect(composeCalls(from, 'rm')).toEqual([]);
+    expect(composeCalls(from, 'up')).toEqual(['up -d --no-deps --no-recreate mongo', 'up -d --no-deps --renew-anon-volumes --remove-orphans bot']);
     expect(services().mongo.image).toBe(`mongo@sha256:${DIGEST_D}`);
     expect(services().mongo.labels['dbm.definition-version']).toBe('1');
     expect(fake.containers[name]).toEqual(db);

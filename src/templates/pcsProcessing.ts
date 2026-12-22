@@ -208,6 +208,11 @@ function rewriteVolumeString(volume: string, appData: string, dataRoot: string):
   return rewriteBindSource(source, appData, dataRoot) + volume.slice(source.length);
 }
 
+/** A compose label wins over an image's label of the same key, and dbm.* labels are the manager's own. */
+function dropManagerLabels(labels: Record<string, string>): void {
+  for (const key of Object.keys(labels)) if (key.startsWith('dbm.')) delete labels[key];
+}
+
 /**
  * True when a volume binds the bare build-context root (`.` or `./`) - the dev
  * live-reload overlay pattern `.:/app`. For a locally-built service the image
@@ -306,6 +311,7 @@ export function processComposeForCasaOS(
     }
     {
       const labels = service.labels as Record<string, string>;
+      dropManagerLabels(labels);
       labels['managed-by'] = 'discord-bot-manager';
       labels['bot-id'] = bot.id;
       labels['bot-name'] = composeEnvValue(bot.displayName);
@@ -1009,6 +1015,7 @@ export function processComposeForDocker(
       for (const key of Object.keys(labels)) {
         if (isCaddyLabel(key)) delete labels[key];
       }
+      dropManagerLabels(labels);
       labels['managed-by'] = 'discord-bot-manager';
       labels['bot-id'] = bot.id;
       labels['bot-name'] = composeEnvValue(bot.displayName);

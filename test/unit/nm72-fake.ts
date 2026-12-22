@@ -7,9 +7,9 @@ import YAML from 'yaml';
 export const DIGEST_D = 'd'.repeat(64);
 export const DIGEST_E = 'e'.repeat(64);
 
-type Container = { project: string; service: string; image: string; imageId: string; state: 'running' | 'exited'; created: number; def: string };
+type Container = { project: string; service: string; image: string; imageId: string; state: 'running' | 'exited'; created: number; def: string; anon?: number };
 /** `named`: the digest references a pull by digest gave a name of their own (containerd keeps those across a tag move). */
-type Image = { id: string; digests: string[]; named?: string[] };
+type Image = { id: string; digests: string[]; named?: string[]; labels?: Record<string, string> };
 
 export const fake = {
   calls: [] as string[],
@@ -30,11 +30,22 @@ export const fake = {
   /** No registry answers: every pull fails. */
   offline: false,
   /** Answers a call before the docker fake does (psql, openssl); undefined leaves it to the fake. */
+  /**
+   * Built images are kept: `docker build` stores its image under its name with its labels, and an up that creates a
+   * container from an image that is neither here nor served is refused. Off for the tests that stub buildImage.
+   */
+  imageStore: false,
+  /** Lines a failing `docker build` prints for this image name and argument list; null lets it succeed. */
+  buildFail: null as null | ((name: string, args: string[]) => string | null),
+  /** Called while a `docker build` runs. */
+  onBuild: null as null | ((name: string) => void),
+  /** The docker subcommands the daemon does not answer. */
+  silent: [] as string[],
   extra: null as null | ((cmd: string, args: string[], stdin: string) => { code: number; out: string; err: string } | undefined),
 };
 
 export function resetFake(): void {
-  Object.assign(fake, { calls: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false });
+  Object.assign(fake, { calls: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false, imageStore: false, buildFail: null, onBuild: null, silent: [] });
 }
 
 const fail = (msg: string) => Object.assign(new Error(msg), { stderr: msg, code: 1 });
@@ -65,6 +76,11 @@ function tokens(cmd: string): string[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(cmd))) out.push(m[1] !== undefined ? m[1].replace(/\\"/g, '"') : m[2]);
   return out;
+}
+
+/** The service whose namespace this one joins; compose starts it first when both are in one up. */
+function namespaceOf(svc: any): string | undefined {
+  return ['network_mode', 'ipc', 'pid'].map(k => /^service:(.+)$/.exec(String(svc?.[k] ?? ''))?.[1]).find(Boolean);
 }
 
 function compose(args: string[]): string {
@@ -104,6 +120,22 @@ function compose(args: string[]): string {
     for (const s of [...list]) {
       const deps = services[s]?.depends_on;
       for (const dep of Array.isArray(deps) ? deps : Object.keys(deps ?? {})) if (!list.includes(dep)) list.unshift(dep);
+      const joined = namespaceOf(services[s]);
+      if (joined && !list.includes(joined)) list.unshift(joined);
+    }
+  }
+  for (const s of [...list]) {
+    const joined = namespaceOf(services[s]);
+    if (joined && list.indexOf(joined) > list.indexOf(s)) {
+      list.splice(list.indexOf(joined), 1);
+      list.splice(list.indexOf(s), 0, joined);
+    }
+  }
+  if (fake.imageStore) {
+    for (const s of list) {
+      const image = services[s]?.image ?? `${project}-${s}`;
+      const kept = fake.containers[nameOf(s)];
+      if (!imageOf(image) && !(kept && flags.includes('--no-recreate'))) throw fail(`Error response from daemon: No such image: ${image}`);
     }
   }
   for (const s of list) {
@@ -113,6 +145,8 @@ function compose(args: string[]): string {
     const image = svc.image ?? `${project}-${s}`;
     const def = JSON.stringify(svc);
     const have = fake.containers[name];
+    const joined = namespaceOf(svc);
+    if (joined && !flags.includes('--no-start') && fake.containers[nameOf(joined)]?.state !== 'running') throw fail('Error response from daemon: cannot join network namespace of a non running container');
     const make = () => {
       let img = imageOf(image);
       if (!img && fake.containerd && /@sha256:/.test(image)) {
@@ -121,7 +155,7 @@ function compose(args: string[]): string {
         img = served;
         nameByDigest(image, served);
       }
-      fake.containers[name] = { project, service: s, image, imageId: img?.id ?? `sha256:${image}`, state: flags.includes('--no-start') ? 'exited' : 'running', created: ++fake.seq, def };
+      fake.containers[name] = { project, service: s, image, imageId: img?.id ?? `sha256:${image}`, state: flags.includes('--no-start') ? 'exited' : 'running', created: ++fake.seq, def, anon: have && !flags.includes('--renew-anon-volumes') ? have.anon : fake.seq };
     };
     if (!have) make();
     else if (flags.includes('--force-recreate')) make();
@@ -151,7 +185,31 @@ function portBindings(ports: unknown): string {
 export function answer(args: string[]): string {
   fake.calls.push(args.join(' '));
   const [a0, a1] = args;
+  if (fake.silent.includes(a0)) throw fail('Cannot connect to the Docker daemon');
   if (a0 === 'compose') return compose(args);
+  if (a0 === 'build' && fake.imageStore) {
+    const name = args[args.indexOf('-t') + 1];
+    fake.onBuild?.(name);
+    const lines = fake.buildFail?.(name, args) ?? null;
+    if (lines !== null) throw fail(lines);
+    const labels = Object.fromEntries(args.flatMap((a, i) => (args[i - 1] === '--label' ? [[a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]] : [])));
+    fake.images[name] = { id: `sha256:built-${++fake.seq}`, digests: [], labels };
+    return '';
+  }
+  if (a0 === 'images') {
+    const [, key, value] = /^label=([^=]+)=(.*)$/.exec(args[args.indexOf('--filter') + 1]) ?? [];
+    return Object.entries(fake.images).filter(([, img]) => key !== undefined && img.labels?.[key] === value).map(([n]) => n).join('\n');
+  }
+  if (a0 === 'rmi') {
+    const name = args[args.length - 1];
+    const img = fake.images[name];
+    if (!img) throw fail(`Error response from daemon: No such image: ${name}`);
+    const user = Object.entries(fake.containers).find(([, c]) => c.imageId === img.id);
+    const names = Object.values(fake.images).filter(i => i.id === img.id).length;
+    if (user && names === 1) throw fail(`Error response from daemon: conflict: unable to remove repository reference "${name}" (must force) - container ${user[0]} is using its referenced image`);
+    delete fake.images[name];
+    return '';
+  }
   if (a0 === 'ps') {
     const project = args.map(a => /com\.docker\.compose\.project=(.+)$/.exec(a)?.[1]).find(Boolean);
     const service = args.map(a => /com\.docker\.compose\.service=(.+)$/.exec(a)?.[1]).find(Boolean);
@@ -159,6 +217,7 @@ export function answer(args: string[]): string {
     const rows = Object.entries(fake.containers).filter(([, c]) => (!project || c.project === project) && (!service || c.service === service) && (all || c.state === 'running'));
     if (args.includes('-q')) return rows.map(([n]) => `${n}-id`).join('\n');
     const format = args[args.indexOf('--format') + 1] ?? '';
+    if (format.includes('\t')) return rows.map(([n, c]) => [n, c.state, 'Up', c.service].join('\t')).join('\n');
     if (format.includes('|')) return rows.map(([n, c]) => `${n}|${c.service}|${c.image}`).join('\n');
     return rows.map(([n]) => n).join('\n');
   }
@@ -170,6 +229,8 @@ export function answer(args: string[]): string {
     if (format === '{{.Image}}') return c.imageId;
     if (format === '{{.State.Status}}') return c.state;
     if (format.includes('com.docker.compose.service')) return c.service;
+    const label = /^\{\{index \.Config\.Labels "([^"]+)"\}\}$/.exec(format)?.[1];
+    if (label) return String({ ...imageOf(c.image)?.labels, ...JSON.parse(c.def).labels }[label] ?? '');
     if (format === '{{json .HostConfig.PortBindings}}') return portBindings(JSON.parse(c.def).ports);
     return '';
   }

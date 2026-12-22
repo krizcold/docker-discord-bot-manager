@@ -88,7 +88,7 @@ afterAll(() => {
     if (fs.existsSync(composeFile)) run(['compose', '-f', composeFile, '-p', ID, 'down', '-v']);
     run(['rm', '-f', '-v', DB]);
     run(['volume', 'rm', `${ID}-fleet-postgres-data`]);
-    run(['rmi', `${ID}-${ID}:latest`]);
+    for (const name of run(['images', '--filter', `label=dbm.bot=${ID}`, '--format', '{{.Repository}}:{{.Tag}}']).out.split('\n').filter(Boolean)) run(['rmi', name]);
     if (madeNet) run(['network', 'rm', NET]);
   }
   fs.rmSync(h.dir, { recursive: true, force: true });

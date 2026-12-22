@@ -580,6 +580,10 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 
 /** fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran. */
 export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null };
+/** `commit` is the source commit the build pinned, also on a build that failed after it. */
+export type BuildResult = LaneResult & { commit?: string };
+/** `requireFetch`: a source that cannot be fetched fails the build; without it the build goes on with the clone as it is. */
+export interface BuildOptions { requireFetch?: boolean }
 
 // A transient status with no live op was left by an op whose closing write was
 // refused, or one that died with the manager while the boot reset could not
@@ -1616,9 +1620,19 @@ export function migrateEnvUnchanged(botId: string, vars: Record<string, unknown>
 }
 
 /** A record text as the registry stores it and the `bot:migrate` broadcast sends it: the record's secrets replaced by ***. */
-export function scrubbedRecordText(botId: string, text: string): string {
+export function scrubbedRecordText(botId: string, text: string, more: string[] = []): string {
   const inst = getBot(botId);
-  return inst ? redactSecrets(text, recordSecrets(inst)) : text;
+  return redactSecrets(text, [...(inst ? recordSecrets(inst) : []), ...more]);
+}
+
+/** The credentials a build's args carry: sensitive values, passwords inside URLs and the platform's default password. */
+function buildArgSecrets(args: Record<string, string>): string[] {
+  const platform = process.env.APP_DEFAULT_PASSWORD;
+  return Object.entries(args).flatMap(([key, value]) => [
+    envManager.isSensitive(key, value) ? value : null,
+    urlPassword(value),
+    platform && value.includes(platform) ? platform : null,
+  ]).filter((s): s is string => !!s);
 }
 
 export function updateInstanceFleetDbReplicaSeed(botId: string, seed: FleetReplicaSeedRecord | null): InstanceConfig | null {
@@ -2861,11 +2875,64 @@ export function readDeployedCompose(botId: string): string | null {
   }
 }
 
-/**
- * Docker image name: {sanitizedName}-{instanceId}:latest
- */
-function getImageName(instance: InstanceConfig): string {
-  return `${instance.sanitizedName}-${instance.id}:latest`;
+/** The labels every image the manager builds carries: the bot it was built for and the source commit it holds. */
+export const IMAGE_BOT_LABEL = 'dbm.bot';
+export const IMAGE_COMMIT_LABEL = 'dbm.commit';
+
+/** The name of an image a build makes: the main one, or a compose service's; every build has a stamp of its own. */
+function builtImageName(instance: InstanceConfig, stamp: string, service?: string): string {
+  return `${instance.sanitizedName}-${instance.id}${service ? `-${service}` : ''}:${stamp}`;
+}
+
+function isBuiltImage(instance: InstanceConfig, image: unknown): image is string {
+  const prefix = `${instance.sanitizedName}-${instance.id}`;
+  return typeof image === 'string' && (image.startsWith(`${prefix}:`) || image.startsWith(`${prefix}-`));
+}
+
+/** The names of the images the manager built for this bot; null when docker did not answer. */
+async function builtImageNames(instance: InstanceConfig): Promise<string[] | null> {
+  const labelled = await dockerClient.imagesByLabel(IMAGE_BOT_LABEL, instance.id);
+  if (!labelled) return null;
+  // An image built FROM one of these, and a second name given with docker tag, have the label too.
+  const names = labelled.filter(name => {
+    const repository = /^([^/:]+):\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/.exec(name)?.[1];
+    return repository !== undefined && `${repository}-`.includes(`-${instance.id}-`);
+  });
+  // The one name a build without a stamp gave its main image, which has no label.
+  const unstamped = builtImageName(instance, 'latest');
+  const state = await dockerClient.imageState(unstamped);
+  if (state === 'unknown') return null;
+  return state === 'exists' ? [...names, unstamped] : names;
+}
+
+/** Removes the bot's built images that neither the bot folder's compose nor the deployed one names; never throws. */
+async function removeUnnamedImages(botId: string): Promise<void> {
+  const say = (msg: string, type: 'info' | 'warning') => {
+    console.log(`[ContainerManager] ${botId}: ${msg}`);
+    logCollectors.get(botId).addLog(`[Images] ${msg}`, type);
+  };
+  try {
+    const instance = getBot(botId);
+    if (!instance) return;
+    const composes = [path.join(getBotDir(botId), 'docker-compose.yml'), resolveComposePath(botId, instance.sanitizedName)].filter(p => fs.existsSync(p));
+    if (composes.length === 0) return;
+    const named = new Set<unknown>();
+    for (const p of new Set(composes)) {
+      const services = YAML.parse(fs.readFileSync(p, 'utf-8'))?.services;
+      if (!services || typeof services !== 'object') throw new Error(`${p} names no services`);
+      for (const svc of Object.values<any>(services)) named.add(svc?.image);
+    }
+    const images = await builtImageNames(instance);
+    if (!images) throw new Error('docker did not list them');
+    for (const image of images) {
+      if (named.has(image)) continue;
+      let refused = '';
+      if (await dockerClient.removeImage(image, reason => { refused = reason; })) say(`Removed the image ${image} of an earlier build`, 'info');
+      else say(`Docker did not remove the image ${image} of an earlier build (${refused || 'no reason given'}); the next start tries again`, 'warning');
+    }
+  } catch (err) {
+    say(`The images of earlier builds were not checked (${err instanceof Error ? err.message : String(err)}); the next start tries again`, 'warning');
+  }
 }
 
 /** True when an image the manager built for this compose is gone; pulled images and an unreadable compose answer false. */
@@ -2876,10 +2943,9 @@ async function builtImageMissing(instance: InstanceConfig, composePath: string):
   } catch {
     return false;
   }
-  const prefix = `${instance.sanitizedName}-${instance.id}`;
   for (const svc of Object.values(services)) {
     const image = svc?.image;
-    if (typeof image !== 'string' || !(image.startsWith(`${prefix}:`) || image.startsWith(`${prefix}-`))) continue;
+    if (!isBuiltImage(instance, image)) continue;
     if ((await dockerClient.imageState(image)) === 'absent') return true;
   }
   return false;
@@ -3126,7 +3192,7 @@ function laneRecordRefusal(op: string, err: unknown): { success: false; error: s
   return { success: false, error: `The ${op} did not start: the manager could not record it before changing anything (${err instanceof Error ? err.message : String(err)})` };
 }
 
-function withWarning(result: LaneResult, extra: string | null): LaneResult {
+function withWarning<T extends LaneResult>(result: T, extra: string | null): T {
   if (!extra || !result.success) return result;
   return { ...result, warning: result.warning ? `${result.warning}; ${extra}` : extra };
 }
@@ -3390,10 +3456,9 @@ async function listDeleteRemnants(
     else if (state === 'unknown') remnants.push(`container ${name} (unverifiable, docker did not answer)`);
   }
 
-  const imageName = getImageName(instance);
-  const image = await dockerClient.imageState(imageName);
-  if (image === 'exists') remnants.push(`image ${imageName}`);
-  else if (image === 'unknown') remnants.push(`image ${imageName} (unverifiable, docker did not answer)`);
+  const images = await builtImageNames(instance);
+  if (images) remnants.push(...images.map(name => `image ${name}`));
+  else remnants.push('the images built for this bot (unverifiable, docker did not answer)');
 
   if (!keepData) {
     if (!volumesVerified) remnants.push(`unverified volumes of ${appName} (a compose file of this instance could not be read)`);
@@ -3613,25 +3678,17 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
     failures.push(`uninstall step: ${msg}`);
   }
 
-  // 2. Remove Docker image
-  const imageName = getImageName(instance);
+  // 2. Remove every image the manager built for the bot
   try {
-    const image = await dockerClient.imageState(imageName);
-    if (image === 'unknown') failures.push(`image ${imageName}: docker did not answer, presence unverifiable`);
-    if (image === 'exists') {
-      console.log(`[ContainerManager] Removing image ${imageName}...`);
-      const ok = await dockerClient.removeImage(imageName);
-      if (!ok) failures.push(`image ${imageName}: docker rmi reported failure`);
-      // Verify the image is actually gone - rmi can return success in some
-      // edge cases (force-removed dangling tag) while another tag of the
-      // same image keeps it present. Treat lingering image as a failure.
-      else if ((await dockerClient.imageState(imageName)) !== 'absent') {
-        failures.push(`image ${imageName}: still present or unverifiable after rmi`);
-      }
+    const images = await builtImageNames(instance);
+    if (!images) failures.push('images: docker did not list the images built for this bot');
+    for (const image of images ?? []) {
+      console.log(`[ContainerManager] Removing image ${image}...`);
+      let refused = '';
+      if (!await dockerClient.removeImage(image, reason => { refused = reason; })) failures.push(`image ${image}: ${refused || 'docker rmi reported failure'}`);
     }
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    failures.push(`image ${imageName}: ${msg}`);
+    failures.push(`images: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   // 3. Remove named volumes
@@ -5110,6 +5167,7 @@ async function startBotImpl(botId: string, migrateLane = false): Promise<LaneRes
         result.warning = result.warning ? `${result.warning}; ${fenced}` : fenced;
       }
     }
+    await removeUnnamedImages(botId);
   }
   if (!applyInPlace) return result;
 
@@ -5155,9 +5213,24 @@ function deployedServiceSplit(botId: string, composePath: string): { compose: an
   }
 }
 
+/** The services compose starts before this one: those it depends on, links to, or takes a namespace or volumes from. */
+function servicesNeeded(svc: any): string[] {
+  const deps = svc?.depends_on;
+  const names = (list: unknown) => (Array.isArray(list) ? list : []).map(v => String(v).split(':')[0]);
+  return [
+    ...(Array.isArray(deps) ? deps.map(String) : Object.keys(deps ?? {})),
+    ...['network_mode', 'ipc', 'pid'].flatMap(k => /^service:(.+)$/.exec(String(svc?.[k] ?? ''))?.[1] ?? []),
+    ...names(svc?.links),
+    ...names(svc?.volumes_from),
+  ];
+}
+
 /**
  * The up of an app lane. A project with database services the manager wrote brings them up first without
  * recreating a running one, recreates only one whose restart is owed, then brings the app's services up alone.
+ * A service the manager built that already has a container comes up with fresh anonymous volumes, after the services it
+ * needs and before the rest, so a recreated container never keeps the files of an earlier image; no other service's
+ * anonymous volumes are renewed.
  */
 async function upProjectKeepingDatabase(botId: string, composePath: string, appName: string, casaos: boolean, emit: EmitFn, syncedPorts: Set<string>): Promise<void> {
   const progress = (msg: string, key?: string) => emit(`[Compose] ${msg}`, 'info', key);
@@ -5171,11 +5244,38 @@ async function upProjectKeepingDatabase(botId: string, composePath: string, appN
   };
   const split = deployedServiceSplit(botId, composePath);
   const instance = getBot(botId);
-  if (!split || !instance || split.companions.length === 0) {
+  if (!split || !instance) {
     await up();
     return;
   }
   const { compose, companions, apps } = split;
+  const built = apps.filter(k => isBuiltImage(instance, compose.services[k]?.image));
+  const existing = built.length > 0 ? await dockerClient.listProjectContainers(appName) : [];
+  const renewed = existing ? built.filter(k => existing.some(c => c.service === k)) : built;
+  const upApps = async (restFlags: string[]) => {
+    const steps: string[][] = [];
+    const placed = new Set<string>();
+    const place = (key: string) => {
+      if (placed.has(key) || !apps.includes(key)) return;
+      placed.add(key);
+      servicesNeeded(compose.services[key]).forEach(place);
+      const last = steps[steps.length - 1];
+      if (last && renewed.includes(last[0]) === renewed.includes(key)) last.push(key);
+      else steps.push([key]);
+    };
+    renewed.forEach(place);
+    const rest = apps.filter(k => !placed.has(k));
+    for (const [i, step] of steps.entries()) {
+      const flags = renewed.includes(step[0]) ? ['--no-deps', '--renew-anon-volumes', '--remove-orphans'] : ['--no-deps', '--remove-orphans'];
+      await up(step, flags, rest.length === 0 && i === steps.length - 1);
+    }
+    if (rest.length > 0) await up(rest, restFlags);
+  };
+  if (companions.length === 0) {
+    if (renewed.length === 0) await up();
+    else await upApps(['--remove-orphans']);
+    return;
+  }
   const reasons = new Map<string, string[]>();
   const owe = (key: string, list: string[]) => reasons.set(key, [...new Set([...(reasons.get(key) ?? []), ...list])]);
   let labels = false;
@@ -5251,7 +5351,7 @@ async function upProjectKeepingDatabase(botId: string, composePath: string, appN
       rewriteComposeFile(composePath, YAML.stringify(compose, { lineWidth: 0 }));
     }
   }
-  if (apps.length > 0) await up(apps, ['--no-deps', '--remove-orphans']);
+  await upApps(['--no-deps', '--remove-orphans']);
 }
 
 /**
@@ -5304,7 +5404,11 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
     const botDir = getBotDir(botId);
     const localComposePath = path.join(botDir, 'docker-compose.yml');
 
-    const imageMissing = fs.existsSync(localComposePath) && (await builtImageMissing(latestInstance, localComposePath));
+    const appName = resolveAppName(botId);
+    const deploymentMode = await getDeploymentMode();
+    const deployedComposePath = deploymentMode === 'casaos' ? resolveComposePath(botId, appName) : localComposePath;
+
+    const imageMissing = fs.existsSync(localComposePath) && (await builtImageMissing(latestInstance, deployedComposePath));
     if (!fs.existsSync(localComposePath) || imageMissing) {
       const migrating = activeOps.get(botId) === 'migrate' ? getBot(botId)?.migrate : null;
       if (migrating && migrating.phase !== 'finishing') {
@@ -5317,9 +5421,6 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
         throw new Error(`Build failed: ${buildResult.error || 'unknown error'}`);
       }
     }
-
-    const appName = resolveAppName(botId);
-    const deploymentMode = await getDeploymentMode();
 
     if (deploymentMode === 'casaos') {
       const composePath = resolveComposePath(botId, appName);
@@ -5459,15 +5560,16 @@ function noteMountsChanged(botId: string, notApplied: string[]): void {
   if (now.join('\n') !== [...built].sort().join('\n')) notApplied.push('config file mounts changed since the last build (press Build, then Restart)');
 }
 
-/** A build in progress or failed leaves no record, so the next start reads "no record" until a build finishes. */
-function forgetBuiltMounts(botId: string): void {
-  configFileManager.clearBuiltMounts(botId);
-}
-
-/** Store the config file mounts a build authored, for noteMountsChanged at the next start. */
+/** Store the config file mounts of the compose just deployed, for noteMountsChanged at the next start. */
 function recordBuiltMounts(botId: string, configFiles: configFileManager.BotConfigFile[], emit: EmitFn): void {
   try { configFileManager.setBuiltMounts(botId, configFiles.map(configFileManager.mountKey)); }
-  catch (err) { emit(`[Config] Warning: could not record the config file mounts of this build (${err}); the next start can't confirm they are current`, 'warning'); }
+  catch (err) {
+    emit(`[Config] Warning: could not record the config file mounts of this build (${err}); the next start can't confirm they are current`, 'warning');
+    // The record on disk describes the compose this build replaced.
+    try { configFileManager.clearBuiltMounts(botId); } catch (clearErr) {
+      emit(`[Config] Warning: the record of the build before could not be removed (${clearErr}); the next start may compare the config file mounts with it`, 'warning');
+    }
+  }
 }
 
 async function reapplyConfigFilesCasaOS(botId: string, appName: string, composePath: string, emit: EmitFn, notApplied: string[]): Promise<void> {
@@ -5843,8 +5945,7 @@ async function pullAndRebuildImpl(botId: string): Promise<LaneResult> {
   if (!instance) return { success: false, error: 'Bot not found' };
   const storeRefusal = updatePreflightRefusal(botId);
   if (storeRefusal) return storeRefusal;
-  // Same preflight for a deployment-mode change: the build refuses on it, and
-  // this lane must not stop the bot and delete its image on the way there.
+  // The build refuses on a deployment-mode change too; here it is answered before the source is fetched.
   const modeRefusal = await modeMismatchRefusal(instance);
   if (modeRefusal) {
     return { success: false, error: modeRefusal };
@@ -5859,11 +5960,8 @@ function joinOwedRefusal(botId: string): { success: false; error: string } | nul
   return owed ? { success: false, error: `${owed}; nothing was changed` } : null;
 }
 
-/** The synchronous store checks an update refuses on, before anything destructive; null when it may proceed. */
+/** The synchronous checks an update refuses on, before the source is fetched or anything is built; null when it may proceed. */
 export function updatePreflightRefusal(botId: string): { success: false; error: string } | null {
-  // Preflight before anything destructive: the rebuild's env assembly refuses
-  // on a broken store, and by then this lane has already stopped the bot and
-  // deleted its image - turning a working deployment into an unstartable one.
   const envStatus = envManager.getEnvVarsWithStatus(botId);
   if (envStatus.corrupt) {
     return { success: false, error: 'The env store for this instance cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read); restore it before updating' };
@@ -5871,9 +5969,6 @@ export function updatePreflightRefusal(botId: string): { success: false; error: 
   if (envStatus.undecryptable.length > 0) {
     return { success: false, error: `The env store holds values that no longer decrypt (${envStatus.undecryptable.join(', ')}); re-enter them or restore the encryption key before updating` };
   }
-  // Same preflight for the config-file store: the rebuild's delivery refuses
-  // on it (getConfigFilesStrict), and a running bot must not be stopped and
-  // stripped of its image on the way to that refusal.
   const cfgStatus = configFileManager.getConfigFilesWithStatus(botId);
   if (cfgStatus.corrupt) {
     return { success: false, error: 'The config-file store for this instance cannot be read (a copy is kept beside it as configFiles.json.corrupt-<time> when it could be read); repair or replace it before updating' };
@@ -5885,7 +5980,7 @@ export function updatePreflightRefusal(botId: string): { success: false; error: 
   return migrateRefusal(botId, 'build') ?? keptOpRefusal(botId, 'build') ?? joinOwedRefusal(botId) ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Update') ?? databaseHoldRefusal(botId, 'Update') ?? deleteLaneRefusal(botId, 'Update');
 }
 
-/** Fetches a git instance's source and checks its clone before an update stops anything; the refusal text, or null. */
+/** Fetches a git instance's source and checks its clone before an update builds; the refusal text, or null. */
 async function sourceClonePreflight(instance: InstanceConfig): Promise<string | null> {
   const kept = 'the bot was not stopped and its image was kept';
   if (!instance.sourceId) return `Update refused: this instance has no source; ${kept}`;
@@ -5934,19 +6029,7 @@ async function pullAndRebuildAfterPreflight(botId: string, instance: InstanceCon
       return laneRecordRefusal('update', err);
     }
     if (owedStart) emit('[Update] An earlier update or restart of this running bot did not finish; it is started again after this build', 'warning');
-    if (instance.status === 'running') {
-      const stopResult = await stopBotImpl(botId, emit, { keepCompanion: true });
-      if (!stopResult.success) return { success: false, error: `Update stopped before rebuilding: ${stopResult.error}` };
-    }
 
-    // Remove old image
-    const imageName = getImageName(instance);
-    if (await dockerClient.imageExists(imageName)) {
-      emit('[Update] Removing old image...', 'info');
-      await dockerClient.removeImage(imageName);
-    }
-
-    // Rebuild
     const buildResult = await buildBotImpl(botId);
     if (!buildResult.success) {
       return { success: false, error: `Rebuild failed: ${buildResult.error || 'unknown error'}` };
@@ -6060,7 +6143,7 @@ export function buildPreflightRefusal(botId: string): { success: false; error: s
   return own ?? keptOpRefusal(botId, 'build') ?? joinOwedRefusal(botId) ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Build') ?? databaseHoldRefusal(botId, 'Build') ?? deleteLaneRefusal(botId, 'Build');
 }
 
-export async function buildBot(botId: string): Promise<LaneResult> {
+export async function buildBot(botId: string, opts: BuildOptions = {}): Promise<BuildResult> {
   return withLoggedBotOp(botId, 'build', async () => {
     const refusal = buildPreflightRefusal(botId);
     if (refusal) return refusal;
@@ -6075,7 +6158,7 @@ export async function buildBot(botId: string): Promise<LaneResult> {
         return laneRecordRefusal('build', err);
       }
     }
-    const result = await buildBotImpl(botId);
+    const result = await buildBotImpl(botId, opts);
     return result.success && !owesStart ? withWarning(result, clearFinishedLane(botId)) : result;
   });
 }
@@ -6119,7 +6202,16 @@ async function finishBuild(botId: string, emit: EmitFn, statusBefore: BotStatus,
   return { success: true, warning };
 }
 
-async function buildBotImpl(botId: string): Promise<LaneResult> {
+/** One run of a build: the caller's options, the commit once it is pinned, and the database it added when it did. */
+interface BuildRun { requireFetch: boolean; commit: string | null; minted?: MintedDatabase }
+
+async function buildBotImpl(botId: string, opts: BuildOptions = {}): Promise<BuildResult> {
+  const run: BuildRun = { requireFetch: opts.requireFetch === true, commit: null };
+  const result = await runBuild(botId, run);
+  return run.commit ? { ...result, commit: run.commit } : result;
+}
+
+async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: 'Bot not found' };
 
@@ -6152,12 +6244,13 @@ async function buildBotImpl(botId: string): Promise<LaneResult> {
       return await buildDockerImageInstance(instance, emit, isCasaOS);
     }
 
-    return await buildGitInstance(instance, emit, isCasaOS);
+    return await buildGitInstance(instance, emit, isCasaOS, run);
   } catch (error) {
     const msg = String(error);
     emit(`[Error] Build failed: ${msg}`, 'error');
     emit('[Fatal] Build process terminated with error', 'error');
     console.error(`[ContainerManager] Failed to build instance ${botId}:`, error);
+    if (run.minted) putBackMintedDatabase(botId, run.minted, emit);
     await stampFailureFromDocker(botId, instance.status);
     return { success: false, error: msg };
   }
@@ -6198,7 +6291,6 @@ async function buildDockerImageInstance(
 
   // Config files: deliver/bind user-supplied config files (mode-aware).
   const configFiles = configFileManager.getConfigFilesStrict(botId).filter(c => c.enabled !== false);
-  forgetBuiltMounts(botId);
   const delivery = newDeliveryReport();
   if (isCasaOS) {
     if (configFiles.length > 0) {
@@ -6229,15 +6321,7 @@ async function buildDockerImageInstance(
   composeContent = await pinCompanionsForBuild(botId, composeContent, emit);
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
-  writeComposeFile(botDir, composeContent);
-  emit('[Done] Compose file written', 'success');
-
-  // Write .botmanager marker (CasaOS AppData folder, or the bot dir in docker mode)
-  writeBotManagerMarker(instance, appName, isCasaOS);
-
   if (isCasaOS) {
-    emit('[PCS] Saving CasaOS metadata...', 'info');
-    await saveToCasaOSMetadata(appName, composeContent, (msg) => emit(msg, 'info'));
     if (processed.sidecarInjected) {
       emit('[PCS] Writing status page...', 'info');
       await writeStatusPage(appName, generateStatusPageHtml(instance), (msg) => emit(msg, 'info'));
@@ -6249,6 +6333,17 @@ async function buildDockerImageInstance(
       recordDeliveredOverrides(botId, written, true, emit, restore);
       refuseUndelivered(written);
     }
+  }
+
+  // Write .botmanager marker (CasaOS AppData folder, or the bot dir in docker mode)
+  writeBotManagerMarker(instance, appName, isCasaOS);
+
+  writeComposeFile(botDir, composeContent);
+  emit('[Done] Compose file written', 'success');
+
+  if (isCasaOS) {
+    emit('[PCS] Saving CasaOS metadata...', 'info');
+    await saveToCasaOSMetadata(appName, composeContent, (msg) => emit(msg, 'info'));
   }
 
   recordBuiltMounts(botId, configFiles, emit);
@@ -6313,7 +6408,7 @@ function fillKnownDockerfileArgs(dockerfilePath: string, provided: Record<string
  * injection but KEEPS the volume and the record (data retention). Returns what
  * the compose injection needs, or null when no sidecar applies.
  */
-export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigrate?: boolean } = {}): { containerName: string; volume: string; password: string; user: string; db: string } | null {
+export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigrate?: boolean; onMint?: (minted: MintedDatabase) => void } = {}): { containerName: string; volume: string; password: string; user: string; db: string } | null {
   const spec = findAppCapabilities(instance.sourceUrl)?.companionDb;
   if (!spec) return null;
 
@@ -6346,6 +6441,7 @@ export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigr
     }
     const password = crypto.randomBytes(24).toString('base64url');
     const newUrl = `postgresql://${spec.user}:${password}@${containerName}:5432/${spec.database}`;
+    opts.onMint?.({ key: spec.env.url, url: newUrl, password, stored: envManager.snapshotStoredKeys(instance.id, [spec.env.url]), record: instance.fleetDb });
     envManager.setEnvVars(instance.id, { [spec.env.url]: newUrl });
     stampFleetDb(instance, { containerName, user: spec.user, db: spec.database, volume, password });
     return { containerName, volume, password, user: spec.user, db: spec.database };
@@ -6380,6 +6476,26 @@ export function sameNameInstallReusesDb(instance: InstanceConfig, env: Record<st
   if (!url || isJoinCode(url) || isBackendUrlList(url)) return false;
   return instance.fleetDb.volume === `${instance.sanitizedName}-fleet-postgres-data`
     && readDatabaseUrl(url).addresses[0]?.host === `${instance.sanitizedName}-fleet-postgres`;
+}
+
+/** A database URL and record a build made, with what the env store and the instance held before. */
+interface MintedDatabase { key: string; url: string; password: string; stored: envManager.StoredKeys; record: FleetDbRecord | undefined }
+
+/** After a failed build: puts the URL and the record back unless the deployed compose has the database they are for. */
+function putBackMintedDatabase(botId: string, minted: MintedDatabase, emit: EmitFn): void {
+  if (readDeployedCompose(botId)?.includes(minted.password)) return;
+  try {
+    if (envManager.getEnvVars(botId)[minted.key] === minted.url) envManager.restoreStoredKeys(botId, minted.stored);
+    const registry = loadRegistry();
+    const inst = registry.instances[botId];
+    if (inst?.fleetDb?.password !== minted.password) return;
+    if (minted.record) inst.fleetDb = minted.record;
+    else delete inst.fleetDb;
+    inst.updatedAt = new Date().toISOString();
+    saveRegistry(registry);
+  } catch (err) {
+    emit(`[Fleet] The build failed before its new database was added, and the database URL and record it had saved could not all be taken back (${err instanceof Error ? err.message : String(err)}). Build again before the next Restart: until a build succeeds, ${minted.key} can name a database that does not exist`, 'warning');
+  }
 }
 
 /** Persist the fleetDb record on the instance, in-memory and in the registry (the URL lives only in the encrypted env store). */
@@ -6439,15 +6555,16 @@ async function pinCompanionsForBuild(botId: string, content: string, emit: EmitF
   return YAML.stringify(compose, { lineWidth: 0 });
 }
 
-function buildGitInstance(instance: InstanceConfig, emit: EmitFn, isCasaOS: boolean): Promise<LaneResult> {
-  if (!instance.sourceId) return buildGitInstanceHeld(instance, emit, isCasaOS);
-  return sourceManager.withSourceLock(instance.sourceId, () => buildGitInstanceHeld(instance, emit, isCasaOS));
+function buildGitInstance(instance: InstanceConfig, emit: EmitFn, isCasaOS: boolean, run: BuildRun): Promise<LaneResult> {
+  if (!instance.sourceId) return buildGitInstanceHeld(instance, emit, isCasaOS, run);
+  return sourceManager.withSourceLock(instance.sourceId, () => buildGitInstanceHeld(instance, emit, isCasaOS, run));
 }
 
 async function buildGitInstanceHeld(
   instance: InstanceConfig,
   emit: EmitFn,
   isCasaOS: boolean,
+  run: BuildRun,
 ): Promise<LaneResult> {
   const botId = instance.id;
   let commitUnrecorded: string | null = null;
@@ -6468,9 +6585,16 @@ async function buildGitInstanceHeld(
       }
       if (fetchResult.copyError) emit(`[Fetch] Warning: ${fetchResult.copyError}`, 'warning');
     } catch (err: any) {
+      if (run.requireFetch) {
+        const error = `the source could not be fetched (${sourceManager.withoutCredential(String(err?.message || err), sourceManager.getSource(instance.sourceId)?.url ?? '')})`;
+        emit(`[Error] Build failed: ${error}`, 'error');
+        await stampFailureFromDocker(botId, instance.status);
+        return { success: false, error };
+      }
       emit(`[Fetch] Warning: could not fetch from origin (${err?.message || err}); building from local repo`, 'warning');
     }
     pinnedCommit = await sourceManager.readSourceHead(instance.sourceId);
+    run.commit = pinnedCommit;
     if (!fs.existsSync(repoPath)) {
       emit('[Error] Source repository not found', 'error');
       await stampFailureFromDocker(botId, instance.status);
@@ -6484,7 +6608,13 @@ async function buildGitInstanceHeld(
 
   const botDir = getBotDir(botId);
   const dataPath = getDataPath(botId);
-  const imageName = getImageName(instance);
+  const imageStamp = stampOf(Date.now());
+  const imageName = builtImageName(instance, imageStamp);
+  const imageOpts = (args: Record<string, string>) => ({
+    // An unread commit is written as empty, so a label of the base image never stands in for it.
+    labels: { [IMAGE_BOT_LABEL]: botId, [IMAGE_COMMIT_LABEL]: pinnedCommit ?? '' },
+    scrub: (text: string) => scrubbedRecordText(botId, text, buildArgSecrets(args)),
+  });
   fs.mkdirSync(dataPath, { recursive: true });
 
   // Tear down any ghost compose project from a previous bot manager install
@@ -6522,7 +6652,7 @@ async function buildGitInstanceHeld(
   updateInstanceDetection(botId, detection);
 
   // Before env assembly so a freshly provisioned database URL rides this deploy.
-  const fleetDb = ensureFleetDataBackend(instance, { forMigrate: getBot(botId)?.migrate?.companion === true });
+  const fleetDb = ensureFleetDataBackend(instance, { forMigrate: getBot(botId)?.migrate?.companion === true, onMint: minted => { run.minted = minted; } });
 
   const internalUrl = process.env.BOT_MANAGER_INTERNAL_URL || `http://discordbotmanagerapp:${process.env.PORT || '8080'}`;
   const envWithToken = { ...mergedEnvVars(instance), BOT_MANAGER_UPDATE_TOKEN: instance.updateToken || '', BOT_ID: instance.id, BOT_MANAGER_INTERNAL_URL: internalUrl };
@@ -6620,7 +6750,7 @@ async function buildGitInstanceHeld(
       const stamp = new Date().toISOString();
       for (const bs of buildSvcs) {
         const safeSvc = bs.serviceName.toLowerCase().replace(/[^a-z0-9._-]/g, '-');
-        const tag = `${instance.sanitizedName}-${instance.id}-${safeSvc}:latest`;
+        const tag = builtImageName(instance, imageStamp, safeSvc);
         emit(`[Build] Building service '${bs.serviceName}' (dockerfile ${bs.dockerfile})...`, 'info');
         const svcArgs: Record<string, string> = {
           ...fillKnownDockerfileArgs(bs.dockerfile, bs.args),
@@ -6628,7 +6758,7 @@ async function buildGitInstanceHeld(
           BUILD_MODE: 'managed',
           BUILD_DATE: stamp,
         };
-        await dockerClient.buildImage(bs.context, tag, (m, key) => emit(`[Docker] ${m}`, 'info', key), svcArgs, bs.dockerfile);
+        await dockerClient.buildImage(bs.context, tag, (m, key) => emit(`[Docker] ${m}`, 'info', key), svcArgs, bs.dockerfile, imageOpts(svcArgs));
         imageMap[bs.serviceName] = tag;
       }
       composeContent = replaceBuildsWithImages(composeContent, imageMap);
@@ -6671,53 +6801,7 @@ async function buildGitInstanceHeld(
   composeContent = await pinCompanionsForBuild(botId, composeContent, emit);
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
-  // Deliver volume dirs + user-edited config files (mode-aware).
-  const configFiles = configFileManager.getConfigFilesStrict(botId).filter(c => c.enabled !== false);
-  forgetBuiltMounts(botId);
-  let bindOnlyConfigs: typeof configFiles = [];
-  const delivery = newDeliveryReport();
-  // Overrides an earlier build wrote: one disabled or removed since gets the repo template back.
-  const restore = configFileManager.getDeliveredOverrides(botId);
-  if (isCasaOS) {
-    emit('[PCS] Creating volume directories...', 'info');
-    await createVolumeDirectories(composeContent, appName, repoPath, (msg) => emit(msg, 'info'), delivery, restore);
-    // A config whose path matches a bind the compose already declares is delivered
-    // over that existing bind (no second bind). The rest fall through to a fresh bind.
-    const handled = await applyUserConfigOverrides(composeContent, appName, configFiles, (msg) => emit(msg, 'info'), delivery, restore);
-    bindOnlyConfigs = configFiles.filter(c => !handled.has(c.path));
-    const declared = configFiles.filter(c => handled.has(c.path));
-    if (declared.length > 0) composeContent = setDeclaredBindModes(composeContent, declared);
-    // Config files the compose does NOT already mount: bind them in. Injected AFTER
-    // createVolumeDirectories so the file path is not created as a directory.
-    if (bindOnlyConfigs.length > 0) {
-      emit(`[Config] Delivering ${bindOnlyConfigs.length} config file(s)`, 'info');
-      composeContent = addConfigFileBinds(composeContent, appName, bindOnlyConfigs, (msg) => emit(msg, 'info'), delivery);
-    }
-  } else if (repoPath || configFiles.length > 0) {
-    // Docker mode: create bind dirs, deliver repo files, and deliver/bind config
-    // files directly to the bot's local data dir (no /DATA, no casaos container).
-    emit('[Docker] Preparing volumes and config files...', 'info');
-    composeContent = prepareDockerBotFiles(composeContent, getBotDir(botId), hostBotDirFor(botId), repoPath, configFiles, (msg) => emit(msg, 'info'), delivery, restore, droppedGatewayBinds);
-  }
-  recordDeliveredOverrides(botId, delivery, true, emit, restore);
-  refuseUndelivered(delivery);
-
-  // Write .botmanager marker (CasaOS AppData folder, or the bot dir in docker mode)
-  writeBotManagerMarker(instance, appName, isCasaOS);
-
-  // CasaOS: execute pre-install command
-  if (isCasaOS) {
-    await executeInstallCommand('pre', composeContent, (msg) => emit(msg, 'info'));
-  }
-
-  // Docker mode: publish the bot's web UI on a host port (no gateway).
-  if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance);
-
-  writeComposeFile(botDir, composeContent);
-  emit('[Done] Compose file written', 'success');
-
-  // Build Docker image BEFORE saving CasaOS metadata
-  // (so a failed build doesn't leave a ghost app registered in CasaOS)
+  // The image is built before anything is delivered or written, so a failed build leaves the version in place whole.
   // Commit/branch this image is built from, resolved once and shared by the
   // baked build badge (.build-meta.json) and the manager's own record so the
   // two never disagree (which is what produced a "· null" badge).
@@ -6774,14 +6858,14 @@ async function buildGitInstanceHeld(
 
     const onBuildLog: DockerLogFn = (msg, key) => emit(`[Docker] ${msg}`, 'info', key);
     try {
-      await dockerClient.buildImage(repoPath, imageName, onBuildLog, buildArgs);
+      await dockerClient.buildImage(repoPath, imageName, onBuildLog, buildArgs, undefined, imageOpts(buildArgs));
       emit('[Done] Docker image build completed', 'success');
     } catch (buildErr: any) {
-      // Fallback: the repo's own Dockerfile failed (e.g. a broken multi-stage
+      // Fallback for a first install: the repo's own Dockerfile failed (e.g. a broken multi-stage
       // ARG/ENV scope, or build steps the host can't satisfy). If we can generate
-      // one for the detected language, retry with it rather than failing install.
+      // one for the detected language, retry with it. A bot with a version in place keeps that version instead.
       const lang = languageTypeFromDetection(detection);
-      if (usedGeneratedDockerfile || lang === 'unknown') {
+      if (usedGeneratedDockerfile || lang === 'unknown' || fs.existsSync(path.join(botDir, 'docker-compose.yml'))) {
         throw buildErr;
       }
       emit(`[Build] Repo Dockerfile failed: ${buildErr?.message || buildErr}`, 'warning');
@@ -6789,22 +6873,49 @@ async function buildGitInstanceHeld(
       const genDockerfile = generateDockerfile({ ...detection, type: lang });
       const genPath = path.join(repoPath, 'Dockerfile.botmgr');
       fs.writeFileSync(genPath, genDockerfile);
-      await dockerClient.buildImage(repoPath, imageName, onBuildLog, buildArgs, genPath);
+      await dockerClient.buildImage(repoPath, imageName, onBuildLog, buildArgs, genPath, imageOpts(buildArgs));
       emit('[Done] Fallback build with generated Dockerfile completed', 'success');
     }
   } else {
     emit('[Skip] No build target, docker compose will pull images at start', 'info');
   }
 
-  // CasaOS: save to metadata path (only after successful build)
+  // Deliver volume dirs + user-edited config files (mode-aware).
+  const configFiles = configFileManager.getConfigFilesStrict(botId).filter(c => c.enabled !== false);
+  let bindOnlyConfigs: typeof configFiles = [];
+  const delivery = newDeliveryReport();
+  // Overrides an earlier build wrote: one disabled or removed since gets the repo template back.
+  const restore = configFileManager.getDeliveredOverrides(botId);
   if (isCasaOS) {
-    emit('[PCS] Saving CasaOS metadata...', 'info');
-    await saveToCasaOSMetadata(appName, composeContent, (msg) => emit(msg, 'info'));
-    try {
-      await writeComposeEnvFile(appName, buildEffectiveEnv(instance), (msg) => emit(msg, 'info'));
-    } catch (err) {
-      envFileNotWritten = `the .env file (${err instanceof Error ? err.message : String(err)}; the next start writes it again)`;
+    emit('[PCS] Creating volume directories...', 'info');
+    await createVolumeDirectories(composeContent, appName, repoPath, (msg) => emit(msg, 'info'), delivery, restore);
+    // A config whose path matches a bind the compose already declares is delivered
+    // over that existing bind (no second bind). The rest fall through to a fresh bind.
+    const handled = await applyUserConfigOverrides(composeContent, appName, configFiles, (msg) => emit(msg, 'info'), delivery, restore);
+    bindOnlyConfigs = configFiles.filter(c => !handled.has(c.path));
+    const declared = configFiles.filter(c => handled.has(c.path));
+    if (declared.length > 0) composeContent = setDeclaredBindModes(composeContent, declared);
+    // Config files the compose does NOT already mount: bind them in. Injected AFTER
+    // createVolumeDirectories so the file path is not created as a directory.
+    if (bindOnlyConfigs.length > 0) {
+      emit(`[Config] Delivering ${bindOnlyConfigs.length} config file(s)`, 'info');
+      composeContent = addConfigFileBinds(composeContent, appName, bindOnlyConfigs, (msg) => emit(msg, 'info'), delivery);
     }
+  } else if (repoPath || configFiles.length > 0) {
+    // Docker mode: create bind dirs, deliver repo files, and deliver/bind config
+    // files directly to the bot's local data dir (no /DATA, no casaos container).
+    emit('[Docker] Preparing volumes and config files...', 'info');
+    composeContent = prepareDockerBotFiles(composeContent, getBotDir(botId), hostBotDirFor(botId), repoPath, configFiles, (msg) => emit(msg, 'info'), delivery, restore, droppedGatewayBinds);
+  }
+  recordDeliveredOverrides(botId, delivery, true, emit, restore);
+  refuseUndelivered(delivery);
+
+  // Write .botmanager marker (CasaOS AppData folder, or the bot dir in docker mode)
+  writeBotManagerMarker(instance, appName, isCasaOS);
+
+  // CasaOS: execute pre-install command
+  if (isCasaOS) {
+    await executeInstallCommand('pre', composeContent, (msg) => emit(msg, 'info'));
     if (sidecarInjected) {
       emit('[PCS] Writing status page...', 'info');
       await writeStatusPage(appName, generateStatusPageHtml(instance), (msg) => emit(msg, 'info'));
@@ -6816,6 +6927,25 @@ async function buildGitInstanceHeld(
       refuseUndelivered(written);
     }
   }
+
+  // Docker mode: publish the bot's web UI on a host port (no gateway).
+  if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance);
+
+  writeComposeFile(botDir, composeContent);
+  emit('[Done] Compose file written', 'success');
+
+  // The deployed compose is the switch between versions: nothing after it fails the build.
+  if (isCasaOS) {
+    emit('[PCS] Saving CasaOS metadata...', 'info');
+    await saveToCasaOSMetadata(appName, composeContent, (msg) => emit(msg, 'info'));
+    try {
+      await writeComposeEnvFile(appName, buildEffectiveEnv(instance), (msg) => emit(msg, 'info'));
+    } catch (err) {
+      envFileNotWritten = `the .env file (${err instanceof Error ? err.message : String(err)}; the next start writes it again)`;
+    }
+  }
+
+  recordBuiltMounts(botId, configFiles, emit);
 
   // Record the commit this was built from so the manager's record and the bot's
   // baked badge agree. Prefer the value baked into the image; otherwise (no
@@ -6838,7 +6968,6 @@ async function buildGitInstanceHeld(
     }
   }
 
-  recordBuiltMounts(botId, configFiles, emit);
   const built = await finishBuild(botId, emit, instance.status, instance.displayName, commitUnrecorded);
   if (!envFileNotWritten) return built;
   const notWritten = `The build completed, but these changes were not applied: ${envFileNotWritten}`;

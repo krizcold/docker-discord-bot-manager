@@ -190,13 +190,14 @@ describe('B07-2 a build and an update stamp from docker', () => {
     expect(stored().status).toBe('running');
   });
 
-  it('an update whose stop failed never rebuilds', async () => {
+  it('an update builds beside the running app and takes nothing down', async () => {
     h.downFails = true;
     h.ps = 'abc123\n';
     const res = await containerManager.pullAndRebuild('b1');
-    expect(res.success).toBe(false);
-    expect(res.error).toMatch(/^Update stopped before rebuilding/);
-    expect(logCollectors.get('b1').getLogs().some(e => /^\[(Build|Pull)\]/.test(e.message))).toBe(false);
+    expect(res.success).toBe(true);
+    const lines = logCollectors.get('b1').getLogs().map(e => e.message);
+    expect(lines.some(l => l.startsWith('[Pull]'))).toBe(true);
+    expect(lines.some(l => l.startsWith('[Stop]'))).toBe(false);
     expect(stored().status).toBe('running');
   });
 });

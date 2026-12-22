@@ -1,0 +1,403 @@
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// NM86: a build makes its images under names of its own and writes the compose last, so a build that fails leaves the
+// bot, its compose files and its records as they were. docker is nm72-fake.ts with its image store on.
+const h = vi.hoisted(() => {
+  const os = require('os') as typeof import('os');
+  const nodeFs = require('fs') as typeof import('fs');
+  const nodePath = require('path') as typeof import('path');
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm86-'));
+  process.env.DATA_DIR = dir;
+  process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null };
+});
+
+vi.mock('child_process', async (importOriginal) => (await import('./nm72-fake')).childProcessMock(await importOriginal()));
+vi.mock('../../src/casaos/detector', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/casaos/detector')>()),
+  getDeploymentMode: async () => h.mode,
+}));
+vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/docker/dockerClient')>();
+  const { fake } = await import('./nm72-fake');
+  const listing = () => Object.entries(fake.containers).map(([name, c]) => ({ id: `${name}-id`, name, state: c.state, status: '', ports: [], project: c.project, service: c.service }));
+  return {
+    ...real,
+    verifyComposeProjectRunning: async () => ({ allRunning: true, problems: [] }),
+    listBotContainers: async () => listing(),
+    listBotContainersAsync: async () => listing(),
+    listContainersByBotId: async () => [],
+    listPublishedHostPorts: () => new Map(),
+    checkDockerConnection: async () => true,
+  };
+});
+vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
+vi.mock('simple-git', () => {
+  const make = () => {
+    const client: any = { env: () => client, log: async () => ({ latest: { hash: h.head, message: 'm', date: 'd' } }), revparse: async (args: string[]) => (args[0] === 'HEAD' ? h.head : 'main'), raw: async () => '' };
+    return client;
+  };
+  return { default: make, simpleGit: make };
+});
+vi.mock('../../src/source/sourceManager', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/source/sourceManager')>();
+  const fetchSourceHeld = async () => {
+    if (h.fetchError) throw new Error(h.fetchError);
+    return { hasUpdates: false, behindBy: 0 };
+  };
+  return {
+    ...real,
+    getSource: (id: string) => ({ id, url: 'https://reader:s3cret-token@github.com/x/fully-modular-discord-bot', branch: 'main', lastCommitHash: h.head, lastChecked: 1 }),
+    getSourceRepoPath: () => h.repo, readSourceHead: async () => h.head, fetchSourceHeld, fetchSource: (id: string) => real.withSourceLock(id, fetchSourceHeld),
+  };
+});
+vi.mock('../../src/config/appCapabilities', async (o) => (await import('./nx5-nosave')).capsWithoutSaveOrder(await o()));
+vi.mock('../../src/instance/dbLogin', async (o) => (await import('./migrate-fake')).dbLoginMock(await o()));
+vi.mock('../../src/instance/fleetReplication', async (o) => ({ ...(await o<typeof import('../../src/instance/fleetReplication')>()), provisionManagedRoles: async () => ({ ok: true }) }));
+vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof import('../../src/instance/fleetBackup')>()), fenceStartWarning: async () => null }));
+
+import * as fs from 'fs';
+import * as path from 'path';
+import * as configFileManager from '../../src/config/configFileManager';
+import * as atomicFile from '../../src/config/storeFile';
+import * as containerManager from '../../src/docker/containerManager';
+import * as dockerClient from '../../src/docker/dockerClient';
+import * as envManager from '../../src/env/manager';
+import { composeCalls, fake } from './nm72-fake';
+import { DB } from './nm72-bot';
+import { buildBench, STAMP, tagOf } from './nm86-bot';
+
+const { stored, services, botCompose, deployedCompose, mountsFile, configHostFile, repoFile, reset, writeBot, runningBot, state, touched, builtImages } = buildBench(h);
+
+const TS_LINE = "src/index.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.";
+const failure = (line: string) => [
+  '#9 [4/5] RUN npx tsc', `#9 4.211 ${line}`, '#9 ERROR: process "/bin/sh -c npx tsc" did not complete successfully: exit code: 2',
+  '------', ' > [4/5] RUN npx tsc:', `4.211 ${line}`, '------', 'Dockerfile:9', '--------------------', '   7 |     COPY --chown=node:node package.json package-lock.json tsconfig.json ./', '   8 |     RUN npm ci --no-audit --no-fund --prefer-offline && npm cache clean --force', '   9 | >>> RUN npx tsc',
+  '  10 |     CMD ["node", "--enable-source-maps", "--max-old-space-size=512", "dist/index.js"]', '--------------------', 'ERROR: failed to solve: process "/bin/sh -c npx tsc" did not complete successfully: exit code: 2',
+].join('\n');
+const compose = (extra = '') => `services:\n  app:\n    image: ghcr.io/x/app:1\n    build: .\n${extra}x-casaos:\n  main: app\n  build: app\n`;
+const builds = (from: number) => fake.calls.slice(from).filter(c => c.startsWith('build '));
+
+beforeEach(reset);
+afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
+
+describe.each(['docker', 'casaos'] as const)('NM86 a build that fails changes nothing (%s mode)', (mode) => {
+  const start = async () => {
+    h.mode = mode;
+    repoFile('docker-compose.yml', compose());
+    await runningBot();
+    repoFile('docker-compose.yml', compose('    environment:\n      NEW_VERSION: "1"\n'));
+  };
+
+  it.each(['Update', 'Build'] as const)('%s: the bot runs on, both compose files, the records and the old image stay, and the error holds the compiler line', async (op) => {
+    await start();
+    const before = state();
+    const image = services().app.image;
+    fake.buildFail = () => failure(TS_LINE);
+    const from = fake.calls.length;
+    const r = op === 'Update' ? await containerManager.pullAndRebuild('b1') : await containerManager.buildBot('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(TS_LINE);
+    expect(touched(from)).toEqual([]);
+    expect(fake.calls.slice(from).filter(c => c.startsWith('rmi '))).toEqual([]);
+    expect(state()).toEqual(before);
+    expect(before).toMatchObject({ commit: 'a'.repeat(40), status: 'running' });
+    fake.buildFail = null;
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(builds(from)).toHaveLength(1);
+    expect(services().app).toMatchObject({ image });
+    expect(services().app.environment?.NEW_VERSION).toBeUndefined();
+    expect(Object.values(fake.containers).find(c => c.service === 'app')).toMatchObject({ image, state: 'running' });
+  }, 40_000);
+
+  it('a value saved while the failing build runs is still pending, and the next start applies it', async () => {
+    await start();
+    let marked: Promise<void> | undefined;
+    fake.onBuild = () => {
+      marked = containerManager.updateBot('b1', { envVars: { SAVED_DURING: 'yes' } }).then(() => containerManager.markPendingApplyIfRunning('b1'));
+    };
+    fake.buildFail = () => failure(TS_LINE);
+    expect((await containerManager.pullAndRebuild('b1')).success).toBe(false);
+    await marked;
+    expect(stored().pendingApply).toBe(true);
+    expect(services().app.environment.SAVED_DURING).toBeUndefined();
+    Object.assign(fake, { onBuild: null, buildFail: null });
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(services().app.environment.SAVED_DURING).toBe('yes');
+  }, 40_000);
+
+  it('a config file that cannot be delivered: both compose files and the mounts record stay', async () => {
+    h.mode = mode;
+    writeBot();
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: '{}' }]);
+    await runningBot();
+    expect(configFileManager.getBuiltMounts('b1')).toEqual(['/app/first.json:default']);
+    const before = state();
+    const second = configHostFile('/app/second.json');
+    fs.mkdirSync(path.dirname(second), { recursive: true });
+    fs.writeFileSync(second, 'written by someone else');
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: '{}' }, { path: '/app/second.json', body: '{"a":1}' }]);
+    const from = fake.calls.length;
+    const r = await containerManager.buildBot('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('/app/second.json');
+    expect(builds(from)).toHaveLength(1);
+    expect(state()).toEqual(before);
+    fs.rmSync(second);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    expect(configFileManager.getBuiltMounts('b1')).toEqual(['/app/first.json:default', '/app/second.json:default']);
+  }, 40_000);
+
+  it('a failing image build delivers no config file', async () => {
+    h.mode = mode;
+    writeBot();
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: 'old' }]);
+    await runningBot();
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: 'new' }]);
+    fake.buildFail = () => failure(TS_LINE);
+    expect((await containerManager.buildBot('b1')).success).toBe(false);
+    expect(fs.readFileSync(configHostFile('/app/first.json'), 'utf-8')).toBe('old');
+  }, 40_000);
+
+  it('two built services, the second failing: both compose files name the old images, and a Restart runs them', async () => {
+    h.mode = mode;
+    repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n  worker:\n    build: .\n');
+    await runningBot();
+    const before = state();
+    const old = { app: services().app.image, worker: services().worker.image };
+    fake.buildFail = name => (name.startsWith('b1-b1-worker:') ? failure(TS_LINE) : null);
+    const from = fake.calls.length;
+    expect((await containerManager.pullAndRebuild('b1')).success).toBe(false);
+    expect(builds(from)).toHaveLength(2);
+    expect(state()).toEqual(before);
+    expect(Object.keys(fake.images)).toEqual(expect.arrayContaining([old.app, old.worker]));
+    fake.buildFail = null;
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    for (const [service, image] of Object.entries(old)) {
+      expect(Object.values(fake.containers).find(c => c.service === service)).toMatchObject({ image, imageId: before.containers[`b1-${service}-1`].imageId, state: 'running' });
+    }
+    expect(builtImages().sort()).toEqual([old.app, old.worker].sort());
+  }, 40_000);
+});
+
+describe('NM86 the deployed compose is the last step that can fail', () => {
+  it('casaos: a status page that cannot be written leaves both compose files as they were', async () => {
+    h.mode = 'casaos';
+    await runningBot();
+    const before = state();
+    const page = path.join(h.dir, 'DATA', 'AppData', 'b1', 'status-page', 'index.html');
+    fs.rmSync(page);
+    fs.mkdirSync(page);
+    expect((await containerManager.buildBot('b1')).success).toBe(false);
+    expect(state()).toEqual(before);
+  }, 40_000);
+
+  it('a mounts record that cannot be written leaves no record of the earlier compose behind', async () => {
+    writeBot();
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: '{}' }]);
+    await runningBot();
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: '{}', readOnly: true }]);
+    const refused = vi.spyOn(configFileManager, 'setBuiltMounts').mockImplementation(() => { throw new Error('ENOSPC'); });
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(fs.existsSync(mountsFile())).toBe(false);
+  }, 40_000);
+});
+
+describe.each(['docker', 'casaos'] as const)('NM86 a failed build that would have added the managed database (%s mode)', (mode) => {
+  const urlNow = () => envManager.getEnvVars('b1').DATA_BACKEND_URL;
+  const switched = async () => {
+    h.mode = mode;
+    await runningBot(false);
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
+  };
+
+  it('puts the blank URL and the absent database record back, and a later good build adds both', async () => {
+    await switched();
+    fake.buildFail = () => failure(TS_LINE);
+    let during = '';
+    fake.onBuild = () => { during = urlNow(); };
+    expect((await containerManager.buildBot('b1')).success).toBe(false);
+    expect(during).toMatch(/^postgresql:/);
+    expect(urlNow()).toBe('');
+    expect(stored().fleetDb).toBeUndefined();
+    Object.assign(fake, { onBuild: null, buildFail: null });
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    expect(urlNow()).toMatch(/^postgresql:/);
+    expect(stored().fleetDb).toMatchObject({ containerName: DB });
+    expect(Object.values(services()).map(s => s.container_name)).toContain(DB);
+  }, 40_000);
+
+  it('a URL saved while the build ran stays', async () => {
+    await switched();
+    fake.buildFail = () => failure(TS_LINE);
+    fake.onBuild = () => envManager.setEnvVars('b1', { DATA_BACKEND_URL: 'postgresql://u:mine-1234@db.example:5432/x' });
+    expect((await containerManager.buildBot('b1')).success).toBe(false);
+    expect(urlNow()).toBe('postgresql://u:mine-1234@db.example:5432/x');
+    expect(stored().fleetDb).toBeUndefined();
+  }, 40_000);
+
+  it('a database record that cannot be written leaves no URL behind', async () => {
+    await switched();
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && String(data).includes(DB)) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('ENOSPC') });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(urlNow()).toBe('');
+    expect(stored().fleetDb).toBeUndefined();
+  }, 40_000);
+});
+
+describe('NM86 the generated Dockerfile', () => {
+  const app = () => {
+    repoFile('docker-compose.yml', null);
+    repoFile('package.json', JSON.stringify({ name: 'g', main: 'index.js', dependencies: { 'discord.js': '14.0.0' } }));
+    writeBot(false, { sourceUrl: 'https://github.com/x/generated-bot' });
+  };
+  const ownFails = (_name: string, args: string[]) => (args.includes('-f') ? null : failure('npm test: 1 failing'));
+
+  it('is tried for a bot that has no built version', async () => {
+    app();
+    fake.buildFail = ownFails;
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    const made = builds(0);
+    expect(made).toHaveLength(2);
+    expect(made[1]).toContain('Dockerfile.botmgr');
+    expect(made.every(c => c.includes('--label dbm.bot=b1'))).toBe(true);
+  }, 40_000);
+
+  it('is not tried once a version is in place: the error is the one of the repository Dockerfile', async () => {
+    app();
+    await runningBot(false);
+    const before = state();
+    fake.buildFail = ownFails;
+    const from = fake.calls.length;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('npm test: 1 failing');
+    expect(builds(from)).toHaveLength(1);
+    expect(state()).toEqual(before);
+  }, 40_000);
+});
+
+describe('NM86 the names, the labels and the answer of a build', () => {
+  it('one stamp names every image of a build, and each carries the bot and the commit', async () => {
+    repoFile('docker-compose.yml', `services:\n  app:\n    image: ghcr.io/x/app:1\n    build: .\n  worker:\n    build: .\nx-casaos:\n  main: app\n  build: app\n`);
+    writeBot(false);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true, commit: 'a'.repeat(40) });
+    const { app, worker } = services();
+    expect(app.image).toMatch(/^b1-b1:/);
+    expect(worker.image).toMatch(/^b1-b1-worker:/);
+    expect(tagOf(app.image)).toMatch(STAMP);
+    expect(tagOf(worker.image)).toBe(tagOf(app.image));
+    for (const image of [app.image, worker.image]) expect(fake.images[image].labels).toEqual({ 'dbm.bot': 'b1', 'dbm.commit': 'a'.repeat(40) });
+    const first = app.image;
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    expect(services().app.image).not.toBe(first);
+  }, 40_000);
+
+  it.each(['docker', 'casaos'] as const)('dbm labels of the bot\'s own compose are not in the compose the build writes, in either label form (%s mode)', async (mode) => {
+    h.mode = mode;
+    repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n    labels:\n      dbm.commit: fake\n      own.label: kept\n  worker:\n    build: .\n    labels:\n      - dbm.bot=other\n      - own.label=kept\n');
+    writeBot();
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    for (const key of ['app', 'worker']) {
+      expect(Object.keys(services()[key].labels).filter(k => k.startsWith('dbm.'))).toEqual([]);
+      expect(services()[key].labels['own.label']).toBe('kept');
+    }
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(await dockerClient.containerLabel('b1-app-1', 'dbm.commit')).toEqual({ ok: true, value: 'a'.repeat(40) });
+    expect(await dockerClient.containerLabel(DB, 'dbm.commit')).toEqual({ ok: true, value: null });
+    expect(await dockerClient.containerLabel('no-such', 'dbm.commit')).toEqual({ gone: true });
+  }, 40_000);
+
+  it('the error is at most 400 characters of output and holds no stored secret', async () => {
+    writeBot();
+    envManager.setEnvVars('b1', { DISCORD_TOKEN: 'very-secret-value-1234567890' });
+    fake.buildFail = () => `${'x'.repeat(900)}\n${'y'.repeat(50)}\nnpm login very-secret-value-1234567890 refused`;
+    const r = await containerManager.buildBot('b1');
+    expect(r.success).toBe(false);
+    const lines = r.error!.slice(r.error!.indexOf('exit code 1') + 'exit code 1'.length).replace(/^: /, '');
+    expect(lines).toBe(`${'y'.repeat(50)}\nnpm login *** refused`);
+    fake.buildFail = () => `${'z'.repeat(900)}`;
+    expect((await containerManager.buildBot('b1')).error!.match(/z+/)![0]).toHaveLength(400);
+  }, 40_000);
+
+  it.each(['app', 'worker'])('the error holds no credential a build arg carries, though the env store does not know it (%s)', async (service) => {
+    const args = { NPM_TOKEN: 'npm-literal-0123456789', GIT_URL: 'https://me:url-pass-987@git.example/x', ADMIN_PW: '$APP_DEFAULT_PASSWORD', FLAVOUR: 'slim-variant' };
+    const lines = Object.entries(args).map(([k, v]) => `        ${k}: "${v}"\n`).join('');
+    const built = (name: string) => `  ${name}:\n    build:\n      context: .\n${name === service ? `      args:\n${lines}` : ''}`;
+    repoFile('docker-compose.yml', `services:\n${built('app')}${built('worker')}x-casaos:\n  main: app\n  build: app\n`);
+    writeBot(false);
+    vi.stubEnv('APP_DEFAULT_PASSWORD', 'platform-pass-55');
+    try {
+      fake.buildFail = (_name, argv) => (argv.some(a => a.startsWith('NPM_TOKEN=')) ? 'login npm-literal-0123456789\nclone https://me:url-pass-987@git.example/x\nauth url-pass-987\nadmin platform-pass-55\nslim-variant failed' : null);
+      const r = await containerManager.buildBot('b1');
+      expect(r.success).toBe(false);
+      expect(r.error).toContain('login ***\nclone ***\nauth ***\nadmin ***\nslim-variant failed');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 40_000);
+
+  it.each(['BuildKit', 'the legacy builder'])('a long RUN command does not push the compiler line out of the error (%s)', async (builder) => {
+    writeBot();
+    const run = `apt-get update && ${'apt-get install -y some-package && '.repeat(15)}npm run build`;
+    fake.buildFail = () => (builder === 'BuildKit'
+      ? failure(TS_LINE).split('npx tsc').join(run)
+      : `Step 4/5 : RUN ${run}\n${TS_LINE}\nThe command '/bin/sh -c ${run}' returned a non-zero code: 2`);
+    const r = await containerManager.buildBot('b1');
+    expect(r.error).toContain(TS_LINE);
+    expect(r.error).toMatch(/apt-get update .*\.\.\."? ?.*(did not complete successfully: exit code: 2|returned a non-zero code: 2)$/);
+  }, 40_000);
+
+  it('a build that fails after its commit was pinned still answers that commit', async () => {
+    await runningBot();
+    fake.buildFail = () => failure(TS_LINE);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, commit: 'b'.repeat(40) });
+  }, 40_000);
+
+  it('a failed fetch ends the build when the caller requires it, with the reason, no credential and no commit', async () => {
+    await runningBot();
+    const before = state();
+    h.fetchError = 'unable to access https://reader:s3cret-token@github.com/x/fully-modular-discord-bot/: 503';
+    const from = fake.calls.length;
+    const r = await containerManager.buildBot('b1', { requireFetch: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^the source could not be fetched \(unable to access .*503\)$/);
+    expect(r.error).not.toContain('s3cret-token');
+    expect(r.commit).toBeUndefined();
+    expect(builds(from)).toEqual([]);
+    expect(state()).toEqual(before);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true, commit: 'b'.repeat(40) });
+    expect(builds(from)).toHaveLength(1);
+  }, 40_000);
+
+  it('a casaos start builds when the image the deployed compose names is gone, and only then', async () => {
+    h.mode = 'casaos';
+    await runningBot();
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    let from = fake.calls.length;
+    const image = services().app.image;
+    fs.writeFileSync(botCompose(), fs.readFileSync(botCompose(), 'utf-8').split(tagOf(image)).join('never-deployed'));
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(builds(from)).toEqual([]);
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    delete fake.images[image];
+    from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(builds(from)).toHaveLength(1);
+    expect(services().app.image).not.toBe(image);
+    expect(fs.readFileSync(deployedCompose(), 'utf-8')).toContain(services().app.image);
+    expect(composeCalls(from, 'up').length).toBeGreaterThan(0);
+  }, 60_000);
+});

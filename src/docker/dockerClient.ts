@@ -599,16 +599,57 @@ export function inspectImageVolumes(imageName: string): string[] | null {
   }
 }
 
-/**
- * Remove a Docker image
- */
-export async function removeImage(imageName: string): Promise<boolean> {
+/** Remove an image by its exact name, never forced; onRefused gets docker's reason. */
+export async function removeImage(imageName: string, onRefused?: (reason: string) => void): Promise<boolean> {
   try {
     await execDockerAsync(['rmi', imageName]);
     return true;
-  } catch {
+  } catch (err) {
+    onRefused?.(dockerErrorText(err));
     return false;
   }
+}
+
+/** The names (repository:tag) of the images that carry this label value; null when docker did not answer. */
+export async function imagesByLabel(label: string, value: string): Promise<string[] | null> {
+  try {
+    const output = await execDockerAsync(['images', '--filter', `label=${label}=${value}`, '--format', '{{.Repository}}:{{.Tag}}']);
+    return [...new Set(output.split('\n').map(line => line.trim()).filter(name => name && !name.includes('<none>')))];
+  } catch (err) {
+    console.error(`[Docker] Failed to list the images labelled ${label}=${value}: ${dockerErrorText(err)}`);
+    return null;
+  }
+}
+
+/** A label of a container, its image's labels included; null when it has none of that name. */
+export async function containerLabel(container: string, label: string): Promise<{ ok: true; value: string | null } | DockerReadFailure> {
+  try {
+    const out = await execDockerAsync(['container', 'inspect', '-f', `{{index .Config.Labels ${JSON.stringify(label)}}}`, container]);
+    return { ok: true, value: out || null };
+  } catch (err) {
+    return dockerReadFailure(err);
+  }
+}
+
+const BUILD_ERROR_CHARS = 400;
+const BUILD_COMMAND_CHARS = 60;
+
+/** A line that quotes a RUN command, with the command cut short: the builder prints it whole, however long it is. */
+function withShortCommand(line: string): string {
+  const cut = (_: string, before: string, command: string, after: string) => `${before}${command.length > BUILD_COMMAND_CHARS ? `${command.slice(0, BUILD_COMMAND_CHARS)}...` : command}${after}`;
+  return line
+    .replace(/(process "|The command ')(.*)(" did not complete successfully|' returned a non-zero code)/, cut)
+    .replace(/^((?:#\d+ |> )\[[^\]]+\] |Step \d+\/\d+ : )(.*)()$/, cut);
+}
+
+/** The last lines a failed build printed, 400 characters at most, without the Dockerfile excerpt BuildKit ends with. */
+function lastErrorLines(lines: string[], scrub: (text: string) => string): string {
+  const said = lines.filter(line => !/^-{5,}$|^\S*Dockerfile\S*:\d+$|^\d+ \|/i.test(line));
+  const text = scrub(said.join('\n')).split('\n').map(withShortCommand).join('\n');
+  if (text.length <= BUILD_ERROR_CHARS) return text;
+  const tail = text.slice(-BUILD_ERROR_CHARS);
+  const whole = tail.indexOf('\n');
+  return text[text.length - BUILD_ERROR_CHARS - 1] === '\n' || whole < 0 ? tail : tail.slice(whole + 1);
 }
 
 /**
@@ -619,7 +660,8 @@ export async function buildImage(
   imageName: string,
   onProgress?: DockerLogFn,
   buildArgs?: Record<string, string>,
-  dockerfilePath?: string
+  dockerfilePath?: string,
+  opts: { labels?: Record<string, string>; scrub?: (text: string) => string } = {}
 ): Promise<void> {
   const args = ['build', '-t', imageName];
   if (dockerfilePath) {
@@ -630,6 +672,7 @@ export async function buildImage(
       args.push('--build-arg', `${key}=${value}`);
     }
   }
+  for (const [key, value] of Object.entries(opts.labels ?? {})) args.push('--label', `${key}=${value}`);
   args.push(contextPath);
 
   // A build arg's value can be a credential: the log names the arg only.
@@ -652,8 +695,14 @@ export async function buildImage(
     }
     const child = started.child;
 
-    const out = createLineHandler((line, key) => onProgress?.(line, key));
-    const err = createLineHandler((line, key) => onProgress?.(line, key));
+    const lastLines: string[] = [];
+    const onLine: DockerLogFn = (line, key) => {
+      lastLines.push(line);
+      if (lastLines.length > 60) lastLines.shift();
+      onProgress?.(line, key);
+    };
+    const out = createLineHandler(onLine);
+    const err = createLineHandler(onLine);
     child.stdout?.on('data', out.data);
     child.stderr?.on('data', err.data);
 
@@ -668,7 +717,8 @@ export async function buildImage(
         console.log(`[Docker] Build completed: ${imageName}`);
         resolve();
       } else {
-        reject(new Error(`Docker build failed with exit code ${code}`));
+        const said = lastErrorLines(lastLines, opts.scrub ?? (text => text));
+        reject(new Error(`Docker build failed with exit code ${code}${said ? `: ${said}` : ''}`));
       }
     });
 
@@ -732,8 +782,12 @@ export async function pullImage(
 /** A read docker refused: gone when docker answered that the container no longer exists, error otherwise. */
 export type DockerReadFailure = { gone: true } | { error: string };
 
+function dockerErrorText(error: unknown): string {
+  return String((error as any)?.message || error).replace(/^Docker command failed:\s*/, '').trim();
+}
+
 function dockerReadFailure(error: unknown): DockerReadFailure {
-  const text = String((error as any)?.message || error).replace(/^Docker command failed:\s*/, '').trim();
+  const text = dockerErrorText(error);
   return /no such container/i.test(text) ? { gone: true } : { error: text || 'docker did not answer' };
 }
 

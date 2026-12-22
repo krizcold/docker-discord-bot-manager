@@ -114,17 +114,17 @@ describe('B17-1 lanes: Start and Build apply what they report', () => {
     expect(r.error).toContain('/app/settings.json');
   }, 20000);
 
-  it('a build that fails after delivery leaves no mount record, so the next start says so', async () => {
+  it('a build that cannot deliver a config file leaves the mount record of the deployed compose, and the next start compares with it', async () => {
     writeRegistry({ sourceType: 'docker-image', imageRef: 'example/bot:1' });
     configFileManager.setConfigFiles('b1', [{ path: '/app/settings.json', body: '{}', readOnly: false }]);
     configFileManager.setBuiltMounts('b1', ['/app/settings.json:ro']);
     fs.mkdirSync(path.join(h.dir, 'DATA', 'AppData', 'bot1', '.smdb-config', 'app', 'settings.json', 'kept'), { recursive: true });
     expect((await containerManager.buildBot('b1')).success).toBe(false);
-    expect(fs.existsSync(path.join(botDir, 'env', 'builtMounts.json'))).toBe(false);
+    expect(configFileManager.getBuiltMounts('b1')).toEqual(['/app/settings.json:ro']);
     fs.rmSync(path.join(h.dir, 'DATA', 'AppData', 'bot1', '.smdb-config', 'app', 'settings.json'), { recursive: true, force: true });
     writeRegistry({ sourceType: 'docker-image', imageRef: 'example/bot:1' });
     const r = await containerManager.startBot('b1');
-    expect(r.warning).toContain('no record of the mounts the last build authored');
+    expect(r.warning).toContain('config file mounts changed since the last build (press Build, then Restart)');
   }, 20000);
 
   it('a start with no mount record says it has none, not that the mounts changed', async () => {

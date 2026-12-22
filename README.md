@@ -227,7 +227,7 @@ On Yundera the bot is its own CasaOS app, published at `https://<name>-<APP_DOMA
 
 ### How the manager is reached
 
-The manager has no web page. Its network port (`PORT`, 8080, published on no host port) answers only the bots' four hooks (`GET /api/bots/:id/updates`, `POST /api/bots/:id/webui-ready`, `POST /api/bots/:id/status`, `POST /api/bots/:id/request-update`), each with the bot's own `X-Bot-Token`; every other path answers 404. The bots reach it over the Docker networks at `BOT_MANAGER_INTERNAL_URL`.
+The manager has no web page. Its network port (`PORT`, 8080, published on no host port) answers only the bots' five hooks (`GET /api/bots/:id/updates`, `GET /api/bots/:id/update-status`, `POST /api/bots/:id/webui-ready`, `POST /api/bots/:id/status`, `POST /api/bots/:id/request-update`), each with the bot's own `X-Bot-Token`; every other path answers 404. The bots reach it over the Docker networks at `BOT_MANAGER_INTERNAL_URL`.
 
 The rest of the API is on the manager's local socket, at `MANAGER_SOCKET` (the image sets `/run/dbm/manager.sock`). The manager sets the socket's mode to 0600, gives it to `MANAGER_SOCKET_OWNER` (`<uid>:<gid>`) when that is set, and tries again every 30 seconds while it cannot open it. A process that can open the socket file has the whole API. `dbm` reaches the manager only over this socket, so it runs inside the manager's container: `./dbm.sh` (Linux) and `.\dbm.ps1` (Windows) run it there with `docker exec`.
 
@@ -310,7 +310,7 @@ In a containerized manager, only the keys listed in the compose file's `environm
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PORT` | `8080` | Port of the bots' four hooks (inside the container) |
+| `PORT` | `8080` | Port of the bots' five hooks (inside the container) |
 | `DATA_DIR` | `/data/data` | Base data directory |
 | `DEPLOYMENT_MODE` | (auto) | `casaos` or `docker`; forces the mode |
 | `HOST_DATA_DIR` | = `DATA_DIR` | Host path the data dir is mounted from (containerized standalone) |
@@ -341,7 +341,7 @@ Most public Discord bot repos work unmodified. The smoothest path is a repo that
 <summary><b>Security</b></summary>
 
 - The Docker socket is mounted, which grants the manager full control of the host Docker daemon (root-equivalent). **Never publish the manager's port on the internet.**
-- The manager's port answers only the bots' four hooks (updates, request-update, webui-ready, status), each with the bot's own `X-Bot-Token`, compared in constant time; every other request on it answers 404. The whole API is on the local socket (mode `0600`), reached with `docker exec` into the manager's container (`dbm.sh`, `dbm.ps1`) or, on Yundera, through the terminal service behind AppShield.
+- The manager's port answers only the bots' five hooks (updates, request-update, update-status, webui-ready, status), each with the bot's own `X-Bot-Token`, compared in constant time; every other request on it answers 404. The whole API is on the local socket (mode `0600`), reached with `docker exec` into the manager's container (`dbm.sh`, `dbm.ps1`) or, on Yundera, through the terminal service behind AppShield.
 - A bot never authenticates its own web UI; authentication lives at the deployment boundary. On Yundera, each bot is its own CasaOS app guarded by its AppShield gateway's login form. On the remote stack, public bot vhosts sit behind Authelia MFA by default - a gateway the bot's compose ships is stripped there (the boundary is the auth, not a per-bot gateway); setting the bot's Auth to Public keeps its own gateway instead. With `BOT_PORT_BIND` off loopback and no `BOT_DOMAIN_BASE`, the shipped gateway is kept too. Standalone binds to `127.0.0.1` with no gateway and no login. See **How bots are reached**.
 - Stored secrets - sensitive per-bot env values (tokens, keys, passwords), user config-file bodies, and the credentials vault - are encrypted with AES-256-GCM under a scrypt-derived key (`ENV_ENCRYPTION_KEY` when it reaches the manager process, see **Environment variables**; otherwise a random key file generated under the data dir on first run). Know what this layer does and does not cover: it protects against exposure of the stored files themselves (a leaked vault or storage file alone is useless without the key), but anyone with access to the host or the full data volume can read the key file beside it, and running containers necessarily receive their env in plain form (compose files, `docker inspect`). The real boundary is host access and the deployment's auth layer, same as the bots' unencrypted databases.
 - Keep the data dir private to its owner (mode `700`): `setup.sh` creates it that way, and outside CasaOS the manager logs a warning at boot when other local accounts can enter it. The bot composes and docker `.env` files the manager writes there are mode `600`, and fleet database dumps are mode `600` in a mode `700` directory.

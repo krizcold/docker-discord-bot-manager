@@ -1,15 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 
-const h = vi.hoisted(() => ({ started: 0, stopped: 0, dbStart: vi.fn(), dbStop: vi.fn() }));
+const h = vi.hoisted(() => ({ started: 0, stopped: 0, dbStart: vi.fn(), dbStop: vi.fn(), boot: [] as string[] }));
 
 vi.mock('child_process', () => { const mod = { execSync: () => '' }; return { ...mod, default: mod }; });
-vi.mock('../../src/webui/server', () => ({ startServer: () => ({ wss: { clients: new Set() } }) }));
+vi.mock('../../src/webui/server', () => ({ startServer: () => { h.boot.push('server'); return { wss: { clients: new Set() } }; } }));
 vi.mock('../../src/docker/dockerClient', () => ({ checkDockerConnection: async () => true }));
 vi.mock('../../src/docker/containerManager', () => ({
-  syncContainerStates: async () => {}, resetTransientStatuses: () => {}, beginShutdown: () => {}, loadOpRecords: () => {},
+  syncContainerStates: async () => {}, resetTransientStatuses: () => { h.boot.push('mark'); }, resumeLanes: () => { h.boot.push('resume'); }, beginShutdown: () => {}, loadOpRecords: () => {},
 }));
-vi.mock('../../src/source/sourceManager', () => ({ seedDefaultSources: async () => {} }));
+vi.mock('../../src/source/sourceManager', () => ({ seedDefaultSources: async () => {}, removeLeftGitLocks: () => { h.boot.push('locks'); } }));
 vi.mock('../../src/source/sourceUpdater', () => ({ startSourceUpdater: () => {}, stopSourceUpdater: () => {} }));
 vi.mock('../../src/instance/instanceUpdater', () => ({ startInstanceUpdater: () => {}, stopInstanceUpdater: () => {} }));
 vi.mock('../../src/instance/dbImageSchedule', () => ({ startDbImageSchedule: h.dbStart, stopDbImageSchedule: h.dbStop }));
@@ -24,7 +24,7 @@ vi.mock('../../src/instance/fleetSwitch', () => ({ startFleetSwitchTick: () => {
 vi.mock('../../src/instance/fleetMove', () => ({}));
 vi.mock('../../src/instance/migrate', () => ({ resumeMigrations: () => {} }));
 vi.mock('../../src/instance/maintenance', () => ({
-  startMaintenanceReconciler: () => { h.started++; },
+  startMaintenanceReconciler: () => { h.started++; h.boot.push('reconciler'); },
   stopMaintenanceReconciler: () => { h.stopped++; },
 }));
 vi.mock('../../src/docker/stateReconciler', () => ({ startStateReconciler: () => {}, stopStateReconciler: () => {} }));
@@ -40,6 +40,8 @@ describe('the manager entry point', () => {
     try {
       await import('../../src/index');
       await vi.waitFor(() => expect(h.started).toBe(1), TEST_WAIT_MS);
+      // NM86: a cut lane is run again before the reconciler or a request can reach its bot, on clones no lock blocks.
+      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'reconciler']);
       expect(h.stopped).toBe(0);
       handlers.SIGTERM();
       expect(h.stopped).toBe(1);

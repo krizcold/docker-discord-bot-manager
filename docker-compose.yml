@@ -110,7 +110,7 @@ services:
       - type: volume
         source: manager_socket
         target: /run/dbm
-    # The port answers only the bots' three hooks; the bots reach it over pcs.
+    # The port answers only the bots' five hooks; the bots reach it over pcs.
     networks:
       - pcs
     expose:

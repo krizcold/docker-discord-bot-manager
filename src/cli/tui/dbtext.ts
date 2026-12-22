@@ -145,10 +145,10 @@ export function laneBadges(bot: Bot, when: When): Badge[] {
   if (lane.op === 'delete') {
     return [{ text: 'Delete unfinished', title: `A Delete${lane.keepData ? ' that keeps the data' : ''} started ${started} did not finish. Its containers, image or compose may already be gone. Start, Update and Build are refused until Delete is run again.`, danger: true }];
   }
-  if (!lane.interrupted) return [];
+  if (!lane.interrupted && !lane.ended || lane.ended && bot.status === 'running' || bot.activeOp === lane.op) return [];
   const verb = LANE_VERB[lane.op ?? ''] ?? 'operation';
   const back = lane.wasRunning && bot.status !== 'running' ? ' The bot was running before it; Update or Start brings it back.' : '';
-  return [{ text: `${verb} unfinished`, title: `The last ${verb} (started ${started}) did not finish before the manager last restarted.${back}`, danger: true }];
+  return [{ text: `${verb} unfinished`, title: `The last ${verb} (started ${started}) ${lane.ended ? 'ended before the manager could confirm that the bot runs' : 'did not finish before the manager last restarted'}.${back}`, danger: true }];
 }
 
 export function cutOpText(cut: NonNullable<Bot['cutOp']>, when: When): string {
@@ -171,7 +171,7 @@ export function cutOpBadges(bot: Bot, when: When): Badge[] {
 // The pending badge.
 export function pendingBadges(bot: Bot): Badge[] {
   if (!bot.pendingApply) return [];
-  return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates only the containers whose definition changed; Restart recreates everything.', danger: false }];
+  return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed; the bot goes offline while its own container is replaced. Restart recreates everything.', danger: false }];
 }
 
 /** Why a module repository of the install form is not in the bot yet. */

@@ -1,0 +1,1083 @@
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// NM86: an Update builds beside the running bot, applies the build in place, waits for the bot's own report when the
+// version before it had said "online", and records how it ended together with the lane.
+const h = vi.hoisted(() => {
+  const os = require('os') as typeof import('os');
+  const nodeFs = require('fs') as typeof import('fs');
+  const nodePath = require('path') as typeof import('path');
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm86-'));
+  process.env.DATA_DIR = dir;
+  process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, listed: true, held: [] as string[], fetches: 0, onVerify: null as null | (() => string[] | void) };
+});
+
+vi.mock('child_process', async (importOriginal) => (await import('./nm72-fake')).childProcessMock(await importOriginal()));
+vi.mock('../../src/casaos/detector', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/casaos/detector')>()),
+  getDeploymentMode: async () => h.mode,
+}));
+vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/docker/dockerClient')>();
+  const { fake } = await import('./nm72-fake');
+  const listing = () => Object.entries(fake.containers).map(([name, c]) => ({ id: `${name}-id`, name, state: c.state, status: '', ports: [], project: c.project, service: c.service }));
+  return {
+    ...real,
+    verifyComposeProjectRunning: async () => { const problems = h.onVerify?.() || []; return { allRunning: problems.length === 0, problems }; },
+    listBotContainers: async () => listing(),
+    listBotContainersAsync: async () => listing(),
+    listContainersByBotId: async () => [],
+    listPublishedHostPorts: () => new Map(),
+    checkDockerConnection: async () => true,
+  };
+});
+vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
+vi.mock('simple-git', () => {
+  const make = () => {
+    const client: any = { env: () => client, log: async () => ({ latest: { hash: h.head, message: 'm', date: 'd' } }), revparse: async (args: string[]) => (args[0] === 'HEAD' ? h.head : 'main'), raw: async () => '' };
+    return client;
+  };
+  return { default: make, simpleGit: make };
+});
+vi.mock('../../src/source/sourceManager', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/source/sourceManager')>();
+  const fetchSourceHeld = async () => {
+    h.fetches++;
+    if (h.fetchError) throw new Error(h.fetchError);
+    return { hasUpdates: false, behindBy: 0 };
+  };
+  return {
+    ...real,
+    getSource: (id: string) => (h.listed ? { id, url: 'https://reader:s3cret-token@github.com/x/fully-modular-discord-bot', branch: 'main', lastCommitHash: h.head, lastChecked: 1 } : null),
+    getSourceRepoPath: () => h.repo, readSourceHead: async () => h.head, fetchSourceHeld, fetchSource: (id: string) => real.withSourceLock(id, fetchSourceHeld),
+    sourceHoldsCommit: async (_id: string, commit: string) => h.held.includes(commit),
+  };
+});
+vi.mock('../../src/config/appCapabilities', async (o) => (await import('./nx5-nosave')).capsWithoutSaveOrder(await o()));
+vi.mock('../../src/instance/dbLogin', async (o) => (await import('./migrate-fake')).dbLoginMock(await o()));
+vi.mock('../../src/instance/fleetReplication', async (o) => ({ ...(await o<typeof import('../../src/instance/fleetReplication')>()), provisionManagedRoles: async () => ({ ok: true }) }));
+vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof import('../../src/instance/fleetBackup')>()), fenceStartWarning: async () => null }));
+
+import * as fs from 'fs';
+import * as path from 'path';
+import * as ink from 'ink';
+import { render } from 'ink-testing-library';
+import { createElement } from 'react';
+import * as atomicFile from '../../src/config/storeFile';
+import * as containerManager from '../../src/docker/containerManager';
+import * as sourceManager from '../../src/source/sourceManager';
+import { canApply, createApp } from '../../src/cli/tui/app';
+import { Session } from '../../src/cli/tui/session';
+import { forgetReport, recordReport } from '../../src/instance/botReport';
+import { bot, fakeClient, listBody, ok, refused, script } from './m1-fake';
+import { composeCalls, fake } from './nm72-fake';
+import { buildBench } from './nm86-bot';
+
+const { stored, services, repoFile, reset, writeBot, runningBot, state, touched } = buildBench(h);
+
+const A = 'a'.repeat(40);
+const B = 'b'.repeat(40);
+const TS_LINE = "src/index.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.";
+const AT = String.raw`\d{4}-\d\d-\d\d \d\d:\d\d UTC`;
+const RUNS_BEFORE = 'The bot still runs the version from before.';
+const UNKNOWN = "Can't confirm whether the bot runs: docker did not answer.";
+const APPLY = "Press A Apply on the bot's screen to try the start again; the bot is not stopped first. If it fails again, push a fix, then press Update.";
+const APPLY_SWAPPED = "Press A Apply on the bot's screen to try the start again; the bot goes offline while its container is replaced. If it fails again, push a fix, then press Update.";
+const RESTART = 'Restart tries the start again; if it fails again, push a fix, then press Update.';
+const DOCKER_RESTARTING = "The bot's container had stopped, and docker was restarting it when the update ended.";
+const RETRY_UPDATE = "Press U Update on the bot's screen to build the new version and try its start again; the bot is offline while its container is replaced. If the bot has stopped by then and the Update only builds it, press R Restart after it. If the start fails again, push a fix, then press Update.";
+const LONG = 60_000;
+const CHECK = containerManager.UPDATE_CHECK;
+const app = () => fake.containers['b1-app-1'];
+const ups = (from: number) => composeCalls(from, 'up').filter(c => c.split(' ').includes('app'));
+const patchRecord = (patch: Record<string, unknown>) => {
+  const file = path.join(h.dir, 'instances.json');
+  const reg = JSON.parse(fs.readFileSync(file, 'utf-8'));
+  Object.assign(reg.instances.b1, patch);
+  fs.writeFileSync(file, JSON.stringify(reg));
+};
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+beforeEach(() => {
+  reset();
+  Object.assign(h, { listed: true, held: [A], fetches: 0, onVerify: null });
+  forgetReport('b1');
+  Object.assign(CHECK, { boundMs: LONG, waitingMs: LONG });
+});
+afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
+
+/** b1 runs commit A and said "online"; the source stands at B. */
+async function onlineBot(): Promise<void> {
+  await runningBot(false);
+  recordReport('b1', 'online');
+}
+
+/** Resolves once the running Update waits for the bot's report. */
+async function checking(): Promise<void> {
+  await vi.waitFor(() => {
+    expect(containerManager.getBotLogCollector('b1').getLogs().some(e => e.message.includes('until the bot reports'))).toBe(true);
+  }, { timeout: 8000, interval: 5 });
+  await pause(5);
+}
+
+describe('NM86 an Update refuses before it changes anything', () => {
+  const RETIRING = '2026-12-01T00:00:00.000Z';
+  const cases: Array<[string, () => void, RegExp]> = [
+    ['an env store that cannot be read', () => fs.writeFileSync(path.join(h.dir, 'bots', 'b1', 'env', 'storage.json'), '{broken'), /env store for this instance cannot be read/],
+    ['a bot with no source', () => patchRecord({ sourceId: null }), /has no source/],
+    ['a source that is not in the source list', () => { h.listed = false; }, /not in the source list/],
+    ['another deployment mode', () => { h.mode = 'casaos'; }, /deployed under docker mode/],
+    ['a database whose retirement did not finish', () => patchRecord({ fleetDb: { ...stored().fleetDb, retiringAt: RETIRING } }), /./],
+    ['a main that was handed over', () => patchRecord({ fleetDb: { ...stored().fleetDb, handover: { mode: 'stream', phase: 'waiting', machine: 'copy.example', at: 1 } } }), /hand-over of its main database to copy\.example did not finish/],
+    ['a Delete that did not finish', () => patchRecord({ lane: { op: 'delete', wasRunning: true, startedAt: RETIRING } }), /Delete of this instance/],
+  ];
+  it.each(cases)('%s: no lane, no fetch, no build, no outcome, and no wait for the source lock', async (_name, spoil, text) => {
+    repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n    volumes:\n      - ./data:/data\n');
+    await runningBot();
+    spoil();
+    const lane = stored().lane;
+    const fetches = h.fetches;
+    const from = fake.calls.length;
+    const admitted = vi.fn();
+    let free!: () => void;
+    const holder = sourceManager.withSourceLock('src1', () => new Promise<void>(resolve => { free = resolve; }));
+    const r = await containerManager.pullAndRebuild('b1', { onAdmitted: admitted });
+    free();
+    await holder;
+    expect(r).toMatchObject({ success: false, error: expect.stringMatching(text) });
+    expect(admitted).not.toHaveBeenCalled();
+    expect(h.fetches).toBe(fetches);
+    expect(touched(from)).toEqual([]);
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+    expect(stored().lane).toEqual(lane);
+    expect(stored().lastUpdate).toBeUndefined();
+    expect(app().state).toBe('running');
+  }, 40_000);
+
+  it('a lane that cannot be written: nothing is built', async () => {
+    await runningBot(false);
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"op":\s*"update"/.test(String(data)) && String(file).endsWith('instances.json')) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    const from = fake.calls.length;
+    const admitted = vi.fn();
+    try {
+      expect(await containerManager.pullAndRebuild('b1', { onAdmitted: admitted })).toMatchObject({ success: false, error: expect.stringMatching(/could not record it before changing anything \(ENOSPC\)/) });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(admitted).not.toHaveBeenCalled();
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+  }, 40_000);
+
+  it('an admitted Update has its lane while another build holds the source', async () => {
+    await onlineBot();
+    let free!: () => void;
+    const holder = sourceManager.withSourceLock('src1', () => new Promise<void>(resolve => { free = resolve; }));
+    CHECK.boundMs = 50;
+    const admitted = vi.fn();
+    const update = containerManager.pullAndRebuild('b1', { onAdmitted: admitted });
+    try {
+      await vi.waitFor(() => expect(admitted).toHaveBeenCalledTimes(1), { timeout: 8000 });
+      expect(stored().lane).toMatchObject({ op: 'update', step: 'build', wasRunning: true, from: A, id: admitted.mock.calls[0][0] });
+      expect(stored().lane.to).toBeUndefined();
+    } finally {
+      free();
+      await holder;
+      await update;
+    }
+    expect(stored().lastUpdate).toMatchObject({ id: admitted.mock.calls[0][0], from: A, to: B });
+  }, 40_000);
+});
+
+describe.each(['docker', 'casaos'] as const)('NM86 an Update whose build fails (%s mode)', (mode) => {
+  beforeEach(() => { h.mode = mode; });
+
+  it('the compiler fails: the text names the commit and says what runs, the lane is gone', async () => {
+    await onlineBot();
+    const before = state();
+    fake.buildFail = () => TS_LINE;
+    const from = fake.calls.length;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(new RegExp(`^The update to bbbbbbb failed while it was built, so nothing was changed\\. ${RUNS_BEFORE.replace('.', '\\.')} `));
+    expect(r.error).toContain(TS_LINE);
+    expect(r.error).not.toContain('Error: Docker');
+    expect(touched(from)).toEqual([]);
+    expect(state()).toEqual(before);
+    expect(stored().lane).toBeUndefined();
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', from: A, to: B, text: r.error });
+    expect(Date.parse(stored().lastUpdate.finishedAt)).toBeGreaterThanOrEqual(Date.parse(stored().lastUpdate.startedAt));
+  }, 40_000);
+
+  it('the source cannot be fetched: no commit is named and the credential is not in the text', async () => {
+    await onlineBot();
+    h.fetchError = "fatal: unable to access 'https://reader:s3cret-token@github.com/x/': Could not resolve host";
+    const from = fake.calls.length;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toMatch(/^The update did not start: the source could not be fetched \(.*Could not resolve host\)\. Nothing was changed\.$/);
+    expect(r.error).not.toContain('s3cret-token');
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', text: r.error });
+    expect(stored().lastUpdate.to).toBeUndefined();
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('the container went down meanwhile: the version from before is started', async () => {
+    await onlineBot();
+    const image = services().app.image;
+    fake.onBuild = () => { delete fake.containers['b1-app-1']; };
+    fake.buildFail = () => TS_LINE;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('The bot had stopped, so it was started again with aaaaaaa, the version in place.');
+    expect(app()).toMatchObject({ image, state: 'running' });
+    expect(stored().lane).toBeUndefined();
+    expect(stored().lastUpdate.result).toBe('failed');
+  }, 40_000);
+
+  it('a Build that was never applied stands in between: the text names the version that was started', async () => {
+    await onlineBot();
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    h.head = 'c'.repeat(40);
+    fake.onBuild = () => { delete fake.containers['b1-app-1']; };
+    fake.buildFail = () => TS_LINE;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(fake.images[app().image].labels!['dbm.commit']).toBe(B);
+    expect(r.error).toContain('The bot had stopped, so it was started again with bbbbbbb, the version in place.');
+    expect(r.error).not.toContain('from before');
+  }, 40_000);
+
+  it('and that start fails too: the text says the bot does not run, and the lane stays, ended', async () => {
+    await onlineBot();
+    fake.onBuild = () => { delete fake.containers['b1-app-1']; };
+    fake.buildFail = () => TS_LINE;
+    fake.upFail = /./;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toMatch(/The bot does not run: its start failed \(.*compose up failed.*\)\./s);
+    expect(stored().lane).toMatchObject({ op: 'update', wasRunning: true, ended: true });
+  }, 40_000);
+});
+
+describe('NM86 4. the check of the new version', () => {
+  it('held ends it at once, with the reason, and the new version stays', async () => {
+    await onlineBot();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    expect(stored().lane).toMatchObject({ op: 'update', step: 'start', from: A, to: B, expect: true });
+    recordReport('b1', 'starting');
+    recordReport('b1', 'held', 'it crashed 3 times in 5 minutes. Last error: boom.');
+    const r = await update;
+    const text = "The new version bbbbbbb was started but did not come online (it crashed 3 times in 5 minutes. Last error: boom). The bot's container runs. Push a fix, then press Update.";
+    expect(r).toMatchObject({ success: false, error: text });
+    expect(stored().lastUpdate).toMatchObject({ result: 'not-online', from: A, to: B, text });
+    expect(stored().lane).toBeUndefined();
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+
+  it('a waiting report that still stands ends it with its detail', async () => {
+    await onlineBot();
+    CHECK.waitingMs = 60;
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    recordReport('b1', 'waiting', 'the database does not answer');
+    expect((await update).error).toContain('did not come online (the database does not answer).');
+    expect(stored().lastUpdate.result).toBe('not-online');
+  }, 40_000);
+
+  it('a waiting report that turns online does not, and the detail of the online report is in the text', async () => {
+    await onlineBot();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    recordReport('b1', 'waiting', 'the database does not answer');
+    await pause(5);
+    recordReport('b1', 'online', 'Left out: poll');
+    expect(await update).toMatchObject({ success: true });
+    expect(stored().lastUpdate).toMatchObject({ result: 'updated', from: A, to: B });
+    expect(stored().lastUpdate.text).toMatch(new RegExp(`^Updated to bbbbbbb on ${AT}\\. Left out: poll\\.$`));
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('silence ends it at the bound, and an online from before the start returned is not counted', async () => {
+    await onlineBot();
+    CHECK.boundMs = 80;
+    fake.onUp = () => recordReport('b1', 'online');
+    expect((await containerManager.pullAndRebuild('b1')).error).toMatch(/did not come online \(it did not report that it is online within .+\)\. The bot's container runs\. Push a fix/);
+    expect(stored().lastUpdate.result).toBe('not-online');
+  }, 40_000);
+
+  it('the start fails before the swap: failed, and the text does not say that the new version was started', async () => {
+    await onlineBot();
+    fake.upFail = /./;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toMatch(/^The new version bbbbbbb was built, but its start failed \(.*compose up failed.*\)\. The bot still runs the version from before\. /s);
+    expect(r.error!.endsWith(APPLY), r.error).toBe(true);
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', to: B });
+    expect(stored().lane).toBeUndefined();
+    expect(stored().pendingApply).toBe(true);
+  }, 40_000);
+
+  it('docker does not answer the question before the start: failed, the bot runs on', async () => {
+    await onlineBot();
+    const old = app();
+    let asks = 0;
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'ps' && stored().lane?.step === 'start' && ++asks === 1 ? { code: 1, out: '', err: 'no answer' } : undefined);
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toBe('The new version bbbbbbb was built, but its start failed (Docker could not confirm whether the bot is running; retry in a moment). The bot still runs the version from before. ' + APPLY);
+    expect(stored().lastUpdate.result).toBe('failed');
+    expect(app()).toBe(old);
+  }, 40_000);
+
+  it('docker answers neither at the end of the build nor at the start: failed, the bot runs on, and Apply is offered', async () => {
+    await onlineBot();
+    const old = app();
+    let built = false;
+    let asksOfStart = 0;
+    fake.onBuild = () => { built = true; };
+    fake.extra = (cmd, args) => {
+      if (!built || cmd !== 'docker' || args[0] !== 'ps') return undefined;
+      if (stored().lane?.step === 'start' && ++asksOfStart > 1) return undefined;
+      return { code: 1, out: '', err: 'no answer' };
+    };
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toContain(`${RUNS_BEFORE} ${APPLY}`);
+    expect(stored().lastUpdate.result).toBe('failed');
+    expect(app()).toBe(old);
+    expect(canApply(stored(), false)).toBe(true);
+    fake.extra = null;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+
+  it('the key the text names, pressed while the cause stands, leaves the bot running', async () => {
+    const compose = (tag: string) => `services:\n  app:\n    build: .\n  other:\n    image: redis:${tag}\n`;
+    repoFile('docker-compose.yml', compose('7'));
+    await onlineBot();
+    const old = app();
+    repoFile('docker-compose.yml', compose('nosuch'));
+    expect((await containerManager.pullAndRebuild('b1')).error).toContain(`${RUNS_BEFORE} ${APPLY}`);
+    expect(canApply(stored(), false)).toBe(true);
+    expect((await containerManager.startBot('b1')).success).toBe(false);
+    expect(app()).toBe(old);
+    expect(old.state).toBe('running');
+  }, 40_000);
+
+  it('the app is swapped and another service fails to start: not-online, and nothing says that a report was waited for', async () => {
+    const compose = (tag: string) => `services:\n  app:\n    build: .\n  other:\n    image: redis:${tag}\n`;
+    fake.images['redis:8'] = { id: 'sha256:redis8', digests: [] };
+    repoFile('docker-compose.yml', compose('7'));
+    await onlineBot();
+    repoFile('docker-compose.yml', compose('8'));
+    fake.upFail = / other$/;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toMatch(/^The new version bbbbbbb was built, but its start failed \(.*compose up failed.*\)\. The bot's container runs\. /s);
+    expect(r.error!.endsWith(APPLY_SWAPPED), r.error).toBe(true);
+    expect(canApply(stored(), false)).toBe(true);
+    expect(stored().lastUpdate.result).toBe('not-online');
+    expect(stored().lane).toBeUndefined();
+    const swapped = app();
+    expect((await containerManager.startBot('b1')).success).toBe(false);
+    expect(app()).not.toBe(swapped);
+    expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message)).toContain("[Start] Applying the last build to the running project; the containers of the services the manager built are recreated, and any other container of the app whose definition changed");
+  }, 40_000);
+
+  it.each([
+    ['restarting', 6, DOCKER_RESTARTING],
+    ['running', 1, "The bot's container ran when the update ended; docker had restarted it once since its start."],
+    ['running', 3, "The bot's container ran when the update ended; docker had restarted it 3 times since its start."],
+  ] as const)('the start fails and docker shows the new version %s with %i restarts: the text says what docker showed, which stays true whether the container then crashes again or stays up', async (shown, restarts, sentence) => {
+    await onlineBot();
+    h.onVerify = () => {
+      Object.assign(app(), { state: shown, restarts });
+      return ['b1-app-1: restarting (Restarting (1) 2 seconds ago)'];
+    };
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toMatch(/^The new version bbbbbbb was built, but its start failed \(.*restarting.*\)\. /s);
+    expect(r.error!.endsWith(`${sentence} ${RETRY_UPDATE}`), r.error).toBe(true);
+    expect(stored().lastUpdate).toMatchObject({ result: 'not-online', text: r.error });
+    expect(stored().ownerMessage.text).toContain(r.error);
+    app().state = 'restarting';
+    await containerManager.syncContainerStates();
+    expect(canApply(stored(), false)).toBe(false);
+    h.onVerify = null;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+  }, 40_000);
+
+  it.each([
+    ['restarting', "The bot's container still had the version from before; it had stopped, and docker was restarting it when the update ended."],
+    ['running', "The bot's container still had the version from before and ran when the update ended; docker had restarted it 4 times since its start."],
+  ] as const)('the start fails before the swap and docker shows the version from before %s after earlier restarts: failed, and the text says what docker showed', async (shown, sentence) => {
+    await onlineBot();
+    Object.assign(app(), { state: shown, restarts: 4 });
+    await containerManager.syncContainerStates();
+    fake.upFail = /./;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.endsWith(`${sentence} ${RETRY_UPDATE}`), r.error).toBe(true);
+    expect(stored().lastUpdate.result).toBe('failed');
+  }, 40_000);
+
+  it('a bot from a pulled image is swapped and the start then fails: the text does not say that the version from before runs', async () => {
+    const compose = (tag: string) => `services:\n  app:\n    image: redis:${tag}\n`;
+    fake.images['redis:8'] = { id: 'sha256:redis8', digests: [] };
+    repoFile('docker-compose.yml', compose('7'));
+    await runningBot(false);
+    repoFile('docker-compose.yml', compose('8'));
+    h.onVerify = () => ['b1-other-1: restarting (Restarting (1))'];
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(app()).toMatchObject({ image: 'redis:8', state: 'running' });
+    expect(r.error).toContain("b1-other-1: restarting (Restarting (1))). The bot's container runs. ");
+    expect(r.error).not.toContain('from before');
+    expect(stored().lastUpdate.result).toBe('not-online');
+  }, 40_000);
+
+  it.each([false, true])('the container goes down after a good start: not-online (the version before had said online: %s)', async (online) => {
+    await runningBot(false);
+    if (online) recordReport('b1', 'online');
+    h.onVerify = () => { if (!online) delete fake.containers['b1-app-1']; };
+    const update = containerManager.pullAndRebuild('b1');
+    if (online) {
+      await checking();
+      delete fake.containers['b1-app-1'];
+      recordReport('b1', 'online');
+    }
+    const text = 'The new version bbbbbbb was started, but its container did not stay up. The bot does not run. Push a fix, then press Update.';
+    expect(await update).toMatchObject({ success: false, error: text });
+    expect(stored().lastUpdate).toMatchObject({ result: 'not-online', text });
+    expect(stored().lane).toMatchObject({ ended: true, wasRunning: true });
+  }, 40_000);
+
+  it('docker does not answer at the end of the build: the start still applies it', async () => {
+    await runningBot(false);
+    const old = app().image;
+    fake.onBuild = () => { fake.silent = ['ps']; };
+    const write = atomicFile.writeFileAtomic;
+    const seen = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"step":\s*"start"/.test(String(data))) {
+        expect(JSON.parse(String(data)).instances.b1.pendingApply).toBeUndefined();
+        fake.silent = [];
+      }
+      return write(file, data, ...rest);
+    });
+    try {
+      expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    } finally {
+      seen.mockRestore();
+    }
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+    expect(app().image).not.toBe(old);
+  }, 40_000);
+
+  it('the outcome and the end of the lane are one write', async () => {
+    await runningBot(false);
+    const saved: any[] = [];
+    const write = atomicFile.writeFileAtomic;
+    const seen = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json')) saved.push(JSON.parse(String(data)).instances.b1);
+      return write(file, data, ...rest);
+    });
+    try {
+      await containerManager.pullAndRebuild('b1');
+    } finally {
+      seen.mockRestore();
+    }
+    const steps = saved.map(s => (s.lastUpdate ? 'outcome' : s.lane ? s.lane.step : 'none'));
+    expect(steps.filter((s, i) => s !== steps[i - 1])).toEqual(['build', 'start', 'outcome']);
+    expect(saved.filter(s => s.lastUpdate && s.lane)).toEqual([]);
+  }, 40_000);
+
+  it('the step before the start cannot be saved: nothing is started', async () => {
+    await onlineBot();
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"step":\s*"start"/.test(String(data))) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    const from = fake.calls.length;
+    try {
+      const r = await containerManager.pullAndRebuild('b1');
+      expect(r).toEqual({ success: false, error: `Built bbbbbbb, but it was not started: ENOSPC. ${RUNS_BEFORE} Restart applies the new version.` });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(touched(from)).toEqual([]);
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', to: B });
+    expect(stored().lane).toBeUndefined();
+    expect(stored().pendingApply).toBe(true);
+  }, 40_000);
+
+  it('the outcome cannot be saved: the answer says so, and the lane still stands', async () => {
+    await runningBot(false);
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"lastUpdate"/.test(String(data))) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    try {
+      expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true, warning: 'The manager could not record how the update ended: ENOSPC' });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(stored().lastUpdate).toBeUndefined();
+    expect(stored().lane).toMatchObject({ op: 'update', step: 'start', to: B });
+    expect(stored().lane.ended).toBeUndefined();
+  }, 40_000);
+
+  it('the bounds are 10 minutes and 60 seconds', async () => {
+    vi.resetModules();
+    const fresh = await import('../../src/docker/containerManager');
+    expect(fresh.UPDATE_CHECK).toEqual({ boundMs: 600_000, waitingMs: 60_000 });
+  }, 40_000);
+});
+
+describe("NM86 docker's one answer at the end of an Update", () => {
+  type Shown = 'running' | 'count' | 'restarting' | 'unsaid' | 'ended' | 'gone' | 'silent';
+  const asksRestarts = (args: string[]) => args.some(a => a.includes('.State.Restarting'));
+
+  /** What docker shows of the app container from now on; `ended` and `gone` happen between the listing and the question. */
+  function show(shown: Shown): void {
+    if (shown === 'count') app().restarts = 3;
+    if (shown === 'restarting') Object.assign(app(), { state: 'restarting', restarts: 3 });
+    if (shown === 'silent') fake.silent = ['ps'];
+    if (shown !== 'unsaid' && shown !== 'ended' && shown !== 'gone') return;
+    let asked = false;
+    fake.extra = (_cmd, args) => {
+      if (!asksRestarts(args)) return undefined;
+      if (shown === 'unsaid') return { code: 1, out: '', err: 'context deadline exceeded' };
+      if (asked) return undefined;
+      asked = true;
+      if (shown === 'ended') app().state = 'exited';
+      else delete fake.containers['b1-app-1'];
+      return undefined;
+    };
+  }
+
+  /** The key line of the terminal's bot screen for the bot as it is recorded; the outcome text above it names keys too. */
+  async function offered(): Promise<string> {
+    const session = new Session(fakeClient(script({
+      reply: (method, p) => (method === 'GET' && p === '/api/bots' ? ok(listBody([bot({ ...stored(), activeOp: null })])) : refused(404, { success: false, error: 'Bot not found' })),
+    })), Date.now);
+    await session.refresh();
+    const view = render(createElement(createApp(ink), { machine: 'box1', session, onHandOff: vi.fn(), now: Date.now }));
+    await pause(30);
+    view.stdin.write('\r');
+    await pause(30);
+    const frame = view.lastFrame() ?? '';
+    view.unmount();
+    const lines = frame.split('\n').map(l => l.replace(/^\| ?|\s*\|$/g, ''));
+    const keys = lines.slice(lines.map(l => l.includes('R Restart')).lastIndexOf(true)).join(' ').replace(/\s+/g, ' ');
+    expect(keys).toMatch(/^(A Apply )?S (Start|Stop) R Restart .*Q Quit/);
+    return keys.slice(0, keys.indexOf('Q Quit') + 'Q Quit'.length);
+  }
+
+  const DOWN = 'The bot does not run.';
+  const BEFORE: Record<Exclude<Shown, 'ended' | 'gone'>, string> = {
+    running: RUNS_BEFORE,
+    count: "The bot's container still had the version from before and ran when the update ended; docker had restarted it 3 times since its start.",
+    restarting: "The bot's container still had the version from before; it had stopped, and docker was restarting it when the update ended.",
+    unsaid: "The bot's container still had the version from before; docker listed it when the update ended, but did not say whether it was restarting it.",
+    silent: UNKNOWN,
+  };
+  const AFTER: Record<Shown, string> = {
+    running: "The bot's container runs.",
+    count: "The bot's container ran when the update ended; docker had restarted it 3 times since its start.",
+    restarting: DOCKER_RESTARTING,
+    unsaid: "Docker listed the bot's container when the update ended, but did not say whether it was restarting it.",
+    ended: DOWN, gone: DOWN, silent: UNKNOWN,
+  };
+  /** The states in which docker did not confirm that the bot runs. */
+  const UNCONFIRMED: Shown[] = ['restarting', 'unsaid', 'ended', 'gone', 'silent'];
+
+  function expectEnd(result: string, text: string, lane: boolean, told: boolean): void {
+    expect(stored().lastUpdate).toMatchObject({ result, text });
+    if (lane) expect(stored().lane).toMatchObject({ op: 'update', wasRunning: true, ended: true });
+    else expect(stored().lane).toBeUndefined();
+    if (told) expect(stored().ownerMessage.text).toContain(text);
+    else expect(stored().ownerMessage).toBeUndefined();
+  }
+
+  it.each(['running', 'count', 'restarting', 'unsaid', 'silent'] as const)('the build fails beside the bot (%s)', async (shown) => {
+    await onlineBot();
+    fake.buildFail = () => { show(shown); return TS_LINE; };
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.startsWith(`The update to bbbbbbb failed while it was built, so nothing was changed. ${BEFORE[shown]} `), r.error).toBe(true);
+    const unsure = UNCONFIRMED.includes(shown);
+    expectEnd('failed', r.error!, unsure, unsure);
+  }, 40_000);
+
+  it.each(['ended', 'gone'] as const)('the build fails and the container is %s at the one read: the version in place is started', async (shown) => {
+    await onlineBot();
+    fake.buildFail = () => { show(shown); return TS_LINE; };
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toContain('The bot had stopped, so it was started again with aaaaaaa, the version in place. Docker build failed');
+    expect(app().state).toBe('running');
+    expectEnd('failed', r.error!, false, false);
+  }, 40_000);
+
+  it.each(['running', 'count', 'restarting', 'unsaid', 'silent', 'ended'] as const)('the build fails, the bot was down and is started again (%s after it)', async (shown) => {
+    await onlineBot();
+    fake.onBuild = () => { delete fake.containers['b1-app-1']; };
+    fake.buildFail = () => TS_LINE;
+    h.onVerify = () => show(shown);
+    const r = await containerManager.pullAndRebuild('b1');
+    const again = 'The bot had stopped, so it was started again with aaaaaaa, the version in place.';
+    const says = shown === 'running' ? again : shown === 'silent' || shown === 'ended' ? AFTER[shown] : `${again} ${AFTER[shown]}`;
+    expect(r.error!.startsWith(`The update to bbbbbbb failed while it was built, so nothing was changed. ${says} Docker build failed`), r.error).toBe(true);
+    const unsure = UNCONFIRMED.includes(shown);
+    expectEnd('failed', r.error!, unsure, unsure);
+  }, 40_000);
+
+  it.each(['running', 'count', 'restarting', 'unsaid', 'silent'] as const)('the source is not fetched (%s): the bot is only named when docker did not confirm that it runs', async (shown) => {
+    await onlineBot();
+    h.fetchError = 'no route';
+    if (shown !== 'silent') show(shown);
+    else fake.extra = (cmd, args) => (h.fetches > 0 && cmd === 'docker' && args[0] === 'ps' ? { code: 1, out: '', err: 'no answer' } : undefined);
+    h.fetches = 0;
+    const r = await containerManager.pullAndRebuild('b1');
+    const unsure = UNCONFIRMED.includes(shown);
+    expectEnd('failed', `The update did not start: the source could not be fetched (no route). Nothing was changed.${unsure ? ` ${BEFORE[shown]}` : ''}`, unsure, unsure);
+    expect(r.error).toBe(stored().lastUpdate.text);
+  }, 40_000);
+
+  it.each(['running', 'count', 'restarting', 'unsaid', 'silent', 'ended'] as const)('the source is not fetched, the bot went down meanwhile and is started again (%s after it)', async (shown) => {
+    await onlineBot();
+    h.fetchError = 'no route';
+    h.fetches = 0;
+    fake.extra = () => {
+      if (h.fetches === 0) return undefined;
+      fake.extra = null;
+      delete fake.containers['b1-app-1'];
+      return undefined;
+    };
+    h.onVerify = () => show(shown);
+    const r = await containerManager.pullAndRebuild('b1');
+    const again = 'The bot had stopped, so it was started again with aaaaaaa, the version in place.';
+    const says = shown === 'running' ? again : shown === 'silent' || shown === 'ended' ? AFTER[shown] : `${again} ${AFTER[shown]}`;
+    const unsure = UNCONFIRMED.includes(shown);
+    expectEnd('failed', `The update did not start: the source could not be fetched (no route). Nothing was changed. ${says}`, unsure, unsure);
+    expect(r.error).toBe(stored().lastUpdate.text);
+  }, 40_000);
+
+  const KEYS: Record<Shown, [string, string]> = {
+    running: ['A Apply', ''], count: ['U Update', RETRY_UPDATE], restarting: ['U Update', RETRY_UPDATE], unsaid: ['U Update', RETRY_UPDATE],
+    ended: ['R Restart', RESTART], gone: ['R Restart', RESTART], silent: ['U Update', RETRY_UPDATE],
+  };
+  const starts = [['before the swap', 'running'], ['before the swap', 'count'], ['before the swap', 'restarting'], ['before the swap', 'unsaid'], ['before the swap', 'silent'], ['before the swap', 'ended'],
+    ['after the swap', 'running'], ['after the swap', 'count'], ['after the swap', 'restarting'], ['after the swap', 'unsaid'], ['after the swap', 'silent'], ['after the swap', 'ended'], ['after the swap', 'gone']] as const;
+  it.each(starts)('the start fails %s (%s): the sentence, the key and what follows', async (when, shown) => {
+    await onlineBot();
+    if (when === 'before the swap') {
+      fake.upFail = /./;
+      fake.onUp = () => { fake.onUp = null; show(shown); };
+    } else h.onVerify = () => { show(shown); return ['b1-app-1: not running']; };
+    const r = await containerManager.pullAndRebuild('b1');
+    const down = shown === 'ended' || shown === 'gone';
+    const swapped = when === 'after the swap';
+    const says = swapped || down ? AFTER[shown] : BEFORE[shown as keyof typeof BEFORE];
+    const [key, retry] = KEYS[shown];
+    expect(r.error!.endsWith(`). ${says} ${retry || (swapped ? APPLY_SWAPPED : APPLY)}`), r.error).toBe(true);
+    const unsure = UNCONFIRMED.includes(shown);
+    const result = swapped || down || shown === 'silent' ? 'not-online' : 'failed';
+    expectEnd(result, r.error!, unsure, unsure || result === 'not-online');
+    expect(await offered()).toContain(key);
+    if (key === 'A Apply') {
+      expect(canApply(stored(), false)).toBe(true);
+      return;
+    }
+    fake.silent = [];
+    await containerManager.syncContainerStates();
+    expect(await offered()).toContain(key);
+  }, 40_000);
+
+  it('a bot recorded as "error" runs, and docker answers only the one read after the failed start: the key the text names is offered at once', async () => {
+    await onlineBot();
+    patchRecord({ status: 'error' });
+    let built = false;
+    let upTried = false;
+    fake.onBuild = () => { built = true; };
+    fake.onUp = () => { upTried = true; };
+    fake.upFail = /./;
+    fake.extra = (cmd, args) => {
+      if (!built || cmd !== 'docker' || args[0] !== 'ps') return undefined;
+      // The failed start records its status after its last question; the one read comes after that.
+      return upTried && stored().status !== 'starting' ? undefined : { code: 1, out: '', err: 'no answer' };
+    };
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.endsWith(`${RUNS_BEFORE} ${APPLY}`), r.error).toBe(true);
+    expectEnd('failed', r.error!, false, false);
+    expect(await offered()).toContain('A Apply');
+    expect(canApply(stored(), false)).toBe(true);
+  }, 40_000);
+
+  it.each(['running', 'count', 'restarting', 'unsaid', 'silent', 'ended', 'gone'] as const)('the new version does not come online (%s)', async (shown) => {
+    await onlineBot();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    show(shown);
+    recordReport('b1', 'held', 'it crashed 3 times');
+    const r = await update;
+    expect(r.error).toBe(`The new version bbbbbbb was started but did not come online (it crashed 3 times). ${AFTER[shown]} Push a fix, then press Update.`);
+    expectEnd('not-online', r.error!, UNCONFIRMED.includes(shown), true);
+    expect(await offered()).toContain('U Update');
+  }, 40_000);
+
+  it.each(['restarting', 'ended', 'gone'] as const)('a good start, after which the container did not stay up (%s)', async (shown) => {
+    await runningBot(false);
+    h.onVerify = () => show(shown);
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error).toBe(`The new version bbbbbbb was started, but its container did not stay up. ${AFTER[shown]} Push a fix, then press Update.`);
+    expectEnd('not-online', r.error!, true, true);
+    expect(await offered()).toContain('U Update');
+  }, 40_000);
+
+  it.each(['running', 'count', 'unsaid', 'silent'] as const)('a good start of a version that is not waited for (%s): updated, and told unless docker showed it running without a restart', async (shown) => {
+    await runningBot(false);
+    h.onVerify = () => show(shown);
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    const told = shown !== 'running';
+    expect(stored().lastUpdate.text).toMatch(new RegExp(`^Updated to bbbbbbb on ${AT}\\.${told ? ` ${AFTER[shown]}` : ''}$`));
+    expectEnd('updated', stored().lastUpdate.text, UNCONFIRMED.includes(shown), told);
+  }, 40_000);
+
+  it('a good start that kept the container, which docker had restarted before the Update: nobody is told', async () => {
+    const compose = 'services:\n  app:\n    image: redis:7\n';
+    repoFile('docker-compose.yml', compose);
+    await runningBot(false);
+    show('count');
+    const old = app();
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(app()).toBe(old);
+    expect(stored().lastUpdate.text).toMatch(new RegExp(`^Updated to bbbbbbb on ${AT}\\.$`));
+    expectEnd('updated', stored().lastUpdate.text, false, false);
+  }, 40_000);
+
+  it.each(['running', 'count', 'unsaid'] as const)('the new version said that it is online (%s): updated, no lane and no message', async (shown) => {
+    await onlineBot();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    show(shown);
+    recordReport('b1', 'online');
+    expect(await update).toMatchObject({ success: true });
+    expect(stored().lastUpdate.text).toMatch(new RegExp(`^Updated to bbbbbbb on ${AT}\\.$`));
+    expectEnd('updated', stored().lastUpdate.text, false, false);
+  }, 40_000);
+
+  it('the new version said that it is online and docker is restarting it: its container did not stay up', async () => {
+    await onlineBot();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    show('restarting');
+    recordReport('b1', 'online');
+    await update;
+    expectEnd('not-online', `The new version bbbbbbb was started, but its container did not stay up. ${DOCKER_RESTARTING} Push a fix, then press Update.`, true, true);
+  }, 40_000);
+
+  it.each(['count', 'restarting', 'unsaid', 'silent', 'ended'] as const)('the step before the start cannot be saved (%s)', async (shown) => {
+    await onlineBot();
+    const write = atomicFile.writeFileAtomic;
+    const refusedWrite = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"step":\s*"start"/.test(String(data))) { show(shown); throw new Error('ENOSPC'); }
+      return write(file, data, ...rest);
+    });
+    try { await containerManager.pullAndRebuild('b1'); } finally { refusedWrite.mockRestore(); }
+    const unsure = UNCONFIRMED.includes(shown);
+    expectEnd('failed', `Built bbbbbbb, but it was not started: ENOSPC. ${shown === 'ended' ? DOWN : BEFORE[shown]} Restart applies the new version.`, unsure, unsure);
+    expect(await offered()).toContain('R Restart');
+  }, 40_000);
+
+  it('a bot whose state is Off while docker restarts its container: built, no lane and no message', async () => {
+    await runningBot(false);
+    show('restarting');
+    patchRecord({ maintenance: { state: 'off', message: '', orderedAt: '2026-12-22T00:00:00.000Z', settled: true, hook: 'none', login: 'not-managed', savedByBot: null } });
+    await containerManager.pullAndRebuild('b1');
+    expectEnd('updated', `Built bbbbbbb. ${BEFORE.restarting} The bot is Off; choose Running on its State screen to start the new version.`, false, false);
+  }, 40_000);
+
+  it.each(['ended', 'unsaid', 'restarting', 'silent'] as const)('the start fails and the container ends for good (%s at the one read): the next Update starts the bot', async (shown) => {
+    await onlineBot();
+    h.onVerify = () => { show(shown); return ['b1-app-1: not running']; };
+    expect((await containerManager.pullAndRebuild('b1')).success).toBe(false);
+    app().state = 'exited';
+    Object.assign(fake, { extra: null, silent: [] });
+    h.onVerify = null;
+    await containerManager.syncContainerStates();
+    expect(stored().status).toBe('stopped');
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it.each(['count', 'restarting', 'unsaid', 'silent'] as const)('the start fails (%s at the one read), the container is seen running and then ends for good: the keys the text names, pressed in turn, start the bot', async (shown) => {
+    await onlineBot();
+    h.onVerify = () => { show(shown); return ['b1-app-1: not running']; };
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.endsWith(RETRY_UPDATE), r.error).toBe(true);
+    Object.assign(fake, { extra: null, silent: [] });
+    h.onVerify = null;
+    app().state = 'running';
+    await containerManager.syncContainerStates();
+    app().state = 'exited';
+    await containerManager.syncContainerStates();
+    expect(stored().status).toBe('stopped');
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(stored().lastUpdate.text).toBe('Built bbbbbbb. The bot is stopped, as it was before. The new version starts with the next Start.');
+    expect(app().state).toBe('exited');
+    expect(await offered()).toContain('R Restart');
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+
+  it.each(['before the swap', 'after the swap'])('the start fails %s and docker does not answer the listing: the key the text names, pressed while the cause stands, leaves the bot running', async (when) => {
+    await onlineBot();
+    if (when === 'before the swap') {
+      fake.upFail = /./;
+      fake.onUp = () => { fake.onUp = null; show('silent'); };
+    } else h.onVerify = () => { h.onVerify = () => ['b1-app-1: not running']; show('silent'); return ['b1-app-1: not running']; };
+    expect((await containerManager.pullAndRebuild('b1')).error).toContain(`${UNKNOWN} ${RETRY_UPDATE}`);
+    fake.silent = [];
+    expect((await containerManager.pullAndRebuild('b1')).success).toBe(false);
+    expect(app().state).toBe('running');
+  }, 40_000);
+
+  it.each(['a start that fails', 'a version that does not come online'])('docker is asked once for the ending of %s: one listing, one question about the listed container, nothing after them', async (how) => {
+    await onlineBot();
+    let atEnd = 0;
+    const write = atomicFile.writeFileAtomic;
+    const seen = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && JSON.parse(String(data)).instances.b1.lastUpdate) atEnd ||= fake.calls.length;
+      return write(file, data, ...rest);
+    });
+    let from = 0;
+    try {
+      if (how === 'a start that fails') {
+        h.onVerify = () => ['b1-app-1: not running'];
+        await containerManager.pullAndRebuild('b1');
+        // The last thing a failed start in place asks is which containers of the project run.
+        from = fake.calls.slice(0, atEnd).lastIndexOf('ps -q --filter label=com.docker.compose.project=b1') + 1;
+      } else {
+        const update = containerManager.pullAndRebuild('b1');
+        await checking();
+        from = fake.calls.length;
+        recordReport('b1', 'held', 'x');
+        await update;
+      }
+    } finally {
+      seen.mockRestore();
+    }
+    const asked = fake.calls.slice(from, atEnd);
+    expect(asked).toHaveLength(2);
+    expect(asked[0]).toMatch(/^ps -q .*service=app$/);
+    expect(asksRestarts([asked[1]])).toBe(true);
+  }, 40_000);
+});
+
+describe('NM86 5. a version accepted when its start succeeded', () => {
+  const cases: Array<[string, () => void, string | undefined]> = [
+    ['a bot that never reported', () => {}, A],
+    ['a bot whose last report said waiting', () => recordReport('b1', 'waiting', 'x'), A],
+    ['a bot whose last report is older than 3 minutes', () => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 3 * 60_000 - 5000);
+      recordReport('b1', 'online');
+      now.mockRestore();
+    }, A],
+    ['a container with no commit label', () => { recordReport('b1', 'online'); fake.images[app().image].labels = {}; }, undefined],
+    ['a commit the clone does not hold', () => { recordReport('b1', 'online'); h.held = []; }, undefined],
+  ];
+  it.each(cases)('%s', async (_name, prepare, from) => {
+    await runningBot(false);
+    prepare();
+    let expected: unknown = 'not saved';
+    fake.onUp = () => { expected = stored().lane?.expect; };
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(expected).toBe(false);
+    expect(stored().lastUpdate).toMatchObject({ result: 'updated', to: B });
+    expect(stored().lastUpdate.from).toBe(from);
+    expect(stored().lastUpdate.text).toMatch(new RegExp(`^Updated to bbbbbbb on ${AT}\\.$`));
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('a bot in Maintenance: the text says its normal start was not checked', async () => {
+    await runningBot(false);
+    patchRecord({ maintenance: { state: 'maintenance', message: '', orderedAt: '2026-12-22T00:00:00.000Z', settled: true, hook: 'confirmed', login: 'not-managed', savedByBot: 'maintenance' } });
+    recordReport('b1', 'waiting', 'in maintenance');
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(stored().lastUpdate.text).toMatch(/\. The bot is in Maintenance: the new version was started in maintenance, and its normal start was not checked\.$/);
+  }, 40_000);
+});
+
+describe('NM86 6. an Update of a bot that is down', () => {
+  const owed = (over = {}) => ({ op: 'update', id: 'old', wasRunning: true, ended: true, startedAt: '2026-12-22T00:00:00.000Z', ...over });
+
+  it('a stopped bot is built and not started', async () => {
+    await runningBot(false);
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(ups(from)).toEqual([]);
+    expect(stored().lastUpdate).toMatchObject({ result: 'updated', to: B, text: 'Built bbbbbbb. The bot is stopped, as it was before. The new version starts with the next Start.' });
+    expect(stored().lastUpdate.from).toBeUndefined();
+    expect(stored().lane).toBeUndefined();
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+
+  it('docker does not say whether it runs: the text says so', async () => {
+    writeBot(false);
+    fake.silent = ['ps'];
+    h.head = B;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(stored().lastUpdate.text).toBe(`Built bbbbbbb. ${UNKNOWN} The new version starts with the next Start.`);
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('one whose state is Off, with a start owed: built, not started, the Off ending', async () => {
+    await runningBot(false);
+    await containerManager.stopBot('b1');
+    patchRecord({ lane: owed(), maintenance: { state: 'off', message: '', orderedAt: '2026-12-22T00:00:00.000Z', settled: true, hook: 'none', login: 'not-managed', savedByBot: null } });
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(ups(from)).toEqual([]);
+    expect(stored().lastUpdate.text).toBe('Built bbbbbbb. The bot is stopped, as it was before. The bot is Off; choose Running on its State screen to start the new version.');
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it.each([['down', `The bot does not run. ${RESTART}`], ['silent', `${UNKNOWN} ${RETRY_UPDATE}`]])('a start that fails with the container %s: the lane stands, ended, and a good Update starts the bot', async (how, says) => {
+    await onlineBot();
+    fake.upFail = /./;
+    fake.onUp = () => {
+      if (how === 'down') delete fake.containers['b1-app-1'];
+      else fake.silent = ['ps'];
+    };
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.endsWith(`). ${says}`), r.error).toBe(true);
+    expect(stored().lane).toMatchObject({ op: 'update', step: 'start', wasRunning: true, ended: true, to: B });
+    Object.assign(fake, { upFail: null, onUp: null, silent: [] });
+    patchRecord({ status: 'error' });
+    delete fake.containers['b1-app-1'];
+    h.head = 'c'.repeat(40);
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('a Stop in between, answered "Bot is not running", clears the lane, and the next Update does not start the bot', async () => {
+    await runningBot(false);
+    await containerManager.stopBot('b1');
+    patchRecord({ lane: owed() });
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: false, error: 'Bot is not running' });
+    expect(stored().lane).toBeUndefined();
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(ups(from)).toEqual([]);
+  }, 40_000);
+
+  it('a Stop that docker does not answer keeps the lane', async () => {
+    await runningBot(false);
+    await containerManager.stopBot('b1');
+    patchRecord({ lane: owed() });
+    const dockerClient = await import('../../src/docker/dockerClient');
+    const silent = vi.spyOn(dockerClient, 'listBotContainersAsync').mockResolvedValue(null);
+    try {
+      expect(await containerManager.stopBot('b1')).toMatchObject({ success: false, error: containerManager.STOP_UNSEEN });
+    } finally {
+      silent.mockRestore();
+    }
+    expect(stored().lane).toMatchObject({ ended: true });
+  }, 40_000);
+
+  it('a container docker runs under a record that says stopped counts as running', async () => {
+    await onlineBot();
+    patchRecord({ status: 'error' });
+    const from = fake.calls.length;
+    CHECK.boundMs = 50;
+    await containerManager.pullAndRebuild('b1');
+    expect(ups(from)).toHaveLength(1);
+    expect(stored().lastUpdate).toMatchObject({ from: A, to: B });
+  }, 40_000);
+});
+
+describe('NM86 Stop during an Update', () => {
+  const BUSY = /Operation 'update' is already in progress/;
+  it.each(['build', 'start', 'check'] as const)('during the %s: Stop is refused, and the Update ends as it would have', async (step) => {
+    await onlineBot();
+    let stop: Promise<unknown> | undefined;
+    const press = () => { stop = containerManager.stopBot('b1').then(() => 'stopped', e => String(e)); };
+    if (step === 'build') fake.onBuild = press;
+    if (step === 'start') fake.onUp = () => { fake.onUp = null; press(); };
+    const from = fake.calls.length;
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    if (step === 'check') press();
+    expect(await stop).toMatch(BUSY);
+    expect(stored().lane).toMatchObject({ op: 'update', step: 'start', wasRunning: true });
+    recordReport('b1', 'online');
+    expect(await update).toMatchObject({ success: true });
+    expect(composeCalls(from, 'down')).toEqual([]);
+    expect(app().state).toBe('running');
+    expect(stored().lastUpdate.result).toBe('updated');
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+  }, 40_000);
+});
+
+describe('NM86 the lanes that stay', () => {
+  it('a Restart whose stop failed while the bot runs on owes no start, so its lane goes', async () => {
+    await runningBot(false);
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'compose' && args.includes('down') ? { code: 1, out: '', err: 'down failed' } : undefined);
+    expect((await containerManager.restartBot('b1')).success).toBe(false);
+    expect(app().state).toBe('running');
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('an Update after which docker did not answer: its lane goes once a state check finds the bot running, not before', async () => {
+    await runningBot(false);
+    h.onVerify = () => { fake.silent = ['ps']; };
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(stored().lastUpdate).toMatchObject({ result: 'updated', text: expect.stringContaining(UNKNOWN) });
+    expect(stored().lane).toMatchObject({ ended: true });
+    fake.silent = [];
+    app().state = 'exited';
+    await containerManager.syncContainerStates();
+    expect(stored().lane).toMatchObject({ ended: true });
+    app().state = 'running';
+    await containerManager.syncContainerStates();
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it.each([false, true])('a Build carries the owed start in a lane of its own, and starts nothing (it fails: %s)', async (fails) => {
+    await runningBot(false);
+    await containerManager.stopBot('b1');
+    patchRecord({ lane: { op: 'restart', id: 'old', wasRunning: true, ended: true, startedAt: '2026-12-22T00:00:00.000Z' } });
+    let during: any;
+    fake.onBuild = () => { during = stored().lane; };
+    if (fails) fake.buildFail = () => TS_LINE;
+    const from = fake.calls.length;
+    expect((await containerManager.buildBot('b1')).success).toBe(!fails);
+    expect(during).toMatchObject({ op: 'build', step: 'build', wasRunning: true, id: expect.any(String) });
+    expect(during.id).not.toBe('old');
+    expect(during.ended).toBeUndefined();
+    expect(ups(from)).toEqual([]);
+    expect(stored().lane).toEqual({ ...during, ended: true });
+    expect(stored().lastUpdate).toBeUndefined();
+    Object.assign(fake, { onBuild: null, buildFail: null });
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('a Build that owes no start leaves no lane when it fails', async () => {
+    await runningBot(false);
+    fake.buildFail = () => TS_LINE;
+    expect((await containerManager.buildBot('b1')).success).toBe(false);
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('a Restart whose start failed leaves its lane, ended; a good one leaves none', async () => {
+    await runningBot(false);
+    fake.upFail = /./;
+    expect((await containerManager.restartBot('b1')).success).toBe(false);
+    expect(stored().lane).toMatchObject({ op: 'restart', wasRunning: true, ended: true, id: expect.any(String) });
+    fake.upFail = null;
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+});

@@ -398,7 +398,7 @@ describe('m4 the held warning in M1\'s dialogs, and S on an Off bot', () => {
     await v.press(ENTER);
     await v.until('Name mybot');
     await v.press('u');
-    await v.until("Update mybot? The bot is recreated from its source. The manager can't confirm the bot saved the changes it holds. An update recreates the bot and drops any it still holds. Update anyway?");
+    await v.until("Update mybot? The bot stays online while the new version is built, then goes offline while it starts. The manager can't confirm the bot saved the changes it holds. An update recreates the bot and drops any it still holds. Update anyway?");
     expect(bars(v.frame())).toContain('Y Update');
     await v.press('n');
     await v.until('Cancelled: mybot was not updated.');

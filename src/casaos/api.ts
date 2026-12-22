@@ -20,7 +20,7 @@ export async function deployApp(
   composePath: string,
   onLog?: DockerLogFn,
   timeoutMs: number = 300000,
-  opts: { services?: string[]; flags?: string[]; verify?: boolean } = {}
+  opts: { services?: string[]; flags?: string[]; verify?: boolean; completes?: string[] } = {}
 ): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
     console.log(`[CasaOS API] Deploying ${appName} from ${composePath}`);
@@ -78,7 +78,7 @@ export async function deployApp(
       // compose up exits 0 the moment the API call succeeds. Containers
       // can immediately exit on init (bad command, missing env, port clash)
       // and we'd still report success without this check.
-      const verification = await verifyComposeProjectRunning(appName, 5000);
+      const verification = await verifyComposeProjectRunning(appName, 5000, undefined, opts.completes);
       if (!verification.allRunning) {
         const msg = `docker compose up exited 0 but containers aren't running: ${verification.problems.join('; ')}`;
         console.error(`[CasaOS API] ${msg}`);

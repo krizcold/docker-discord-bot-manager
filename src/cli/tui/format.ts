@@ -1,4 +1,5 @@
 import { Bot, PortBind } from './api';
+import { utcText } from '../../instance/backupFiles';
 import { sourceName, WEB_STARTING } from './dbtext';
 
 /** Data column: only what the list route says; "-" when it says nothing, and null from the route means its env store read failed. */
@@ -56,19 +57,33 @@ const UNPRINTABLE = /[\p{C}\p{Zl}\p{Zp}\s]+/gu;
 // The frame counts one column per character; a terminal shows some characters past the Latin letters in two.
 const NOT_ASCII = /[^ -~\u00a1-\u024f]/gu;
 
+/** The text on one line of characters the frame can count, cut to `max` of them. */
+function plainCut(text: string, max: number): string {
+  const whole = [...text.replace(UNPRINTABLE, ' ').replace(NOT_ASCII, '?').trim()];
+  return whole.length <= max ? whole.join('') : max > 0 ? `${whole.slice(0, max).join('').trimEnd()}...` : '';
+}
+
 /** What the bot last said about itself, its detail cut to `max` characters; null for a bot with no report or a stopped one. */
 export function reportText(bot: Bot, max = Infinity): string | null {
   const report = bot.report;
   if (!report || bot.status === 'stopped') return null;
   if (!report.state) return `can't confirm: its last report was at ${clock(report.at)}`;
-  const whole = [...(report.detail ?? '').replace(UNPRINTABLE, ' ').replace(NOT_ASCII, '?').trim()];
-  const detail = whole.length <= max ? whole.join('') : max > 0 ? `${whole.slice(0, max).join('').trimEnd()}...` : '';
+  const detail = plainCut(report.detail ?? '', max);
   if (report.state === 'held') {
     const reason = detail ? `: ${detail}` : '';
     return `held off${reason}${/[.!?]$/.test(reason) ? '' : '.'} Fix the cause, then press R Restart.`;
   }
   if (!detail) return report.state;
   return `${report.state}${report.state === 'online' ? '.' : ':'} ${detail}`;
+}
+
+/** How the last Update ended and when, cut to `max` characters; null for a bot with no update yet. */
+export function lastUpdateText(bot: Bot, max = Infinity): string | null {
+  const last = bot.lastUpdate;
+  if (!last?.text) return null;
+  const at = Date.parse(last.finishedAt ?? '');
+  const when = Number.isFinite(at) ? utcText(at) : 'at an unknown time';
+  return plainCut(last.text.includes(when) ? last.text : `${when}: ${last.text}`, max);
 }
 
 export function updateText(bot: Bot): string {

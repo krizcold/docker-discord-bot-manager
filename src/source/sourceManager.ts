@@ -418,6 +418,46 @@ export async function readSourceHead(sourceId: string): Promise<string | null> {
   }
 }
 
+/** Whether the source's clone holds this commit; false also when git cannot say. */
+export async function sourceHoldsCommit(sourceId: string, commit: string): Promise<boolean> {
+  const repoPath = getSourceRepoPath(sourceId);
+  if (!/^[0-9a-f]{40,64}$/i.test(commit) || !fs.existsSync(path.join(repoPath, '.git'))) return false;
+  try {
+    return String(await simpleGit(repoPath).raw(['cat-file', '-t', commit])).trim() === 'commit';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Puts a clone's files back to the commit HEAD names, without the network: a reset cut halfway leaves files of two
+ * commits under the old HEAD. For a caller that holds withSourceLock.
+ */
+export async function restoreCheckout(sourceId: string): Promise<void> {
+  const repoPath = getSourceRepoPath(sourceId);
+  if (!fs.existsSync(path.join(repoPath, '.git'))) return;
+  const git = simpleGit(repoPath);
+  await git.raw(['reset', '--hard', 'HEAD']);
+  await git.raw(['clean', '-fd']);
+}
+
+/**
+ * Removes the lock file a git operation left when the manager was cut inside it, which every later reset refuses on.
+ * Only for the manager's start, when no git process of it can hold one.
+ */
+export function removeLeftGitLocks(): void {
+  for (const source of getAllSources()) {
+    const lock = path.join(getSourceRepoPath(source.id), '.git', 'index.lock');
+    if (!fs.existsSync(lock)) continue;
+    try {
+      fs.rmSync(lock);
+      console.log(`[SourceManager] Source ${source.id}: removed the lock file of a git operation that a restart of the manager cut`);
+    } catch (err: any) {
+      console.warn(`[SourceManager] Source ${source.id}: the lock file of a cut git operation could not be removed, so its fetches may fail: ${err?.message || err}`);
+    }
+  }
+}
+
 export interface FetchResult {
   hasUpdates: boolean;
   behindBy: number;

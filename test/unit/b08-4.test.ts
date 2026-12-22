@@ -17,6 +17,7 @@ vi.mock('child_process', async (importOriginal) => {
     const line = args.join(' ');
     if (line.startsWith('image inspect')) throw fail('Error: No such image: x');
     if (line.startsWith('volume')) throw fail('Error: No such volume: x');
+    if (line.includes('{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}')) return 'false true 0';
     return '';
   };
   const execFileSync = (_f: string, args: string[]) => answer(args);
@@ -53,7 +54,7 @@ vi.mock('../../src/source/sourceManager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/source/sourceManager')>()),
   getSource: (id: string) => (id === 's1' ? { id: 's1', url: 'https://user:sekret@example.com/r.git', branch: 'main' } : null),
   getSourceRepoPath: () => h.repo,
-  fetchSource: async () => { if (h.fetchError) throw new Error(h.fetchError); return { hasUpdates: false, behindBy: 0 }; },
+  fetchSourceHeld: async () => { if (h.fetchError) throw new Error(h.fetchError); return { hasUpdates: false, behindBy: 0 }; },
 }));
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
@@ -84,23 +85,24 @@ beforeEach(() => {
 });
 afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 
-describe('B08-4 Update checks the clone before it stops the bot', () => {
-  it('a failed fetch refuses, names the git error without the credential, and never stops the bot', async () => {
+describe('B08-4 an Update whose source cannot be fetched leaves the bot running', () => {
+  it('a failed fetch ends it, names the git error without the credential, and never stops the bot', async () => {
     h.fetchError = 'fatal: unable to access https://user:sekret@example.com/r.git: Could not resolve host';
     const res = await containerManager.pullAndRebuild('b1');
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/Could not resolve host/);
-    expect(res.error).toMatch(/the bot was not stopped and its image was kept/);
+    expect(res.error).toMatch(/^The update did not start: the source could not be fetched .*Nothing was changed\.$/);
     expect(res.error).not.toMatch(/sekret/);
     expect(h.downCalls).toBe(0);
     expect(containerManager.getBot('b1')?.status).toBe('running');
   });
 
-  it('a missing clone refuses and never stops the bot', async () => {
+  it('a missing clone that cannot be made ends it and never stops the bot', async () => {
     fs.rmSync(path.join(h.repo, '.git'), { recursive: true, force: true });
+    h.fetchError = 'fatal: could not read from remote repository';
     const res = await containerManager.pullAndRebuild('b1');
     expect(res.success).toBe(false);
-    expect(res.error).toMatch(/no usable clone; the bot was not stopped/);
+    expect(res.error).toMatch(/could not read from remote repository\)\. Nothing was changed\.$/);
     expect(h.downCalls).toBe(0);
     expect(containerManager.getBot('b1')?.status).toBe('running');
   });

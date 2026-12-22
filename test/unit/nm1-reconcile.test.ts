@@ -114,6 +114,48 @@ describe('maintenance reconciler', () => {
     expect(h.events).toEqual([]);
     expect(h.lock).toBe(lock);
   });
+  it.each([['an op lock', () => { h.lock = 'update'; }], ['a database lane hold', () => { h.hold = true; }], ['an open migration', () => { h.inst.migrate = { to: 'postgres' }; }]])('NM86: a cut order under %s at the first pass runs as cut at the first pass that finds the bot free, once', async (_n, arrange) => {
+    setup(rec('running', { settled: false, hook: 'unconfirmed', savedByBot: null, prior: { state: 'off', message: '' } }), 'json');
+    h.app = false;
+    arrange();
+    await reconcileMaintenance();
+    await reconcileMaintenance();
+    expect(h.events).toEqual([]);
+    h.lock = null; h.hold = false; delete h.inst.migrate;
+    await pass();
+    expect(h.events).toContain('start');
+    expect(logs.filter(l => l.includes('running it again'))).toHaveLength(1);
+    h.app = false; h.events = [];
+    h.inst.maintenance = rec('running', { settled: false, hook: 'unconfirmed', savedByBot: null, prior: { state: 'off', message: '' } });
+    await pass();
+    expect(h.events).not.toContain('start');
+  });
+  it.each([
+    ['an operation took the bot while the pass read the database', () => { h.onSidecar = () => { h.onSidecar = null; h.lock = 'build'; }; }],
+    ['docker did not say whether the bot runs', () => { h.app = null; }],
+  ])('NM86: a cut order whose run was not admitted (%s) keeps its start for a later pass', async (_n, arrange) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    setup(rec('running', { settled: false, hook: 'unconfirmed', login: 'unconfirmed', savedByBot: null, prior: { state: 'off', message: '' } }));
+    h.app = false;
+    arrange();
+    await reconcileMaintenance();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(h.events).not.toContain('start');
+    h.lock = null; h.app = false;
+    await pass();
+    expect(h.events).toContain('start');
+    expect(logs.filter(l => l.includes('running it again'))).toHaveLength(1);
+  });
+  it('NM86: an order given after the first pass skipped the bot is not taken for a cut one', async () => {
+    setup(rec('running', { settled: false, prior: { state: 'off', message: '' } }), 'json');
+    h.app = false; h.lock = 'update';
+    await reconcileMaintenance();
+    h.lock = null;
+    h.inst.maintenance = rec('running', { settled: false, orderedAt: '2026-10-02T00:00:00.000Z', prior: { state: 'off', message: '' } });
+    await pass();
+    expect(h.events).not.toContain('start');
+    expect(logs.filter(l => l.includes('running it again'))).toEqual([]);
+  });
   it('C3 settled maintenance, hook unconfirmed, app running: hook again, confirmed', async () => {
     setup(rec('maintenance', { hook: 'unconfirmed', savedByBot: null }));
     await pass();

@@ -7,7 +7,7 @@ import YAML from 'yaml';
 export const DIGEST_D = 'd'.repeat(64);
 export const DIGEST_E = 'e'.repeat(64);
 
-type Container = { project: string; service: string; image: string; imageId: string; state: 'running' | 'exited'; created: number; def: string; anon?: number };
+type Container = { project: string; service: string; image: string; imageId: string; state: 'running' | 'exited' | 'restarting'; created: number; def: string; anon?: number; healthy?: boolean; exitCode?: number; /** Restarts by docker's restart policy. */ restarts?: number };
 /** `named`: the digest references a pull by digest gave a name of their own (containerd keeps those across a tag move). */
 type Image = { id: string; digests: string[]; named?: string[]; labels?: Record<string, string> };
 
@@ -39,13 +39,23 @@ export const fake = {
   buildFail: null as null | ((name: string, args: string[]) => string | null),
   /** Called while a `docker build` runs. */
   onBuild: null as null | ((name: string) => void),
+  /** Called when a `compose up` arrives, before it does or refuses anything. */
+  onUp: null as null | (() => void),
   /** The docker subcommands the daemon does not answer. */
   silent: [] as string[],
+  /** Services with a healthcheck: a container that starts is healthy only once compose waited for it, or never. */
+  health: {} as Record<string, 'late' | 'never'>,
+  /** Services whose container ends by itself with this exit code; it still runs until compose waits for its end. */
+  oneShot: {} as Record<string, number>,
+  /** Every container start, in order. */
+  started: [] as string[],
+  /** Starts that came before a depends_on condition was met; such a container exits at once. */
+  early: [] as string[],
   extra: null as null | ((cmd: string, args: string[], stdin: string) => { code: number; out: string; err: string } | undefined),
 };
 
 export function resetFake(): void {
-  Object.assign(fake, { calls: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false, imageStore: false, buildFail: null, onBuild: null, silent: [] });
+  Object.assign(fake, { calls: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false, imageStore: false, buildFail: null, onBuild: null, onUp: null, silent: [], health: {}, oneShot: {}, started: [], early: [] });
 }
 
 const fail = (msg: string) => Object.assign(new Error(msg), { stderr: msg, code: 1 });
@@ -78,9 +88,22 @@ function tokens(cmd: string): string[] {
   return out;
 }
 
-/** The service whose namespace this one joins; compose starts it first when both are in one up. */
+/** The service whose namespace this one joins. */
 function namespaceOf(svc: any): string | undefined {
   return ['network_mode', 'ipc', 'pid'].map(k => /^service:(.+)$/.exec(String(svc?.[k] ?? ''))?.[1]).find(Boolean);
+}
+
+/** What compose starts before this service, with the condition each has to meet; an implied dependency only has to run. */
+function dependenciesOf(svc: any): Record<string, { condition: string; required: boolean }> {
+  const out: Record<string, { condition: string; required: boolean }> = {};
+  const add = (name: string, condition = 'service_started', required = true) => { out[name] ??= { condition, required }; };
+  const deps = svc?.depends_on;
+  if (Array.isArray(deps)) for (const d of deps) add(d);
+  else for (const [d, v] of Object.entries<any>(deps ?? {})) add(d, v?.condition, v?.required !== false);
+  const joined = namespaceOf(svc);
+  if (joined) add(joined);
+  for (const l of [...(svc?.links ?? []), ...(svc?.volumes_from ?? [])]) add(String(l).split(':')[0]);
+  return out;
 }
 
 function compose(args: string[]): string {
@@ -96,10 +119,47 @@ function compose(args: string[]): string {
   const rest = args.slice(i + 1);
   const flags = rest.filter(a => a.startsWith('-'));
   const named = rest.filter(a => !a.startsWith('-'));
-  const doc = YAML.parse(nodeFs.readFileSync(file, 'utf-8')) ?? {};
+  const doc = YAML.parse(nodeFs.readFileSync(file, 'utf-8').replace(/\$\{\w+:-([^{}]*)\}/g, '$1')) ?? {};
   const services: Record<string, any> = doc.services ?? {};
   const nameOf = (s: string) => services[s]?.container_name ?? `${project}-${s}-1`;
   const mine = () => Object.entries(fake.containers).filter(([, c]) => c.project === project);
+  const list: string[] = [];
+  /** Compose's wait for one condition; a service the call leaves out (--no-deps) is not waited for. */
+  const waitFor = (dep: string, condition: string) => {
+    const c = fake.containers[nameOf(dep)];
+    if (condition === 'service_healthy') {
+      if (c.state !== 'running') throw fail(`dependency failed to start: container ${nameOf(dep)} exited (${c.exitCode ?? 0})`);
+      if (!(dep in fake.health)) throw fail(`dependency failed to start: container ${nameOf(dep)} has no healthcheck configured`);
+      if (fake.health[dep] === 'never') throw fail(`dependency failed to start: container ${nameOf(dep)} is unhealthy`);
+      c.healthy = true;
+    } else if (condition === 'service_completed_successfully') {
+      if (!(dep in fake.oneShot)) throw fail(`the wait for ${dep} to complete never ends`);
+      Object.assign(c, { state: 'exited', exitCode: fake.oneShot[dep] });
+      if (c.exitCode !== 0) throw fail(`service "${dep}" didn't complete successfully: exit ${c.exitCode}`);
+    }
+  };
+  const met = (dep: string, condition: string) => {
+    const c = fake.containers[nameOf(dep)];
+    if (condition === 'service_healthy') return c?.state === 'running' && c.healthy === true;
+    if (condition === 'service_completed_successfully') return c?.state === 'exited' && c.exitCode === 0;
+    return c?.state === 'running' || c?.exitCode !== undefined;
+  };
+  const start = (s: string) => {
+    const c = fake.containers[nameOf(s)];
+    const deps = Object.entries(dependenciesOf(services[s]));
+    for (const [dep, { condition, required }] of deps) {
+      if (!list.includes(dep)) continue;
+      try { waitFor(dep, condition); } catch (e) { if (required) throw e; }
+    }
+    if (c.state === 'running') return;
+    const joined = namespaceOf(services[s]);
+    if (joined && fake.containers[nameOf(joined)]?.state !== 'running') throw fail('Error response from daemon: cannot join network namespace of a non running container');
+    const unmet = deps.filter(([dep, d]) => d.required && !met(dep, d.condition)).map(([dep, d]) => `${s} before ${dep}: ${d.condition}`);
+    fake.started.push(s);
+    fake.early.push(...unmet);
+    Object.assign(c, { state: unmet.length > 0 ? 'exited' : 'running', healthy: undefined, exitCode: unmet.length > 0 ? 1 : undefined });
+  };
+  if (sub === 'config') return JSON.stringify(doc);
   if (sub === 'down') {
     for (const [n] of mine()) delete fake.containers[n];
     return '';
@@ -112,25 +172,37 @@ function compose(args: string[]): string {
     for (const [, c] of mine()) if (named.includes(c.service)) c.state = 'exited';
     return '';
   }
+  if (sub === 'pull') {
+    const policy = flags.includes('--policy') ? rest[rest.indexOf('--policy') + 1] : undefined;
+    for (const s of named.filter(n => n !== policy || services[n])) {
+      const image = services[s]?.image;
+      const own = policy ?? services[s]?.pull_policy;
+      if (!image || own === 'never' || own === 'build') continue;
+      // Compose's exception: a latest tag, named or implied, is pulled under this policy though the image is here.
+      const latest = /:latest$/.test(image) || !/[:@]/.test(image.slice(image.lastIndexOf('/') + 1));
+      if ((own === 'missing' || own === 'if_not_present') && imageOf(image) && !latest) continue;
+      const served = fake.offline ? undefined : fake.registry[image];
+      if (!served && !fake.imageStore) continue;
+      if (!served) throw fail(`Error response from daemon: failed to resolve reference "${image}": not found`);
+      fake.images[image] = served;
+    }
+    return '';
+  }
   if (sub !== 'up') return '';
+  fake.onUp?.();
   if (fake.upFail && fake.upFail.test(args.join(' '))) throw fail('compose up failed');
   const noDeps = flags.includes('--no-deps');
-  const list = named.length > 0 ? [...named] : Object.keys(services);
-  if (!noDeps) {
-    for (const s of [...list]) {
-      const deps = services[s]?.depends_on;
-      for (const dep of Array.isArray(deps) ? deps : Object.keys(deps ?? {})) if (!list.includes(dep)) list.unshift(dep);
-      const joined = namespaceOf(services[s]);
-      if (joined && !list.includes(joined)) list.unshift(joined);
-    }
-  }
-  for (const s of [...list]) {
-    const joined = namespaceOf(services[s]);
-    if (joined && list.indexOf(joined) > list.indexOf(s)) {
-      list.splice(list.indexOf(joined), 1);
-      list.splice(list.indexOf(s), 0, joined);
-    }
-  }
+  const renew = flags.includes('--renew-anon-volumes');
+  if (flags.includes('--no-recreate') && (renew || flags.includes('--force-recreate'))) throw fail(`--no-recreate and ${renew ? '--renew-anon-volumes' : '--force-recreate'} are incompatible`);
+  const targeted = named.length > 0 ? named : Object.keys(services);
+  const visited = new Set<string>();
+  const visit = (s: string) => {
+    if (visited.has(s)) return;
+    visited.add(s);
+    for (const dep of Object.keys(dependenciesOf(services[s]))) if (!noDeps || targeted.includes(dep)) visit(dep);
+    list.push(s);
+  };
+  targeted.forEach(visit);
   if (fake.imageStore) {
     for (const s of list) {
       const image = services[s]?.image ?? `${project}-${s}`;
@@ -146,7 +218,7 @@ function compose(args: string[]): string {
     const def = JSON.stringify(svc);
     const have = fake.containers[name];
     const joined = namespaceOf(svc);
-    if (joined && !flags.includes('--no-start') && fake.containers[nameOf(joined)]?.state !== 'running') throw fail('Error response from daemon: cannot join network namespace of a non running container');
+    if (joined && !fake.containers[nameOf(joined)]) throw fail(`cannot share network namespace with service ${joined}: container missing`);
     const make = () => {
       let img = imageOf(image);
       if (!img && fake.containerd && /@sha256:/.test(image)) {
@@ -155,14 +227,15 @@ function compose(args: string[]): string {
         img = served;
         nameByDigest(image, served);
       }
-      fake.containers[name] = { project, service: s, image, imageId: img?.id ?? `sha256:${image}`, state: flags.includes('--no-start') ? 'exited' : 'running', created: ++fake.seq, def, anon: have && !flags.includes('--renew-anon-volumes') ? have.anon : fake.seq };
+      fake.containers[name] = { project, service: s, image, imageId: img?.id ?? `sha256:${image}`, state: 'exited', created: ++fake.seq, def, anon: have && !renew ? have.anon : fake.seq };
     };
     if (!have) make();
-    else if (flags.includes('--force-recreate')) make();
-    else if (flags.includes('--no-recreate')) { if (!flags.includes('--no-start')) have.state = 'running'; }
+    else if (flags.includes('--no-recreate')) continue;
+    // The flag recreates the services the call names even when nothing changed; a dependency only when it changed.
+    else if ((flags.includes('--force-recreate') || renew) && targeted.includes(s)) make();
     else if (have.def !== def || have.service !== s || have.imageId !== (imageOf(image)?.id ?? `sha256:${image}`)) make();
-    else have.state = 'running';
   }
+  if (!flags.includes('--no-start')) for (const s of list) start(s);
   if (flags.includes('--remove-orphans')) {
     for (const [n, c] of mine()) if (!services[c.service]) delete fake.containers[n];
   }
@@ -214,26 +287,30 @@ export function answer(args: string[]): string {
     const project = args.map(a => /com\.docker\.compose\.project=(.+)$/.exec(a)?.[1]).find(Boolean);
     const service = args.map(a => /com\.docker\.compose\.service=(.+)$/.exec(a)?.[1]).find(Boolean);
     const all = args.includes('-a');
-    const rows = Object.entries(fake.containers).filter(([, c]) => (!project || c.project === project) && (!service || c.service === service) && (all || c.state === 'running'));
-    if (args.includes('-q')) return rows.map(([n]) => `${n}-id`).join('\n');
+    const rows = Object.entries(fake.containers).filter(([, c]) => (!project || c.project === project) && (!service || c.service === service) && (all || c.state !== 'exited'));
+    if (args.includes('-q')) return rows.map(([n, c]) => `${n}-id${c.created}`).join('\n');
     const format = args[args.indexOf('--format') + 1] ?? '';
     if (format.includes('\t')) return rows.map(([n, c]) => [n, c.state, 'Up', c.service].join('\t')).join('\n');
+    if (format.startsWith('{{.Names}}|{{.State}}|{{.Status}}')) return rows.map(([n, c]) => [n, c.state, c.state === 'running' ? 'Up 2 seconds' : `${c.state === 'restarting' ? 'Restarting' : 'Exited'} (${c.exitCode ?? 0}) 2 seconds ago`, ...(format.includes('com.docker.compose.service') ? [c.service] : [])].join('|')).join('\n');
     if (format.includes('|')) return rows.map(([n, c]) => `${n}|${c.service}|${c.image}`).join('\n');
     return rows.map(([n]) => n).join('\n');
   }
   if (a0 === 'container' && a1 === 'inspect') {
-    const name = args[args.length - 1];
+    const given = args[args.length - 1];
+    const name = fake.containers[given] ? given : given.replace(/-id\d*$/, '');
     const c = fake.containers[name];
     if (!c) throw fail(`Error: No such container: ${name}`);
     const format = args[args.indexOf('-f') + 1];
     if (format === '{{.Image}}') return c.imageId;
     if (format === '{{.State.Status}}') return c.state;
     if (format.includes('com.docker.compose.service')) return c.service;
+    if (format === '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}') return `${c.state === 'restarting'} ${c.state !== 'exited'} ${c.restarts ?? 0}`;
     const label = /^\{\{index \.Config\.Labels "([^"]+)"\}\}$/.exec(format)?.[1];
     if (label) return String({ ...imageOf(c.image)?.labels, ...JSON.parse(c.def).labels }[label] ?? '');
     if (format === '{{json .HostConfig.PortBindings}}') return portBindings(JSON.parse(c.def).ports);
     return '';
   }
+  if (a0 === 'inspect' && args.includes('{{.Name}}|{{.RestartCount}}|{{.State.StartedAt}}')) return args.slice(3).map(n => `/${n}|0|${fake.containers[n]?.created}`).join('\n');
   if (a0 === 'inspect' && args.includes('{{.State.Running}}')) {
     const c = fake.containers[args[args.length - 1]];
     if (!c) throw fail('Error: No such object');
@@ -249,6 +326,8 @@ export function answer(args: string[]): string {
     const img = imageOf(ref);
     if (!img) throw fail(`Error: No such image: ${ref}`);
     if (args.includes('{{json .RepoDigests}}')) return JSON.stringify(img.digests);
+    const label = args.map(a => /^\{\{index \.Config\.Labels "([^"]+)"\}\}$/.exec(a)?.[1]).find(Boolean);
+    if (label) return img.labels?.[label] ?? '';
     return '[]';
   }
   if (a0 === 'volume' && a1 === 'inspect') throw fail(`Error: No such volume: ${args[args.length - 1]}`);

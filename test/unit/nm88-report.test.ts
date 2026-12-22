@@ -284,6 +284,33 @@ describe('NM88: waitForReport', () => {
     }
   });
 
+  it('NM86: a waiting report ends it once it stands 60 seconds after since, and one that comes later at once', async () => {
+    vi.useFakeTimers({ now: 5_500_000 });
+    const [stands, late, passed] = [vi.fn(), vi.fn(), vi.fn()];
+    for (const [id, got] of [['s1', stands], ['s2', late], ['s3', passed]] as const) {
+      recordReport(id, 'waiting', 'from before');
+      waitForReport(id, Date.now(), 10 * MIN).then(got);
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    recordReport('s1', 'waiting', 'no token');
+    recordReport('s3', 'waiting', 'no token');
+    await vi.advanceTimersByTimeAsync(1000);
+    recordReport('s3', 'starting');
+    await vi.advanceTimersByTimeAsync(MIN - 2001);
+    expect(stands).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stands.mock.calls).toEqual([[{ state: 'waiting', detail: 'no token', at: 5_501_000 }]]);
+    expect(late).not.toHaveBeenCalled();
+    expect(passed).not.toHaveBeenCalled();
+    recordReport('s2', 'waiting', 'later');
+    recordReport('s3', 'online');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(late.mock.calls).toEqual([[{ state: 'waiting', detail: 'later', at: 5_500_000 + MIN }]]);
+    expect(passed.mock.calls).toEqual([[{ state: 'online', at: 5_500_000 + MIN }]]);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+  });
+
   it('3. answers a report that arrived between since and the call', async () => {
     vi.useFakeTimers({ now: 6_000_000 });
     recordReport('w2', 'held');

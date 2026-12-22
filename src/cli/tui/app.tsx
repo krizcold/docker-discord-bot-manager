@@ -7,7 +7,7 @@ import { runningContainers } from './shell';
 import { DeleteExit, DeleteScreen } from './botdelete';
 import { WebAuthExit, WebAuthScreen } from './webauth';
 import { isForwardDelete } from './field';
-import { clock, copyText, dataText, lastBackupText, listHeader, listRow, reportText, statusCheckedText, statusText, updateText, versionText, webPageText, webPortText } from './format';
+import { clock, copyText, dataText, lastBackupText, lastUpdateText, listHeader, listRow, reportText, statusCheckedText, statusText, updateText, versionText, webPageText, webPortText } from './format';
 import { codeScreen, CodeShown, PASTE_OFF, PASTE_ON, PasteReader } from './codes';
 import { ConfigEditor, ConfigExit, ConfigOptions } from './configedit';
 import { DatabaseExit, DatabaseOptions, DatabaseScreen } from './database';
@@ -138,15 +138,15 @@ export function fieldLines(label: string, value: string, width: number): string[
   return lines.map((l, i) => (i === 0 ? label.padEnd(indent) : ' '.repeat(indent)) + l);
 }
 
-/** The Bot says field, its detail cut to fit `room` lines (two at least); none for a bot with nothing to show. */
-function reportLines(bot: Bot, width: number, room: number): string[] {
+/** A field whose text is cut to fit `room` lines (two at least), from `length` characters down; none for a null text. */
+function cutLines(label: string, textAt: (max?: number) => string | null, length: number, width: number, room: number): string[] {
   const lines = (max?: number): string[] => {
-    const text = reportText(bot, max);
-    return text ? fieldLines('Bot says', text, width) : [];
+    const text = textAt(max);
+    return text ? fieldLines(label, text, width) : [];
   };
   const most = Math.max(room, 2);
   let shown = lines();
-  for (let max = (bot.report?.detail ?? '').length; shown.length > most && max >= 0; max--) shown = lines(max);
+  for (let max = length; shown.length > most && max >= 0; max--) shown = lines(max);
   return shown;
 }
 
@@ -166,15 +166,26 @@ const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text
 
 const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', restart: 'Restart', build: 'Build', update: 'Update', apply: 'Apply' };
 
+// An Update starts a bot that runs or is owed a start, and never one whose state is Off.
+function updateNote(bot: Bot): string {
+  const off = bot.maintenance?.state === 'off';
+  if (off) return 'The new version is built; the bot is not started.';
+  if (bot.status === 'running') return 'The bot stays online while the new version is built, then goes offline while it starts.';
+  if (bot.lane && bot.lane.op !== 'delete' && bot.lane.wasRunning) return 'The new version is built, then the bot is started.';
+  // containersLive does not say whether the app's own container is among them.
+  if (bot.containersLive?.length) return 'The new version is built first. If the bot runs, it stays online meanwhile, then goes offline while the new version starts. If only other containers of it run, the bot is not started.';
+  return 'The new version is built; the bot is not started.';
+}
+
 // The held warning joins the question when the bot holds changes it could not save.
-function confirmText(kind: ActionKind, bot: Bot): string[] {
+export function confirmText(kind: ActionKind, bot: Bot): string[] {
   const name = botName(bot);
   const action = kind === 'stop' ? 'stop' : kind === 'update' ? 'update' : kind === 'apply' ? 'apply' : 'restart';
   const warning = heldWarningText(bot, action);
   const head = kind === 'stop' && stopsLiveContainers(bot) ? [`Stop ${name}?`, '', `Docker still runs ${bot.containersLive!.join(', ')} for this bot; Stop takes the bot's containers down.`]
     : kind === 'stop' ? [`Stop ${name}?`, '', 'The bot goes offline until it is started again.']
-    : kind === 'update' ? [`Update ${name}?`, '', 'The bot is recreated from its source.']
-      : kind === 'apply' ? [`Apply the pending change to ${name}?`, '', 'Only the containers whose definition changed are recreated.']
+    : kind === 'update' ? [`Update ${name}?`, '', updateNote(bot)]
+      : kind === 'apply' ? [`Apply the pending change to ${name}?`, '', "The containers of the services the manager built are recreated, and any other container of the app whose definition changed. The bot goes offline while its own container is replaced."]
         : [`Restart ${name}?`, '', 'The bot goes offline while its containers restart.'];
   return warning ? [...head, '', warning] : head;
 }
@@ -1107,10 +1118,13 @@ export function createApp(ink: InkApi) {
           ['Copy', copyText(bot)],
           ['Last backup', lastBackupText(bot, t, true)],
           ['Update', updateText(bot)],
+        ].flatMap(([label, value]) => fieldLines(label, value, inner));
+        const lastUpdateAt = body.length;
+        body.push(...[
           ['Version', versionText(bot)],
           ['Web page', webPageText(bot)],
           ...(webPort ? [['Web port', webPort]] : []),
-        ].flatMap(([label, value]) => fieldLines(label, value, innerWidth(size.columns)));
+        ].flatMap(([label, value]) => fieldLines(label, value, inner)));
         body.push(...wrap(statusCheckedText(bot, t), innerWidth(size.columns), '  '));
         if (readFailed) body.push('', readFailed, `The values above were read at ${clock(session.list.readAt ?? t)}.`);
         // A route's text can be longer than the notice line; it goes under the values, whole, before the badge lines.
@@ -1123,7 +1137,11 @@ export function createApp(ink: InkApi) {
           body.push(`${b.danger ? '! ' : ''}${b.text}`);
           for (const part of b.title.split('\n')) if (part) body.push(...wrap(part, innerWidth(size.columns), '  '));
         }
-        body.unshift(...head, ...reportLines(bot, inner, room - head.length - body.length));
+        const says = (free: number) => cutLines('Bot says', (max) => reportText(bot, max), (bot.report?.detail ?? '').length, inner, free);
+        const free = room - head.length - body.length;
+        const updated = cutLines('Last update', (max) => lastUpdateText(bot, max), (bot.lastUpdate?.text ?? '').length + 30, inner, free - says(0).length);
+        body.splice(lastUpdateAt, 0, ...updated);
+        body.unshift(...head, ...says(free - updated.length));
         const keys = botKeys(bot, session.busy(bot.id), !!run, canHandOff, session.deleting.has(bot.id));
         if (longNotice) return { body, keys };
         return { body, keys, notice };

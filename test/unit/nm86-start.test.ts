@@ -9,7 +9,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm86-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null };
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, realCheck: false };
 });
 
 vi.mock('child_process', async (importOriginal) => (await import('./nm72-fake')).childProcessMock(await importOriginal()));
@@ -23,7 +23,7 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
   const listing = () => Object.entries(fake.containers).map(([name, c]) => ({ id: `${name}-id`, name, state: c.state, status: '', ports: [], project: c.project, service: c.service }));
   return {
     ...real,
-    verifyComposeProjectRunning: async () => ({ allRunning: true, problems: [] }),
+    verifyComposeProjectRunning: async (name: string, _limit?: number, _settle?: number, ...more: any[]) => (h.realCheck ? (real.verifyComposeProjectRunning as any)(name, 1100, 50, ...more) : { allRunning: true, problems: [] }),
     listBotContainers: async () => listing(),
     listBotContainersAsync: async () => listing(),
     listContainersByBotId: async () => [],
@@ -57,17 +57,20 @@ vi.mock('../../src/instance/fleetReplication', async (o) => ({ ...(await o<typeo
 vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof import('../../src/instance/fleetBackup')>()), fenceStartWarning: async () => null }));
 
 import * as fs from 'fs';
+import YAML from 'yaml';
+import * as casaosApi from '../../src/casaos/api';
 import * as containerManager from '../../src/docker/containerManager';
+import * as dockerClient from '../../src/docker/dockerClient';
 import { composeCalls, fake } from './nm72-fake';
 import { DB } from './nm72-bot';
 import { buildBench } from './nm86-bot';
 
-const { stored, services, botCompose, repoFile, reset, runningBot, builtImages } = buildBench(h);
+const { stored, services, botCompose, deployedCompose, repoFile, reset, runningBot, builtImages } = buildBench(h);
 const removed = (from: number) => fake.calls.slice(from).filter(c => c.startsWith('rmi '));
 const upsOf = (from: number, service: string) => composeCalls(from, 'up').filter(c => c.split(' ').includes(service));
 const other = { id: 'sha256:other', digests: [], labels: { 'dbm.bot': 'b2', 'dbm.commit': 'a'.repeat(40) } };
 
-beforeEach(reset);
+beforeEach(() => { reset(); h.realCheck = false; });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 describe.each(['docker', 'casaos'] as const)('NM86 an Update that builds (%s mode)', (mode) => {
@@ -186,6 +189,268 @@ describe.each(['docker', 'casaos'] as const)('NM86 a built service that needs an
     expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
     expect(position(from, 'vpn')).toBeLessThan(position(from, 'app'));
     expect(fake.containers['b1-app-1']).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+});
+
+describe.each(['docker', 'casaos'] as const)('NM86 a built service that waits for a condition (%s mode)', (mode) => {
+  const stopAll = () => { for (const c of Object.values(fake.containers)) c.state = 'exited'; };
+  const compose = (condition: string, cacheEnv = 'a') => `services:
+  app:
+    build: .
+    depends_on:
+      cache:
+        condition: ${condition}
+  cache:
+    image: redis:7
+    environment:
+      MODE: ${cacheEnv}
+  other:
+    image: redis:7
+`;
+  /** What each start must have done: nothing early, the app on fresh volumes, no other volume renewed. */
+  const checkStarted = (before: typeof fake.containers) => {
+    expect(fake.early).toEqual([]);
+    expect(fake.containers['b1-app-1']).toMatchObject({ image: services().app.image, state: 'running' });
+    expect(fake.containers['b1-app-1'].anon).not.toBe(before['b1-app-1'].anon);
+    for (const n of Object.keys(before).filter(k => k !== 'b1-app-1')) expect([n, fake.containers[n]?.anon]).toEqual([n, before[n].anon]);
+  };
+  const begin = () => { fake.started = []; fake.early = []; return structuredClone(fake.containers); };
+
+  it.each([false, true])('service_healthy: after a reboot the app starts once the service is healthy (database: %s)', async (database) => {
+    h.mode = mode;
+    fake.health.cache = 'late';
+    repoFile('docker-compose.yml', compose('service_healthy'));
+    await runningBot(database);
+    stopAll();
+    const before = begin();
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    checkStarted(before);
+    expect(fake.started.filter(s => s === 'cache' || s === 'app')).toEqual(['cache', 'app']);
+  }, 40_000);
+
+  it('service_healthy: an Update that changes the service too waits for the new one, which keeps its anonymous volume; a database that differs from its file is not recreated', async () => {
+    h.mode = mode;
+    fake.health.cache = 'late';
+    repoFile('docker-compose.yml', compose('service_healthy'));
+    await runningBot();
+    repoFile('docker-compose.yml', compose('service_healthy', 'b'));
+    const db = fake.containers[DB];
+    db.def = JSON.stringify({ ...JSON.parse(db.def), mem_limit: '1g' });
+    const before = begin();
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    checkStarted(before);
+    expect(fake.containers['b1-cache-1'].created).not.toBe(before['b1-cache-1'].created);
+    expect(fake.containers[DB]).toBe(db);
+    expect(db.state).toBe('running');
+  }, 40_000);
+
+  it.each([false, true])('service_healthy: a service that never becomes healthy fails the start with compose\'s reason, and the app is not started (database: %s)', async (database) => {
+    h.mode = mode;
+    fake.health.cache = 'late';
+    repoFile('docker-compose.yml', compose('service_healthy'));
+    await runningBot(database);
+    stopAll();
+    fake.health.cache = 'never';
+    begin();
+    const r = await containerManager.startBot('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('dependency failed to start: container b1-cache-1 is unhealthy');
+    expect(fake.started).not.toContain('app');
+    expect(fake.early).toEqual([]);
+  }, 40_000);
+
+  it.each([false, true])('service_completed_successfully: the app starts after the service ended, which runs once (database: %s)', async (database) => {
+    h.mode = mode;
+    fake.oneShot.cache = 0;
+    repoFile('docker-compose.yml', compose('service_completed_successfully'));
+    await runningBot(database);
+    const before = begin();
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    checkStarted(before);
+    expect(fake.started.filter(s => s === 'cache' || s === 'app')).toEqual(['cache', 'app']);
+  }, 40_000);
+
+  it('service_completed_successfully: a service that ends with an error fails the start with its exit code', async () => {
+    h.mode = mode;
+    fake.oneShot.cache = 0;
+    repoFile('docker-compose.yml', compose('service_completed_successfully'));
+    await runningBot(false);
+    fake.oneShot.cache = 3;
+    begin();
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('service "cache" didn\'t complete successfully: exit 3');
+    expect(fake.started).not.toContain('app');
+  }, 40_000);
+
+  it.each([
+    ['a built service waits for a built one, which waits for a pulled one', 'worker', '    build: .', 'cache', '    image: redis:7'],
+    ['a built service waits for a pulled one, which waits for a built one', 'cache', '    image: redis:7', 'worker', '    build: .'],
+  ] as const)('a chain: %s', async (_name, mid, midImage, last, lastImage) => {
+    h.mode = mode;
+    fake.health = { cache: 'late', worker: 'late' };
+    const waits = (s: string) => `    depends_on:\n      ${s}:\n        condition: service_healthy\n`;
+    repoFile('docker-compose.yml', `services:\n  app:\n    build: .\n${waits(mid)}  ${mid}:\n${midImage}\n${waits(last)}  ${last}:\n${lastImage}\n`);
+    await runningBot();
+    stopAll();
+    const before = begin();
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(fake.early).toEqual([]);
+    expect(fake.started.filter(s => ['app', 'worker', 'cache'].includes(s))).toEqual([last, mid, 'app']);
+    for (const n of ['b1-app-1', 'b1-worker-1']) expect(fake.containers[n].anon).not.toBe(before[n].anon);
+    expect(fake.containers['b1-cache-1'].anon).toBe(before['b1-cache-1'].anon);
+  }, 40_000);
+
+  it('a condition on the database itself is waited for as well, and the database is not recreated', async () => {
+    h.mode = mode;
+    fake.health['fleet-postgres'] = 'late';
+    await runningBot();
+    const doc = YAML.parse(fs.readFileSync(deployedCompose(), 'utf-8'));
+    doc.services.app.depends_on = { 'fleet-postgres': { condition: 'service_healthy' } };
+    fs.writeFileSync(deployedCompose(), YAML.stringify(doc));
+    const db = fake.containers[DB];
+    begin();
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(fake.early).toEqual([]);
+    expect(fake.containers['b1-app-1'].state).toBe('running');
+    expect(fake.containers[DB]).toBe(db);
+  }, 40_000);
+});
+
+describe.each(['docker', 'casaos'] as const)('NM86 an image the start has to pull (%s mode)', (mode) => {
+  const compose = (condition: string, image: string, policy = '') => `services:
+  app:
+    build: .
+    depends_on:
+      cache:
+        condition: ${condition}
+  cache:
+    image: redis:7
+  other:
+    image: ${image}
+${policy ? `    pull_policy: ${policy}\n` : ''}`;
+  const served = { id: 'sha256:redis8', digests: [] };
+
+  it.each(['service_healthy', 'service_started'])('%s: one that cannot be pulled fails the start before the app is touched', async (condition) => {
+    h.mode = mode;
+    fake.health.cache = 'late';
+    repoFile('docker-compose.yml', compose(condition, 'redis:7'));
+    await runningBot(false);
+    repoFile('docker-compose.yml', compose(condition, 'redis:8'));
+    const app = fake.containers['b1-app-1'];
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('redis:8');
+    expect(fake.containers['b1-app-1']).toBe(app);
+    expect(app.state).toBe('running');
+  }, 40_000);
+
+  it('one the registry has is pulled before the first up, and an image that is here is not asked for', async () => {
+    h.mode = mode;
+    repoFile('docker-compose.yml', compose('service_started', 'redis:7'));
+    await runningBot(false);
+    repoFile('docker-compose.yml', compose('service_started', 'redis:8'));
+    fake.registry['redis:8'] = served;
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'pull')).toEqual(['pull --policy missing other']);
+    const calls = fake.calls.slice(from).filter(c => c.startsWith('compose ')).map(c => (/ (pull|up) /.exec(c) ?? [])[1]);
+    expect(calls.indexOf('pull')).toBeLessThan(calls.indexOf('up'));
+    expect(fake.containers['b1-other-1']).toMatchObject({ image: 'redis:8', state: 'running' });
+    fake.offline = true;
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+  }, 40_000);
+
+  it('a service with a pull policy of its own is pulled by that policy', async () => {
+    h.mode = mode;
+    fake.registry['redis:7'] = served;
+    repoFile('docker-compose.yml', compose('service_started', 'redis:7', 'always'));
+    await runningBot(false);
+    fake.offline = true;
+    const app = fake.containers['b1-app-1'];
+    const from = fake.calls.length;
+    expect((await containerManager.pullAndRebuild('b1')).success).toBe(false);
+    expect(composeCalls(from, 'pull')).toEqual(['pull other']);
+    expect(fake.containers['b1-app-1']).toBe(app);
+  }, 40_000);
+
+  it.each([['redis', ''], ['redis:latest', ''], ['redis', 'missing'], ['redis:latest', 'if_not_present'], ['redis:${TAG:-latest}', '']])('%s that is here is not asked for, and its container stays (pull_policy: "%s")', async (image, policy) => {
+    h.mode = mode;
+    const name = image.replace('${TAG:-latest}', 'latest');
+    fake.images[name] = { id: 'sha256:here', digests: [] };
+    repoFile('docker-compose.yml', compose('service_started', image, policy));
+    await runningBot(false);
+    const sibling = fake.containers['b1-other-1'];
+    fake.registry[name] = served;
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(fake.containers['b1-other-1']).toBe(sibling);
+    fake.offline = true;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(fake.containers['b1-other-1']).toBe(sibling);
+    expect(composeCalls(from, 'pull')).toEqual([]);
+  }, 40_000);
+
+  it('an image docker gives no answer for is left to compose to look for', async () => {
+    h.mode = mode;
+    repoFile('docker-compose.yml', compose('service_started', 'redis:7'));
+    await runningBot(false);
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'image' && args[args.length - 1] === 'redis:7' ? { code: 1, out: '', err: 'invalid reference format' } : undefined);
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'pull')).toEqual([expect.stringMatching(/^pull --policy missing cache other( |$)/)]);
+  }, 40_000);
+
+  it('when compose does not answer what a variable resolves to, the image is left to compose to look for', async () => {
+    h.mode = mode;
+    fake.images['redis:8'] = { id: 'sha256:here', digests: [] };
+    repoFile('docker-compose.yml', compose('service_started', 'redis:${TAG:-8}'));
+    await runningBot(false);
+    fake.extra = (cmd, args) => (cmd === 'docker' && args.includes('config') ? { code: 1, out: '', err: 'no answer' } : undefined);
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'pull')).toEqual(['pull --policy missing other']);
+  }, 40_000);
+});
+
+describe('NM86 a service that has done its work', () => {
+  const compose = 'services:\n  app:\n    build: .\n    depends_on:\n      schema:\n        condition: service_completed_successfully\n  schema:\n    image: redis:7\n';
+
+  it.each(['docker', 'casaos'] as const)('the check after the start accepts one that another service awaits and that ended with 0, and the old image goes (%s mode)', async (mode) => {
+    h.mode = mode;
+    fake.oneShot.schema = 0;
+    repoFile('docker-compose.yml', compose);
+    await runningBot(false);
+    h.realCheck = true;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(fake.containers['b1-schema-1'].state).toBe('exited');
+    expect(stored().lastUpdate.result).toBe('updated');
+    expect(builtImages()).toEqual([services().app.image]);
+  }, 40_000);
+
+  it('the check still counts one that ended with an error, and one that nothing awaits', async () => {
+    fake.oneShot.schema = 0;
+    repoFile('docker-compose.yml', compose);
+    await runningBot(false);
+    h.realCheck = true;
+    const check = (awaited: string[]) => (dockerClient.verifyComposeProjectRunning as any)('b1', 0, 0, awaited);
+    expect(await check([])).toMatchObject({ allRunning: false, problems: ['b1-schema-1: exited (Exited (0) 2 seconds ago)'] });
+    fake.containers['b1-schema-1'].exitCode = 3;
+    expect(await check(['schema'])).toMatchObject({ allRunning: false, problems: ['b1-schema-1: exited (Exited (3) 2 seconds ago)'] });
+  }, 40_000);
+});
+
+describe('NM86 the limit on a CasaOS start', () => {
+  it.each([['service_started', undefined], ['service_healthy', 30 * 60_000]] as const)('with %s every call has the limit %s', async (condition, limit) => {
+    h.mode = 'casaos';
+    fake.health.cache = 'late';
+    repoFile('docker-compose.yml', `services:\n  app:\n    build: .\n    depends_on:\n      cache:\n        condition: ${condition}\n  cache:\n    image: redis:7\n`);
+    const deploy = vi.spyOn(casaosApi, 'deployApp');
+    await runningBot(false);
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(deploy.mock.calls.length).toBeGreaterThan(1);
+    expect([...new Set(deploy.mock.calls.map(c => c[3]))]).toEqual([limit]);
+    deploy.mockRestore();
   }, 40_000);
 });
 

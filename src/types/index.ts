@@ -459,7 +459,9 @@ export interface InstanceConfig {
   webUiReady?: boolean;                // true once the bot's web UI pinged back reachable after its last (re)start
   lastStartAt?: number;                // epoch ms of the last (re)start; drives the Open-button grace fallback
   pendingApply?: boolean;              // a build finished while the project ran; Start (in place) or Restart applies it
-  lane?: InstanceLane | null;          // a destructive lane in flight or cut short; null in a browser copy once cleared
+  lane?: InstanceLane | null;          // a lane in flight, cut short, or ended with a start owed; null in a browser copy once cleared
+  lastUpdate?: UpdateOutcome;          // how the last Update ended
+  ownerMessage?: OwnerMessage;         // the last message an Update's end owed the owner
   maintenance?: MaintenanceRecord | null; // the operator's state order; absent = Running, settled; null in a browser copy
   migrate?: MigrateRecord | null;      // an open data migration; absent = none; null in a browser copy
   migrateLast?: MigrateLast | null;    // the last migration's outcome
@@ -620,17 +622,50 @@ export interface KeptOpRecord {
 export interface KeptLast { op: KeptOpKind | 'abandoned'; set: string; outcome: 'done' | 'failed'; text: string; at: string }
 
 /**
- * Written before a lane's first destructive step. An update, restart or build
- * clears it when it succeeds, as does a successful Start or Stop; a delete's
- * stands until the record itself is removed. Boot marks a standing one interrupted.
+ * Written before a lane's first step. An update, restart or build removes it when
+ * it ends, unless the bot is owed a start: then it stays, ended, until a
+ * successful Start or a Stop. A delete's stands until the record itself is
+ * removed. Boot marks one that did not end interrupted, and resumed once it has
+ * taken it up: run again, or left alone because it must not run again.
  */
 export interface InstanceLane {
   op: 'update' | 'restart' | 'build' | 'delete';
+  id: string;
+  /** The bot ran, or was owed a start, when the lane began. */
   wasRunning: boolean;
   keepData?: boolean;
   startedAt: string;
   interrupted?: boolean;
+  resumed?: boolean;
+  /** Of an update or build: what it does now. */
+  step?: 'build' | 'start';
+  /** Of an update: the commit the running container was built from, when the clone holds it. */
+  from?: string;
+  /** Of an update: the commit its build pinned, known from step start on. */
+  to?: string;
+  /** Of an update at step start: the version before had said "online", so the new one has to say it too. */
+  expect?: boolean;
+  /** Of an update: the app container that ran before the start. */
+  container?: string;
+  /** The operation is over and the bot is still owed a start. */
+  ended?: boolean;
 }
+
+export interface UpdateOutcome {
+  /** The id of the update's lane. */
+  id: string;
+  /** failed: the bot was not swapped. */
+  result: 'updated' | 'failed' | 'not-online';
+  from?: string;
+  /** The commit the build pinned; absent when it pinned none. */
+  to?: string;
+  startedAt: string;
+  finishedAt: string;
+  text: string;
+}
+
+/** `sent`: the bot's notify-owner hook took it. */
+export interface OwnerMessage { key: string; text: string; sent: boolean }
 
 export interface InstanceRegistry {
   instances: Record<string, InstanceConfig>;

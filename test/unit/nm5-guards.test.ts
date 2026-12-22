@@ -115,7 +115,6 @@ const withMark = (mark: Record<string, unknown>, extra: Record<string, unknown> 
 const R15H = 'This machine handed its main database to copy.example (a hand-over to copy.example), so its state cannot change until it rejoins as a copy or the move is cancelled; nothing was changed';
 const R15R = 'copy.example replaced this database as the main, so Running would start the bot on an old database. Rejoin this machine as a copy; nothing was changed';
 const SW_REPLACED = 'copy.example replaced this database as the main, so the bot does not start here; rejoin it as a copy';
-const UPDATE_TAIL = '; the update was refused before the bot was stopped';
 const CONFLICT = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 4, at: '2026-10-30T10:00:00.000Z' };
 const PUSHBROKEN = { at: '2026-10-30T10:00:00.000Z', safetyDump: 'pre-receive-x.dump' };
 const SW_TWOMAINS = 'Two databases of this bot are mains with the same generation, so the bot does not start here; keep this machine as the main, or rejoin it as a copy';
@@ -177,7 +176,7 @@ describe('G4 to G6, G11, G12: the start choke points', () => {
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     h.present.add('img:1');
     const r = await containerManager.pullAndRebuild('b1');
-    expect(r).toEqual({ success: false, error: `${SW_REPLACED}${UPDATE_TAIL}` });
+    expect(r).toEqual({ success: false, error: SW_REPLACED });
     expect(h.snapshots.filter(s => s?.status === 'stopped')).toEqual([]);
     expect(h.removed).toBe(0);
     expect(h.composeUps).toBe(0);
@@ -243,16 +242,16 @@ describe('G16 to G21: two mains and an unfinished push refuse Running and every 
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     h.present.add('img:1');
     expect(await containerManager.restartBot('b1')).toEqual({ success: false, error: text });
-    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: `${text}${UPDATE_TAIL}` });
+    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: text });
     expect(h.snapshots.filter(s => s?.status === 'stopped')).toEqual([]);
     expect(h.removed).toBe(0);
     expect(h.composeUps).toBe(0);
   });
-  it('G21: Update of a running bot under a hand-over mark: SW-START + UPDATE-TAIL before the stop', async () => {
+  it('G21: Update of a running bot under a hand-over mark: SW-START before anything is built', async () => {
     withMark({ handover: HANDOVER }, { status: 'running', maintenance: undefined });
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     h.present.add('img:1');
-    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: `This machine handed its main database to copy.example, so the bot does not start here; rejoin it as a copy, or cancel the move${UPDATE_TAIL}` });
+    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: `This machine handed its main database to copy.example, so the bot does not start here; rejoin it as a copy, or cancel the move` });
     expect(h.snapshots.filter(s => s?.status === 'stopped')).toEqual([]);
     expect(h.removed).toBe(0);
   });
@@ -260,7 +259,7 @@ describe('G16 to G21: two mains and an unfinished push refuse Running and every 
     withMark({ pushBroken: PUSHBROKEN }, { maintenance: undefined });
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     const r = await containerManager.pullAndRebuild('b1');
-    expect(r.error ?? '').not.toContain(UPDATE_TAIL);
+    expect(r.error ?? '').not.toContain('the bot does not start here');
     expect(h.composeUps).toBe(0);
   });
 });

@@ -8,9 +8,9 @@ vi.mock('child_process', async (importOriginal) => ({ ...(await importOriginal<t
 vi.mock('../../src/webui/server', () => ({ startServer: () => ({ wss: { clients: new Set() } }) }));
 vi.mock('../../src/docker/dockerClient', () => ({ checkDockerConnection: async () => true }));
 vi.mock('../../src/docker/containerManager', () => ({
-  syncContainerStates: async () => {}, resetTransientStatuses: () => {}, beginShutdown: () => {}, loadOpRecords: () => {},
+  syncContainerStates: async () => {}, resetTransientStatuses: () => {}, resumeLanes: () => {}, beginShutdown: () => {}, loadOpRecords: () => {},
 }));
-vi.mock('../../src/source/sourceManager', () => ({ seedDefaultSources: () => {} }));
+vi.mock('../../src/source/sourceManager', () => ({ seedDefaultSources: () => {}, removeLeftGitLocks: () => {} }));
 vi.mock('../../src/source/sourceUpdater', () => ({ startSourceUpdater: () => {}, stopSourceUpdater: () => {} }));
 vi.mock('../../src/instance/instanceUpdater', () => ({ startInstanceUpdater: () => {}, stopInstanceUpdater: () => {} }));
 vi.mock('../../src/instance/fleetBackup', () => ({

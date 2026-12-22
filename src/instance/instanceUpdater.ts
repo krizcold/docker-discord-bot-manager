@@ -6,7 +6,8 @@
  * - For shorter intervals: checks based on elapsed time
  *
  * Force-fetches the source, compares commits, and triggers pullAndRebuild
- * if a mismatch is detected.
+ * if a mismatch is detected, unless the last update to that commit already
+ * failed or left the bot not online.
  *
  * Independent from sourceUpdater (which only fetches sources, never rebuilds).
  */
@@ -92,9 +93,12 @@ async function runInstanceUpdateTick(): Promise<void> {
       if (!now || !now.autoUpdate || now.sourceId !== bot.sourceId || now.lastBuiltCommit !== bot.lastBuiltCommit) continue;
 
       if (!source || !source.lastCommitHash) continue;
-      if (!bot.lastBuiltCommit) continue;
+      const last = now.lastUpdate;
+      if (!now.lastBuiltCommit && !last) continue;
       const head = await sourceManager.readSourceHead(bot.sourceId);
-      if (!head || bot.lastBuiltCommit === head) continue;
+      if (!head || now.lastBuiltCommit === head) continue;
+      // A commit whose update did not end well is tried again only by a person.
+      if (last?.to === head && (last.result !== 'updated' || !now.lastBuiltCommit)) continue;
 
       // Mismatch detected: auto-rebuild
       console.log(`[InstanceUpdater] Instance ${bot.displayName} (${bot.id}) is behind source; triggering auto-rebuild`);

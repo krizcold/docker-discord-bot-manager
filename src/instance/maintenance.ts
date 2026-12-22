@@ -660,8 +660,8 @@ type Mode = 'order' | 'resumed' | 'retry';
 const refuse = (status: number, error: string): CoreResult => ({ refused: true, status, error });
 
 /**
- * One order under the op lock. 'order' records the intent first; 'resumed' (the first reconciler pass) runs a cut
- * order again in full; 'retry' (later passes) runs its remaining steps but never a start of the bot or its database.
+ * One order under the op lock. 'order' records the intent first; 'resumed' (the reconciler's first look at a bot) runs
+ * a cut order again in full; 'retry' (later passes) runs its remaining steps but never a start of the bot or its database.
  * Both take the order from the record read under the lock, and do nothing once it is settled.
  */
 async function runCore(botId: string, ordered: BotRunState, orderedMessage: string, mode: Mode, onAdmit: () => void = () => {}, inOp?: string): Promise<CoreResult> {
@@ -1169,7 +1169,8 @@ const loggedDrift = new Map<string, string>();
 const provisionLogged = new Map<string, string>();
 let reconcilerTimer: NodeJS.Timeout | null = null;
 let passRunning = false;
-let firstPassDone = false;
+/** The unsettled orders the first pass found, by bot, until each is admitted to run again; null before the first pass. */
+let cutOrders: Map<string, string> | null = null;
 let listener: ((botId: string, result: OrderResult, notify: boolean) => void) | null = null;
 
 export function getMaintenanceDrift(botId: string): string | null {
@@ -1191,7 +1192,7 @@ export function resetMaintenanceState(): void {
   provisionLogged.clear();
   waitingLines.clear();
   passRunning = false;
-  firstPassDone = false;
+  cutOrders = null;
   dbLogin.resetManagerRoleCache();
 }
 
@@ -1208,8 +1209,8 @@ function clearDrift(botId: string): void {
   loggedDrift.delete(botId);
 }
 
-function rerun(inst: InstanceConfig, rec: MaintenanceRecord, mode: 'resumed' | 'retry'): Promise<void> {
-  return containerManager.withExternalBotOp(inst.id, OP, () => runLockedCore(inst.id, rec.state, rec.message, mode))
+function rerun(inst: InstanceConfig, rec: MaintenanceRecord, mode: 'resumed' | 'retry', onAdmit?: () => void): Promise<void> {
+  return containerManager.withExternalBotOp(inst.id, OP, () => runLockedCore(inst.id, rec.state, rec.message, mode, onAdmit))
     .then(core => { if (!core.refused) listener?.(inst.id, core.result, core.notify); })
     .catch(err => console.error(`[Maintenance] ${inst.displayName}: running the order ${NAME[rec.state]} again failed: ${errText(err)}`));
 }
@@ -1237,7 +1238,7 @@ async function provisionPass(inst: InstanceConfig, target: dbLogin.DbTarget): Pr
   console.warn(`[Maintenance] ${inst.displayName}: the database's roles could not be set up: ${r.error}`);
 }
 
-async function reconcileBot(listed: InstanceConfig, first: boolean): Promise<void> {
+async function reconcileBot(listed: InstanceConfig): Promise<void> {
   const inst = containerManager.getBot(listed.id);
   if (!inst) return;
   if (containerManager.isBotBusy(inst.id) || containerManager.databaseHoldRefusal(inst.id, 'the maintenance check')) return;
@@ -1259,9 +1260,11 @@ async function reconcileBot(listed: InstanceConfig, first: boolean): Promise<voi
   if (target && sidecar === true) await provisionPass(inst, target);
 
   if (!rec.settled) {
-    if (first) {
-      console.log(`[Maintenance] ${inst.displayName}: the manager restarted before the order ${NAME[rec.state]} of ${rec.orderedAt} was confirmed; running it again`);
-      void rerun(inst, rec, 'resumed');
+    if (cutOrders?.get(inst.id) === rec.orderedAt) {
+      void rerun(inst, rec, 'resumed', () => {
+        cutOrders?.delete(inst.id);
+        console.log(`[Maintenance] ${inst.displayName}: the manager restarted before the order ${NAME[rec.state]} of ${rec.orderedAt} was confirmed; running it again`);
+      });
     } else {
       await rerun(inst, rec, 'retry');
     }
@@ -1327,12 +1330,12 @@ export async function reconcileMaintenance(): Promise<void> {
   passRunning = true;
   try {
     if (containerManager.registryFault() || containerManager.isShuttingDown()) return;
-    const first = !firstPassDone;
-    firstPassDone = true;
-    for (const inst of containerManager.getAllBots()) {
+    const bots = containerManager.getAllBots();
+    cutOrders ??= new Map(bots.filter(b => !maintenanceOf(b).settled).map(b => [b.id, maintenanceOf(b).orderedAt]));
+    for (const inst of bots) {
       if (containerManager.isShuttingDown()) return;
       try {
-        await reconcileBot(inst, first);
+        await reconcileBot(inst);
       } catch (err) {
         console.error(`[Maintenance] ${inst.displayName}: the state check failed: ${errText(err)}`);
       }

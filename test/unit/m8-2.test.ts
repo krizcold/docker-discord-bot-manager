@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 
-// M8 lane 2: the network port answers only the bots' four hooks, each with the bot's own token; the local socket
+// M8 lane 2: the network port answers only the bots' five hooks, each with the bot's own token; the local socket
 // carries the rest. Rows 1 to 7, 10, 11, 13 and 14 of the sheet's section 5.
 
 const h = vi.hoisted(() => {
@@ -14,6 +14,7 @@ const h = vi.hoisted(() => {
   delete process.env.MANAGER_SOCKET;
   nodeFs.writeFileSync(nodePath.join(dir, 'instances.json'), JSON.stringify({ instances: {
     a: { id: 'a', displayName: 'a', sanitizedName: 'bot-a', status: 'stopped', sourceType: 'docker-image', updateToken: 'tok-a' },
+    g: { id: 'g', displayName: 'g', sanitizedName: 'bot-g', status: 'stopped', sourceType: 'git', sourceId: 's1', updateToken: 'tok-g' },
     n: { id: 'n', displayName: 'n', sanitizedName: 'bot-n', status: 'stopped', sourceType: 'docker-image' },
   } }, null, 2));
   return { dir, shutting: false, rebuilds: [] as string[] };
@@ -29,7 +30,7 @@ vi.mock('child_process', async (importOriginal) => {
 vi.mock('../../src/docker/containerManager', async (orig) => ({
   ...(await orig<any>()),
   isShuttingDown: () => h.shutting,
-  pullAndRebuild: async (id: string) => { h.rebuilds.push(id); return { success: true }; },
+  pullAndRebuild: async (id: string, opts?: { onAdmitted?: (updateId: string) => void }) => { h.rebuilds.push(id); opts?.onAdmitted?.('u1'); return { success: true }; },
 }));
 
 import crypto from 'crypto';
@@ -45,7 +46,7 @@ import { shellWay } from '../../src/cli/tui/run';
 import { EXIT_USAGE } from '../../src/cli/output';
 
 const WIN = process.platform === 'win32';
-const UPDATES_BODY = { success: true, hasUpdates: false, message: 'Cannot check updates for docker-image source type' };
+const UPDATES_BODY = { success: true, checked: false, hasUpdates: false, message: 'This bot runs a ready image and is not built from a source, so there is nothing to check for updates.' };
 const NOT_FOUND = { success: false, error: 'Not found' };
 const INVALID = { success: false, error: 'Invalid token' };
 const REQUIRED = { success: false, error: 'X-Bot-Token header required' };
@@ -142,13 +143,13 @@ describe('M8 lane 2: the hook port', () => {
       expect(await call(hook(), 'POST', url, { 'x-bot-token': 'x' })).toMatchObject({ status: 403, body: INVALID });
       expect(await call(hook(), 'POST', `/api/bots/zz/${hookPath}`, { 'x-bot-token': 'tok-a' })).toMatchObject({ status: 403, body: INVALID });
     }
-    expect(await call(hook(), 'POST', '/api/bots/a/request-update', { 'x-bot-token': 'tok-a' })).toMatchObject({ status: 200, body: { success: true, message: 'Update started' } });
+    expect(await call(hook(), 'POST', '/api/bots/g/request-update', { 'x-bot-token': 'tok-g' })).toMatchObject({ status: 200, body: { success: true, message: 'Update started', updateId: 'u1' } });
     await vi.waitFor(() => { if (h.rebuilds.length === 0) throw new Error('no rebuild'); }, { timeout: TEST_WAIT_MS, interval: 20 });
-    expect(h.rebuilds).toEqual(['a']);
+    expect(h.rebuilds).toEqual(['g']);
 
     h.shutting = true;
     try {
-      const refused = await call(hook(), 'POST', '/api/bots/a/request-update', { 'x-bot-token': 'tok-a' });
+      const refused = await call(hook(), 'POST', '/api/bots/g/request-update', { 'x-bot-token': 'tok-g' });
       const ready = await call(hook(), 'POST', '/api/bots/a/webui-ready', { 'x-bot-token': 'tok-a' });
       const updates = await call(hook(), 'GET', '/api/bots/a/updates', { 'x-bot-token': 'tok-a' });
       expect(refused.status).toBe(503);
@@ -159,29 +160,30 @@ describe('M8 lane 2: the hook port', () => {
     } finally {
       h.shutting = false;
     }
-    expect(h.rebuilds).toEqual(['a']);
+    expect(h.rebuilds).toEqual(['g']);
   });
 
   it('6. each hook compares the token with crypto.timingSafeEqual', async () => {
     const spy = vi.spyOn(crypto, 'timingSafeEqual');
     try {
       const seen: number[] = [];
-      for (const [method, url] of [['GET', '/api/bots/a/updates'], ['POST', '/api/bots/a/webui-ready'], ['POST', '/api/bots/a/request-update'], ['POST', '/api/bots/a/status']]) {
+      for (const [method, url] of [['GET', '/api/bots/a/updates'], ['POST', '/api/bots/a/webui-ready'], ['POST', '/api/bots/a/request-update'], ['GET', '/api/bots/a/update-status'], ['POST', '/api/bots/a/status']]) {
         const before = spy.mock.calls.length;
         await call(hook(), method, url, { 'x-bot-token': 'wrong' });
         seen.push(spy.mock.calls.length - before);
       }
-      expect(seen).toEqual([1, 1, 1, 1]);
+      expect(seen).toEqual([1, 1, 1, 1, 1]);
     } finally {
       spy.mockRestore();
     }
   });
 
-  it("7. the hook app's routes are exactly the four hooks; the socket app has no bot-only hook", () => {
+  it("7. the hook app's routes are exactly the five hooks; the socket app has no bot-only hook", () => {
     const hookRoutes = (servers.hookApp as any)._router.stack
       .filter((l: any) => l.route)
       .map((l: any) => `${Object.keys(l.route.methods).join(',').toUpperCase()} ${l.route.path}`);
     expect(hookRoutes.sort()).toEqual([
+      'GET /api/bots/:id/update-status',
       'GET /api/bots/:id/updates',
       'POST /api/bots/:id/request-update',
       'POST /api/bots/:id/status',
@@ -189,7 +191,7 @@ describe('M8 lane 2: the hook port', () => {
     ]);
     const socketPaths = socketRoutes().map((r) => r.path);
     expect(socketPaths.length).toBeGreaterThan(50);
-    expect(socketPaths.filter((p) => /webui-ready|request-update|bots\/:id\/status$/.test(p))).toEqual([]);
+    expect(socketPaths.filter((p) => /webui-ready|request-update|update-status|bots\/:id\/status$/.test(p))).toEqual([]);
     expect(socketPaths).toContain('/api/bots/:id/updates');
   });
 

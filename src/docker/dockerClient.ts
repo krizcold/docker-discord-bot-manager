@@ -315,12 +315,14 @@ export const VERIFY_SETTLE_MS = 3000;
  *
  * Compose-up reports exit code 0 the moment the API call succeeds, even
  * if a container immediately crashes on init. This is the post-condition
- * check that closes that gap.
+ * check that closes that gap. A container of a service in `completes` may
+ * also have exited with 0.
  */
 export async function verifyComposeProjectRunning(
   appName: string,
   timeoutMs = 5000,
   settleMs = VERIFY_SETTLE_MS,
+  completes: string[] = [],
 ): Promise<{ allRunning: boolean; problems: string[] }> {
   const deadline = Date.now() + Math.max(timeoutMs, settleMs + 1000);
   let lastProblems: string[] = ['no containers found yet'];
@@ -330,7 +332,7 @@ export async function verifyComposeProjectRunning(
       const output = execDocker([
         'ps', '-a',
         '--filter', `label=com.docker.compose.project=${appName}`,
-        '--format', '{{.Names}}|{{.State}}|{{.Status}}',
+        '--format', '{{.Names}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.service"}}',
       ]);
       const lines = (output || '').split('\n').map(l => l.trim()).filter(Boolean);
       if (lines.length === 0) {
@@ -338,7 +340,7 @@ export async function verifyComposeProjectRunning(
       } else {
         const problems = lines
           .map(l => l.split('|'))
-          .filter(parts => parts[1] !== 'running')
+          .filter(([, state, status, service]) => state !== 'running' && !(completes.includes(service) && /^Exited \(0\)/.test(status)))
           .map(([name, state, status]) => `${name}: ${state} (${status})`);
         if (problems.length === 0) {
           // A crash-looping container reads 'running' between restarts, so a
@@ -621,11 +623,33 @@ export async function imagesByLabel(label: string, value: string): Promise<strin
   }
 }
 
-/** A label of a container, its image's labels included; null when it has none of that name. */
-export async function containerLabel(container: string, label: string): Promise<{ ok: true; value: string | null } | DockerReadFailure> {
+async function labelOf(kind: 'container' | 'image', name: string, label: string): Promise<{ ok: true; value: string | null } | DockerReadFailure> {
   try {
-    const out = await execDockerAsync(['container', 'inspect', '-f', `{{index .Config.Labels ${JSON.stringify(label)}}}`, container]);
+    const out = await execDockerAsync([kind, 'inspect', '-f', `{{index .Config.Labels ${JSON.stringify(label)}}}`, name]);
     return { ok: true, value: out || null };
+  } catch (err) {
+    return dockerReadFailure(err);
+  }
+}
+
+/** A label of a container, its image's labels included; null when it has none of that name. */
+export function containerLabel(container: string, label: string): Promise<{ ok: true; value: string | null } | DockerReadFailure> {
+  return labelOf('container', container, label);
+}
+
+/** A label of an image; null when it has none of that name. */
+export function imageLabel(image: string, label: string): Promise<{ ok: true; value: string | null } | DockerReadFailure> {
+  return labelOf('image', image, label);
+}
+
+/** Whether docker is restarting this container now, and how often its restart policy has; `gone` when it has ended or was removed. */
+export async function containerRestarts(container: string): Promise<{ ok: true; restarting: boolean; count: number } | DockerReadFailure> {
+  try {
+    const out = await execDockerAsync(['container', 'inspect', '-f', '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}', container]);
+    const [, restarting, running, count] = /^(true|false) (true|false) (\d+)$/.exec(out) ?? [];
+    if (count === undefined) return { error: `docker's answer could not be read: ${out}` };
+    if (restarting === 'false' && running === 'false') return { gone: true };
+    return { ok: true, restarting: restarting === 'true', count: Number(count) };
   } catch (err) {
     return dockerReadFailure(err);
   }
@@ -779,7 +803,7 @@ export async function pullImage(
   });
 }
 
-/** A read docker refused: gone when docker answered that the container no longer exists, error otherwise. */
+/** A read docker refused: gone when docker answered that the container or image does not exist, error otherwise. */
 export type DockerReadFailure = { gone: true } | { error: string };
 
 function dockerErrorText(error: unknown): string {
@@ -788,7 +812,7 @@ function dockerErrorText(error: unknown): string {
 
 function dockerReadFailure(error: unknown): DockerReadFailure {
   const text = dockerErrorText(error);
-  return /no such container/i.test(text) ? { gone: true } : { error: text || 'docker did not answer' };
+  return /no such (container|image)/i.test(text) ? { gone: true } : { error: text || 'docker did not answer' };
 }
 
 function mbPerUnit(unit: string): number {
@@ -916,15 +940,32 @@ export async function composeUp(
     ? ['compose', '-f', composePath, '-p', projectName, 'up', '-d', ...(opts.flags ?? []), ...opts.services]
     : ['compose', '-f', composePath, '-p', projectName, 'up', '-d', '--remove-orphans'];
   if (opts.build) args.push('--build');
+  const env = { ...process.env };
+  if (opts.build && isBuildxAvailable()) {
+    env.DOCKER_BUILDKIT = '1';
+  }
+  return runCompose('up', args, env, projectName, onProgress);
+}
 
+/** The image of every service with its variables resolved by compose; null when compose did not answer. */
+export async function composeImages(composePath: string, projectName: string): Promise<Record<string, string> | null> {
+  try {
+    const services = JSON.parse(await execDockerAsync(['compose', '-f', composePath, '-p', projectName, 'config', '--format', 'json'])).services ?? {};
+    return Object.fromEntries(Object.entries<{ image?: string }>(services).flatMap(([name, s]) => (s?.image ? [[name, s.image]] : [])));
+  } catch {
+    return null;
+  }
+}
+
+/** Pulls the images of the named services; `missing` leaves out one that is on this machine, unless its tag is latest: compose always pulls that one. */
+export function composePull(composePath: string, projectName: string, services: string[], missing: boolean, onProgress?: DockerLogFn): Promise<void> {
+  return runCompose('pull', ['compose', '-f', composePath, '-p', projectName, 'pull', ...(missing ? ['--policy', 'missing'] : []), ...services], { ...process.env }, projectName, onProgress);
+}
+
+function runCompose(what: string, args: string[], env: NodeJS.ProcessEnv, projectName: string, onProgress?: DockerLogFn): Promise<void> {
   console.log(`[Docker] Running: docker ${args.join(' ')}`);
 
   return new Promise((resolve, reject) => {
-    const env = { ...process.env };
-    if (opts.build && isBuildxAvailable()) {
-      env.DOCKER_BUILDKIT = '1';
-    }
-
     const started = startProcess('docker', args, { env });
     if (!started.child) {
       reject(new Error(started.reason));
@@ -932,7 +973,10 @@ export async function composeUp(
     }
     const child = started.child;
 
+    const lastLines: string[] = [];
     const onLine: DockerLogFn = (line, key) => {
+      lastLines.push(line);
+      if (lastLines.length > 5) lastLines.shift();
       console.log(`[Compose] ${line}`);
       onProgress?.(line, key);
     };
@@ -949,10 +993,10 @@ export async function composeUp(
       child.removeAllListeners();
 
       if (code === 0) {
-        console.log(`[Docker] Compose up completed: ${projectName}`);
+        console.log(`[Docker] Compose ${what} completed: ${projectName}`);
         resolve();
       } else {
-        reject(new Error(`Docker compose up failed with exit code ${code}`));
+        reject(new Error(`Docker compose ${what} failed with exit code ${code}${lastLines.length > 0 ? `:\n${lastLines.join('\n')}` : ''}`));
       }
     });
 

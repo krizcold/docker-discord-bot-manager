@@ -30,22 +30,31 @@ export function current(botId: string): BotReport | { state: null; at: number } 
   return Date.now() - report.at > REPORT_STALE_MS ? { state: null, at: report.at } : report;
 }
 
-/** The first online or held report that arrives after `since` (ms), or null once `boundMs` has passed. */
-export function waitForReport(botId: string, since: number, boundMs: number): Promise<BotReport | null> {
-  const ends = (report: BotReport): boolean => report.at > since && (report.state === 'online' || report.state === 'held');
+/**
+ * The first online or held report that arrives after `since` (ms), or null once `boundMs` has passed. A waiting report
+ * that arrived after `since` ends it too, once `waitingMs` have passed since then.
+ */
+export function waitForReport(botId: string, since: number, boundMs: number, waitingMs = 60_000): Promise<BotReport | null> {
+  const ends = (report: BotReport | undefined): report is BotReport => !!report && report.at > since
+    && (report.state === 'online' || report.state === 'held' || (report.state === 'waiting' && Date.now() - since >= waitingMs));
   const last = reports.get(botId);
-  if (last && ends(last)) return Promise.resolve(last);
+  if (ends(last)) return Promise.resolve(last);
   return new Promise((resolve) => {
     const waiting = listeners.get(botId) ?? new Set();
     listeners.set(botId, waiting);
     const finish = (report: BotReport | null): void => {
       clearTimeout(timer);
+      clearTimeout(standing);
       waiting.delete(listener);
       if (waiting.size === 0 && listeners.get(botId) === waiting) listeners.delete(botId);
       resolve(report);
     };
     const listener = (report: BotReport): void => { if (ends(report)) finish(report); };
     const timer = setTimeout(() => finish(null), boundMs);
+    const standing = boundMs <= waitingMs ? undefined : setTimeout(() => {
+      const now = reports.get(botId);
+      if (now && now.at > since && now.state === 'waiting') finish(now);
+    }, Math.max(0, since + waitingMs - Date.now()));
     waiting.add(listener);
   });
 }

@@ -17,6 +17,7 @@ const answer = (args: string[]): string => {
   if (line.startsWith('image inspect')) throw fail('Error: No such image: x');
   if (line.startsWith('volume inspect')) throw fail('Error: No such volume: x');
   if (line.startsWith('volume rm')) throw fail('Error: No such volume: x');
+  if (line.includes('{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}')) return 'false true 0';
   return '';
 };
 
@@ -32,6 +33,7 @@ vi.mock('child_process', async (importOriginal) => {
     const done = typeof opts === 'function' ? opts : cb;
     if (cmd.startsWith('docker inspect')) done(new Error('Error: No such object'));
     else if (cmd.startsWith('docker rm')) done(new Error('Error: No such container'));
+    else if (cmd.startsWith('docker ps')) done(null, { stdout: h.composeUps > 0 ? 'app1\n' : '', stderr: '' });
     else done(null, { stdout: '', stderr: '' });
   };
   const mod = { ...real, exec, execFile, execFileSync, execSync };
@@ -167,11 +169,12 @@ describe('B22-4 an update or restart cut short keeps its restart obligation', ()
     expect(h.composeUps).toBe(1);
     expect(stored().lane).toBeUndefined();
   });
-  it('a Build after an interrupted restart keeps the restart record', async () => {
+  it('a Build after an interrupted restart keeps the owed start in its own record, ended', async () => {
     seed({ status: 'error', lane: { op: 'restart', wasRunning: true, startedAt: '2026-10-24T00:00:00.000Z', interrupted: true } });
     const res = await containerManager.buildBot('b1');
     expect(res.success).toBe(true);
-    expect(stored().lane).toMatchObject({ op: 'restart', wasRunning: true });
+    expect(stored().lane).toMatchObject({ op: 'build', wasRunning: true, ended: true });
+    expect(stored().lane.interrupted).toBeUndefined();
   });
 });
 

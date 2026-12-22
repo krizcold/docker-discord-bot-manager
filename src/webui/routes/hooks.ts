@@ -1,5 +1,5 @@
 /**
- * The bots' four hooks, the only routes on the manager's network port. Each one requires the bot's own token.
+ * The bots' five hooks, the only routes on the manager's network port. Each one requires the bot's own token.
  */
 
 import crypto from 'crypto';
@@ -8,6 +8,7 @@ import { WebSocketServer } from 'ws';
 import * as containerManager from '../../docker/containerManager';
 import * as sourceManager from '../../source/sourceManager';
 import { recordReport, REPORT_STATES, ReportState } from '../../instance/botReport';
+import { tellOwner, updateStatus } from '../../instance/updateOutcome';
 import { broadcastToClients } from '../server';
 import { InstanceConfig } from '../../types';
 
@@ -15,36 +16,52 @@ export const UPDATE_HEAD_UNREAD = "The source checkout's current commit could no
 export const UPDATE_BUILT_UNKNOWN = "The manager has no record of the commit this bot was built from, so it can't confirm whether an update is available. Rebuilding the bot records it.";
 export const UPDATE_SOURCE_MISSING = "The bot's source is not in the source list, so the manager can't confirm whether an update is available.";
 const UPDATE_NOT_FETCHED = "The source could not be fetched from its repository, so the manager can't confirm whether an update is available.";
+const UPDATE_NOT_FETCHED_BEHIND = "An update is available, but the source could not be fetched from its repository, so the manager can't confirm that it is the newest version.";
+const UPDATE_NO_SOURCE = 'This bot has no source, so there is nothing to check for updates.';
+const UPDATE_READY_IMAGE = 'This bot runs a ready image and is not built from a source, so there is nothing to check for updates.';
+const UPDATE_IMAGE_REFUSAL = 'This bot runs a ready image and is not built from a source, so there is nothing to update it from';
+
+/** How long an update check waits for its fetch, the wait for the source's lock included. */
+export const UPDATE_FETCH = { boundMs: 90_000 };
 
 const NOT_FOUND = { success: false, error: 'Not found' };
 const INVALID_TOKEN = { success: false, error: 'Invalid token' };
 const TOKEN_REQUIRED = { success: false, error: 'X-Bot-Token header required' };
 
+/** Whether the source was fetched within the bound; a fetch that takes longer goes on by itself. */
+async function fetchedInTime(sourceId: string): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${UPDATE_FETCH.boundMs / 1000} s`)), UPDATE_FETCH.boundMs);
+  });
+  try {
+    await Promise.race([sourceManager.fetchSource(sourceId), bound]);
+    return true;
+  } catch (err) {
+    console.warn(`[API] Failed to fetch source for update check: ${err}`);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Whether a bot needs an update: the body both the hook and the socket's route answer. */
 export async function updateCheck(bot: InstanceConfig): Promise<Record<string, unknown>> {
-  if (bot.sourceType === 'docker-image') {
-    return { success: true, hasUpdates: false, message: 'Cannot check updates for docker-image source type' };
-  }
-  if (!bot.sourceId) return { success: true, hasUpdates: false, behindBy: 0 };
+  const unchecked = { success: true, checked: false, hasUpdates: false, behindBy: 0 };
+  const cantConfirm = (why: string) => ({ ...unchecked, cantConfirm: why, message: why });
+  if (bot.sourceType === 'docker-image') return { ...unchecked, message: UPDATE_READY_IMAGE };
+  if (!bot.sourceId) return { ...unchecked, message: UPDATE_NO_SOURCE };
 
-  let fetched = true;
-  try {
-    await sourceManager.fetchSource(bot.sourceId);
-  } catch (err) {
-    fetched = false;
-    console.warn(`[API] Failed to fetch source for update check: ${err}`);
-  }
-
-  if (!sourceManager.getSource(bot.sourceId)) return { success: true, hasUpdates: false, behindBy: 0, cantConfirm: UPDATE_SOURCE_MISSING };
+  const checked = await fetchedInTime(bot.sourceId);
+  if (!sourceManager.getSource(bot.sourceId)) return cantConfirm(UPDATE_SOURCE_MISSING);
   const head = await sourceManager.readSourceHead(bot.sourceId);
-  if (head === null) return { success: true, hasUpdates: false, behindBy: 0, cantConfirm: UPDATE_HEAD_UNREAD };
-  if (!bot.lastBuiltCommit) return { success: true, hasUpdates: false, behindBy: 0, cantConfirm: UPDATE_BUILT_UNKNOWN };
+  if (head === null) return cantConfirm(UPDATE_HEAD_UNREAD);
+  if (!bot.lastBuiltCommit) return cantConfirm(UPDATE_BUILT_UNKNOWN);
   if (bot.lastBuiltCommit !== head) {
     const behindBy = await sourceManager.getCommitsBehind(bot.sourceId, bot.lastBuiltCommit);
-    return { success: true, hasUpdates: true, behindBy: behindBy || 1 };
+    return { success: true, checked, hasUpdates: true, behindBy: behindBy || 1, ...(checked ? {} : { message: UPDATE_NOT_FETCHED_BEHIND }) };
   }
-  if (!fetched) return { success: true, hasUpdates: false, behindBy: 0, cantConfirm: UPDATE_NOT_FETCHED };
-  return { success: true, hasUpdates: false, behindBy: 0 };
+  return checked ? { success: true, checked, hasUpdates: false, behindBy: 0 } : cantConfirm(UPDATE_NOT_FETCHED);
 }
 
 const digest = (text: string): Buffer => crypto.createHash('sha256').update(text, 'utf8').digest();
@@ -131,6 +148,7 @@ export function createHookApp(wss: WebSocketServer): Express {
             return;
           }
           recordReport(bot.id, report.state, report.detail);
+          if (report.state === 'online') void tellOwner(bot.id);
           res.json({ success: true });
         } catch (error) {
           res.status(500).json({ success: false, error: String(error) });
@@ -150,32 +168,41 @@ export function createHookApp(wss: WebSocketServer): Express {
         res.status(503).json({ success: false, error: containerManager.SHUTDOWN_REFUSAL });
         return;
       }
-      const botId = bot.id;
-      console.log(`[API] Bot ${botId} requested self-update`);
-      broadcastToClients(wss, 'bot:update-requested', { id: botId });
-      res.json({ success: true, message: 'Update started' });
-
-      if (bot.sourceId) {
-        try {
-          await sourceManager.fetchSource(bot.sourceId);
-        } catch (err) {
-          console.warn(`[API] Failed to fetch source for self-update: ${err}`);
-        }
+      if (bot.sourceType === 'docker-image') {
+        res.status(409).json({ success: false, error: UPDATE_IMAGE_REFUSAL });
+        return;
       }
+      const botId = bot.id;
+      const result = await containerManager.pullAndRebuild(botId, {
+        onAdmitted: (updateId) => {
+          console.log(`[API] Bot ${botId} requested self-update`);
+          res.json({ success: true, message: 'Update started', updateId });
+          broadcastToClients(wss, 'bot:update-requested', { id: botId });
+        },
+      }).catch((err): containerManager.LaneResult => ({ success: false, error: err instanceof Error ? err.message : String(err) }));
 
-      containerManager.pullAndRebuild(botId).then((result) => {
-        if (result.success) {
-          const rebuilt = containerManager.withoutRecordSecrets(containerManager.getBot(botId));
-          const activeOp = containerManager.isBotBusy(botId);
-          broadcastToClients(wss, 'bot:rebuilt', { ...(rebuilt ? { ...rebuilt, activeOp } : {}), ...(result.warning ? { warning: result.warning } : {}) });
-        } else {
-          broadcastToClients(wss, 'bot:pull-failed', { id: botId, error: result.error });
-        }
-      }).catch((err) => {
-        broadcastToClients(wss, 'bot:pull-failed', { id: botId, error: String(err) });
-      });
+      if (!res.headersSent) {
+        res.status(409).json({ success: false, error: result.error });
+      } else if (result.success) {
+        const rebuilt = containerManager.withoutRecordSecrets(containerManager.getBot(botId));
+        const activeOp = containerManager.isBotBusy(botId);
+        broadcastToClients(wss, 'bot:rebuilt', { ...(rebuilt ? { ...rebuilt, activeOp } : {}), ...(result.warning ? { warning: result.warning } : {}) });
+      } else {
+        broadcastToClients(wss, 'bot:pull-failed', { id: botId, error: result.error });
+      }
     } catch (error) {
       if (!res.headersSent) res.status(500).json({ success: false, error: String(error) });
+      else console.error('[Hooks] Error after an update was admitted:', error);
+    }
+  });
+
+  app.get('/api/bots/:id/update-status', (req: Request, res: Response) => {
+    try {
+      const bot = tokenBot(req, res);
+      if (!bot) return;
+      res.json({ success: true, ...updateStatus(bot.id) });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
     }
   });
 

@@ -46,6 +46,8 @@ export interface Bot {
   webUiReady?: boolean;
   /** Served by the list for a bot that has reported: what it last said about itself; state null when that is too old to confirm. */
   report?: BotReportView;
+  /** How the bot's last Update ended (src/types/index.ts UpdateOutcome); absent before the first one. */
+  lastUpdate?: { finishedAt?: string; text?: string };
   pendingApply?: boolean;
   lane?: LaneView | null;
   cutOp?: CutOpView | null;
@@ -119,8 +121,9 @@ export interface KeptLastView {
   at?: string;
 }
 
-/** A destructive lane in flight or cut short (src/types/index.ts:556). */
+/** A lane in flight, cut short, or ended with a start owed (InstanceLane in src/types/index.ts). */
 export interface LaneView {
+  ended?: boolean;
   op?: string;
   wasRunning?: boolean;
   keepData?: boolean;

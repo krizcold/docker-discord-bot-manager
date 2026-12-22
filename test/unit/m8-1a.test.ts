@@ -89,6 +89,18 @@ describe('m8 1a: G4, the cut note', () => {
     expect(texts({ cutOp: { op: 'build', startedAt: '2026-11-20T10:00:00Z' }, lane })).toEqual(['Build unfinished']);
     expect(texts({ cutOp: { unknown: true } })).toEqual(['Last operation unknown']);
   });
+
+  it('an ended lane reads as unfinished without a restart of the manager, and one that runs has no badge', () => {
+    const lane = { op: 'update', wasRunning: true, startedAt: '2026-11-20T10:00:00Z' };
+    const badges = (b: Record<string, unknown>) => botNoteBadges(bot(b) as unknown as Bot, UTC);
+    expect(badges({ lane, status: 'error' })).toEqual([]);
+    const [badge, ...rest] = badges({ lane: { ...lane, ended: true }, status: 'error' });
+    expect(rest).toEqual([]);
+    expect(badge.text).toBe('Update unfinished');
+    expect(badge.title).toMatch(/^The last Update \(started .+\) ended before the manager could confirm that the bot runs\. The bot was running before it; Update or Start brings it back\.$/);
+    expect(badges({ lane: { ...lane, ended: true }, status: 'running' })).toEqual([]);
+    expect(badges({ lane: { ...lane, interrupted: true }, status: 'running' })).toHaveLength(1);
+  });
 });
 
 describe('m8 1a: G5 and G6, Not applied, Apply and the lane notes', () => {
@@ -101,7 +113,7 @@ describe('m8 1a: G5 and G6, Not applied, Apply and the lane notes', () => {
     const v = await start(sc);
     await v.press('\r');
     expect(v.frame()).toContain('Not applied');
-    expect(v.flat()).toContain('Apply recreates only the containers whose definition changed');
+    expect(v.flat()).toContain("Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed; the bot goes offline while its own container is replaced.");
     expect(v.frame().split('\n').slice(-3, -1).join('  ')).toMatch(/^A Apply {2}S Stop/);
     await v.press('a');
     await v.until('Applied the pending change to mybot.');
@@ -115,6 +127,7 @@ describe('m8 1a: G5 and G6, Not applied, Apply and the lane notes', () => {
     const v = await start(sc);
     await v.press('\r', 'a');
     await v.until('Apply the pending change to mybot?');
+    expect(v.flat()).toContain("The containers of the services the manager built are recreated, and any other container of the app whose definition changed. The bot goes offline while its own container is replaced.");
     expect(v.frame()).toContain('Apply anyway?');
     await v.press('\u001B');
     await v.until('Cancelled: the pending change was not applied to mybot.');

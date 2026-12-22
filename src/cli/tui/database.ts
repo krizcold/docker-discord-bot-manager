@@ -1,8 +1,8 @@
 import { Client } from '../client';
 import {
-  ActionResult, BackupEntry, Bot, botName, decommissionDb, previewDbImage, updateDbImage, dismissRestoreNotice, FleetBackupStatus, Outcome, readConnections, readFleetBackups,
+  ActionResult, backUpNow, BackupEntry, Bot, botName, decommissionDb, previewDbImage, updateDbImage, dismissRestoreNotice, FleetBackupStatus, Outcome, readConnections, readFleetBackups,
   cancelSeed, dropReplicationSlot, finishRetire, joinFleet, provisionReplica, ProvisionBody, readJoinCode, readMaintenance, readMemory, readReplica, readReplication,
-  readRestorePreview, readSwitch, removeReplica, ReplicationStatus, reseedCopy, restoreBackup, saveBackupConfig, setReplication,
+  readRestorePreview, readSwitch, removeReplica, ReplicationStatus, reseedCopy, restoreBackup, RestoreChoices, saveBackupConfig, setReplication,
   laneCall, lanePath, LaneResult, rejoinCopy, removeMachineLogin, renewJoinCode, KeptAnswer, keptDelete, keptKeep, keptNewStart, keptPutBack,
 } from './api';
 import {
@@ -18,7 +18,7 @@ import { CodeField, CodeShown, JOIN_CODE_NOTES, joinCodeFailure } from './codes'
 import { Dialog } from './dialog';
 import { FieldKey } from './field';
 import {
-  connectionLineText, copyInText, DbLayout, DbLine, dbImageLines, dbImageOutcome, DECOMMISSION_LINES, decommissionOutcome, DISMISS_LINES, dismissOutcome, emptyBackupsText,
+  backUpNowOutcome, connectionLineText, copyInText, DbLayout, DbLine, dbImageLines, dbImageOutcome, DECOMMISSION_LINES, decommissionOutcome, DISMISS_LINES, dismissOutcome, emptyBackupsText,
   restoreConfirmLines, restoreOutcome, restoreSharersText, RESTORE_TIP, scheduleOutcome, fleetBackupErrorLines, formatBackupSize, hostDataRoot, hostPathLines, layoutOf,
   memoryLineText, moveOutText, placeText, replicaLines, replicationLines, seedBannerLines, stateLineText, switchLines, timeIn, When,
   keptAgainQuestion, keptDataLines, keptDeleteQuestion, keptDoing, keptKeepQuestion, keptOpName, keptOutcome, keptPutBackQuestion, keptStartQuestion,
@@ -375,9 +375,22 @@ export class DatabaseScreen {
     const preview = await readRestorePreview(this.client, this.botId, this.limitMs);
     if (this.busy === mine) this.busy = null;
     if (this.closed) return;
-    this.ask(restoreConfirmLines(file, restoreSharersText(preview, this.botId)), 'Y Restore', () => {
-      void this.act(`Restoring ${file}; this takes minutes. Esc leaves this screen; the outcome then shows on the bot screen.`, true,
-        async () => restoreOutcome(file, await restoreBackup(this.client, this.botId, file)));
+    this.ask(restoreConfirmLines(file, restoreSharersText(preview, this.botId)), 'Y Restore', () => this.sendRestore(file, {}));
+  }
+
+  // An answer with a question restored nothing; its Y sends the restore again with that choice.
+  private sendRestore(file: string, choices: RestoreChoices): void {
+    void this.act(`Restoring ${file}; this takes minutes. Esc leaves this screen; the outcome then shows on the bot screen.`, true, async () => {
+      const r = await restoreBackup(this.client, this.botId, file, choices);
+      const out = restoreOutcome(file, r);
+      const q = r.ok === true && r.value.success !== true ? r.value.confirm : undefined;
+      const choice = q?.kind === 'set-aside' ? 'setAside' : q?.kind === 'other-store' ? 'otherStore' : null;
+      if (!q?.text || !choice || choices[choice]) return out;
+      const { text, cancelled } = q;
+      return {
+        ask: () => this.ask([text], choice === 'setAside' ? 'Y Set aside and restore' : 'Y Restore it', () => this.sendRestore(file, { ...choices, [choice]: true }), cancelled || 'Cancelled: nothing was restored.'),
+        lost: { ok: false, text: `${out.text}. The restore needs an answer: open the Database screen and restore ${file} again.` },
+      };
     });
   }
 
@@ -752,9 +765,9 @@ export class DatabaseScreen {
     if (row.kind === 'kept-start' && bot) {
       this.kept(keptStartQuestion(bot), 'Y Start on a new database', 'Start on a new database', keptDoing('new-start'), () => keptNewStart(this.client, this.botId));
     } else if (row.kind === 'kept-putback') {
-      this.kept(keptPutBackQuestion(row.date), 'Y Put back', 'Put back', keptDoing('put-back', row.date), () => keptPutBack(this.client, this.botId, row.set, false));
+      this.kept(keptPutBackQuestion(row.date, row.noStart), 'Y Put back', 'Put back', keptDoing('put-back', row.date), () => keptPutBack(this.client, this.botId, row.set, false));
     } else if (row.kind === 'kept-reverse') {
-      this.kept(keptPutBackQuestion(row.date), 'Y Put back', 'Put back', keptDoing('put-back', row.date), () => keptPutBack(this.client, this.botId, row.set, true));
+      this.kept(keptPutBackQuestion(row.date, row.noStart), 'Y Put back', 'Put back', keptDoing('put-back', row.date), () => keptPutBack(this.client, this.botId, row.set, true));
     } else if (row.kind === 'kept-delete') {
       this.kept(keptDeleteQuestion(row.date), 'Y Delete', 'Delete', keptDoing('delete', row.date), () => keptDelete(this.client, this.botId, row.set, false));
     } else if (row.kind === 'kept-keep') {
@@ -1043,6 +1056,11 @@ export class DatabaseScreen {
       });
       return undefined;
     }
+    if (k === 'b' && (main || !!bot?.fleetDbReplica)) {
+      void this.act('Making a backup; this can take minutes. Esc leaves this screen; the outcome then shows on the bot screen.', true,
+        async () => backUpNowOutcome(await backUpNow(this.client, this.botId)));
+      return undefined;
+    }
     if (k === 'u' && (main || !!bot?.fleetDbReplica)) {
       this.updateImage(main ? 'main' : 'standby');
       return undefined;
@@ -1253,6 +1271,7 @@ export class DatabaseScreen {
       : [
         ...(rows > 0 ? ['Up/Down Backup'] : longer ? ['Up/Down Scroll'] : []),
         ...(main && rows > 0 ? ['Enter Restore'] : []),
+        ...(main || bot.fleetDbReplica ? ['B Back up now'] : []),
         ...(main ? ['Space Backups', 'Left/Right Hour'] : []),
         ...(main && bot.fleetBackup?.restoreError ? ['X Dismiss'] : []),
         ...(main ? ['K Decommission'] : []),

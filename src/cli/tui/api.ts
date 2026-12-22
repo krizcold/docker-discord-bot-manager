@@ -166,9 +166,11 @@ export interface BackupFamilyStatus {
   lastError?: string | null;
   failingSince?: number | null;
   listError?: string | null;
-  skip?: 'scope' | 'seed' | 'kept' | null;
+  skip?: 'scope' | 'seed' | 'kept' | 'aside' | 'notice' | null;
   test?: BackupTest | null;
-  alerts?: { dumps?: BackupAlert | null; test?: BackupAlert | null };
+  alerts?: { dumps?: BackupAlert | null; test?: BackupAlert | null; down?: BackupAlert | null };
+  /** The database does not run while the bot does; error: why the manager could not start it. */
+  down?: { since: number; error: string | null } | null;
 }
 
 /** fleetBackupStatus (src/instance/fleetBackup.ts:1549), carried by every bot of the list. */
@@ -1783,13 +1785,24 @@ export interface RestoreAnswer {
   steps?: RestoreSteps;
   warning?: string;
   note?: string;
+  /** The question the restore stopped at before it replaced any data; the same call with its choice goes on. cancelled: what a no leaves, when it is more than nothing. */
+  confirm?: { kind?: string; text?: string; cancelled?: string };
 }
 
-/** POST /api/bots/:id/fleet-backups/restore {file} (bots.ts:1779): held until the restore ends, so no time limit. */
-export async function restoreBackup(client: Client, botId: string, file: string): Promise<Outcome<RestoreAnswer>> {
-  const r = await call(client, 'POST', `/api/bots/${botId}/fleet-backups/restore`, { file });
+export interface RestoreChoices { setAside?: true; otherStore?: true }
+
+/** POST /api/bots/:id/fleet-backups/restore {file, setAside?, otherStore?}: held until the restore ends, so no time limit. */
+export async function restoreBackup(client: Client, botId: string, file: string, choices: RestoreChoices = {}): Promise<Outcome<RestoreAnswer>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/fleet-backups/restore`, { file, ...choices });
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as RestoreAnswer };
+}
+
+/** POST /api/bots/:id/fleet-backups/now: held until the backup ends, so no time limit. */
+export async function backUpNow(client: Client, botId: string): Promise<Outcome<{ success?: boolean; file?: string; error?: string }>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/fleet-backups/now`);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as { success?: boolean; file?: string; error?: string } };
 }
 
 /** DELETE /api/bots/:id/fleet-backups/restore-error?at= (bots.ts:1746), dismissShownRestoreNotice (fleetBackup.ts:128). */

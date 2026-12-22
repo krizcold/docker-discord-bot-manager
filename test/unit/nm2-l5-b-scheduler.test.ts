@@ -91,7 +91,8 @@ const NOW = localAt(10, 30);
 const H = 3_600_000;
 const mainBot = (extra: Record<string, unknown> = {}) => seedBot({ fleetDb: PRIMARY, ...extra });
 const pgDumps = () => callsWith('pg_dump').filter(a => a.includes('pg_dump'));
-const inspects = (name: string) => docker.calls.filter(a => a[0] === 'inspect' && a[a.length - 1] === name).length;
+/** The dump's own state reads; the check that the database runs beside its bot reads .State.Restarting too. */
+const inspects = (name: string) => docker.calls.filter(a => a[0] === 'inspect' && a[a.length - 1] === name && !a.join(' ').includes('.State.Restarting')).length;
 const utc = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 const readError = (p: string): string => { try { fs.readdirSync(p); return ''; } catch (e: any) { return e.message; } };
 

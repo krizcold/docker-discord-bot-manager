@@ -995,6 +995,7 @@ export function updateInstanceMaintenance(botId: string, record: MaintenanceReco
   if (!instance) throw new Error('the bot is no longer in the registry');
   if (record) instance.maintenance = record;
   else delete instance.maintenance;
+  if (record?.settled && (record.login === 'blocked' || record.login === 'open')) delete instance.fleetDb?.noStart;
   if (botRuns || record?.state === 'off') delete instance.laneStoppedAt;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
@@ -1160,6 +1161,13 @@ export function keptSharerRefusal(botId: string, action: string): { success: fal
 export function keptDeleteRefusal(botId: string): string | null {
   const inst = getBot(botId);
   const sets = inst?.keptSets?.length ?? 0;
+  const stuck = (inst?.keptSets ?? []).flatMap(s => (s.by === 'restore' && s.db ? [s.db.volume] : []));
+  if (stuck.length) {
+    const many = stuck.length > 1;
+    return `This bot keeps earlier data (${sets} under Kept data on its Database screen); nothing was changed. The ${many ? 'volumes' : 'volume'} ${listText(stuck)} cannot be dumped because ${many ? 'their databases do' : 'its database does'} not start, so Delete leaves ${many ? 'them' : 'it'} on the disk. `
+      + `If nothing in ${many ? 'them' : 'it'} is needed any more, remove ${many ? 'them' : 'it'} in a shell with docker volume rm ${stuck.join(' ')}, which deletes ${many ? 'their' : 'its'} data for good, then use Delete under Kept data, which takes ${many ? 'them' : 'it'} off the list; if a Delete of ${many ? 'one' : 'it'} is open, choose Keep it first`
+      + (sets > stuck.length ? '. Put back or delete the rest first' : '');
+  }
   if (sets > 0) return `This bot keeps earlier data (${sets} under Kept data on its Database screen); put back or delete each first; nothing was changed`;
   return inst?.keptOp ? keptOpOpenText(inst.keptOp) : null;
 }
@@ -1175,6 +1183,41 @@ export type KeptSwap = {
   fleetDbReplica?: FleetDbReplicaRecord | null;
   fleetJoin?: FleetJoinRecord | null;
 };
+
+/**
+ * One load and save that lists the database volume in use under Kept data, puts a new database record in its place and
+ * writes the restore notice that refuses Running. The database's service leaves the deployed compose just before, so no
+ * start can run the kept volume under the new record. Throws, with the compose written back, when either file cannot be
+ * written, a kept-data record is open or the bot no longer uses `volume`.
+ */
+export function setFleetDbAside(botId: string, volume: string, build: (stored: InstanceConfig) => { set: KeptDataSet; fleetDb: FleetDbRecord; notice: FleetRestoreNotice }): void {
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
+  const instance = registry.instances[botId];
+  if (!instance) throw new Error('the bot is no longer in the registry');
+  if (instance.keptOp) throw new Error(keptOpOpenText(instance.keptOp));
+  if (instance.fleetDb?.volume !== volume) throw new Error(`the bot no longer uses the volume ${volume}`);
+  const next = build(instance);
+  const composePath = resolveComposePath(botId, resolveAppName(botId));
+  const compose = fs.existsSync(composePath) ? fs.readFileSync(composePath, 'utf-8') : null;
+  const out = takeFleetDbServicesOut(botId);
+  if (!out.success) throw new Error(`the deployed compose could not be changed: ${out.error}`);
+  try {
+    saveMovingStash(registry, instance, () => {
+      instance.keptSets = [...(instance.keptSets || []), next.set];
+      instance.fleetDb = next.fleetDb;
+      instance.fleetRestoreError = next.notice;
+      instance.updatedAt = new Date().toISOString();
+    });
+  } catch (err) {
+    try {
+      if (compose !== null) rewriteComposeFile(composePath, compose);
+    } catch (backErr) {
+      throw new Error(`${errorText(err)}; the database's service could not be written back into the deployed compose either (${errorText(backErr)}), and an Update of the bot writes it again`);
+    }
+    throw err;
+  }
+}
 
 const sameKeptOp = (open: KeptOpRecord | null | undefined, key: Pick<KeptOpRecord, 'op' | 'set' | 'stamp'>): open is KeptOpRecord =>
   !!open && open.op === key.op && open.set === key.set && open.stamp === key.stamp;
@@ -1333,8 +1376,9 @@ export function takeFleetDbServicesOut(botId: string): LaneResult {
 /**
  * Writes the database service of `db` into the deployed compose in one rewrite: both database services out, the
  * service in, and its published port set from `db.replication` as syncComposeEnvVars sets it. Equal content is not written.
+ * `service`: the service's name when the file no longer holds it.
  */
-export async function writeFleetDbService(botId: string, db: FleetDbRecord): Promise<LaneResult> {
+export async function writeFleetDbService(botId: string, db: FleetDbRecord, service?: string): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: 'Bot not found' };
   const composePath = resolveComposePath(botId, resolveAppName(botId));
@@ -1354,7 +1398,8 @@ export async function writeFleetDbService(botId: string, db: FleetDbRecord): Pro
     if (db.replication) ports.push(`${db.replication.hostPort}:5432`);
     if (ports.length > 0) svc.ports = ports;
     else delete svc.ports;
-    if (deployedKey && deployedKey !== 'fleet-postgres') dbPin.renameService(compose, 'fleet-postgres', deployedKey);
+    const key = deployedKey ?? service;
+    if (key && key !== 'fleet-postgres') dbPin.renameService(compose, 'fleet-postgres', key);
     const next = YAML.stringify(compose, { lineWidth: 0 });
     const changed = JSON.stringify(svc) !== JSON.stringify(deployedKey ? deployedServices[deployedKey] : null);
     // A container that is gone is created from the file by the next up; one that exists keeps its old definition until a recreate.

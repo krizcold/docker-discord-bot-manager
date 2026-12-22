@@ -1,0 +1,135 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Client } from '../../src/cli/client';
+import { dispatch } from '../../src/cli/commands';
+import { actionRows } from '../../src/cli/tui/actions';
+import { DatabaseScreen } from '../../src/cli/tui/database';
+import { backupStatusLines, keptOutcome, keptPutBackQuestion, keptSetLine } from '../../src/cli/tui/dbtext';
+import { botList, fake, ok } from './m2-fake';
+import { Session } from '../../src/cli/tui/session';
+import { copyBot, family, mainBot, T0 } from './m4-fake';
+import { TEST_WAIT_MS } from './wait';
+
+const FILE = 'daily-2026-11-14T04-00-00-000Z.dump';
+const B = '/api/bots/b1';
+const PAGE = 400;
+
+async function screen(replies: Array<Record<string, unknown>>, bot = mainBot()) {
+  const f = fake().on('GET', '/api/bots', botList([bot]));
+  const sent: unknown[] = [];
+  const asked: string[] = [];
+  const client = { ...f.client, request: async (method: string, path: string, opts: any) => {
+    if (method === 'POST' && path.startsWith(`${B}/fleet-backups/`)) { sent.push(opts?.body); asked.push(path); return { status: 200, ok: true, body: replies.shift() }; }
+    return f.client.request(method, path, opts);
+  } } as unknown as Client;
+  const session = new Session(f.client, () => T0);
+  await session.refresh();
+  const db = new DatabaseScreen(client, () => {}, 'b1', session as any, { limitMs: 500, timeZone: 'UTC' });
+  (db as any).got.backups = { ok: true, value: { success: true, backups: [{ file: FILE, size: 1, mtime: T0 }] } };
+  const text = () => db.view(100, PAGE).body.join(' ').replace(/\s+/g, ' ');
+  const until = (what: string) => vi.waitFor(() => expect(text() + (db.notice ?? '')).toContain(what), { timeout: TEST_WAIT_MS, interval: 5 });
+  return { db, sent, asked, text, until, keys: () => db.view(100, PAGE).keys };
+}
+const press = (db: DatabaseScreen, input: string, key: Record<string, boolean> = {}) => { db.view(100, PAGE); (db as any).keyIn(input, key, false); };
+
+describe('NM89: the restore asks on the Database screen', () => {
+  it('each question opens a dialog, and its Y sends the restore again with every yes so far', async () => {
+    const q = (kind: string, text: string) => ({ success: false, error: 'stopped', confirm: { kind, text } });
+    const s = await screen([q('set-aside', 'Its volume is set aside.'), q('other-store', 'It comes from another install.'), { success: false, error: 'the end' }]);
+    press(s.db, '', { return: true });
+    await s.until(`Restore "${FILE}"?`);
+    press(s.db, 'y');
+    await s.until('Its volume is set aside.');
+    expect(s.keys()).toContain('Y Set aside and restore');
+    press(s.db, 'y');
+    await s.until('It comes from another install.');
+    press(s.db, 'y');
+    await s.until('the end');
+    expect(s.sent).toEqual([{ file: FILE }, { file: FILE, setAside: true }, { file: FILE, setAside: true, otherStore: true }]);
+  });
+
+  it('a cancel after the volume was set aside says so', async () => {
+    const s = await screen([{ success: false, error: 'stopped', confirm: { kind: 'other-store', text: 'It comes from another install.', cancelled: 'Cancelled: the volume old-1 was set aside.' } }]);
+    press(s.db, '', { return: true });
+    await s.until(`Restore "${FILE}"?`);
+    press(s.db, 'y');
+    await s.until('It comes from another install.');
+    press(s.db, 'n');
+    await s.until('Cancelled: the volume old-1 was set aside.');
+  });
+
+  it('any other key sends nothing more', async () => {
+    const s = await screen([{ success: false, error: 'stopped', confirm: { kind: 'other-store', text: 'It comes from another install.' } }]);
+    press(s.db, '', { return: true });
+    await s.until(`Restore "${FILE}"?`);
+    press(s.db, 'y');
+    await s.until('It comes from another install.');
+    press(s.db, 'n');
+    await s.until('Cancelled: nothing was restored.');
+    expect(s.sent).toHaveLength(1);
+  });
+});
+
+describe('NM89: B makes a backup now', () => {
+  it.each([['main', mainBot()], ['copy', copyBot()]])('%s: the key, the call and the file', async (_n, bot) => {
+    const s = await screen([{ success: true, file: 'hourly-x.dump' }], bot);
+    expect(s.keys()).toContain('B Back up now');
+    press(s.db, 'b');
+    await s.until('Backup made: hourly-x.dump.');
+    expect(s.asked).toEqual([`${B}/fleet-backups/now`]);
+  });
+
+  it('a refusal is shown as the manager says it', async () => {
+    const s = await screen([{ success: false, error: 'The disk is full' }]);
+    press(s.db, 'b');
+    await s.until('The disk is full');
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); });
+  it('dbm bots backup calls the route and exits 1 when it failed', async () => {
+    const calls: string[] = [];
+    const run = async (body: unknown) => {
+      vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+      vi.spyOn(process, 'exit').mockImplementation(((c: number) => { throw new Error(`exit ${c}`); }) as any);
+      const client = { request: async (m: string, p: string) => { calls.push(`${m} ${p}`); return { status: 200, ok: true, body }; } } as unknown as Client;
+      return dispatch(client, ['bots', 'backup', 'b1'], {}).then(() => 'none', (e: Error) => e.message);
+    };
+    expect(await run({ success: true, file: 'hourly-x.dump' })).toBe('exit 0');
+    expect(await run({ success: false, error: 'no' })).toBe('exit 1');
+    expect(calls).toEqual([`POST ${B}/fleet-backups/now`, `POST ${B}/fleet-backups/now`]);
+  });
+});
+
+it('NM89: a database that is down shows with backups off too, and a volume a restore set aside names its reason', () => {
+  const lines = backupStatusLines(family({ enabled: false, down: { since: T0, error: 'port in use' } }) as any, String).map(l => l.text);
+  expect(lines[0]).toContain('could not start it: port in use.');
+  expect(lines.join(' ')).toContain('Backups are off for this bot');
+  expect(keptSetLine({ id: '2026-11-14T10-00-00-000Z', by: 'restore', folder: null, db: { volume: 'v1' } } as any))
+    .toBe('2026-11-14 10:00 UTC, a database that could not start when a restore set it aside: database volume v1');
+});
+
+it('NM89: Put back of a volume that could not start says so before it runs, from its row and from a reverse', async () => {
+  const says = 'could not start when a restore set it aside';
+  const set = (id: string, by: string) => ({ id, by, folder: null, db: { volume: id } });
+  const ask = async (bot: any, label: string) => {
+    const s = await screen([], bot);
+    const row = actionRows('main', {}, bot).find(r => r.label.startsWith(label))!;
+    expect((s.db as any).takeKept(row)).toBe(true);
+    return s.text();
+  };
+  const sets = [set('2026-11-14T10-00-00-000Z', 'restore'), set('2026-11-15T10-00-00-000Z', 'put-back')];
+  const bot = { ...mainBot(), keptSets: sets };
+  expect(await ask(bot, 'Put back the kept data of 2026-11-14')).toContain(says);
+  expect(await ask(bot, 'Put back the kept data of 2026-11-15')).not.toContain(says);
+  const open = { ...bot, keptOp: { op: 'put-back', set: 'x', asideSet: sets[0].id, step: 'swapped', parts: ['db'], lastError: 'e' } };
+  expect(await ask(open, 'Put back the kept data of 2026-11-14 10:00 UTC (reverses')).toContain(says);
+  expect(keptPutBackQuestion('d')).toHaveLength(2);
+});
+
+it('NM89: an answer whose text already holds its warning shows it once', () => {
+  const off = 'Off is not confirmed (the database did not start).';
+  const doing = 'Put back of the kept data of d';
+  const held = keptOutcome('Put back', doing, { ok: true, value: { success: true, text: `The kept data is in use again. ${off}`, warning: off } } as any);
+  expect(held.text).toBe(`The kept data is in use again. ${off}`);
+  const apart = keptOutcome('Put back', doing, { ok: true, value: { success: true, text: 'The kept data is in use again.', warning: off } } as any);
+  expect(apart.text).toBe(`The kept data is in use again. ${off}`);
+});

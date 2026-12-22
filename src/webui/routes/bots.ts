@@ -1658,6 +1658,19 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
+  /** POST /api/bots/:id/fleet-backups/now - A backup of the bot's database at once; held until it ends. */
+  router.post('/:id/fleet-backups/now', async (req: Request, res: Response) => {
+    try {
+      if (!containerManager.getBot(req.params.id)) {
+        res.status(404).json({ success: false, error: 'Bot not found' });
+        return;
+      }
+      res.json(await fleetBackup.backupNow(req.params.id));
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
   /** DELETE /api/bots/:id/fleet-backups/restore-error?at=<the notice's time> - Dismiss the restore notice. */
   router.delete('/:id/fleet-backups/restore-error', (req: Request, res: Response) => {
     if (!containerManager.getBot(req.params.id)) {
@@ -1690,7 +1703,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
    * Runs only while the bot is in Maintenance or Off; stops the other instances on the same database,
    * takes a pre-restore safety dump (refusing the restore if it fails), pg_restores, compares the restored
    * table counts with the dump's counts file, raises the claim numbers, starts the other instances unless
-   * the counts differed. The bot keeps its state.
+   * the counts differed. The bot keeps its state. An answer with `confirm` { kind, text, cancelled } stopped at a question
+   * before any data was replaced (cancelled: what a no leaves, once a volume was set aside): the same request with setAside (the database cannot start, so its volume is set aside) or
+   * otherStore (the dump comes from another install) true goes on.
    */
   router.post('/:id/fleet-backups/restore', async (req: Request, res: Response) => {
     try {
@@ -1700,7 +1715,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const { file } = req.body as { file?: string };
+      const { file, setAside, otherStore } = req.body as { file?: string; setAside?: unknown; otherStore?: unknown };
       if (!file || typeof file !== 'string') {
         res.status(400).json({ success: false, error: 'file is required' });
         return;
@@ -1710,7 +1725,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const result = await fleetBackup.restoreFleetBackup(req.params.id, file);
+      const result = await fleetBackup.restoreFleetBackup(req.params.id, file, { setAside: setAside === true, otherStore: otherStore === true });
       res.json(result.success
         ? {
           success: true,
@@ -1718,7 +1733,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           ...(result.warning ? { warning: result.warning } : {}),
           note: 'The bot stays in its state until you choose Running on its State screen. Then the bot loads the restored data: a process of it that ran before the restore, on this machine or another, restarts itself first. The State screen says whether the bot here confirmed its restart.',
         }
-        : { success: false, error: result.error, steps: result.steps });
+        : { success: false, error: result.error, steps: result.steps, ...(result.confirm ? { confirm: result.confirm } : {}) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

@@ -372,10 +372,11 @@ export function setDefinitionLabel(svc: any, version: number): void {
 }
 
 /** A database record leaving use, as a kept set stores it: without the fields that describe one running container. */
-export function keptRecord<T extends { restartOwed?: string; definitionVersion?: number }>(rec: T): T {
+export function keptRecord<T extends { restartOwed?: string; definitionVersion?: number; noStart?: true }>(rec: T): T {
   // The same object, not a copy: the ciphertext of a secret whose key was lost follows its record by identity (saveMovingStash).
   delete rec.restartOwed;
   delete rec.definitionVersion;
+  delete rec.noStart;
   return rec;
 }
 

@@ -23,6 +23,7 @@ import { keptRecord } from './dbImagePin';
 import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import { checkDumpInThrowaway, THROWAWAY_LABEL, Verdict } from './backupCheck';
 import { backupDir, parseDfFreeKb, stampOf, validateDumpMeta } from './backupFiles';
+import { endsAtEveryStart } from './setAside';
 import { generationBefore, GenRow, joinOwedText, parseRestoreState, RESTORE_STATE_READ, RestoreState } from './switchSql';
 import { InstanceConfig, KeptDataSet, KeptOpRecord, KeptStep } from '../types';
 
@@ -53,6 +54,8 @@ export const KEPT_TEXT = {
   // Admission
   aOff: `${NEW_START} needs the bot Off: choose Off on its State screen first${NOTHING}`,
   aUnsettled: (lastError: string) => `The bot's change to Off is not confirmed yet (${lastError}), so its database may still be in use${NOTHING}`,
+  noStartBack: (date: string) => `This database could not start when a restore set it aside; Put back of the kept data of ${date} returns to the database used before. If that is refused while this one is still trying to start, wait a few minutes and press it again.`,
+  pDownUnknown: (lastError: string, container: string) => `The bot's change to Off is not confirmed yet (${lastError}), and the manager can't confirm that its database is stopped, because docker did not say whether the container ${container} runs${NOTHING}; try again in a moment`,
   aRuns: `The bot's container runs although its State is Off; choose Off again to stop it${NOTHING}`,
   aJson: `This bot keeps its data in files and uses no database, so there is no database to start again${NOTHING}`,
   aNoFile: `This app does not declare the file its maintenance state is saved in, so the manager cannot make its next start a maintenance boot${NOTHING}`,
@@ -76,7 +79,7 @@ export const KEPT_TEXT = {
   aGenDown: `The bot's database is not running, so its main generation cannot be read; choose Off again, which starts it alone${NOTHING}`,
   aRecord: (err: string) => `${NEW_START} was not recorded, so nothing was changed: ${err}`,
   aNaAdmin: `The bot's Off is not confirmed, and its database now has a ${dbLogin.MANAGER_DB_ROLE} role that is a superuser and can log in; choose Off again, which uses it to block the bot's login${NOTHING}`,
-  aNaAdminPlain: `The bot's Off is not confirmed, and its database now has a ${dbLogin.MANAGER_DB_ROLE} role that cannot log in or is not a superuser, so the manager cannot use it to block the bot's login; ${NEW_START} and Put back accept an unconfirmed Off only on a database with no ${dbLogin.MANAGER_DB_ROLE} role. Make ${dbLogin.MANAGER_DB_ROLE} a superuser that can log in, or remove it, then choose Off again${NOTHING}`,
+  aNaAdminPlain: `The bot's Off is not confirmed, and its database now has a ${dbLogin.MANAGER_DB_ROLE} role that cannot log in or is not a superuser, so the manager cannot use it to block the bot's login; ${NEW_START} and Put back accept an unconfirmed Off of a running database only when it has no ${dbLogin.MANAGER_DB_ROLE} role. Make ${dbLogin.MANAGER_DB_ROLE} a superuser that can log in, or remove it, then choose Off again${NOTHING}`,
   aNaSessions: (user: string, a: number, b: number) => `${NA_LEAD}, and two reads one second apart found open sessions of the bot's role ${user} on the database (${a}, then ${b}). The manager does not end them; try again once they are closed${NOTHING}`,
   aNaStandby: `${NA_LEAD}, and the database runs in recovery as a live copy, so the manager does not stop it as this bot's main${NOTHING}`,
   aNaNotSuper: (user: string) => `${NA_LEAD}, and the bot's role ${user} is not a superuser of that database, so the manager does not read the database as that role${NOTHING}`,
@@ -167,6 +170,7 @@ export const KEPT_TEXT = {
   xDisk: (freeMb: number, needMb: number) => `The disk that holds Docker's volumes has ${freeMb} MB free, and a scratch copy of the kept database needs ${needMb} MB (its size, plus 1 GB kept free for the live database); nothing was deleted`,
   xDump: (err: string): string => `${KEPT_TEXT.xDumpFailed(err)} Run Delete again, or Keep it.`,
   xDumpFailed: (err: string) => `The dump of the kept database failed (${err}), so nothing was deleted.`,
+  xNoStart: (v: string, err: string) => `The volume ${v} cannot be dumped because its database does not start (${err}), so nothing was deleted and the volume ${v} stays on the disk. If nothing in it is needed any more, choose Keep it, remove the volume in a shell with docker volume rm ${v}, which deletes its data for good, then use Delete again, which takes it off the list.`,
   xNoWork: (v: string) => ` The database has no ${dbLogin.WORK_LOGIN} login: it was made before the manager's own logins existed, so the manager cannot dump it, and it stays under Kept data. To remove it by hand without changing it: choose Keep it, copy the volume ${v} to a new volume (mounting ${v} read-only), start Postgres on the copy only, dump the copy as the database's own superuser and check that dump, then remove the volume with docker volume rm ${v}; Delete then removes the rest of this kept data after its own checks.`,
   xCheck: (file: string, reason: string) => `The dump ${file} did not restore cleanly in a throwaway database (${reason}), so nothing was deleted; the dump stays with the backups`,
   xArchive: (err: string) => `The kept folder could not be archived (${err}), so nothing was deleted`,
@@ -345,6 +349,24 @@ function switchWord(inst: InstanceConfig): 'hand-over' | 'push' | 'receive' | 't
  */
 export type NoAdminGate = { open: KeptOpRecord } | { database: boolean };
 
+/** The way back from a database in use that could not start when a restore set it aside: the newest kept set that holds another database, or null. */
+function noStartBack(inst: InstanceConfig | null | undefined): string | null {
+  const db = inst?.fleetDb;
+  if (!db?.noStart) return null;
+  const newest = (inst!.keptSets || [])
+    .filter(s => s.db && s.db.volume !== db.volume)
+    .sort((a, b) => b.keptAt.localeCompare(a.keptAt))
+    .find(s => dockerClient.volumeState(s.db!.volume) !== 'absent');
+  return newest ? KEPT_TEXT.noStartBack(keptDate(newest.id)) : null;
+}
+
+/** The text of an Off that is not confirmed, with that way back after it when there is one. */
+function withWayBack(botId: string, text: string): { text: string; warning: string } {
+  const back = noStartBack(containerManager.getBot(botId));
+  const full = back ? `${text}${/[.!?]$/.test(text) ? '' : '.'} ${back}` : text;
+  return { text: full, warning: full };
+}
+
 /**
  * A6 to A8: the Off order settled (unless `skipSettled`), or unsettled only for the missing dbm_admin under `na`, and
  * the app stopped. A pass answers `na`: the Off's orderedAt when a fresh press passed by Invariant A, else null.
@@ -355,7 +377,7 @@ async function offAndStopped(botId: string, inst: InstanceConfig, skipSettled: b
   let admitted: string | null = null;
   if (!skipSettled && !m.settled) {
     const accepted = !!na && maintenance.noAdminOff(m) && ('open' in na ? na.open.noAdminOff === m.orderedAt : na.database);
-    if (!accepted) return { status: 409, error: KEPT_TEXT.aUnsettled(m.lastError || 'the order has not finished') };
+    if (!accepted) return { status: 409, error: withWayBack(botId, KEPT_TEXT.aUnsettled(m.lastError || 'the order has not finished')).text };
     if (!('open' in na!)) admitted = m.orderedAt;
   }
   const app = await containerManager.appContainerRunning(botId);
@@ -881,6 +903,9 @@ async function upMountReason(container: string, volume: string, mount: container
   return lead + KEPT_TEXT.nUpNotStopped(container, stop.error, unknown ? 'unread' : started ? 'started' : 'found', remove);
 }
 
+/** What a restore that sets a damaged volume aside (setAside.ts) reads and checks as Start on a new database does. */
+export const keptTools = { storedEnv, urlRefusal, sharersRefusal, upMountReason };
+
 /** The forward run from the step after the record's (3.3); every step reads its effect first, so a resume repeats none. */
 async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnswer> {
   let rec = a.record;
@@ -1330,8 +1355,8 @@ async function settleOff(botId: string, rec: KeptOpRecord): Promise<{ text: stri
   const db = storeKind(rec.parts) === 'db' ? containerManager.getBot(botId)?.fleetDb : undefined;
   if (db) dbLogin.forgetManagerRole(db.containerName);
   const r = await maintenance.runOrderInOp(botId, 'off', rec.offMessage, PUT_BACK_OP);
-  if ('refused' in r) return { text: KEPT_TEXT.pOrderRefused(r.error), warning: KEPT_TEXT.pOrderRefused(r.error) };
-  return r.settled ? { text: r.text } : { text: r.text, warning: r.text };
+  if ('refused' in r) return withWayBack(botId, KEPT_TEXT.pOrderRefused(r.error));
+  return r.settled ? { text: r.text } : withWayBack(botId, r.text);
 }
 
 /** The Off order's outcome as the record holds it, for a resume that finds P7 already run. */
@@ -1339,18 +1364,17 @@ function offAsRecorded(botId: string): { text: string; warning?: string } {
   const inst = containerManager.getBot(botId);
   const m = inst ? maintenance.maintenanceOf(inst) : null;
   if (m?.state === 'off' && m.settled) return { text: 'Off is confirmed.' };
-  const text = `Off is not confirmed${m?.lastError ? ` (${m.lastError})` : ''}.`;
-  return { text, warning: text };
+  return withWayBack(botId, `Off is not confirmed${m?.lastError ? ` (${m.lastError})` : ''}.`);
 }
 
-type PutBackPlan = { restoreId: string; asideId: string; inDir: string; outDir: string; mode: 'back' | 'undo' };
+type PutBackPlan = { restoreId: string; asideId: string; inDir: string; outDir: string; mode: 'back' | 'undo'; asideBy?: KeptDataSet['by'] };
 
 /** P3's swap, from the instance as stored: the set `restoreId` comes into use, what was in use becomes `asideId`. */
 function putBackSwap(inst: InstanceConfig, plan: PutBackPlan, kind: StoreKind, folder: boolean): containerManager.KeptSwap {
   const set = (inst.keptSets || []).find(s => s.id === plan.restoreId);
   if (!set) throw new Error(`the kept data ${plan.restoreId} is no longer recorded`);
   const add: KeptDataSet = {
-    id: plan.asideId, keptAt: new Date(Date.now()).toISOString(), by: 'put-back', folder: folder ? plan.outDir : null,
+    id: plan.asideId, keptAt: new Date(Date.now()).toISOString(), by: plan.asideBy ?? (kind === 'db' && inst.fleetDb?.noStart ? 'restore' : 'put-back'), folder: folder ? plan.outDir : null,
     ...(kind === 'db' && inst.fleetDb ? { db: keptRecord(inst.fleetDb) } : {}),
     ...(kind === 'db' && inst.fleetRestoreError ? { restoreNotice: inst.fleetRestoreError } : {}),
     ...(kind === 'copy' && inst.fleetDbReplica ? { copy: keptRecord(inst.fleetDbReplica) } : {}),
@@ -1358,6 +1382,7 @@ function putBackSwap(inst: InstanceConfig, plan: PutBackPlan, kind: StoreKind, f
   };
   const swap: containerManager.KeptSwap = { add, remove: set.id };
   if (kind === 'db') {
+    if (set.db && set.by === 'restore') set.db.noStart = true;
     swap.fleetDb = set.db ?? null;
     swap.fleetRestoreError = set.restoreNotice ?? null;
   }
@@ -1623,13 +1648,21 @@ function runReverse(botId: string, rec: KeptOpRecord): Promise<KeptAnswer> {
   if (rec.step === 'recorded' && !forwardSwapped) return undoNothing(botId, rec);
   return runPutBack(botId, rec, rec.op === 'new-start'
     ? { restoreId: rec.set, asideId: `${rec.stamp}-new`, inDir: rec.outDir, outDir: rec.inDir, mode: 'undo' }
-    : { restoreId: rec.asideSet ?? '', asideId: rec.set, inDir: rec.outDir, outDir: rec.inDir, mode: 'undo' });
+    : { restoreId: rec.asideSet ?? '', asideId: rec.set, inDir: rec.outDir, outDir: rec.inDir, mode: 'undo', asideBy: rec.setBy });
 }
 
 /** NA-b: the instance's kind, from the stored env as admission reads it, is 'database'; an unreadable store answers false. */
 function mainKind(inst: InstanceConfig): boolean {
   const read = storedEnv(inst);
   return !('error' in read) && maintenance.maintenanceKind(inst, read.env) === 'database';
+}
+
+/** Whether the managed database in use accepts no write now: its container is stopped, or ends at every start. Null when docker did not say. */
+async function takesNoWrite(inst: InstanceConfig): Promise<boolean | null> {
+  const db = inst.fleetDb;
+  if (!db || !mainKind(inst)) return false;
+  const running = await dbLogin.sidecarRunning(db.containerName);
+  return running === null ? null : !running || endsAtEveryStart(db);
 }
 
 type PutBackAdmission = { ok: true; slot: boolean; run: () => Promise<KeptAnswer> } | { ok: false; answer: KeptAnswer };
@@ -1674,9 +1707,16 @@ async function admitPutBack(botId: string, setId: string, reverse: boolean): Pro
 
 async function admitPutBackClaimed(botId: string, inst: InstanceConfig, open: KeptOpRecord | null, set: KeptDataSet | undefined,
   mode: 'fresh' | 'undo' | 'reverse' | 'resume', parts: KeptOpRecord['parts']): Promise<PutBackAdmission> {
-  const skipSettled = mode === 'undo' || mode === 'reverse' || (mode === 'resume' && putBackReached(open!.step, 'db-in'));
+  // The database a restore made after a set-aside holds none of the bot's data, before the swap in use and after it kept.
+  const emptyInUse = parts.includes('db') && (inst.fleetRestoreError?.aside === true
+    || (mode === 'resume' && !!inst.keptSets?.some(s => s.id === open!.asideSet && s.restoreNotice?.aside === true)));
+  const skipSettled = emptyInUse || mode === 'undo' || mode === 'reverse' || (mode === 'resume' && putBackReached(open!.step, 'db-in'));
   const na: NoAdminGate | undefined = skipSettled ? undefined : open ? { open } : { database: mainKind(inst) };
-  const off = await offAndStopped(botId, inst, skipSettled, KEPT_TEXT.pOff, na);
+  const m = maintenance.maintenanceOf(inst);
+  const down = !skipSettled && m.state === 'off' && !m.settled ? await takesNoWrite(inst) : false;
+  const off = down === null && !maintenance.noAdminOff(m)
+    ? { status: 409, error: KEPT_TEXT.pDownUnknown(m.lastError || 'the order has not finished', inst.fleetDb!.containerName) }
+    : await offAndStopped(botId, inst, skipSettled || down === true, KEPT_TEXT.pOff, na);
   if ('runs' in off) {
     if (!open) return noPut(409, KEPT_TEXT.aRuns);
     return { ok: false, answer: { success: false, status: 409, open: true, error: recordOpenText(open, await appRunsText(inst)) } };
@@ -1764,7 +1804,7 @@ async function admitPutBackClaimed(botId: string, inst: InstanceConfig, open: Ke
   }
   if ((fresh.keptSets || []).some(x => x.id === stamp)) return noPut(409, KEPT_TEXT.pNamesSet(stamp));
   const record: KeptOpRecord = {
-    op: 'put-back', set: kept.id, asideSet: stamp, stamp, startedAt: new Date(at).toISOString(), parts,
+    op: 'put-back', set: kept.id, setBy: kept.by, asideSet: stamp, stamp, startedAt: new Date(at).toISOString(), parts,
     dataDir, outDir, inDir: kept.folder ?? '', offMessage: maintenance.maintenanceOf(fresh).message,
     sharers: kept.db ? fleetBackup.databaseSharers(fresh, url).filter(b => b.id !== botId).map(b => b.id) : [],
     step: 'recorded',
@@ -1967,7 +2007,7 @@ async function scratchCopy(botId: string, volume: string, n: ReturnType<typeof k
 }
 
 /** X2: the scratch copy started with no network and dumped; the file, or the failure text. */
-async function scratchDump(inst: InstanceConfig, store: { user?: string; db?: string; volume: string }, family: 'main' | 'copy', n: ReturnType<typeof keptScratchNames>): Promise<{ file: string } | { error: string }> {
+async function scratchDump(inst: InstanceConfig, store: { user?: string; db?: string; volume: string }, family: 'main' | 'copy', n: ReturnType<typeof keptScratchNames>, by: KeptDataSet['by']): Promise<{ file: string } | { error: string }> {
   if (!store.user || !store.db) return { error: KEPT_TEXT.xDump('the kept record names no database or login to dump') };
   const label = `${THROWAWAY_LABEL}=${inst.id}`;
   const started = await runTool('docker', ['run', '-d', '--name', n.scratch, '--label', label, '--network', 'none',
@@ -1979,7 +2019,10 @@ async function scratchDump(inst: InstanceConfig, store: { user?: string; db?: st
     if (i > 0) await new Promise(r => setTimeout(r, KEPT_TIMING.pollMs));
     ready = (await runTool('docker', ['exec', n.scratch, 'pg_isready', '-h', '127.0.0.1', '-q'], KEPT_TIMING.dockerMs)).ok;
   }
-  if (!ready) return { error: KEPT_TEXT.xDump(`the scratch copy did not accept connections within ${Math.round(KEPT_TIMING.readyMs / 1000)} s`) };
+  if (!ready) {
+    const why = `the scratch copy did not accept connections within ${Math.round(KEPT_TIMING.readyMs / 1000)} s`;
+    return { error: by === 'restore' ? KEPT_TEXT.xNoStart(store.volume, why) : KEPT_TEXT.xDump(why) };
+  }
   const dumped = await fleetBackup.dumpKeptDatabase(inst, { containerName: n.scratch, user: store.user, db: store.db }, family, family === 'copy' ? 'copy-pre-delete-' : 'pre-delete-');
   if (dumped.success) return { file: dumped.file };
   return { error: dbLogin.missingLogin(dumped.error) === dbLogin.WORK_LOGIN ? KEPT_TEXT.xDumpFailed(dumped.error) + KEPT_TEXT.xNoWork(store.volume) : KEPT_TEXT.xDump(dumped.error) };
@@ -2067,7 +2110,7 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
       }
       const saved = s.save('copy-made');
       if (saved) return saved;
-      const dumped = await scratchDump(first, store, volumePart === 'copy' ? 'copy' : 'main', n);
+      const dumped = await scratchDump(first, store, volumePart === 'copy' ? 'copy' : 'main', n, set.by);
       if ('error' in dumped) {
         const left = await removeScratch(n, false);
         if (left) console.warn(`[KeptData] ${label}: the scratch copy ${n.scratch} could not be removed (${left}); the next Delete removes it first`);

@@ -39,6 +39,8 @@ import {
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import * as maintenance from './maintenance';
+import { databaseDown, watchDatabase, watchTiming } from './dbWatch';
+import { clearRecordedStore, DumpStore, RecordedStore, recordedStore, sameStore, StoreIdReader } from './storeIdentity';
 import { busy, destroyLaneWayOut, FENCE_HBA_COUNT_SQL, HAND_LIFT, NEEDS_RUNNING, FENCE_HBA_OWNER_SQL, FENCE_OWNER_FILE, FENCE_OWNER_FILE_SQL, FENCE_OWNER_TAG, FenceLane, fenceOwnerLane, fenceOwnerText, parseFenceOwner, WRITE_FENCE_MARK } from './fleetBackupGuards';
 
 const TICK_INTERVAL_MS = 60 * 1000; // 1 minute
@@ -181,16 +183,31 @@ function carriedStuckText(entry: StuckEntry): string {
 
 type RestoreNotice = FleetRestoreNotice;
 type AsWas = FleetRestoreNotice['asWas'];
-type NoticeExtra = Pick<FleetRestoreNotice, 'asWas' | 'beforeDrop' | 'ends'>;
-const extraOf = (extra: NoticeExtra): NoticeExtra => ({ ...(extra.asWas ? { asWas: extra.asWas } : {}), ...(extra.beforeDrop ? { beforeDrop: true as const } : {}), ...(extra.ends ? { ends: extra.ends } : {}) });
+type NoticeExtra = Pick<FleetRestoreNotice, 'asWas' | 'beforeDrop' | 'ends' | 'aside'>;
+const extraOf = (extra: NoticeExtra): NoticeExtra => ({ ...(extra.asWas ? { asWas: extra.asWas } : {}), ...(extra.beforeDrop ? { beforeDrop: true as const } : {}), ...(extra.ends ? { ends: extra.ends } : {}), ...(extra.aside ? { aside: true as const } : {}) });
 
-/** The notice's text as shown: with ends, the ending that fits whether the push is still recorded as not finished now. */
+/** Whether a set under Kept data still holds this database volume. */
+export const volumeKept = (inst: InstanceConfig | null | undefined, volume: string): boolean => !!inst?.keptSets?.some(s => s.db?.volume === volume);
+
+/** The offer to put the kept data back, while a kept set holds a database other than an empty one a restore made after a set-aside. */
+export const orPutBack = (inst: InstanceConfig | null | undefined): string => (inst?.keptSets?.some(s => s.db && s.restoreNotice?.aside !== true) ? ', or put the kept data back' : '');
+
+/** The volumes the notice's text says are under Kept data that no kept set holds any more. */
+function noticeGone(botId: string, notice: RestoreNotice, text: string): string {
+  const inst = containerManager.getBot(botId);
+  const gone = [notice.asWas?.kept, notice.asWas?.partial].flatMap(v => (v && !volumeKept(inst, v)
+    && (text.includes(`${v} under Kept data`) || text.includes(`${v} was set aside under Kept data`))
+    && !text.includes(`The volume ${v} is no longer under Kept data`) ? [`. The volume ${v} is no longer under Kept data`] : [])).join('');
+  return gone && notice.aside && !orPutBack(inst) ? `${gone}, and no kept database is left to put back: restore a dump` : gone;
+}
+
+/** The notice's text as shown: with ends, the ending that fits whether the push is still recorded as not finished now; then the volumes it names that left Kept data. */
 function noticeText(botId: string, notice: RestoreNotice): string {
-  if (!notice.ends) return notice.text;
   const unsaved = notice.text.endsWith(UNSAVED_MARK);
   const body = unsaved ? notice.text.slice(0, -UNSAVED_MARK.length) : notice.text;
   const still = !!containerManager.getBot(botId)?.fleetDb?.pushBroken;
-  return `${body}. ${still ? notice.ends.still : notice.ends.cleared}${unsaved ? UNSAVED_MARK : ''}`;
+  const full = notice.ends ? `${body}. ${still ? notice.ends.still : notice.ends.cleared}` : body;
+  return `${full}${noticeGone(botId, notice, full)}${unsaved ? UNSAVED_MARK : ''}`;
 }
 
 /** The restore notice's text: a restore that has not finished, or did not end with its fence lifted. */
@@ -215,6 +232,7 @@ export function dismissShownRestoreNotice(botId: string, at: string): { dismisse
   const notice = restoreNotice(botId);
   if (!notice) return { dismissed: false };
   if (notice.at && notice.at !== at) return { dismissed: false, error: 'A newer restore notice replaced the one shown, so it was kept; read it, then dismiss it again' };
+  if (notice.aside) return { dismissed: false, error: "This notice stays until a dump is restored, because the new database holds none of the bot's data: restore a dump" + orPutBack(containerManager.getBot(botId)) };
   return { dismissed: dismissFleetRestoreError(botId) };
 }
 
@@ -276,6 +294,23 @@ const UNSAVED_MARK = ' (this notice is not saved and a manager restart drops it)
 function setRestoreError(botId: string, file: string, reason: string, consequence: string, asWas: AsWas, lane = false): void {
   const again = lane ? `press Run the main here again, which restores ${file} again, before the bot relies on it` : 'restore a dump again before the bot relies on it';
   keepNotice(botId, file, `Restore of ${file} failed: ${reason}. ${consequence}; ${again}`, true, { asWas });
+}
+
+/** The notice when it is of a restore that did not finish; one written before any drop and naming no dump left the database as it was. */
+export const unfinishedRestore = (notice: RestoreNotice | null | undefined): RestoreNotice | null =>
+  (notice && notice.doubt !== false && !(notice.beforeDrop && !notice.asWas) ? notice : null);
+
+/** What a volume set aside holds, or held when it is no longer under Kept data. */
+const keptHolds = (inst: InstanceConfig | null | undefined, volume: string, what: string): string => (volumeKept(inst, volume)
+  ? `the volume ${volume} under Kept data holds ${what}, which could not start`
+  : `the volume ${volume} held ${what}, which could not start, and is no longer under Kept data`);
+
+/** What holds the database as it was before the restore the record names. */
+export function asWasText(was: NonNullable<AsWas>, inst: InstanceConfig | null | undefined): string {
+  if (was.dump) return `the pre-restore dump ${was.dump} holds the database as it was before the restore of ${was.file}`;
+  if (was.kept) return keptHolds(inst, was.kept, `the database as it was before the restore of ${was.file}`);
+  if (was.dump === null) return `there was no database before the restore of ${was.file}`;
+  return `the manager has no record of which dump holds the database as it was before the restore of ${was.file}`;
 }
 
 /** Whether the shown restore notice names this dump and was written past the restore's drop of the database. */
@@ -1356,7 +1391,7 @@ function deleteDumps(botId: string, label: string, victims: string[]): string[] 
  * the other (backupFiles.strayTrimVictims); the family's last good dump is kept while the backed-up family has none.
  */
 function trimStrayFamily(instance: InstanceConfig): void {
-  if (!effectiveFleetBackup(instance).enabled) return;
+  if (!effectiveFleetBackup(instance).enabled || newDatabaseWait(instance)) return;
   const now = Date.now();
   if (strayTrimSlots.get(instance.id) === hourSlot(now)) return;
   if (busy.has(instance.id) || containerManager.isShuttingDown()) return;
@@ -1648,12 +1683,21 @@ ${dumpErr}`);
 const FAMILIES: BackupFamily[] = ['main', 'copy'];
 
 /** What the scheduler does with a family: nothing held, held and skipped, held and failing before a dump, or dumped. */
-type FamilyPlan = { skip: 'scope' | 'seed' | 'kept' } | { error: string } | { target: DumpTarget };
+type FamilyPlan = { skip: 'scope' | 'seed' | 'kept' | 'aside' | 'notice' } | { error: string } | { target: DumpTarget };
+
+/** A restore put a new database in the place of one that could not start: 'aside' while it is empty, 'notice' while a restore into it did not end clean. */
+function newDatabaseWait(instance: InstanceConfig): 'aside' | 'notice' | null {
+  const notice = restoreNotice(instance.id);
+  if (notice?.aside === true) return 'aside';
+  return (notice?.asWas?.kept ?? notice?.asWas?.partial) !== undefined ? 'notice' : null;
+}
 
 function familyPlan(instance: InstanceConfig, family: BackupFamily): FamilyPlan | null {
   if (family === 'main') {
     if (!instance.fleetDb) return null;
     if (containerManager.keptOpOpen(instance)) return { skip: 'kept' };
+    const wait = newDatabaseWait(instance);
+    if (wait) return { skip: wait };
     // A broken store cannot verify scope, and the dumps HAVE stopped: that counts as failing.
     const scope = backupScopeUnverifiable(instance);
     if (scope.corrupt) return { error: 'the env store cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read), so the scheduled dump cannot verify its scope' };
@@ -1668,6 +1712,54 @@ function familyPlan(instance: InstanceConfig, family: BackupFamily): FamilyPlan 
   if (seed && seed.parked !== true) return { skip: 'seed' };
   if (!rec.user || !rec.db) return { error: 'the standby record has no database identity, so no scheduled dump of this copy ran' };
   return { target: { containerName: rec.containerName, user: rec.user, db: rec.db } };
+}
+
+export type BackupNow = { success: true; file: string } | { success: false; error: string };
+
+/** Why no backup of a family runs on request, by what the schedule skips it for. */
+const NO_BACKUP: Record<'scope' | 'seed' | 'kept' | 'aside' | 'notice', string> = {
+  scope: "The stored Database URL does not point at the database this manager provisioned, so the manager takes no backup of it",
+  seed: 'A seed of this copy is running; its backups start after it finishes',
+  kept: "This bot's Start on a new database or Put back did not finish; finish it on the Database screen first",
+  aside: "Backups wait until a dump is restored into the new database, which does not hold the bot's data yet",
+  notice: 'Backups wait while the notice of the last restore stands: restore a dump again, or dismiss the notice to keep the database as it is now',
+};
+
+/**
+ * One backup at once: the schedule's own dump under the slot and checks a scheduled one takes, named as the one that is
+ * due or as another hourly one, whether the schedule is on or off. A failed one leaves this hour to the schedule.
+ */
+export async function backupNow(botId: string): Promise<BackupNow> {
+  const no = (error: string): BackupNow => ({ success: false, error: `${error}. No backup was made` });
+  if (containerManager.isShuttingDown()) return { success: false, error: containerManager.SHUTDOWN_REFUSAL };
+  const instance = containerManager.getBot(botId);
+  if (!instance) return no('Bot not found');
+  const family: BackupFamily = instance.fleetDb ? 'main' : 'copy';
+  const plan = familyPlan(instance, family);
+  if (!plan) return no('This manager holds no database of this bot');
+  if ('skip' in plan) return no(NO_BACKUP[plan.skip]);
+  if ('error' in plan) return no(scrubbed(botId, plan.error));
+  if (busy.has(botId)) return no('A backup, a restore or another operation on this database is in progress; wait for it to finish');
+  const now = Date.now();
+  const key = familyKey(botId, family);
+  let kind: ScheduledKind;
+  try {
+    kind = dumpDue(readFolder(botId), family, now, effectiveFleetBackup(instance).hour) ?? 'hourly';
+  } catch (err) {
+    return no(err instanceof Error ? err.message : String(err));
+  }
+  const attempted = attemptedSlots.get(key);
+  busy.add(botId);
+  let result: DumpResult | null;
+  try {
+    result = await runFamilyDump(instance, family, plan.target, kind, now);
+  } finally {
+    busy.delete(botId);
+  }
+  if (result?.success && result.file) return { success: true, file: result.file };
+  if (attempted === undefined) attemptedSlots.delete(key);
+  else attemptedSlots.set(key, attempted);
+  return { success: false, error: result ? `The backup failed: ${scrubbed(botId, result.error || 'unknown error')}` : 'The database container is not running, so no backup was made' };
 }
 
 /** The scheduled dump of one family when one is due; the seed check, the due check and the slot claim share one synchronous segment. */
@@ -1701,25 +1793,26 @@ async function scheduledDump(instance: InstanceConfig, family: BackupFamily): Pr
   }
 }
 
-async function runFamilyDump(instance: InstanceConfig, family: BackupFamily, target: DumpTarget, due: ScheduledKind, now: number): Promise<void> {
+/** The dump of one family with its log line, last error and trim; null when its database is stopped. */
+async function runFamilyDump(instance: InstanceConfig, family: BackupFamily, target: DumpTarget, due: ScheduledKind, now: number): Promise<DumpResult | null> {
   const key = familyKey(instance.id, family);
   const label = backupCheck.familyText(instance, family);
   const state = await containerState(target.containerName);
   if (state.running === false) {
     pausedAt.set(key, now);
     pausedNow.add(key);
-    return;
+    return null;
   }
   pausedNow.delete(key);
   attemptedSlots.set(key, hourSlot(now));
   let written: string | null = null;
-  const result = state.running === null
+  const result: DumpResult = state.running === null
     ? { success: false, error: dbDownText(state, '') }
     : await dumpDatabase(instance, target, dumpFileName(family, due, now), family, due, now);
   if (result.success && result.file) {
     written = result.file;
     lastErrors.delete(key);
-    if ('meta' in result && result.meta) dataAtCache.set(result.file, result.meta.dataAt);
+    if (result.meta) dataAtCache.set(result.file, result.meta.dataAt);
     console.log(`[FleetBackup] Dumped ${label} -> ${result.file}`);
   } else {
     const error = scrubbed(instance.id, result.error || 'unknown error');
@@ -1729,6 +1822,7 @@ async function runFamilyDump(instance: InstanceConfig, family: BackupFamily, tar
   // The trim runs after a failed attempt too, so a disk filled by aging dumps frees itself; it waits while backups are off.
   const fresh = containerManager.getBot(instance.id);
   if (fresh && effectiveFleetBackup(fresh).enabled) trimFamily(fresh, family, written);
+  return result;
 }
 
 /** The newest scheduled dump of the family when its daily test restore is due; null when none is. */
@@ -1839,7 +1933,16 @@ function alertConditions(instance: InstanceConfig, now: number): backupCheck.Ale
     if (last?.result === 'running' || last?.result === 'interrupted') conditions.push({ family, kind: 'test', on: !!held, text: held?.text ?? '' });
     else conditions.push({ family, kind: 'test', on: last?.result === 'failed', text: last ? testAlertText(instance, family, last) : '' });
   }
+  // A start tried again after a manager restart keeps the alert that stood, so the owner is not told twice.
+  const down = databaseDown(instance.id);
+  const held = standing['main:down'];
+  if (down?.error) conditions.push({ family: 'main', kind: 'down', on: true, text: downAlertText(instance, down.since, down.error) });
+  else if (down && held) conditions.push({ family: 'main', kind: 'down', on: true, text: held.text });
   return conditions;
+}
+
+function downAlertText(instance: InstanceConfig, since: number, error: string): string {
+  return `${backupCheck.familyText(instance, 'main')} has not run since ${utcText(since)} while the bot runs, and the manager could not start it: ${scrubbed(instance.id, error)}. It tries again every ${watchTiming.retryMs / 60_000} minutes; its Database screen has the details.`;
 }
 
 async function runFleetBackupTick(): Promise<void> {
@@ -1848,6 +1951,9 @@ async function runFleetBackupTick(): Promise<void> {
   if (stuckLoadPending) loadStuckFences();
   await reprobeStuckFences();
   const ids = containerManager.getAllBots().map(b => b.id);
+  for (const id of ids) {
+    if (!containerManager.isShuttingDown()) await watchDatabase(id, isFleetBackupScoped);
+  }
   const first = ids.length > 0 ? dumpRotation++ % ids.length : 0;
   for (const id of [...ids.slice(first), ...ids.slice(0, first)]) {
     for (const family of FAMILIES) {
@@ -1869,9 +1975,11 @@ async function runFleetBackupTick(): Promise<void> {
 export type FamilyStatus = {
   family: BackupFamily; role: string; enabled: boolean; hour: number; paused: boolean;
   lastFile: string | null; lastAt: number | null; dataAt: number | null; lastError: string | null; failingSince: number | null; listError: string | null;
-  /** Why the scheduler takes no dump of this family now: out of scope, its seed runs, or a kept-data record is open. */
-  skip: 'scope' | 'seed' | 'kept' | null;
-  test: FleetBackupTestRecord | null; alerts: { dumps: FleetBackupAlert | null; test: FleetBackupAlert | null };
+  /** Why the scheduler takes no dump of this family now: out of scope, its seed runs, a kept-data record is open, or a restore's new database waits for a dump. */
+  skip: 'scope' | 'seed' | 'kept' | 'aside' | 'notice' | null;
+  test: FleetBackupTestRecord | null; alerts: { dumps: FleetBackupAlert | null; test: FleetBackupAlert | null; down: FleetBackupAlert | null };
+  /** The main's database does not run while the bot does, since when, and why the manager could not start it. */
+  down: { since: number; error: string | null } | null;
 };
 
 function copyDataAt(botId: string, file: string): number | null {
@@ -1892,6 +2000,7 @@ export function fleetBackupStatus(instance: InstanceConfig): {
     listError = `${err instanceof Error ? err.message : err}, so the last backup cannot be named`;
   }
   const alerts = backupCheck.currentAlerts(instance.id);
+  const down = databaseDown(instance.id);
   const family = (f: BackupFamily): FamilyStatus | null => {
     const plan = familyPlan(instance, f);
     if (!plan) return null;
@@ -1903,7 +2012,8 @@ export function fleetBackupStatus(instance: InstanceConfig): {
       lastFile: newest?.file ?? null, lastAt: newest?.stamp ?? null, dataAt: f === 'copy' && newest ? copyDataAt(instance.id, newest.file) : null,
       lastError: lastErrors.get(key) ?? null, failingSince: dumps ? failingBaseline(instance, f, names) : null, listError,
       skip: 'skip' in plan ? plan.skip : null,
-      test: backupCheck.currentTests(instance, f).last ?? null, alerts: { dumps, test: alerts[`${f}:test`] ?? null },
+      test: backupCheck.currentTests(instance, f).last ?? null, alerts: { dumps, test: alerts[`${f}:test`] ?? null, down: alerts[`${f}:down`] ?? null },
+      down: f === 'main' && down ? { since: down.since, error: down.error === null ? null : scrubbed(instance.id, down.error) } : null,
     };
   };
   return {
@@ -2460,7 +2570,7 @@ export function readArchiveCounts(containerName: string, dumpPath: string): Prom
 }
 
 /** `pg_restore <args> -f -` in the sidecar with the dump on stdin, its output fed to reader while it is read; the reader's answer, or the error of a read that failed. */
-function readArchiveScript<R>(containerName: string, dumpPath: string, args: string[], slow: string, reader: { push(d: Buffer): void; end(): R }): Promise<R | { ok: false; error: string }> {
+export function readArchiveScript<R>(containerName: string, dumpPath: string, args: string[], slow: string, reader: { push(d: Buffer): void; end(): R }): Promise<R | { ok: false; error: string }> {
   return new Promise(resolve => {
     const startedAt = Date.now();
     let settled = false;
@@ -2649,6 +2759,17 @@ async function sharersRunning(sharing: InstanceConfig[]): Promise<{ ids: string[
 
 const RESTORE_OP = 'restore';
 
+/** The question before a dump of another store, for the bots whose data folder records another id: the restored one (own) and the others on its database. */
+function otherStoreText(file: string, none: boolean, own: boolean, others: string[]): string {
+  const names = others.join(', ');
+  const whose = !own ? `the data folder of ${names} records` : others.length > 0 ? `the data folders of this bot and of ${names} record` : "this bot's data folder records";
+  const what = none
+    ? `The dump ${file} holds no store id, and ${whose} one, so the manager can't confirm that the dump is a backup of this database.`
+    : `The dump ${file} comes from another install of the bot, or from before a data migration: the store id in it is not the one ${whose}.`;
+  const shared = others.length > 0 ? ` (${names} also ${others.length > 1 ? 'use' : 'uses'} it)` : '';
+  return `${what} Restoring it replaces everything in this bot's database${shared} with what the dump holds. After the restore the manager clears ${others.length + (own ? 1 : 0) > 1 ? 'each of those recorded store ids' : 'the recorded store id'}, so that the restored store is taken at the next start; without that the database is refused.`;
+}
+
 /** The dump's counts file, read before the restore changes anything; meta null for a moved- dump, which has none. */
 function readRestoreMeta(botId: string, file: string, lane = false): { ok: true; meta: DumpMeta | null } | { ok: false; error: string } {
   const other = lane ? 'Run the main here again restores only this dump' : 'restore another dump';
@@ -2706,15 +2827,25 @@ const totalsOf = (counts: Record<string, number>) => ({ tables: Object.keys(coun
  */
 export async function restoreFleetBackup(
   botId: string,
-  file: string
-): Promise<{ success: boolean; error?: string; warning?: string; steps: RestoreSteps }> {
-  const result = await runFleetRestore(botId, file);
+  file: string,
+  choices: RestoreChoices = {}
+): Promise<{ success: boolean; error?: string; warning?: string; steps: RestoreSteps; confirm?: RestoreQuestion }> {
+  const result = await runFleetRestore(botId, file, null, choices);
   return {
     ...result,
+    ...(result.confirm ? { confirm: { ...result.confirm, text: scrubbed(botId, result.confirm.text), ...(result.confirm.cancelled !== undefined ? { cancelled: scrubbed(botId, result.confirm.cancelled) } : {}) } } : {}),
     ...(result.error !== undefined ? { error: scrubbed(botId, result.error) } : {}),
     ...(result.warning !== undefined ? { warning: scrubbed(botId, result.warning) } : {}),
   };
 }
+
+/** What the operator said yes to: setting the volume of a database that cannot start aside, and restoring a dump of another store. */
+export type RestoreChoices = { setAside?: boolean; otherStore?: boolean };
+/**
+ * The question a restore stopped at before it replaced any data; the same restore with its choice goes on. cancelled: what
+ * a no leaves, when a damaged volume was already set aside.
+ */
+export type RestoreQuestion = { kind: 'set-aside' | 'other-store'; text: string; cancelled?: string };
 
 /**
  * refusedAs, on the lane only: 'read' when the dump's counts file or table of contents could not be used, 'shape' when
@@ -2722,7 +2853,7 @@ export async function restoreFleetBackup(
  * or 'dumpRead': docker or pg_restore failed to read the dump's table of contents or smdb_manager rows. saysAgain: the
  * error already says that the next press of Run the main here again restores the dump again.
  */
-type RestoreResult = { success: boolean; error?: string; warning?: string; steps: RestoreSteps; refusedAs?: 'read' | 'shape'; failedAt?: 'pg_restore' | 'dumpRead'; saysAgain?: true };
+type RestoreResult = { success: boolean; error?: string; warning?: string; steps: RestoreSteps; confirm?: RestoreQuestion; refusedAs?: 'read' | 'shape'; failedAt?: 'pg_restore' | 'dumpRead'; saysAgain?: true };
 
 /**
  * The restore of Run the main here again, under the op lock `op` and the backup slot its caller holds: the plain
@@ -2763,7 +2894,7 @@ export async function clearPushBrokenMark(botId: string): Promise<boolean> {
   return true;
 }
 
-async function runFleetRestore(botId: string, file: string, lane: string | null = null): Promise<RestoreResult> {
+async function runFleetRestore(botId: string, file: string, lane: string | null = null, choices: RestoreChoices = {}): Promise<RestoreResult> {
   const steps: RestoreSteps = {
     stopped: [], preRestoreDump: null, restored: false, claimFloor: null, guildsRaised: null, claimRaisedTo: null, shardClaimsRaised: null, shardClaimsExpired: null,
     botState: null, restarted: [], generation: null, counts: null,
@@ -2809,7 +2940,27 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
   // No await between this check and the lock, so no other op can take the bot in between.
   const op = containerManager.isBotBusy(botId);
   if (op) return { success: false, error: `Operation '${op}' is running on this bot; wait for it before restoring a dump (nothing was changed)`, steps };
-  return containerManager.withExternalBotOp(botId, RESTORE_OP, () => restoreLocked(instance, fleetDb, file, dumpPath, url, floorRead, metaRead.meta, steps));
+  return containerManager.withExternalBotOp(botId, RESTORE_OP, async () => {
+    // Imported here: setAside imports this module.
+    const setAside = await import('./setAside');
+    let now = instance;
+    if (choices.setAside || setAside.asideOpen(instance)) {
+      if (busy.has(botId)) return { success: false, error: 'A backup operation is already in progress', steps };
+      busy.add(botId);
+      let stopped: string | null;
+      try {
+        stopped = await setAside.prepareNewDatabase(botId, file, choices.setAside === true, RESTORE_OP);
+      } finally {
+        busy.delete(botId);
+      }
+      if (stopped) return { success: false, error: stopped, steps };
+      now = containerManager.getBot(botId) ?? instance;
+    }
+    const result = await restoreLocked(now, now.fleetDb ?? fleetDb, file, dumpPath, url, floorRead, metaRead.meta, steps, null, choices, setAside.asideOpen(now) ? setAside.asideText(now) : null);
+    // The notice loses its aside mark just before the drop, so it still stands only when nothing was restored.
+    const after = containerManager.getBot(botId);
+    return after && !result.success && setAside.asideOpen(after) ? { ...result, error: `${result.error}. ${setAside.asideText(after)}` } : result;
+  });
 }
 
 async function restoreLocked(
@@ -2821,9 +2972,13 @@ async function restoreLocked(
   floorRead: { claim: number | null; disk: number | null },
   meta: DumpMeta | null,
   steps: RestoreSteps,
-  lane: string | null = null
+  lane: string | null = null,
+  choices: RestoreChoices = {},
+  aside: string | null = null
 ): Promise<RestoreResult> {
   const botId = instance.id;
+  // With a volume just set aside, the caller adds that to the answer instead.
+  const unchangedText = (words: string) => (aside ? '' : words);
   // On Run the main here again's lane: its op and slot are the caller's, and every remedy names that button.
   const isLane = lane !== null;
   const laneFile = isLane ? file : null;
@@ -2837,7 +2992,7 @@ async function restoreLocked(
   const others = sharing.filter(b => b.id !== botId);
   for (const b of others) {
     const op = containerManager.isBotBusy(b.id);
-    if (op) return { success: false, error: `Operation '${op}' is running on ${b.displayName}, which shares this database; wait for it before restoring a dump (nothing was changed)`, steps };
+    if (op) return { success: false, error: `Operation '${op}' is running on ${b.displayName}, which shares this database; wait for it before restoring a dump${unchangedText(' (nothing was changed)')}`, steps };
   }
 
   if (!isLane) {
@@ -2863,9 +3018,9 @@ async function restoreLocked(
   const priorUnsaved = unsavedRestoreErrors.get(botId) ?? null;
   // A standing notice that leaves the data in doubt is a restore that did not finish; the restore record's upsert
   // below is the second way to learn of one, read only when no notice stood. Its dump, not this lane's, holds the
-  // database as it was. A notice written before any drop and naming no dump left the database as it was.
+  // database as it was.
   const standing = priorUnsaved ?? priorNotice;
-  const unfinished = standing && standing.doubt !== false && !(standing.beforeDrop && !standing.asWas) ? standing : null;
+  const unfinished = unfinishedRestore(standing);
   let earlierRestore: { file: string; asWas: AsWas } | null = unfinished ? { file: unfinished.file, asWas: unfinished.asWas } : null;
   // What this lane's notices record from its pre-restore dump step on.
   const asWas = (): AsWas => (earlierRestore ? earlierRestore.asWas : { dump: steps.preRestoreDump, file });
@@ -2880,7 +3035,10 @@ async function restoreLocked(
       : 'no pre-restore dump was taken now, because the database was missing';
     const was = earlierRestore.asWas;
     if (!was) return `a restore of ${earlierRestore.file} did not finish before this one, and the manager has no record of which dump holds the database as it was before it; ${own}`;
-    return `${was.dump ? `the pre-restore dump ${was.dump} holds the database as it was before the restore of ${was.file}` : `the database was missing before the restore of ${was.file}`}, and ${own}`;
+    const inst = containerManager.getBot(botId);
+    const left = was.dump && was.kept ? `, ${keptHolds(inst, was.kept, 'the partial database that restore left')}` : '';
+    const partial = was.partial ? `, ${keptHolds(inst, was.partial, 'what a restore that did not finish left')}` : '';
+    return `${asWasText(was, inst)}${left}${partial}, and ${own}`;
   };
   // From this lane's first notice until the drop starts, an exit owes the notice back.
   let noticeOwed = false;
@@ -2930,7 +3088,7 @@ async function restoreLocked(
       const prior = priorUnsaved ?? priorNotice;
       if (prior && prior.doubt !== false) {
         const earlier = noticeText(botId, prior).replace(UNSAVED_MARK, '').replace(/\.$/, '');
-        keepNotice(botId, prior.file, restoreLiftNotice(`${earlier}. Then a restore of ${file} was refused before the database was dropped`, cleared, layersHeld, fleetDb.volume, false, true, undefined, laneFile), true, { asWas: prior.asWas, beforeDrop: prior.beforeDrop });
+        keepNotice(botId, prior.file, restoreLiftNotice(`${earlier}. Then a restore of ${file} was refused before the database was dropped`, cleared, layersHeld, fleetDb.volume, false, true, undefined, laneFile), true, { asWas: prior.asWas, beforeDrop: prior.beforeDrop, aside: prior.aside });
       } else {
         const unchanged = cleared === 'gone' ? '' : ', so its data is unchanged';
         keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} was refused before the database was dropped${unchanged}`, cleared, layersHeld, fleetDb.volume, false, false, undefined, laneFile), cleared === 'gone', cleared === 'gone' ? knownAsWas() : { beforeDrop: true });
@@ -2953,11 +3111,19 @@ async function restoreLocked(
     return '';
   };
 
+  // The database does not come up: the question that sets its volume aside, or why there is none.
+  const cannotStart = async (error: string): Promise<RestoreResult> => {
+    const offer = isLane || aside ? null : await (await import('./setAside')).setAsideOffer(botId, file);
+    if (!offer) return { success: false, error, steps };
+    if ('why' in offer) return { success: false, error: `${error}. ${offer.why}`, steps };
+    return { success: false, error: `${error}. Nothing was changed`, steps, confirm: { kind: 'set-aside', text: offer.question } };
+  };
+
   // A refusal before the fence: nothing but stopped instances and a sidecar started alone to bring back.
   const refuseBeforeFence = async (refused: string, detail: string, refusedAs?: 'read' | 'shape' | 'dumpRead'): Promise<RestoreResult> => {
     const note = await undo();
     const cls = !isLane || !refusedAs ? {} : refusedAs === 'dumpRead' ? { failedAt: 'dumpRead' as const } : { refusedAs };
-    return { success: false, error: `${refused}${note ? '' : ', and nothing was changed'}: ${detail}${note}`, steps, ...cls };
+    return { success: false, error: `${refused}${note ? '' : unchangedText(', and nothing was changed')}: ${detail}${note}`, steps, ...cls };
   };
 
   // Past the drop the database may be missing or partial: the read-only layer stays on and the stopped instances stay
@@ -2995,14 +3161,20 @@ async function restoreLocked(
       const started = await asResult(isLane ? containerManager.startFleetDbSidecar(botId, { handedOver: true }) : containerManager.startFleetDbSidecar(botId));
       if (!started.success) {
         release();
-        return { success: false, error: `Could not start the database for the restore: ${started.error}`, steps };
+        return await cannotStart(`Could not start the database for the restore: ${started.error}`);
       }
       sidecarStartedAlone = true;
     }
 
     // 1. The bot is in maintenance, read under this lane's op lock, so no state change runs until the restore ends.
     const proof = await maintenance.requireMaintenance(botId, 'database');
-    if (!proof.ok) return await refuseBeforeFence('A restore runs only in maintenance, so it was refused', proof.error);
+    if (!proof.ok) {
+      if (!isLane && await (await import('./setAside')).endsAtEveryStart(fleetDb)) {
+        release();
+        return await cannotStart('The database keeps restarting, so nothing was restored');
+      }
+      return await refuseBeforeFence('A restore runs only in maintenance, so it was refused', proof.error);
+    }
     steps.botState = proof.state;
 
     // 2. The dump is read before anything stops: one the bot cannot run on is refused while nothing has changed.
@@ -3050,6 +3222,39 @@ async function restoreLocked(
     if (!metaRows.ok) {
       return await refuseBeforeFence(`The dump ${file} holds smdb_manager rows the manager could not read, so the restore was refused`, scrubbed(botId, metaRows.problem), 'shape');
     }
+    // A store of another id is refused by the bot until the id its data folder records is cleared, so it is asked first.
+    const otherStores: Array<{ bot: InstanceConfig; store: RecordedStore }> = [];
+    if (!isLane) {
+      const dumpStores = new Map<RecordedStore['spec'], Extract<DumpStore, { ok: true }>>();
+      let none = false;
+      for (const bot of sharing) {
+        const recorded = await recordedStore(bot);
+        if (!recorded.ok) {
+          return await refuseBeforeFence(`The manager can't confirm that the dump is a backup of ${bot.id === botId ? 'this bot' : `${bot.displayName}, which shares this database`}, so the restore was refused`, recorded.error);
+        }
+        if (!recorded.store) continue;
+        const { spec } = recorded.store;
+        let dump = dumpStores.get(spec);
+        if (!dump) {
+          const read = await readArchiveScript(fleetDb.containerName, dumpPath, ['--data-only', '-n', spec.schema, '-t', spec.table], 'reading its store id took more than 10 minutes', new StoreIdReader(spec));
+          if (!read.ok) return await refuseBeforeFence(`The dump ${file} could not be read, so the restore was refused`, scrubbed(botId, read.error));
+          dumpStores.set(spec, dump = read);
+        }
+        if (sameStore(recorded.store, dump)) continue;
+        otherStores.push({ bot, store: recorded.store });
+        if (dump.id === null) none = true;
+      }
+      if (otherStores.length > 0 && !choices.otherStore) {
+        const own = otherStores.some(s => s.bot.id === botId);
+        const names = otherStores.filter(s => s.bot.id !== botId).map(s => s.bot.displayName);
+        const text = otherStoreText(file, none, own, names);
+        const whose = own ? "this bot's data folder" : `the data folder of ${names.join(', ')}`;
+        return {
+          ...await refuseBeforeFence(`The dump ${file} was not restored`, none ? 'it holds no store id' : `it holds another store than the one ${whose} records`),
+          confirm: { kind: 'other-store', text: aside ? `${aside}. ${text}` : text, ...(aside ? { cancelled: `Cancelled: nothing was restored. ${aside}.` } : {}) },
+        };
+      }
+    }
     // P1: this machine's own address row is written with the certificate read now, before anything changes.
     let cert: string | null = null;
     if (instance.fleetDb?.replication) {
@@ -3068,7 +3273,7 @@ async function restoreLocked(
       const live = await containerManager.runningInstanceContainers(b.id);
       if (live === null) {
         const note = await undo();
-        return { success: false, error: `Docker could not say whether instance ${b.displayName} is running, so the restore was refused${note ? '' : ' and nothing was changed'}${note}`, steps };
+        return { success: false, error: `Docker could not say whether instance ${b.displayName} is running, so the restore was refused${note ? '' : unchangedText(' and nothing was changed')}${note}`, steps };
       }
       if (live.length === 0) continue;
       const self = b.id === botId;
@@ -3104,7 +3309,7 @@ async function restoreLocked(
 
     // Before the fence, so a manager restart at any later point leaves a notice that refuses Running.
     const pending = (back: string) => `Restore of ${file} has not finished: if it is no longer running (the manager restarted), the database may be missing or hold a partial restore, and its write fence may still be on; ${isLane ? `press Run the main here again before choosing Running, which restores ${file} again` : 'restore a dump again before choosing Running'}${back}`;
-    const unrecorded = saveNotice(botId, file, pending(''), true, unfinished ? { asWas: unfinished.asWas } : { beforeDrop: true });
+    const unrecorded = saveNotice(botId, file, pending(''), true, unfinished ? { asWas: unfinished.asWas, aside: unfinished.aside } : { beforeDrop: true });
     if (unrecorded) return await refuseBeforeFence('The restore could not be recorded before the database was fenced, so the restore was refused', unrecorded);
     noticeOwed = true;
 
@@ -3148,7 +3353,7 @@ async function restoreLocked(
       const cleared = await finalLift();
       const note = await undo();
       const noticeNote = settleNotice(cleared);
-      const unchanged = resetRan ? RESET_ONLY : ', and nothing was changed';
+      const unchanged = unchangedText(resetRan ? RESET_ONLY : ', and nothing was changed');
       return { success: false, error: `${refused}${note || noticeNote ? '' : unchanged}: ${detail}${liftNote(cleared, fleetDb.volume, retryLift, layersHeld, 'the restore')}${note}${noticeNote}`, steps, ...liftSaysAgain(cleared) };
     };
 
@@ -3389,6 +3594,12 @@ async function restoreLocked(
     } else {
       steps.counts = { result: 'unrecorded', tables: null, rows: null, text: countError };
       console.warn(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the moved- dump has no counts file, the rows in it could not be counted, and the restored tables could not be counted (${countError})`);
+    }
+    for (const { bot, store } of otherStores) {
+      const unclear = clearRecordedStore(store);
+      const who = bot.id === botId ? 'the bot' : bot.displayName;
+      if (unclear) countsText = `${countsText ? `${countsText}; ` : ''}the store id ${who} recorded could not be cleared (${scrubbed(botId, unclear)}), so ${who} refuses the restored database until a restore clears it`;
+      else console.log(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: the store id ${bot.displayName} recorded was cleared; it takes the restored store at its next start`);
     }
     const doubtful = countsText !== '';
     if (doubtful) console.error(`[FleetBackup] Restore of ${file} on ${fleetDb.containerName}: ${countsText}`);

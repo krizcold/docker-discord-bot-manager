@@ -18,6 +18,8 @@ import type { WizardEnvVar } from '../env/envList';
  * keys because only the app knows where it reads its own DSN.
  */
 export interface CompanionDbSpec {
+  /** Where the app keeps the id of its store: a restore compares the two and clears the recorded one when it differs. */
+  store?: CompanionStoreSpec;
   engine: 'postgres';
   user: string;
   database: string;
@@ -64,6 +66,21 @@ export interface CompanionDbSpec {
    * for every shard claim holder's answer in smdb_manager.save_acks before the login is blocked.
    */
   saveOrder?: boolean;
+}
+
+/**
+ * The id an app gives its store, kept as a JSON string in a key and value table of the database, and recorded in a JSON
+ * file of its data folder. The app takes the id of the database it finds when the record holds null, and refuses a
+ * database whose id differs from the record, unless the database's lineage (a JSON list of ids) holds the recorded one.
+ */
+export interface CompanionStoreSpec {
+  /** Under the app's data folder. */
+  recordFile: string;
+  idField: string;
+  schema: string;
+  table: string;
+  idKey: string;
+  lineageKey: string;
 }
 
 /**
@@ -229,6 +246,7 @@ const superModularDiscordBot: AppCapabilityManifest = {
     appEnvFile: '.env',
     appDataPath: '/data',
     saveOrder: true,
+    store: { recordFile: '.backend.json', idField: 'storeId', schema: 'smdb_data', table: 'meta', idKey: 'store_id', lineageKey: 'store_lineage' },
   },
   wizardFields: smdbWizardFields(),
   hooks: {

@@ -7,13 +7,13 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm4-route-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, result: null as any };
+  return { dir, result: null as any, calls: [] as unknown[][] };
 });
 
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 vi.mock('../../src/instance/fleetBackup', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetBackup')>()),
-  restoreFleetBackup: async () => h.result,
+  restoreFleetBackup: async (...args: unknown[]) => { h.calls.push(args); return h.result; },
 }));
 
 import * as fs from 'fs';
@@ -51,6 +51,28 @@ describe('POST /:id/fleet-backups/restore', () => {
     h.result = { success: false, error: 'A restore runs only in maintenance, so it was refused, and nothing was changed: x', steps: { ...STEPS, restored: false } };
     const r = await post('a', { file: 'old.dump' });
     expect(r).toEqual({ status: 200, body: { success: false, error: h.result.error, steps: h.result.steps } });
+  });
+});
+
+describe('POST /:id/fleet-backups/restore, the two questions (NM89)', () => {
+  const NO = { setAside: false, otherStore: false };
+  it.each([
+    [{}, NO],
+    [{ setAside: true }, { ...NO, setAside: true }],
+    [{ otherStore: true }, { ...NO, otherStore: true }],
+    [{ setAside: true, otherStore: true }, { setAside: true, otherStore: true }],
+    [{ setAside: 'yes', otherStore: 1 }, NO],
+  ])('hands the answers %j to the restore', async (answers, choices) => {
+    h.result = { success: true, steps: STEPS };
+    h.calls.length = 0;
+    await post('a', { file: 'old.dump', ...answers });
+    expect(h.calls).toEqual([['a', 'old.dump', choices]]);
+  });
+
+  it('a question comes back with its text', async () => {
+    const confirm = { kind: 'set-aside', text: 'Its volume is set aside.', cancelled: 'Nothing was changed.' };
+    h.result = { success: false, error: 'x', steps: STEPS, confirm };
+    expect((await post('a', { file: 'old.dump' })).body).toEqual({ success: false, error: 'x', steps: STEPS, confirm });
   });
 });
 

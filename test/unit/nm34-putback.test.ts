@@ -222,12 +222,22 @@ describe('nm34 put back: admitted under Invariant A', () => {
     expect(stored().maintenance).toMatchObject({ state: 'off', settled: false, login: 'unconfirmed', lastError: maintenance.NO_ADMIN_OFF_REASON });
     expect(bot().keptOp).toBeUndefined();
   });
+
+  it('NM89: a stopped database holds no session, so its Off passes with no read', async () => {
+    const before = await naKept();
+    docker.running[CONTAINER] = false;
+    clearCalls();
+    expectMainBack(before, await pressBack());
+    expect(owner.calls).toEqual([]);
+  });
 });
 
 describe('nm34 put back: P0 refuses and changes nothing', () => {
-  it('PB3 (1 of 2): the database in use is stopped: T-A-NA-DOWN', async () => {
+  it('PB3 (1 of 2): the database in use stops between admission\'s read and its check: T-A-NA-DOWN', async () => {
     await naKept();
-    docker.running[CONTAINER] = false;
+    const real = dbLogin.sidecarRunning;
+    let reads = 0;
+    vi.spyOn(dbLogin, 'sidecarRunning').mockImplementation(async c => (reads++ === 0 ? real(c) : false));
     await refusedWith(KEPT_TEXT.aNaDown);
     expect(owner.calls).toEqual([]);
   });
@@ -337,12 +347,13 @@ describe('nm34 put back: the other resumes', () => {
     expect(stored().maintenance).toMatchObject({ state: 'off', settled: true });
   });
 
-  it('PB9: a resume before db-in whose noAdminOff differs from the Off\'s orderedAt: T-A-UNSETTLED, the record stays open', async () => {
+  it('PB9: a resume before db-in whose noAdminOff differs from the Off\'s orderedAt, the database running again: T-A-UNSETTLED, the record stays open', async () => {
     await naKept();
     crashOnStep('db-out');
     expect(await pressBack()).toMatchObject({ success: false, open: true });
     const changed = { ...stored().keptOp, noAdminOff: '2026-01-01T00:00:00.000Z' };
     patchRegistry('a', { keptOp: changed });
+    docker.running[CONTAINER] = true;
     clearCalls();
     const answer = await pressBack();
     expect(answer).toEqual({ success: false, status: 409, error: KEPT_TEXT.aUnsettled(maintenance.NO_ADMIN_OFF_REASON) });

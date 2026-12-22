@@ -75,7 +75,9 @@ export function fleetBackupBadges(fb: FleetBackupStatus | null | undefined): Bad
   const families = [fb.main, fb.copy].filter((f): f is BackupFamilyStatus => !!f);
   const dumps = families.map((f) => f.alerts?.dumps).filter((a): a is BackupAlert => !!a);
   const tests = families.map((f) => f.alerts?.test).filter((a): a is BackupAlert => !!a);
+  const down = families.map((f) => f.alerts?.down).filter((a): a is BackupAlert => !!a);
   return [
+    ...(down.length ? [{ text: 'Database down', title: down.map((a) => a.text).join('\n'), danger: true }] : []),
     ...(dumps.length ? [{ text: 'DB backup failed', title: dumps.map((a) => a.text).join('\n'), danger: false }] : []),
     ...(tests.length ? [{ text: 'DB test restore failed', title: tests.map((a) => a.text).join('\n'), danger: false }] : []),
   ];
@@ -218,7 +220,7 @@ export function keptSetLine(set: KeptSetView): string {
     set.db ? `database volume ${set.db.volume}` : set.copy ? `live copy volume ${set.copy.volume}` : '',
     set.folder ? `data folder ${set.folder}` : '',
   ].filter(Boolean);
-  return `${keptSetDate(set.id)}, set aside by ${keptOpName(set.by)}: ${parts.length ? parts.join(', ') : 'no volume or folder, only its join record'}`;
+  return `${keptSetDate(set.id)}, ${set.by === 'restore' ? 'a database that could not start when a restore set it aside' : `set aside by ${keptOpName(set.by)}`}: ${parts.length ? parts.join(', ') : 'no volume or folder, only its join record'}`;
 }
 
 // keptStartShown: the bot is Off and settled (or unsettled only by a missing dbm_admin role), no record is open,
@@ -245,9 +247,9 @@ export function keptStartQuestion(bot: Bot): string[] {
   ];
 }
 
-export const keptPutBackQuestion = (date: string) => [
+export const keptPutBackQuestion = (date: string, noStart = false) => [
   `Put back the kept data of ${date}?`,
-  'What is in use now is kept the same way, and the kept database and folder are used again. The bot stays Off.',
+  `What is in use now is kept the same way, and the kept database and folder are used again. The bot stays Off.${noStart ? ' This database could not start when a restore set it aside. If it still does not start, the bot cannot run on it; Put back of the set that then holds what is in use now returns to that.' : ''}`,
 ];
 
 export const keptDeleteQuestion = (date: string) => [
@@ -279,7 +281,7 @@ export function keptOutcome(what: string, doing: string, r: Outcome<KeptAnswer>)
   const res: KeptAnswer = r.ok === true ? r.value : { success: false, error: r.text };
   if (res.success !== true) return { ok: false, text: res.error || `${what} was refused` };
   const text = res.text || `${what} finished.`;
-  return { ok: true, text: res.warning ? `${text} ${res.warning}` : text };
+  return { ok: true, text: res.warning && !text.includes(res.warning) ? `${text} ${res.warning}` : text };
 }
 
 // keptStepWords: the steps an open record reached, in the words of keptData.ts.
@@ -429,18 +431,37 @@ export function backupAlertLines(a: BackupAlert | null | undefined, when: When):
 }
 
 const KEPT_WAIT = "Backups wait until this bot's Start on a new database or Put back finishes.";
+const ASIDE_WAIT = "Backups wait until a dump is restored into the new database, which does not hold the bot's data yet.";
+const NOTICE_WAIT = 'Backups wait while the notice of the last restore stands: restore a dump again, or dismiss the notice to keep the database as it is now.';
 
 export function backupStatusLines(f: BackupFamilyStatus | null | undefined, when: When): DbLine[] {
   if (!f) return [];
+  return [...databaseDownLines(f, when), ...scheduleLines(f, when)];
+}
+
+function databaseDownLines(f: BackupFamilyStatus, when: When): DbLine[] {
+  if (!f.down) return [];
+  const since = when(f.down.since);
+  if (!f.down.error) return [tip(`The database has not run since ${since} while the bot runs; the manager starts it within two minutes.`)];
+  return [
+    err(`The database has not run since ${since} while the bot runs, and the manager could not start it: ${f.down.error}. It tries again every 10 minutes. When it can't start at all, choose Off on the State screen, then restore a backup here.`),
+    ...backupAlertLines(f.alerts?.down, when),
+  ];
+}
+
+function scheduleLines(f: BackupFamilyStatus, when: When): DbLine[] {
   const testAlert = f.alerts && f.alerts.test ? [backupTestLine(f, when), ...backupAlertLines(f.alerts.test, when)] : [];
   if (!f.enabled) return [err('Backups are off for this bot: no backup is taken and none is deleted.'), ...testAlert];
   if (f.skip === 'scope') return testAlert;
   if (f.skip === 'seed') return [tip('Backups of this copy start after its seed finishes.'), ...testAlert];
   if (f.skip === 'kept') return [tip(KEPT_WAIT), ...testAlert];
+  if (f.skip === 'aside') return [tip(ASIDE_WAIT), ...testAlert];
+  if (f.skip === 'notice') return [tip(NOTICE_WAIT), ...testAlert];
   const file = f.lastFile || '';
   const failing = f.alerts && f.alerts.dumps;
   const lines: DbLine[] = [];
-  if (f.paused) lines.push(tip(`The database container is not running, so no backup is taken; nothing can change in it while it is stopped. Newest backup: ${f.lastFile ? file : 'none'}.`));
+  if (f.paused && f.down) lines.push(tip(`No backup is taken while the database is down. Newest backup: ${f.lastFile ? file : 'none'}.`));
+  else if (f.paused) lines.push(tip(`The database container is not running, so no backup is taken; nothing can change in it while it is stopped. Newest backup: ${f.lastFile ? file : 'none'}.`));
   else if (failing) lines.push(err(`No backup has succeeded since ${when(f.failingSince || failing.since || NaN)}.${f.lastError ? ` Last error: ${f.lastError}.` : ''}`));
   else if (f.lastError) lines.push(err(`The last backup attempt failed: ${f.lastError}. The next attempt starts at the next hour.`));
   if (f.listError) lines.push(err(`${f.listError}.`));
@@ -472,7 +493,11 @@ export function emptyBackupsText(fb: FleetBackupStatus): string {
         ? 'No backups. Scheduled dumps are paused: the stored database URL could not be read, so its scope cannot be checked.'
         : fb.main?.skip === 'kept'
           ? `No backups. ${KEPT_WAIT}`
-          : 'No backup yet; the first one starts within a minute.';
+          : fb.main?.skip === 'aside'
+            ? `No backups. ${ASIDE_WAIT}`
+            : fb.main?.skip === 'notice'
+              ? `No backups. ${NOTICE_WAIT}`
+              : 'No backup yet; the first one starts within a minute.';
 }
 
 const because = (r: { text: string }) => (r.text ? ` (${r.text})` : '');
@@ -926,6 +951,12 @@ export function restoreOutcome(file: string, r: Outcome<RestoreAnswer>): { ok: b
     : `. The database's main generation is ${s.generation} now, above the dump's and the one it had before the restore`;
   const done = `Restore complete: ${s.preRestoreDump ? 'safety dump taken' : 'no safety dump (the database was missing)'}${counts}, ${claims}, ${bot}, stopped ${(s.stopped || []).length}, restarted ${(s.restarted || []).length}${movedLine}${res.note ? `. ${res.note}` : ''}`;
   return { ok: true, text: res.warning ? `${done} Restore finished WITH A WARNING: ${res.warning}` : done };
+}
+
+export function backUpNowOutcome(r: Outcome<{ success?: boolean; file?: string; error?: string }>): { ok: boolean | null; text: string } {
+  if (r.ok === null) return { ok: null, text: "No answer from the manager, so the backup can't be confirmed; it may still be running. Check the list of backups before trying again." };
+  if (r.ok === false) return { ok: false, text: r.text || 'The backup failed' };
+  return r.value.success === true && r.value.file ? { ok: true, text: `Backup made: ${r.value.file}.` } : { ok: false, text: r.value.error || 'The backup failed' };
 }
 
 // The dismiss question says what dismissing keeps.

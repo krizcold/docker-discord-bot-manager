@@ -1,0 +1,1023 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const h = vi.hoisted(() => {
+  const os = require('os') as typeof import('os');
+  const nodeFs = require('fs') as typeof import('fs');
+  const nodePath = require('path') as typeof import('path');
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm89-restore-'));
+  process.env.DATA_DIR = dir;
+  process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
+  return { dir, storeRows: '', storeFails: false, storeReads: 0 };
+});
+
+vi.mock('child_process', async (importOriginal) => {
+  const base = await (await import('./nm31-run')).childProcessMock(await importOriginal(), require('fs')) as any;
+  const fakes = await import('./restore-fake');
+  const { EventEmitter } = require('events') as typeof import('events');
+  const { PassThrough } = require('stream') as typeof import('stream');
+  const toc = fakes.withTocFake(base.spawn);
+  const storeRead = () => {
+    h.storeReads++;
+    const child: any = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.stdin.resume();
+    child.kill = () => true;
+    setTimeout(() => {
+      child.stdout.end(h.storeFails ? '' : h.storeRows);
+      child.stderr.end(h.storeFails ? 'pg_restore: error: could not read from input file' : '');
+      setTimeout(() => child.emit('close', h.storeFails ? 1 : 0), 2);
+    }, 2);
+    return child;
+  };
+  const spawn = (cmd: string, args: string[], opts?: any) => {
+    if (cmd === 'docker' && args.includes('pg_restore') && args.includes('-t') && args[args.indexOf('-t') + 1] === 'meta') return storeRead();
+    // The restore's own dbm_meta transaction comes after the drop; the Off order's calls are nm31-run's.
+    if (fakes.isMetaTx(args) && !fakes.claimDb.dropSeen) return base.spawn(cmd, args, opts);
+    return toc(cmd, args, opts);
+  };
+  const wrap = { ...base, execFile: fakes.withRestoreFakes(base.execFile), spawn };
+  return { ...wrap, default: { ...base.default, execFile: wrap.execFile, spawn } };
+});
+vi.mock('fs', async (importOriginal) => (await import('./nm31-run')).fsMock(await importOriginal()));
+vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
+  const { run } = await import('./nm31-run');
+  return {
+    ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
+    volumeState: (name: string) => run.volumes[name] ?? 'absent',
+    listBotContainersAsync: async () => [],
+  };
+});
+vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
+
+import * as fs from 'fs';
+import * as path from 'path';
+import YAML from 'yaml';
+import * as containerManager from '../../src/docker/containerManager';
+import * as envManager from '../../src/env/manager';
+import * as fleetReplication from '../../src/instance/fleetReplication';
+import * as dbLogin from '../../src/instance/dbLogin';
+import * as fleetBackup from '../../src/instance/fleetBackup';
+import * as maintenance from '../../src/instance/maintenance';
+import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, putBack } from '../../src/instance/keptData';
+import { damageTiming } from '../../src/instance/setAside';
+import { docker, resetDocker } from './nm2-docker';
+import { clearRegistry, dumpsDir, seedBot, stored } from './nm2-harness';
+import { resetRun, run } from './nm31-run';
+import { answerDatabase, app, composePathOf, CONTAINER, dataDirOf, db, patchRegistry, resetSeed, seedMain, SMDB } from './nm31-seed';
+import { claimDb, resetClaimDb, writeDumpMeta } from './restore-fake';
+import { fenceOwners } from './fence-fake';
+
+const FILE = 'daily-2026-12-20T04-00-00-000Z.dump';
+const PANIC = 'PANIC:  could not locate a valid checkpoint record';
+const MARKER = () => path.join(dataDirOf('a'), '.backend.json');
+const marker = () => JSON.parse(fs.readFileSync(MARKER(), 'utf-8'));
+const metaRows = (id: string | null, lineage?: string[]) =>
+  `--\n-- PostgreSQL database dump\n--\nCOPY smdb_data.meta (key, value) FROM stdin;\nschema_version\t12\n${id === null ? '' : `store_id\t"${id}"\n`}${lineage ? `store_lineage\t${JSON.stringify(lineage)}\n` : ''}\\.\n`;
+const restore = (choices?: { setAside?: boolean; otherStore?: boolean }): Promise<any> => (fleetBackup.restoreFleetBackup as any)('a', FILE, choices);
+
+let oldVolume = '';
+let logText = '';
+let exit = '1|false|';
+let restarts = 3;
+let replaying = false;
+let damaged = false;
+const composeVolume = () => YAML.parse(fs.readFileSync(composePathOf('a'), 'utf-8')).volumes['fleet-postgres-data'].name;
+const onDamaged = () => damaged && composeVolume() === oldVolume;
+const dumpFiles = () => Object.fromEntries(fs.readdirSync(dumpsDir()).filter(f => f.startsWith('daily-')).map(f => [f, fs.readFileSync(path.join(dumpsDir(), f), 'utf-8')]));
+const deleting = () => docker.calls.filter(a => /volume rm|rm -f|down -v/.test(a.join(' ')));
+
+beforeEach(async () => {
+  for (const k of ['log', 'warn', 'error'] as const) vi.spyOn(console, k).mockImplementation(() => {});
+  resetDocker();
+  resetRun();
+  resetClaimDb();
+  fenceOwners.clear();
+  clearRegistry();
+  fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
+  fs.rmSync(path.join(h.dir, 'backups'), { recursive: true, force: true });
+  resetSeed();
+  damaged = false;
+  restarts = 3;
+  replaying = false;
+  damageTiming.gapMs = 1;
+  logText = `LOG:  starting PostgreSQL 16.4\n${PANIC}\nLOG:  database system is shut down\n`;
+  exit = '1|false|';
+  Object.assign(h, { storeRows: metaRows('store-a'), storeFails: false, storeReads: 0 });
+  await seedMain();
+  answerDatabase();
+  db.login = { ok: true, login: { inRecovery: false, canLogin: false, sessions: 0 } };
+  vi.spyOn(dbLogin, 'readBotLogin').mockImplementation(async () => (onDamaged() ? { ok: false, error: 'the container is restarting' } as any : db.login));
+  vi.spyOn(dbLogin, 'blockBotLogin').mockImplementation(async () => { db.login = { ok: true, login: { inRecovery: false, canLogin: false, sessions: 0 } }; return { ok: true } as any; });
+  vi.spyOn(dbLogin, 'endBotSessions').mockResolvedValue({ ok: true });
+  vi.spyOn(containerManager, 'runningInstanceContainers').mockResolvedValue([]);
+  oldVolume = stored().fleetDb.volume;
+  run.holderToBase = true;
+  run.volumes[oldVolume] = 'exists';
+  docker.running[CONTAINER] = true;
+  docker.overrides.unshift(
+    { match: a => a[0] === 'inspect' && a.join(' ').includes('.State.Restarting'), answer: () => ({ ok: true, stdout: onDamaged() && docker.running[CONTAINER] ? `true ${!replaying}\n` : `${docker.running[CONTAINER] === true} false\n` }) },
+    { match: a => a[0] === 'inspect' && a.join(' ').includes('.RestartCount'), answer: () => ({ ok: true, stdout: `${restarts}|${exit}\n` }) },
+    { match: a => a[0] === 'inspect' && a.join(' ').includes('.State.ExitCode'), answer: () => ({ ok: true, stdout: `${exit}\n` }) },
+    { match: a => a[0] === 'logs', answer: () => ({ ok: true, stderr: logText }) },
+    { match: a => a.join(' ').includes('FROM pg_database WHERE datname'), answer: { ok: true, stdout: '1\n' } },
+  );
+  fs.mkdirSync(dumpsDir(), { recursive: true });
+  fs.writeFileSync(path.join(dumpsDir(), FILE), 'dump');
+  writeDumpMeta(dumpsDir(), FILE);
+  docker.calls.length = 0;
+});
+afterEach(() => { vi.restoreAllMocks(); });
+afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
+
+describe('NM89 H7: a restore over a database that cannot start', () => {
+  beforeEach(() => { damaged = true; });
+
+  it('asks before it sets the volume aside, and changes nothing until then', async () => {
+    const before = fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8');
+    const r = await restore();
+    expect(r.success).toBe(false);
+    expect(r.confirm?.kind).toBe('set-aside');
+    expect(r.confirm.text).toContain(oldVolume);
+    expect(r.confirm.text).toContain(FILE);
+    expect(r.confirm.text).toContain('could not locate a valid checkpoint record');
+    expect(r.confirm.text).toContain('Kept data');
+    expect(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).toBe(before);
+    expect(composeVolume()).toBe(oldVolume);
+    expect(docker.calls.filter(a => a[0] === 'stop' || (a[0] === 'sh' && / up /.test(a[1])))).toEqual([]);
+  });
+
+  it('after the yes: keeps the old volume with its record, makes a new database and restores the dump into it', async () => {
+    const oldDb = stored().fleetDb;
+    const dumps = dumpFiles();
+    claimDb.tables = 'f|f|f|f|f';
+    const r = await restore({ setAside: true });
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+    const now = stored();
+    expect(now.keptSets).toHaveLength(1);
+    expect(now.keptSets[0]).toMatchObject({ by: 'restore', folder: null, db: { containerName: oldDb.containerName, user: oldDb.user, db: oldDb.db, volume: oldVolume } });
+    expect(now.fleetDb.volume).not.toBe(oldVolume);
+    expect(composeVolume()).toBe(now.fleetDb.volume);
+    expect(now.fleetRestoreError).toBeUndefined();
+    expect(now.maintenance).toMatchObject({ state: 'off', settled: true });
+    expect(claimDb.dropSeen).toBe(true);
+    expect(r.warning).toContain(oldVolume);
+    expect(dumpFiles()).toEqual(dumps);
+    expect(deleting()).toEqual([]);
+  });
+
+  it('a new database that does not start: says where it stopped, refuses Running, and the next restore goes on', async () => {
+    let fail = true;
+    run.execOverrides.push({ match: c => fail && / up -d/.test(c), answer: { ok: false, stderr: 'no space left on device' } });
+    const r = await restore({ setAside: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('no space left on device');
+    expect(r.error).toContain(oldVolume);
+    expect(r.error).toContain('Kept data');
+    expect(claimDb.dropSeen).toBe(false);
+    const mid = stored();
+    expect(mid.keptSets[0].db.volume).toBe(oldVolume);
+    expect(mid.fleetRestoreError).toMatchObject({ file: FILE, doubt: true });
+    expect(fleetBackup.dismissShownRestoreNotice('a', mid.fleetRestoreError.at).error).toMatch(/holds none of the bot's data/);
+    fail = false;
+    claimDb.tables = 'f|f|f|f|f';
+    const again = await restore();
+    expect(again.error).toBeUndefined();
+    expect(again.success).toBe(true);
+    expect(stored().keptSets).toHaveLength(1);
+    expect(stored().fleetRestoreError).toBeUndefined();
+    expect(deleting()).toEqual([]);
+  });
+
+  describe('Put back after a set-aside whose new database did not start, with the Off not confirmed', () => {
+    let reason = '';
+    beforeEach(async () => {
+      patchRegistry('a', { maintenance: { ...stored().maintenance, settled: false, lastError: 'the database did not start' } });
+      run.execOverrides.push({ match: c => / up -d/.test(c), answer: { ok: false, stderr: 'no space left on device' } });
+      reason = (await restore({ setAside: true })).error;
+      expect(reason).toContain('put the kept data back');
+      run.volumes[stored().fleetDb.volume] = 'exists';
+    });
+    const expectBack = (r: any, made: string) => {
+      expect(r.error).toBeUndefined();
+      expect(r.success).toBe(true);
+      expect(stored().fleetDb.volume).toBe(oldVolume);
+      expect(composeVolume()).toBe(oldVolume);
+      expect(stored().fleetRestoreError).toBeUndefined();
+      expect(stored().keptOp).toBeUndefined();
+      expect(stored().keptSets.map((s: any) => s.db.volume)).toEqual([made]);
+      expect(deleting()).toEqual([]);
+    };
+
+    it('goes through', async () => {
+      const made = stored().fleetDb.volume;
+      expectBack(await putBack('a', stored().keptSets[0].id), made);
+    });
+
+    it('goes on after it stopped past the swap', async () => {
+      const made = stored().fleetDb.volume;
+      const set = stored().keptSets[0].id;
+      let writes = 0;
+      run.beforeRename = (_f, to) => { if (to.endsWith('docker-compose.yml') && ++writes === 2) throw new Error('ENOSPC: no space left on device'); };
+      expect(await putBack('a', set)).toMatchObject({ success: false, open: true });
+      run.beforeRename = null;
+      expect(stored().fleetDb.volume).toBe(oldVolume);
+      expectBack(await putBack('a', set), made);
+    });
+
+    it('a reverse after it stopped past the swap returns the set as one whose database cannot start', async () => {
+      const set = stored().keptSets[0].id;
+      let writes = 0;
+      run.beforeRename = (_f, to) => { if (to.endsWith('docker-compose.yml') && ++writes === 2) throw new Error('ENOSPC: no space left on device'); };
+      expect(await putBack('a', set)).toMatchObject({ success: false, open: true });
+      run.beforeRename = null;
+      expect(stored().fleetDb.volume).toBe(oldVolume);
+      expect(stored().keptSets.map((s: any) => s.by)).toEqual(['put-back']);
+      damaged = false;
+      run.execOverrides.length = 0;
+      const r: any = await putBack('a', set, { reverse: true });
+      expect(r.error).toBeUndefined();
+      expect(stored().fleetDb.volume).not.toBe(oldVolume);
+      expect(stored().keptSets).toMatchObject([{ id: set, by: 'restore', db: { volume: oldVolume } }]);
+      expect(containerManager.keptDeleteRefusal('a')).toContain(`docker volume rm ${oldVolume}`);
+    });
+
+    it('still needs the bot stopped', async () => {
+      app.a = true;
+      expect((await putBack('a', stored().keptSets[0].id)).success).toBe(false);
+      expect(stored().fleetDb.volume).not.toBe(oldVolume);
+    });
+  });
+
+  it('a write fence left on the new database does not stop the next restore', async () => {
+    patchRegistry('a', { fleetDb: { ...stored().fleetDb, switchNotice: { generation: 5, machine: 'm', since: null, state: 'not-owed' } } });
+    claimDb.fail = 'toc';
+    expect((await restore({ setAside: true })).success).toBe(false);
+    claimDb.fail = null;
+    const answered = run.psql!;
+    run.psql = c => (/INSERT INTO smdb_manager\.generation/.test(c.input) && !c.args.join(' ').includes('default_transaction_read_only=off')
+      ? { code: 1, stderr: 'ERROR:  cannot execute CREATE TABLE in a read-only transaction' } : answered(c));
+    claimDb.tables = 'f|f|f|f|f';
+    const r = await restore();
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+  });
+
+  it('the compose names no database while the registry changes from the old volume to the new one', async () => {
+    let seen: any;
+    run.beforeRename = (_f, to) => {
+      if (to.endsWith('instances.json') && !seen && docker.calls.some(a => a[0] === 'stop')) seen = YAML.parse(fs.readFileSync(composePathOf('a'), 'utf-8'));
+    };
+    run.execOverrides.push({ match: c => / up -d/.test(c), answer: { ok: false, stderr: 'no' } });
+    await restore({ setAside: true });
+    run.beforeRename = null;
+    expect(Object.values(seen.services).some((s: any) => s.container_name === CONTAINER)).toBe(false);
+  });
+
+  it('a compose that cannot be changed leaves the old volume in use', async () => {
+    run.beforeRename = (_f, to) => { if (to.endsWith('docker-compose.yml')) throw new Error('EACCES: permission denied'); };
+    const r = await restore({ setAside: true });
+    run.beforeRename = null;
+    expect(r.error).toContain('EACCES');
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
+    expect(composeVolume()).toBe(oldVolume);
+  });
+
+  it('keeps the compose service name the database container was made under', async () => {
+    const file = composePathOf('a');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf-8').replace(/\bfleet-postgres(?=:\n)/g, 'fleet-postgres-replica'));
+    docker.overrides.unshift({ match: a => a.join(' ').includes('com.docker.compose.service'), answer: { ok: true, stdout: 'fleet-postgres-replica\n' } });
+    run.execOverrides.push({ match: c => / up -d/.test(c), answer: { ok: false, stderr: 'no' } });
+    await restore({ setAside: true });
+    expect(composeVolume()).toBe(stored().fleetDb.volume);
+    const services = YAML.parse(fs.readFileSync(file, 'utf-8')).services;
+    expect(Object.keys(services).find(k => services[k].container_name === CONTAINER)).toBe('fleet-postgres-replica');
+  });
+
+  it('the notice says the new database is empty from the fence on', async () => {
+    const seen: any[] = [];
+    docker.overrides.unshift({
+      match: (a) => { if (a.join(' ').includes('ALTER SYSTEM SET default_transaction_read_only')) seen.push(stored().fleetRestoreError); return false; },
+      answer: { ok: true },
+    });
+    claimDb.tables = 'f|f|f|f|f';
+    expect((await restore({ setAside: true })).success).toBe(true);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen[0]).toMatchObject({ aside: true, asWas: { kept: oldVolume } });
+  });
+
+  it('the new database starts at the last main generation the manager recorded, and with TLS when the Database URL asks for it', async () => {
+    patchRegistry('a', { fleetDb: { ...stored().fleetDb, switchNotice: { generation: 5, machine: 'm', since: null, state: 'not-owed' } } });
+    const url = envManager.getEnvVars('a').DATA_BACKEND_URL;
+    envManager.setEnvVars('a', { DATA_BACKEND_URL: `${url}?sslmode=no-verify` });
+    const tls = vi.spyOn(fleetReplication, 'ensureLocalTls').mockResolvedValueOnce({ why: 'no openssl', off: true });
+    const r = await restore({ setAside: true });
+    expect(r.error).toContain('no openssl');
+    tls.mockResolvedValue(null);
+    claimDb.tables = 'f|f|f|f|f';
+    expect((await restore()).success).toBe(true);
+    expect(run.psqlCalls.some(c => c.login === 'dbm_meta' && /INSERT INTO smdb_manager\.generation[^;]*, 5, now\(\)\)/.test(c.input))).toBe(true);
+  });
+
+  it('a registry that cannot be saved leaves the old volume in use', async () => {
+    const compose = fs.readFileSync(composePathOf('a'), 'utf-8');
+    run.beforeRename = (_from, to) => { if (to.endsWith('instances.json')) throw new Error('ENOSPC: no space left on device'); };
+    const r = await restore({ setAside: true });
+    run.beforeRename = null;
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('ENOSPC');
+    expect(r.error).not.toContain('written back');
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
+    expect(fs.readFileSync(composePathOf('a'), 'utf-8')).toBe(compose);
+  });
+
+  it.each([
+    ['the disk is full', () => { logText = 'FATAL:  could not write lock file "postmaster.pid": No space left on device\n'; }, /disk is full/],
+    ['the container ran out of memory', () => { exit = '137|true|'; }, /memory/],
+    ['Docker could not start it', () => { exit = '128|false|port is already allocated'; }, /port is already allocated/],
+    ['the server had no memory to give it', () => { logText = 'FATAL:  could not map anonymous shared memory: Cannot allocate memory\n'; }, /too little memory/],
+    ['it ran out of memory', () => { logText = 'FATAL:  out of memory\n'; }, /too little memory/],
+    ['it may not read its files', () => { logText = 'FATAL:  could not open file "global/pg_control": Permission denied\n'; }, /permission/],
+    ['the disk is read-only', () => { logText = 'PANIC:  could not open file "pg_wal/000000010000000000000001": Read-only file system\n'; }, /only be read/],
+    ['too many files are open', () => { logText = 'PANIC:  could not open file "pg_wal/000000010000000000000001": Too many open files in system\n'; }, /too many files open/],
+    ['the image is of another version', () => { logText = 'FATAL:  database files are incompatible with server\n'; }, /another version/],
+    ['a setting is wrong', () => { logText = 'FATAL:  configuration file "/var/lib/postgresql/data/postgresql.conf" contains errors\n'; }, /does not say that its data is damaged/],
+    ['a start left its lock file', () => { logText = 'FATAL:  lock file "postmaster.pid" is empty\n'; }, /does not say that its data is damaged/],
+    ['the log names no database error', () => { logText = 'LOG:  database system is shut down\n'; }, /names no error/],
+  ])('no offer when %s', async (_name, setup, why) => {
+    setup();
+    for (const choices of [undefined, { setAside: true }]) {
+      const r = await restore(choices);
+      expect(r.success).toBe(false);
+      expect(r.confirm).toBeUndefined();
+      expect(r.error).toMatch(why);
+      expect(stored().fleetDb.volume).toBe(oldVolume);
+    }
+  });
+
+  it.each([
+    'FATAL:  could not open file "base/16384/2619": No such file or directory',
+    'FATAL:  could not open directory "pg_wal": No such file or directory',
+    'FATAL:  invalid page in block 3 of relation base/16384/2619',
+    'FATAL:  incorrect checksum in control file',
+    'initdb: error: directory "/var/lib/postgresql/data" exists but is not empty',
+  ])('offers on: %s', async (line) => {
+    logText = `${line}\n`;
+    expect((await restore()).confirm?.kind).toBe('set-aside');
+  });
+
+  const cycle = 'LOG:  starting PostgreSQL 16.4\nLOG:  redo starts at 0/1000\n';
+  it('offers on a database that runs a while before each end', async () => {
+    replaying = true;
+    exit = '0|false|';
+    logText = `LOG:  database system is ready to accept connections\n${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}`;
+    expect((await restore()).confirm?.kind).toBe('set-aside');
+    claimDb.tables = 'f|f|f|f|f';
+    expect((await restore({ setAside: true })).success).toBe(true);
+    expect(stored().keptSets[0].db.volume).toBe(oldVolume);
+  });
+
+  it.each([
+    ['ended once and starts again', () => { logText = `${cycle}${PANIC}\n${cycle}`; }],
+    ['ended while it was in use, then once at a start', () => { logText = `LOG:  database system is ready to accept connections\n${PANIC}\n${cycle}${PANIC}\n${cycle}`; }],
+    ['accepted connections after the errors', () => { logText = `${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}LOG:  database system is ready to accept connections\n`; }],
+    ['was not started again by Docker', () => { restarts = 0; logText = `${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}`; }],
+  ])('no offer on a running database that %s', async (_name, setup) => {
+    replaying = true;
+    setup();
+    const r = await restore({ setAside: true });
+    expect(r.success).toBe(false);
+    expect(r.confirm).toBeUndefined();
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+  });
+
+  const standsAside = (text: string) => {
+    expect(text).not.toMatch(/nothing was changed/i);
+    expect(text).toContain(oldVolume);
+    expect(text).toContain('Kept data');
+    expect(text).toMatch(/new database holds none of the bot's data/);
+  };
+
+  it('an unreadable dump after the switch: the answer says what was switched, now and at the next try', async () => {
+    claimDb.fail = 'toc';
+    for (const choices of [{ setAside: true }, undefined]) {
+      const r = await restore(choices);
+      expect(r.success).toBe(false);
+      expect(r.error).toContain('could not be read');
+      standsAside(r.error);
+      expect(stored().fleetRestoreError).toMatchObject({ aside: true });
+      expect(stored().fleetDb.volume).not.toBe(oldVolume);
+    }
+    claimDb.fail = null;
+    claimDb.tables = 'f|f|f|f|f';
+    expect((await restore()).success).toBe(true);
+  });
+
+  it('a refusal past the fence says it too', async () => {
+    claimDb.fail = 'gen';
+    const r = await restore({ setAside: true });
+    expect(r.success).toBe(false);
+    standsAside(r.error);
+    expect(stored().fleetRestoreError).toMatchObject({ aside: true });
+  });
+
+  it('a dump of another store after the switch: the question and its cancel say what was switched', async () => {
+    fs.writeFileSync(MARKER(), JSON.stringify({ live: 'postgres', storeId: 'store-mine' }));
+    h.storeRows = metaRows('store-other');
+    const r = await restore({ setAside: true });
+    expect(r.confirm?.kind).toBe('other-store');
+    for (const text of [r.error, r.confirm.text, r.confirm.cancelled]) standsAside(text);
+    claimDb.tables = 'f|f|f|f|f';
+    expect((await restore({ setAside: true, otherStore: true })).success).toBe(true);
+    expect(stored().keptSets).toHaveLength(1);
+  });
+
+  it('after a restore that failed past the drop: the notice and the next warning name the dump taken before it, and the volume as the partial one', async () => {
+    damaged = false;
+    claimDb.fail = 'ensure';
+    expect((await restore()).success).toBe(false);
+    const first = stored().fleetRestoreError.asWas;
+    expect(first).toEqual({ dump: expect.stringMatching(/^pre-restore-/), file: FILE });
+    claimDb.fail = null;
+    claimDb.dropSeen = false;
+    damaged = true;
+    docker.running[CONTAINER] = true;
+    let up = false;
+    run.execOverrides.push({ match: c => !up && / up -d/.test(c), answer: { ok: false, stderr: 'no space left on device' } });
+    const NEXT = 'daily-2026-12-19T04-00-00-000Z.dump';
+    fs.writeFileSync(path.join(dumpsDir(), NEXT), 'dump');
+    writeDumpMeta(dumpsDir(), NEXT);
+    const go = (choices?: { setAside?: boolean }): Promise<any> => (fleetBackup.restoreFleetBackup as any)('a', NEXT, choices);
+    expect((await go({ setAside: true })).error).toContain('no space left on device');
+    expect(stored().fleetRestoreError).toMatchObject({ file: NEXT, doubt: true, aside: true });
+    expect(stored().fleetRestoreError.asWas).toEqual({ dump: first.dump, file: FILE, kept: oldVolume });
+    expect(stored().keptSets[0].restoreNotice.asWas).toEqual(first);
+    up = true;
+    claimDb.tables = 'f|f|f|f|f';
+    const r = await go();
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+    expect(r.warning).toContain(`the pre-restore dump ${first.dump} holds the database as it was before the restore of ${FILE}`);
+    expect(r.warning).toContain(`the volume ${oldVolume} under Kept data holds the partial database that restore left`);
+    expect(r.warning).not.toContain(`${oldVolume} under Kept data holds the database as it was`);
+  });
+
+  describe('a set-aside after a restore that did not finish keeps what that restore recorded', () => {
+    const NEXT = 'daily-2026-12-19T04-00-00-000Z.dump';
+    const next = (choices?: { setAside?: boolean }): Promise<any> => (fleetBackup.restoreFleetBackup as any)('a', NEXT, choices);
+    let up = false;
+    beforeEach(() => {
+      up = true;
+      run.execOverrides.push({ match: c => !up && / up -d/.test(c), answer: { ok: false, stderr: 'no space left on device' } });
+      fs.writeFileSync(path.join(dumpsDir(), NEXT), 'dump');
+      writeDumpMeta(dumpsDir(), NEXT);
+    });
+    const failAtDrop = async (choices?: { setAside?: boolean }) => {
+      claimDb.fail = 'ensure';
+      expect((await restore(choices)).success).toBe(false);
+      expect(stored().fleetRestoreError.text).toContain('could not recreate the database');
+      claimDb.fail = null;
+      claimDb.dropSeen = false;
+    };
+    /** The database in use now does not start either; its volume is set aside, and the new database does not come up yet. */
+    const setAsideNow = async () => {
+      oldVolume = stored().fleetDb.volume;
+      run.volumes[oldVolume] = 'exists';
+      damaged = true;
+      docker.running[CONTAINER] = true;
+      up = false;
+      const r = await next({ setAside: true });
+      expect(r.error).toContain('no space left on device');
+      expect(r.error).toContain(oldVolume);
+      up = true;
+      const set = stored().keptSets.at(-1);
+      expect(set).toMatchObject({ by: 'restore', db: { volume: oldVolume } });
+      expect(stored().fleetRestoreError).toMatchObject({ file: NEXT, doubt: true, aside: true });
+      return { answer: r.error as string, set };
+    };
+    const finish = async (): Promise<string> => {
+      claimDb.tables = 'f|f|f|f|f';
+      const r = await next();
+      expect(r.error).toBeUndefined();
+      expect(r.success).toBe(true);
+      expect(stored().fleetRestoreError).toBeUndefined();
+      return r.warning;
+    };
+
+    it('an earlier kept volume stays the database as it was', async () => {
+      const real = oldVolume;
+      patchRegistry('a', { fleetDb: { ...stored().fleetDb, switchNotice: { generation: 5, machine: 'm', since: null, state: 'not-owed' } } });
+      await failAtDrop({ setAside: true });
+      const first = stored().fleetRestoreError.asWas;
+      expect(first).toEqual({ dump: null, file: FILE, kept: real });
+      const { answer, set } = await setAsideNow();
+      expect(oldVolume).not.toBe(real);
+      expect(stored().fleetRestoreError.asWas).toEqual({ ...first, partial: oldVolume });
+      expect(set.restoreNotice.asWas).toEqual(first);
+      expect(stored().keptSets.map((s: any) => s.db.volume)).toEqual([real, oldVolume]);
+      const says = [`the volume ${real} under Kept data holds the database as it was before the restore of ${FILE}`, `volume ${oldVolume}`];
+      for (const text of [answer, stored().fleetRestoreError.text]) for (const part of says) expect(text).toContain(part);
+      claimDb.fail = 'toc';
+      const refused = (await next()).error;
+      standsAside(refused);
+      expect(refused).toContain(says[0]);
+      claimDb.fail = null;
+      run.psqlCalls.length = 0;
+      const warning = await finish();
+      expect(warning).toContain(says[0]);
+      expect(warning).toContain(`the volume ${oldVolume} under Kept data holds what a restore that did not finish left`);
+      expect(warning).not.toContain(`${oldVolume} under Kept data holds the database as it was`);
+      expect(run.psqlCalls.some(c => c.login === 'dbm_meta' && /INSERT INTO smdb_manager\.generation[^;]*, 5, now\(\)\)/.test(c.input))).toBe(true);
+      expect(deleting()).toEqual([]);
+    });
+
+    it('an earlier dump stays the database as it was through a second set-aside', async () => {
+      damaged = false;
+      await failAtDrop();
+      const { dump } = stored().fleetRestoreError.asWas;
+      const firstVolume = stored().fleetDb.volume;
+      await setAsideNow();
+      damaged = false;
+      claimDb.fail = 'ensure';
+      expect((await next()).success).toBe(false);
+      claimDb.fail = null;
+      claimDb.dropSeen = false;
+      const { answer } = await setAsideNow();
+      expect(stored().fleetRestoreError.asWas).toEqual({ dump, file: FILE, kept: firstVolume, partial: oldVolume });
+      expect(answer).toContain(`the pre-restore dump ${dump} holds the database as it was before the restore of ${FILE}`);
+      expect(await finish()).toContain(`the volume ${oldVolume} under Kept data holds what a restore that did not finish left`);
+    });
+
+    it('a restore that found no database: the notice and the texts say there was none', async () => {
+      damaged = false;
+      let missing = true;
+      docker.overrides.unshift({ match: a => missing && a.join(' ').includes('FROM pg_database WHERE datname'), answer: { ok: true, stdout: '0\n' } });
+      await failAtDrop();
+      missing = false;
+      const first = stored().fleetRestoreError.asWas;
+      expect(first).toEqual({ dump: null, file: FILE });
+      const { answer, set } = await setAsideNow();
+      expect(stored().fleetRestoreError.asWas).toEqual({ ...first, partial: oldVolume });
+      expect(set.restoreNotice.asWas).toEqual(first);
+      const none = `there was no database before the restore of ${FILE}`;
+      for (const text of [answer, stored().fleetRestoreError.text]) expect(text).toContain(none);
+      const warning = await finish();
+      expect(warning).toContain(none);
+      expect(warning).toContain(`the volume ${oldVolume} under Kept data holds what a restore that did not finish left`);
+      expect(warning).not.toContain('holds the database as it was');
+    });
+
+    it('a restore whose dump is not on record: no volume is named as the database as it was', async () => {
+      damaged = false;
+      patchRegistry('a', { fleetRestoreError: { file: FILE, text: 't', at: '2026-12-20T05:00:00.000Z', doubt: true } });
+      const { answer } = await setAsideNow();
+      expect(stored().fleetRestoreError.asWas).toEqual({ file: FILE, partial: oldVolume });
+      const unknown = `the manager has no record of which dump holds the database as it was before the restore of ${FILE}`;
+      expect(answer).toContain(unknown);
+      expect(await finish()).toContain(unknown);
+    });
+
+    describe('a kept volume that was deleted', () => {
+      const drop = async (volume: string) => {
+        run.volumes[volume] = 'absent';
+        const set = stored().keptSets.find((s: any) => s.db.volume === volume).id;
+        expect(await deleteKept('a', set)).toEqual({ success: true, text: KEPT_TEXT.xDroppedSet(volume) });
+      };
+      const saysGone = (text: string, volume: string) => {
+        expect(text).toMatch(new RegExp(`volume ${volume}[^;:]* is no longer under Kept data`));
+        expect(text).not.toMatch(new RegExp(`${volume} (?:under Kept data holds|holds|was set aside unchanged|was set aside and is unchanged)`));
+      };
+
+      it('is not said to be under Kept data, and no Put back is offered', async () => {
+        await setAsideNow();
+        const at = stored().fleetRestoreError.at;
+        expect(fleetBackup.getFleetRestoreError('a')).toBe(stored().fleetRestoreError.text);
+        await drop(oldVolume);
+        expect(stored().keptSets).toBeUndefined();
+        const notice = fleetBackup.getFleetRestoreError('a')!;
+        expect(notice).toContain(`The volume ${oldVolume} is no longer under Kept data, and no kept database is left to put back: restore a dump`);
+        const dismissed = fleetBackup.dismissShownRestoreNotice('a', at).error!;
+        up = false;
+        const notReady = (await next()).error;
+        expect(notReady).toContain('no space left on device');
+        up = true;
+        claimDb.fail = 'toc';
+        const refused = (await next()).error;
+        expect(refused).toContain('could not be read');
+        claimDb.fail = null;
+        for (const text of [notReady, refused]) saysGone(text, oldVolume);
+        for (const text of [dismissed, notReady, refused]) {
+          expect(text).toContain('estore a dump');
+          expect(text).not.toContain('put the kept data back');
+        }
+        const warning = await finish();
+        saysGone(warning, oldVolume);
+        expect(warning).toContain(`the volume ${oldVolume} held the database as it was before the restore of ${NEXT}`);
+      });
+
+      it('the volume of an unfinished restore: the earlier one is still named and offered', async () => {
+        const real = oldVolume;
+        await failAtDrop({ setAside: true });
+        await setAsideNow();
+        await drop(oldVolume);
+        const notice = fleetBackup.getFleetRestoreError('a')!;
+        expect(notice).toMatch(new RegExp(`The volume ${oldVolume} is no longer under Kept data$`));
+        claimDb.fail = 'toc';
+        const refused = (await next()).error;
+        claimDb.fail = null;
+        saysGone(refused, oldVolume);
+        expect(refused).toContain('put the kept data back');
+        const warning = await finish();
+        for (const text of [refused, warning]) expect(text).toContain(`the volume ${real} under Kept data holds the database as it was`);
+        saysGone(warning, oldVolume);
+      });
+
+      it('beside an earlier dump: the dump stays named', async () => {
+        damaged = false;
+        await failAtDrop();
+        const { dump } = stored().fleetRestoreError.asWas;
+        await setAsideNow();
+        await drop(oldVolume);
+        const warning = await finish();
+        expect(warning).toContain(`the pre-restore dump ${dump} holds the database as it was`);
+        saysGone(warning, oldVolume);
+      });
+
+      it('the volume a restore into the new database left as the database as it was: the notice says it is gone', async () => {
+        const real = oldVolume;
+        await failAtDrop({ setAside: true });
+        expect(stored().fleetRestoreError.text).toContain(`${real} under Kept data`);
+        expect(stored().fleetRestoreError.text).not.toContain('was set aside under Kept data');
+        await drop(real);
+        const notice = fleetBackup.getFleetRestoreError('a')!;
+        expect(notice).toMatch(new RegExp(`The volume ${real} is no longer under Kept data$`));
+        expect(notice).not.toContain('no kept database is left');
+      });
+
+      it('the earlier of two volumes: the notice says it is gone while the later one stays', async () => {
+        const real = oldVolume;
+        await failAtDrop({ setAside: true });
+        await setAsideNow();
+        await drop(real);
+        expect(stored().fleetRestoreError.asWas).toMatchObject({ kept: real, partial: oldVolume });
+        expect(fleetBackup.getFleetRestoreError('a')).toMatch(new RegExp(`The volume ${real} is no longer under Kept data$`));
+      });
+
+      it('only the empty database of an earlier set-aside is kept: no Put back is offered', async () => {
+        const real = oldVolume;
+        await setAsideNow();
+        const empty = stored().fleetDb.volume;
+        run.volumes[empty] = 'exists';
+        expect(await putBack('a', stored().keptSets[0].id)).toMatchObject({ success: true });
+        expect(stored().keptSets).toMatchObject([{ db: { volume: empty }, restoreNotice: { aside: true } }]);
+        await setAsideNow();
+        expect(oldVolume).toBe(real);
+        expect(stored().keptSets).toHaveLength(2);
+        await drop(real);
+        claimDb.fail = 'toc';
+        const refused = (await next()).error;
+        claimDb.fail = null;
+        expect(refused).toContain('could not be read');
+        expect(refused).not.toContain('put the kept data back');
+        expect(fleetBackup.getFleetRestoreError('a')).toContain('no kept database is left to put back: restore a dump');
+      });
+
+      it('a notice that a refused restore wrote again says it once', async () => {
+        await setAsideNow();
+        await drop(oldVolume);
+        const said = fleetBackup.getFleetRestoreError('a')!;
+        patchRegistry('a', { fleetRestoreError: { ...stored().fleetRestoreError, text: `${said}. Then a restore was refused` } });
+        expect(fleetBackup.getFleetRestoreError('a')!.split('is no longer under Kept data')).toHaveLength(2);
+      });
+    });
+
+    it.each([
+      ['stopped before its drop', { doubt: true, beforeDrop: true }],
+      ['finished', { doubt: false }],
+    ])('a restore that %s leaves the volume set aside as the database as it was', async (_name, extra) => {
+      damaged = false;
+      patchRegistry('a', { fleetRestoreError: { file: FILE, text: 't', at: '2026-12-20T05:00:00.000Z', ...extra } });
+      await setAsideNow();
+      expect(stored().fleetRestoreError.asWas).toEqual({ dump: null, file: NEXT, kept: oldVolume });
+    });
+  });
+
+  describe('Put back of the damaged volume after a restore into the new database succeeded', () => {
+    let good = '';
+    let volume = '';
+    let back: any;
+    beforeEach(async () => {
+      claimDb.tables = 'f|f|f|f|f';
+      expect((await restore({ setAside: true })).success).toBe(true);
+      volume = oldVolume;
+      good = stored().fleetDb.volume;
+      run.volumes[good] = 'exists';
+      run.execOverrides.push({ match: c => onDamaged() && / up -d/.test(c), answer: { ok: false, stderr: 'dependency failed to start' } });
+      back = await putBack('a', stored().keptSets[0].id);
+      expect(back.success).toBe(true);
+      expect(stored().fleetDb.volume).toBe(volume);
+      expect(composeVolume()).toBe(volume);
+    });
+    const goodSet = () => stored().keptSets.find((s: any) => s.db.volume === good).id;
+    const wayBack = (id: string) => `This database could not start when a restore set it aside; Put back of the kept data of ${keptDate(id)} returns to the database used before. If that is refused while this one is still trying to start, wait a few minutes and press it again.`;
+    const refusedUnchanged = async (): Promise<string> => {
+      const before = fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8');
+      docker.calls.length = 0;
+      const r: any = await putBack('a', goodSet());
+      expect(r).toMatchObject({ success: false, status: 409 });
+      expect(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).toBe(before);
+      expect(docker.calls.filter(a => a[0] === 'stop')).toEqual([]);
+      return r.error;
+    };
+
+    it.each([
+      ['is stopped', false, false],
+      ['is started again by Docker after each end', true, false],
+      ['runs for a moment between two failed starts', true, true],
+    ])('the restored database comes back while the damaged one %s', async (_name, runs, moment) => {
+      expect(stored().maintenance).toMatchObject({ state: 'off', settled: false });
+      docker.running[CONTAINER] = runs;
+      replaying = moment;
+      if (moment) logText = `LOG:  starting PostgreSQL 16.4\n${PANIC}\nLOG:  starting PostgreSQL 16.4\n${PANIC}\nLOG:  starting PostgreSQL 16.4\n`;
+      const r: any = await putBack('a', goodSet());
+      expect(r.error).toBeUndefined();
+      expect(r.success).toBe(true);
+      expect(stored().fleetDb.volume).toBe(good);
+      expect(composeVolume()).toBe(good);
+      expect(stored().keptOp).toBeUndefined();
+      expect(stored().maintenance).toMatchObject({ state: 'off', settled: true });
+      expect(stored().keptSets).toMatchObject([{ by: 'restore', db: { volume } }]);
+      expect(stored().keptSets[0].db.noStart).toBeUndefined();
+      expect(containerManager.keptDeleteRefusal('a')).toContain(`docker volume rm ${volume}`);
+      expect(deleting()).toEqual([]);
+    });
+
+    it('goes on after it stopped before the swap', async () => {
+      const set = goodSet();
+      run.beforeRename = (_f, to) => { if (to.endsWith('docker-compose.yml')) throw new Error('ENOSPC: no space left on device'); };
+      expect(await putBack('a', set)).toMatchObject({ success: false, open: true });
+      run.beforeRename = null;
+      expect(stored().fleetDb.volume).toBe(volume);
+      expect(await putBack('a', set)).toMatchObject({ success: true });
+      expect(stored().fleetDb.volume).toBe(good);
+      expect(stored().keptSets).toMatchObject([{ by: 'restore', db: { volume } }]);
+    });
+
+    it('docker does not answer for the database: refused, can\'t confirm', async () => {
+      const reason = stored().maintenance.lastError;
+      docker.running[CONTAINER] = null;
+      const error = await refusedUnchanged();
+      expect(error).toBe(KEPT_TEXT.pDownUnknown(reason, CONTAINER));
+      expect(error).toContain("can't confirm");
+    });
+
+    const dbSet = (id: string, keptAt: string, name: string) => ({ id, keptAt, by: 'put-back', folder: null, db: { ...stored().fleetDb, volume: name } });
+
+    it('the database runs with no failed start yet: refused, and the text ends with the way back', async () => {
+      docker.running[CONTAINER] = true;
+      replaying = true;
+      logText = 'LOG:  starting PostgreSQL 16.4\n';
+      expect(await refusedUnchanged()).toBe(`${KEPT_TEXT.aUnsettled(stored().maintenance.lastError)}. ${wayBack(goodSet())}`);
+    });
+
+    it('the database runs and is not one that could not start: the refusal is the plain one', async () => {
+      damaged = false;
+      docker.running[CONTAINER] = true;
+      const { noStart, ...fleetDb } = stored().fleetDb;
+      expect(noStart).toBe(true);
+      patchRegistry('a', { fleetDb });
+      expect(await refusedUnchanged()).toBe(KEPT_TEXT.aUnsettled(stored().maintenance.lastError));
+    });
+
+    it('the answer of the Put back that brought it into use, and the outcome kept on record, end with the way back', () => {
+      expect(stored().maintenance.settled).toBe(false);
+      expect(back.text.endsWith(` ${wayBack(goodSet())}`)).toBe(true);
+      expect(back.warning.endsWith(` ${wayBack(goodSet())}`)).toBe(true);
+      expect(stored().keptLast.text).toBe(back.text);
+    });
+
+    it('names the newest kept set that holds another database, and none when there is none', async () => {
+      docker.running[CONTAINER] = true;
+      replaying = true;
+      logText = 'LOG:  starting PostgreSQL 16.4\n';
+      const plain = KEPT_TEXT.aUnsettled(stored().maintenance.lastError);
+      const target = goodSet();
+      const all = stored().keptSets;
+      run.volumes['v-newer'] = 'exists';
+      const newer = dbSet('2027-01-02T03-04-00-000Z', '2027-01-02T03:04:00.000Z', 'v-newer');
+      const own = dbSet('2027-02-02T03-04-00-000Z', '2027-02-02T03:04:00.000Z', volume);
+      const gone = dbSet('2027-03-02T03-04-00-000Z', '2027-03-02T03:04:00.000Z', 'v-gone');
+      const folder = { id: '2027-04-02T03-04-00-000Z', keptAt: '2027-04-02T03:04:00.000Z', by: 'new-start', folder: '/x' };
+      patchRegistry('a', { keptSets: [newer, ...all, own, gone, folder] });
+      expect((await putBack('a', target) as any).error).toBe(`${plain}. ${wayBack(newer.id)}`);
+      patchRegistry('a', { keptSets: [own, gone, folder] });
+      expect((await putBack('a', own.id) as any).error).toBe(plain);
+    });
+
+    it('the bot runs: refused', async () => {
+      app.a = true;
+      expect(await refusedUnchanged()).toBe(KEPT_TEXT.aRuns);
+    });
+
+    it('a damaged database that started after all is kept as any other', async () => {
+      damaged = false;
+      expect((await maintenance.runMaintenanceOrder('a', 'off', '')).settled).toBe(true);
+      expect(await putBack('a', goodSet())).toMatchObject({ success: true });
+      expect(stored().keptSets).toMatchObject([{ by: 'put-back', db: { volume } }]);
+    });
+  });
+
+  describe('the way out for the volume set aside', () => {
+    const timing = { ...KEPT_TIMING };
+    afterEach(() => { Object.assign(KEPT_TIMING, timing); });
+    beforeEach(async () => {
+      Object.assign(KEPT_TIMING, { readyMs: 2, pollMs: 1 });
+      claimDb.tables = 'f|f|f|f|f';
+      expect((await restore({ setAside: true })).success).toBe(true);
+      docker.overrides.unshift(
+        { match: a => a[0] === 'run' && a.join(' ').includes('du -sk /from'), answer: { ok: true, stdout: '1000\t/from\nFilesystem 1024-blocks Used Available Capacity Mounted on\noverlay 99999999 1 52428800 1% /to\n' } },
+        { match: a => a.includes('pg_isready') && a[1] === 'smdb-keptcopy-a', answer: { ok: false, stderr: 'no response' } },
+      );
+    });
+
+    it('a Delete that fails says why, what stays and what to do, and doing it empties Kept data', async () => {
+      const set = stored().keptSets[0].id;
+      const failed: any = await deleteKept('a', set);
+      expect(failed).toMatchObject({ success: false, open: true });
+      expect(failed.error).toBe(KEPT_TEXT.xNoStart(oldVolume, 'the scratch copy did not accept connections within 0 s'));
+      expect(failed.error).toContain('cannot be dumped because its database does not start');
+      expect(failed.error).toContain(`the volume ${oldVolume} stays on the disk`);
+      expect(failed.error).toContain(`docker volume rm ${oldVolume}`);
+      expect(failed.error).not.toContain('Run Delete again, or Keep it');
+      expect((await keepKept('a')).success).toBe(true);
+      run.volumes[oldVolume] = 'absent';
+      expect(await deleteKept('a', set)).toEqual({ success: true, text: KEPT_TEXT.xDroppedSet(oldVolume) });
+      expect(containerManager.keptDeleteRefusal('a')).toBeNull();
+    });
+
+    it('the refusal of the bot\'s delete names the volume and the same way out', () => {
+      const only = containerManager.keptDeleteRefusal('a')!;
+      expect(only).toBe(`This bot keeps earlier data (1 under Kept data on its Database screen); nothing was changed. The volume ${oldVolume} cannot be dumped because its database does not start, so Delete leaves it on the disk. If nothing in it is needed any more, remove it in a shell with docker volume rm ${oldVolume}, which deletes its data for good, then use Delete under Kept data, which takes it off the list; if a Delete of it is open, choose Keep it first`);
+      patchRegistry('a', { keptSets: [...stored().keptSets, { id: 'x', keptAt: 'x', by: 'new-start', folder: '/x' }] });
+      const two = containerManager.keptDeleteRefusal('a')!;
+      expect(two).toContain('(2 under Kept data on its Database screen)');
+      expect(two).toContain('Put back or delete the rest first');
+    });
+  });
+
+  it('needs the bot Off and stopped', async () => {
+    patchRegistry('a', { maintenance: { ...stored().maintenance, state: 'maintenance' } });
+    const r = await restore();
+    expect(r.confirm).toBeUndefined();
+    expect(r.error).toMatch(/choose Off on its State screen/);
+    patchRegistry('a', { maintenance: { ...stored().maintenance, state: 'off', settled: false, lastError: 'the database did not start' } });
+    expect((await restore()).confirm?.kind).toBe('set-aside');
+    app.a = true;
+    const s = await restore({ setAside: true });
+    expect(s.success).toBe(false);
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+  });
+
+  it('a database that sends live copies is not set aside', async () => {
+    patchRegistry('a', { fleetDb: { ...stored().fleetDb, replication: { role: 'smdb_join', password: '', hostPort: 15432, publicHost: 'pub.example', certHost: 'pub.example' } } });
+    const r = await restore({ setAside: true });
+    expect(r.confirm).toBeUndefined();
+    expect(r.error).toMatch(/live copies/);
+    expect(stored().keptSets).toBeUndefined();
+  });
+});
+
+describe('NM89 H8: a dump of another install', () => {
+  const FULL = { live: 'postgres', storeId: 'store-mine', flippedAt: 5, migration: 'm1' };
+  beforeEach(() => { fs.writeFileSync(MARKER(), JSON.stringify(FULL)); });
+
+  it('asks before anything changes', async () => {
+    h.storeRows = metaRows('store-other');
+    const r = await restore();
+    expect(r.success).toBe(false);
+    expect(r.confirm?.kind).toBe('other-store');
+    expect(r.confirm.text).toContain('another install');
+    expect(`${r.error}${r.confirm.text}`).not.toMatch(/store-mine|store-other/);
+    expect(claimDb.dropSeen).toBe(false);
+    expect(marker()).toEqual(FULL);
+    expect(stored().fleetRestoreError).toBeUndefined();
+  });
+
+  it('after the yes and the restore, the recorded id is reset and the rest of the record stays', async () => {
+    h.storeRows = metaRows('store-other');
+    const r = await restore({ otherStore: true });
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+    expect(claimDb.dropSeen).toBe(true);
+    expect(marker()).toEqual({ ...FULL, storeId: null });
+  });
+
+  it('the yes does not touch the record when the restore fails', async () => {
+    h.storeRows = metaRows('store-other');
+    claimDb.fail = 'ensure';
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(marker()).toEqual(FULL);
+  });
+
+  it('a record that cannot be reset is a restore that did not finish', async () => {
+    h.storeRows = metaRows('store-other');
+    run.beforeRename = (_f, to) => { if (to.endsWith('.backend.json')) throw new Error('EACCES: permission denied'); };
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('EACCES');
+    expect(stored().fleetRestoreError.text).toContain('EACCES');
+    expect(marker()).toEqual(FULL);
+  });
+
+  describe('with a second bot on the same database', () => {
+    const MARKER_B = () => path.join(dataDirOf('b'), '.backend.json');
+    const markerB = () => JSON.parse(fs.readFileSync(MARKER_B(), 'utf-8'));
+    beforeEach(() => {
+      seedBot({ sourceUrl: SMDB }, 'b');
+      envManager.setEnvVars('b', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: envManager.getEnvVars('a').DATA_BACKEND_URL });
+      fs.mkdirSync(dataDirOf('b'), { recursive: true });
+      fs.writeFileSync(MARKER_B(), JSON.stringify(FULL));
+      h.storeRows = metaRows('store-other');
+    });
+
+    it('names it in the question and clears both recorded ids', async () => {
+      const q = await restore();
+      expect(q.confirm?.kind).toBe('other-store');
+      expect(q.confirm.text).toContain('Bot b');
+      expect(markerB()).toEqual(FULL);
+      const r = await restore({ otherStore: true });
+      expect(r.error).toBeUndefined();
+      expect(marker()).toEqual({ ...FULL, storeId: null });
+      expect(markerB()).toEqual({ ...FULL, storeId: null });
+    });
+
+    it('asks when only the second bot records another store, and clears only that one', async () => {
+      h.storeRows = metaRows('store-mine');
+      fs.writeFileSync(MARKER_B(), JSON.stringify({ ...FULL, storeId: 'store-b' }));
+      expect((await restore()).confirm?.text).toContain('Bot b');
+      expect((await restore({ otherStore: true })).success).toBe(true);
+      expect(marker()).toEqual(FULL);
+      expect(markerB().storeId).toBeNull();
+    });
+
+    it('names the bot whose id could not be cleared', async () => {
+      run.beforeRename = (_f, to) => { if (to === MARKER_B()) throw new Error('EACCES: permission denied'); };
+      const r = await restore({ otherStore: true });
+      run.beforeRename = null;
+      expect(r.success).toBe(false);
+      expect(r.error).toMatch(/Bot b.*EACCES/);
+      expect(marker().storeId).toBeNull();
+      expect(stored().fleetRestoreError.text).toContain('Bot b');
+    });
+
+    it('an unreadable record of the second bot refuses the restore by name', async () => {
+      fs.writeFileSync(MARKER_B(), '{ broken');
+      const r = await restore({ otherStore: true });
+      expect(r.success).toBe(false);
+      expect(r.error).toContain('Bot b');
+      expect(claimDb.dropSeen).toBe(false);
+    });
+  });
+
+  it.each([
+    ['the same store', () => { h.storeRows = metaRows('store-mine'); }],
+    ['a store a migration made from the recorded one', () => { h.storeRows = metaRows('store-new', ['store-mine']); }],
+    ['a data folder that records no store yet', () => { fs.writeFileSync(MARKER(), JSON.stringify({ ...FULL, storeId: null })); h.storeRows = metaRows('store-other'); }],
+    ['a data folder with no record', () => { fs.rmSync(MARKER()); h.storeRows = metaRows('store-other'); }],
+  ])('no question for %s', async (_name, setup) => {
+    setup();
+    const was = fs.existsSync(MARKER()) ? marker() : null;
+    const r = await restore();
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+    expect(fs.existsSync(MARKER()) ? marker() : null).toEqual(was);
+  });
+
+  it('a dump with no store id asks too', async () => {
+    h.storeRows = metaRows(null);
+    expect((await restore()).confirm?.kind).toBe('other-store');
+  });
+
+  it('an unreadable record or an unreadable dump refuses with the reason', async () => {
+    fs.writeFileSync(MARKER(), '{ broken');
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(r.confirm).toBeUndefined();
+    expect(r.error).toContain('.backend.json');
+    fs.writeFileSync(MARKER(), JSON.stringify(FULL));
+    h.storeFails = true;
+    const s = await restore({ otherStore: true });
+    expect(s.success).toBe(false);
+    expect(s.error).toContain('could not read from input file');
+    expect(claimDb.dropSeen).toBe(false);
+  });
+});
+
+it('the maintenance state of the fixture is a settled Off', () => {
+  expect(containerManager.getBot('a')?.maintenance).toMatchObject({ state: 'off', settled: true });
+});

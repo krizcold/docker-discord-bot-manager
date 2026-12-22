@@ -287,6 +287,11 @@ const HANDLERS: Record<string, Handler> = {
     const id = need(c, 0, 'id');
     return lifecycle(c, id, `/api/bots/${id}/update`, ['bot:rebuilt'], ['bot:pull-failed'], DEFAULT_BUILD_WAIT_MS);
   },
+  'bots backup': (c) => simple(c, 'POST', `/api/bots/${need(c, 0, 'id')}/fleet-backups/now`, undefined, (b) => {
+    const file = (b as { file?: unknown } | null)?.file;
+    if (typeof file === 'string') process.stdout.write(`backup made: ${file}\n`);
+    else printJson(b);
+  }),
   'bots delete': (c) => {
     const id = need(c, 0, 'id');
     const q: string[] = [];

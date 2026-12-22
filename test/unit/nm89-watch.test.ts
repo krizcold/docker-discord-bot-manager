@@ -1,0 +1,287 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const h = vi.hoisted(() => {
+  const os = require('os') as typeof import('os');
+  const nodeFs = require('fs') as typeof import('fs');
+  const nodePath = require('path') as typeof import('path');
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm89-watch-'));
+  process.env.DATA_DIR = dir;
+  return {
+    dir, app: true as boolean | null, volume: 'exists' as 'exists' | 'absent' | 'unknown', starts: [] as Array<string | null>, startError: null as string | null,
+    state: 'stopped' as 'running' | 'stopped' | 'restarting' | null, ready: true, sent: [] as string[], url: 'postgresql://app:pw@bot-a-postgres:5432/app',
+  };
+});
+
+vi.mock('child_process', async (importOriginal) => (await import('./nm2-docker')).childProcessMock(await importOriginal()));
+vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/config/appCapabilities')>()),
+  findAppCapabilities: () => ({ companionDb: { env: { url: 'DATABASE_URL' } }, hooks: {} }),
+}));
+vi.mock('../../src/env/manager', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/env/manager')>()),
+  getEnvVars: () => ({ DATABASE_URL: h.url }),
+  getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: h.url }, undecryptable: [], corrupt: false }),
+}));
+vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
+vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
+  volumeState: () => h.volume,
+}));
+vi.mock('../../src/instance/dbLogin', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/instance/dbLogin')>()),
+  sidecarState: async () => h.state,
+}));
+vi.mock('../../src/instance/appHookClient', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/instance/appHookClient')>()),
+  hasAppHooks: () => true,
+  callAppHook: async (_i: unknown, _a: string, _m: string, body: { text: string }) => { h.sent.push(body.text); return { ok: true, status: 200, body: {} }; },
+}));
+vi.mock('../../src/docker/containerManager', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/docker/containerManager')>();
+  return {
+    ...real,
+    appContainerRunning: async () => h.app,
+    databaseReady: async () => h.ready,
+    startFleetDbSidecar: async (id: string) => {
+      h.starts.push(real.isBotBusy(id));
+      if (h.startError) return { success: false, error: h.startError };
+      h.state = 'running';
+      docker.running['bot-a-postgres'] = true;
+      return { success: true };
+    },
+  };
+});
+
+import * as fs from 'fs';
+import * as containerManager from '../../src/docker/containerManager';
+import * as fleetBackupGuards from '../../src/instance/fleetBackupGuards';
+import { createBotRoutes } from '../../src/webui/routes/bots';
+import { fleetBackupBadges, backupStatusLines } from '../../src/cli/tui/dbtext';
+import { docker, resetDocker, callsWith } from './nm2-docker';
+import { clearRegistry, dumps, files, localAt, PRIMARY, putDump, realNow, REPLICA, restartedManager, seedBot, setNow, stampText, startedWithTick, stored, tickOnce } from './nm2-harness';
+
+const NOW = localAt(12, 20);
+const MIN = 60_000;
+type Fb = typeof import('../../src/instance/fleetBackup');
+let fb: Fb;
+let tick: () => void;
+
+beforeEach(async () => {
+  resetDocker();
+  Object.assign(h, { app: true, volume: 'exists', starts: [], startError: null, state: 'stopped', ready: true, sent: [], url: 'postgresql://app:pw@bot-a-postgres:5432/app' });
+  clearRegistry();
+  fs.rmSync(`${h.dir}/backups`, { recursive: true, force: true });
+  setNow(NOW);
+  docker.running['bot-a-postgres'] = false;
+  docker.restoredCounts = { '"public"."t"': 3 };
+  fb = await restartedManager();
+  tick = startedWithTick(fb);
+});
+afterEach(() => { realNow(); vi.restoreAllMocks(); });
+afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
+
+const at = async (ms: number) => { setNow(NOW + ms); await tickOnce(fb, tick); };
+
+describe('NM89 M9: a stopped database under a running bot', () => {
+  it('is started after a minute, under its own operation', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    expect(h.starts).toEqual([]);
+    await at(MIN);
+    expect(h.starts).toEqual(['database-start']);
+    await at(2 * MIN);
+    expect(h.starts).toHaveLength(1);
+    expect(h.sent).toEqual([]);
+  });
+
+  it('a start that fails tells the owner once and the Database screen, and is tried again after ten minutes', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.startError = 'port 5432 is in use';
+    await at(0);
+    await at(MIN);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]).toContain('port 5432 is in use');
+    expect(stored().fleetBackupAlerts['main:down']).toMatchObject({ kind: 'down', dm: 'sent' });
+    await at(2 * MIN);
+    expect(h.starts).toHaveLength(1);
+    expect(h.sent).toHaveLength(1);
+    const status: any = fb.fleetBackupStatus((await import('../../src/docker/containerManager')).getBot('a')!);
+    expect(status.main.down).toMatchObject({ error: 'port 5432 is in use' });
+    const lines = backupStatusLines(status.main, String).map(l => l.text).join('\n');
+    expect(lines).toContain('port 5432 is in use');
+    expect(lines).not.toContain('nothing can change in it');
+    expect(fleetBackupBadges(status).map(b => b.text)).toContain('Database down');
+    await at(12 * MIN);
+    expect(h.starts).toHaveLength(2);
+    h.startError = null;
+    await at(23 * MIN);
+    expect(h.starts).toHaveLength(3);
+    expect(stored().fleetBackupAlerts ?? {}).not.toHaveProperty('main:down');
+  });
+
+  it('a missing volume is never made anew: the start is refused and the alert says so', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.volume = 'absent';
+    await at(0);
+    await at(MIN);
+    expect(h.starts).toEqual([]);
+    expect(h.sent[0]).toContain('bot-a-pgdata');
+  });
+
+  it('a database that keeps restarting is reported, and stays reported between two restarts', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.state = 'restarting';
+    h.startError = 'database did not become ready within 30 seconds';
+    await at(0);
+    await at(MIN);
+    expect(h.sent).toHaveLength(1);
+    h.state = 'running';
+    h.ready = false;
+    await at(2 * MIN);
+    expect(stored().fleetBackupAlerts['main:down']).toBeTruthy();
+    h.ready = true;
+    await at(3 * MIN);
+    expect(stored().fleetBackupAlerts ?? {}).not.toHaveProperty('main:down');
+  });
+
+  const settled = (state: string) => ({ maintenance: { state, message: '', orderedAt: '2026-10-28T00:00:00.000Z', settled: true, hook: 'confirmed', login: 'blocked', savedByBot: 'maintenance' } });
+  it.each<[string, Record<string, unknown>, (() => void)?]>([
+    ['Maintenance', settled('maintenance')],
+    ['Off', settled('off')],
+    ['a change to Running that is not confirmed', { maintenance: { ...settled('running').maintenance, settled: false } }],
+    ['a lane that was cut short', { lane: { op: 'update', wasRunning: true, startedAt: 'x', interrupted: true } }],
+    ['a lane that stopped the bot', { laneStoppedAt: '2026-10-28T00:00:00.000Z' }],
+    ['a migration', { migrate: { to: 'postgres', phase: 'waiting' } }],
+    ['a kept-data operation', { keptOp: { op: 'new-start', set: 's', stamp: 's', parts: ['db'], sharers: [], step: 'db-out' } }],
+    ['a hand-over', { fleetDb: { ...PRIMARY, handover: { mode: 'stream', phase: 'stopped', at: 'x' } } }],
+    ['a receive', { fleetDb: { ...PRIMARY, receive: { startedAt: 'x', expiresAt: 'x' } } }],
+    ['a replaced main', { fleetDb: { ...PRIMARY, replacedBy: { machine: 'm', generation: 2, at: 'x' } } }],
+    ['a retire', { fleetDb: { ...PRIMARY, retiringAt: 'x' } }],
+    ['a stopped app', {}, () => { h.app = false; }],
+    ['docker not saying whether the app runs', {}, () => { h.app = null; }],
+    ['docker not saying whether the database runs', {}, () => { h.state = null; }],
+    ['a Database URL that names another database', {}, () => { h.url = 'postgresql://app:pw@elsewhere:5432/app'; }],
+    ['a backup slot in use', {}, () => { fleetBackupGuardsNow.claimFleetBackupBusy('a'); }],
+  ])('is left alone under %s', async (_name, record, setup) => {
+    seedBot({ fleetDb: PRIMARY, ...record });
+    fleetBackupGuardsNow = await import('../../src/instance/fleetBackupGuards');
+    setup?.();
+    await at(0);
+    await at(MIN);
+    await at(2 * MIN);
+    fleetBackupGuardsNow.releaseFleetBackupBusy('a');
+    expect(h.starts).toEqual([]);
+    expect(h.sent).toEqual([]);
+  });
+
+  it('is left alone while an operation runs on the bot', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const cm = await import('../../src/docker/containerManager');
+    let release = () => {};
+    const op = cm.withExternalBotOp('a', 'restart', () => new Promise<void>(r => { release = r; }));
+    await at(0);
+    await at(MIN);
+    expect(h.starts).toEqual([]);
+    release();
+    await op;
+    await at(2 * MIN);
+    expect(h.starts).toEqual([]);
+    await at(3 * MIN);
+    expect(h.starts).toHaveLength(1);
+  });
+});
+let fleetBackupGuardsNow: typeof fleetBackupGuards;
+
+describe('NM89 M11: back up now', () => {
+  const now = () => (fb as any).backupNow('a');
+  beforeEach(() => {
+    docker.running['bot-a-postgres'] = true;
+    h.state = 'running';
+  });
+
+  it('makes a normal hourly dump with its counts file, also when this hour already has one', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    putDump(`daily-${stampText(localAt(4, 1))}.dump`);
+    putDump(`hourly-${stampText(localAt(12, 1))}.dump`);
+    expect(await now()).toEqual({ success: true, file: `hourly-${stampText(NOW)}.dump` });
+    expect(files()).toContain(`hourly-${stampText(NOW)}.dump.json`);
+    expect(fleetBackupGuards.busy.has('a')).toBe(false);
+  });
+
+  it('is the daily backup when today has none yet', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    expect(await now()).toEqual({ success: true, file: `daily-${stampText(NOW)}.dump` });
+  });
+
+  it('works with the schedule off, and then deletes nothing', async () => {
+    seedBot({ fleetDb: PRIMARY, fleetBackup: { enabled: false, hour: 4 } });
+    const old = `hourly-${stampText(NOW - 80 * 3_600_000)}.dump`;
+    putDump(old);
+    expect((await now()).success).toBe(true);
+    expect(dumps()).toContain(old);
+  });
+
+  it.each([
+    ['the new database a restore made is empty', { aside: true, asWas: { dump: null, file: 'x.dump', kept: 'old-volume' } }, 'aside', /until a dump is restored into the new database/],
+    ['the notice of the restore into it stands', { asWas: { dump: null, file: 'x.dump', kept: 'old-volume' } }, 'notice', /while the notice of the last restore stands: restore a dump again, or dismiss the notice/],
+    ['that notice names no earlier database', { asWas: { dump: null, file: 'x.dump', partial: 'old-volume' } }, 'notice', /while the notice of the last restore stands: restore a dump again, or dismiss the notice/],
+  ])('neither the schedule nor the button dumps or deletes while %s', async (_name, extra, skip, why) => {
+    seedBot({ fleetDb: PRIMARY, fleetDbReplica: undefined, fleetRestoreError: { file: 'x.dump', text: 't', at: new Date(NOW).toISOString(), doubt: true, ...extra } });
+    const old = [70, 60, 50].map(hours => `hourly-${stampText(NOW - hours * 3_600_000)}.dump`);
+    for (const f of old) putDump(f);
+    await tickOnce(fb, tick);
+    const refused: any = await now();
+    expect(refused.success).toBe(false);
+    expect(refused.error).toMatch(why);
+    expect(refused.error).toMatch(/No backup was made$/);
+    expect(callsWith('pg_dump')).toEqual([]);
+    expect(dumps()).toEqual([...old].sort());
+    const status: any = fb.fleetBackupStatus((await import('../../src/docker/containerManager')).getBot('a')!);
+    expect(status.main).toMatchObject({ skip, lastFile: old[2] });
+    expect(backupStatusLines(status.main, String).map(l => l.text).join(' ')).toMatch(why);
+  });
+
+  it('a failed one says why and leaves the hour to the schedule', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    docker.dumps.push({ code: 1, stderr: 'pg_dump: error: connection lost' });
+    const r = await now();
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('connection lost');
+    expect(dumps()).toEqual([]);
+    await tickOnce(fb, tick);
+    expect(dumps()).toHaveLength(1);
+  });
+
+  it('refuses beside another backup, on a stopped database, out of scope and with no database', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const guards = await import('../../src/instance/fleetBackupGuards');
+    guards.claimFleetBackupBusy('a');
+    expect((await now()).error).toMatch(/already runs|in progress/);
+    guards.releaseFleetBackupBusy('a');
+    docker.running['bot-a-postgres'] = false;
+    expect((await now()).error).toMatch(/not running/);
+    docker.running['bot-a-postgres'] = true;
+    h.url = 'postgresql://app:pw@elsewhere:5432/app';
+    expect((await now()).error).toMatch(/does not point at/);
+    clearRegistry();
+    seedBot({});
+    expect((await now()).error).toMatch(/no database/);
+    expect(callsWith('pg_dump')).toEqual([]);
+  });
+
+  it('dumps the live copy on a machine that holds one', async () => {
+    seedBot({ fleetDbReplica: REPLICA });
+    docker.running['bot-a-replica'] = true;
+    expect((await now()).file).toMatch(/^copy-daily-/);
+  });
+
+  it('has a route', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const router: any = createBotRoutes({ clients: new Set() } as any);
+    const layer = router.stack.find((l: any) => l.route?.path === '/:id/fleet-backups/now' && l.route.methods.post);
+    const res: any = { statusCode: 200, status(c: number) { this.statusCode = c; return this; }, json(b: unknown) { this.body = b; return this; } };
+    await layer.route.stack.at(-1).handle({ params: { id: 'a' }, query: {}, body: {} }, res);
+    expect(res.body).toMatchObject({ success: true, file: expect.stringMatching(/^daily-/) });
+    expect(containerManager.getBot('a')).toBeTruthy();
+  });
+});

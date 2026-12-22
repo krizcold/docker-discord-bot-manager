@@ -69,6 +69,7 @@ export interface FleetDbRecord {
   previousImage?: string;              // the image the last image step moved away from
   restartOwed?: string;                // why the next start recreates the database container; cleared once it answers
   definitionVersion?: number;          // DB_DEFINITION_VERSION at the last deliberate create or recreate of the container
+  noStart?: true;                      // put back from a set whose database could not start; cleared once a state order read its login
 }
 
 export interface FleetDbFormerMain {
@@ -358,7 +359,7 @@ export interface FleetBackupTests {
 }
 
 export interface FleetBackupAlert {
-  kind: 'dumps' | 'test' | 'held' | 'stopped' | 'rebuilt';
+  kind: 'dumps' | 'test' | 'down' | 'held' | 'stopped' | 'rebuilt';
   text: string;
   since: number;
   dm: 'pending' | 'sent' | 'failed' | 'unknown' | 'unsupported';
@@ -383,10 +384,16 @@ export interface FleetRestoreNotice {
   text: string;
   at: string;
   doubt: boolean;
-  /** The pre-restore dump holding the database as it was before the restore of file (null: that restore found the database missing); absent when not recorded. */
-  asWas?: { dump: string | null; file: string };
+  /**
+   * What holds the database as it was before the restore of file: the pre-restore dump, or with no dump the volume kept
+   * under Kept data. Neither: dump null when that restore found the database missing, no dump field when not recorded.
+   * Beside a dump, kept is the volume that restore left. partial: the last volume set aside after a restore that did not finish.
+   */
+  asWas?: { dump?: string | null; file: string; kept?: string; partial?: string };
   /** Written before any drop by a restore that followed no unfinished one: without asWas, the database is as it was. */
   beforeDrop?: true;
+  /** A new database took the place of one that could not start and holds nothing yet; the notice cannot be dismissed. */
+  aside?: true;
   /** A doubtful lane restore's two endings, after text: the reader adds still while the push is recorded as not finished, cleared otherwise. */
   ends?: { cleared: string; still: string };
 }
@@ -430,7 +437,7 @@ export interface InstanceConfig {
   fleetFenceStuck?: Record<string, FleetFenceStuckEntry>; // each database's stuck write fence warning, by container name, kept across a manager restart
   fleetBackup?: FleetBackupConfig;    // backup schedule; absent = defaults
   fleetBackupTests?: Partial<Record<BackupFamily, FleetBackupTests>>; // the daily test restore of each family
-  fleetBackupAlerts?: Record<string, FleetBackupAlert>; // standing backup alerts by <family>:<dumps|test>
+  fleetBackupAlerts?: Record<string, FleetBackupAlert>; // standing backup alerts by <family>:<dumps|test|down>
   fleetBackupStarts?: Partial<Record<BackupFamily, number>>; // when the scheduler first found each family to back up
   fleetJoin?: FleetJoinRecord;         // the main this instance joined with a join code
   laneStoppedAt?: string;              // when a hand-over, a move by file or Receive stopped the running bot; Running starts it while this stands
@@ -553,7 +560,7 @@ export interface MigrateLast { to: MigrateTo; outcome: 'done' | 'failed'; jobId:
 export interface KeptDataSet {
   id: string;                         // stampOf(keptAt), or `${stamp}-new` for what an undo sets aside
   keptAt: string;
-  by: 'new-start' | 'put-back';
+  by: 'new-start' | 'put-back' | 'restore'; // restore: a volume whose database could not start
   folder: string | null;              // absolute, in the manager's path space; null when no folder is part of the set
   db?: FleetDbRecord;                 // the fleetDb record as it stood; db.volume is the kept volume
   restoreNotice?: FleetRestoreNotice; // fleetRestoreError as it stood beside that database
@@ -569,6 +576,7 @@ export interface KeptOpRecord {
   op: KeptOpKind;
   set: string;                        // new-start: the id of the set it makes; put-back and delete: the set it acts on
   asideSet?: string;                  // put-back: the id of the set the data in use becomes
+  setBy?: KeptDataSet['by'];          // put-back: the by of the set it acts on, which a reverse gives back
   stamp: string;                      // stampOf(startedAt)
   startedAt: string;
   parts: Array<'db' | 'copy' | 'folder'>;

@@ -32,9 +32,9 @@ export type ActionRow =
   | { kind: 'remove-login'; label: string; login: string }
   | { kind: 'renew-code'; label: string }
   | { kind: 'kept-again'; label: string; op: 'new-start' | 'put-back' | 'delete'; set: string; date: string }
-  | { kind: 'kept-reverse'; label: string; set: string; date: string }
+  | { kind: 'kept-reverse'; label: string; set: string; date: string; noStart: boolean }
   | { kind: 'kept-keep'; label: string; date: string }
-  | { kind: 'kept-putback'; label: string; set: string; date: string }
+  | { kind: 'kept-putback'; label: string; set: string; date: string; noStart: boolean }
   | { kind: 'kept-delete'; label: string; set: string; date: string }
   | { kind: 'kept-start'; label: string };
 
@@ -62,6 +62,7 @@ export function actionRows(layout: DbLayout, reads: ActionReads, bot?: Bot): Act
 function keptRows(bot: Bot): ActionRow[] {
   const rows: ActionRow[] = [];
   const rec = bot.keptOp;
+  const noStart = (id: string) => !!bot.keptSets?.some((s) => s.id === id && s.by === 'restore' && !!s.db);
   if (rec) {
     const date = keptSetDate(rec.set);
     const back = rec.op === 'put-back' && rec.asideSet ? rec.asideSet : rec.set;
@@ -69,13 +70,13 @@ function keptRows(bot: Bot): ActionRow[] {
     const again = rec.op === 'delete' ? 'delete' : rec.op === 'new-start' && !rec.undo ? 'new-start' : 'put-back';
     rows.push({ kind: 'kept-again', label: `Run it again: ${keptDoing(again, date)}`, op: again, set: rec.set, date });
     if (rec.op !== 'delete' && !rec.undo) {
-      rows.push({ kind: 'kept-reverse', label: `Put back the kept data of ${keptSetDate(back)} (reverses the open ${keptOpName(rec.op)})`, set: rec.set, date: keptSetDate(back) });
+      rows.push({ kind: 'kept-reverse', label: `Put back the kept data of ${keptSetDate(back)} (reverses the open ${keptOpName(rec.op)})`, set: rec.set, date: keptSetDate(back), noStart: noStart(back) });
     }
     if (rec.op === 'delete' && rec.step !== 'removing') rows.push({ kind: 'kept-keep', label: `Keep it: stop the Delete of the kept data of ${date}`, date });
   }
   for (const set of bot.keptSets || []) {
     const date = keptSetDate(set.id);
-    rows.push({ kind: 'kept-putback', label: `Put back the kept data of ${date}`, set: set.id, date });
+    rows.push({ kind: 'kept-putback', label: `Put back the kept data of ${date}`, set: set.id, date, noStart: noStart(set.id) });
     rows.push({ kind: 'kept-delete', label: `Delete the kept data of ${date}`, set: set.id, date });
   }
   if (keptStartShown(bot)) rows.push({ kind: 'kept-start', label: 'Start on a new database' });

@@ -1,5 +1,6 @@
 import { Client, CliResponse } from '../client';
 import { KeptVolume, readKeptVolume } from '../keptvolume';
+import type { ModuleRepoEntry } from '../../config/moduleRepos';
 import { waitForEvent, WaitTimeoutError } from '../waiter';
 
 export interface Bot {
@@ -21,6 +22,8 @@ export interface Bot {
   appHooks?: boolean;
   /** Served by the list: the app declares a console the manager runs Bot settings through. */
   botSettings?: boolean;
+  /** Module repositories of the install form the bot does not have yet. */
+  firstRepos?: WaitingRepo[];
   maintenance?: { state?: string; message?: string; settled?: boolean; orderedAt?: string; lastError?: string | null; held?: Held | null } | null;
   maintenanceDrift?: string | null;
   fenceStuck?: string | null;
@@ -70,6 +73,18 @@ export interface BotReportView {
   state: 'starting' | 'online' | 'waiting' | 'held' | null;
   detail?: string;
   at: number;
+}
+
+/** A module repository given at the install that waits for the bot (src/types/index.ts FirstRepo). */
+export interface WaitingRepo {
+  id: string;
+  name: string;
+  url: string;
+  branch: string;
+  hasToken?: boolean;
+  sent?: { at?: number };
+  refused?: string;
+  error?: string;
 }
 
 /** A kept set (src/types/index.ts KeptDataSet), with the fields its line names. */
@@ -965,6 +980,8 @@ export interface SourceEnvs {
   imageReady?: boolean;
   pullError?: string;
   inspectError?: string;
+  /** The app takes module repositories at its first start. */
+  moduleRepos?: boolean;
 }
 
 /** GET /api/sources/:id/envs; scan runs the source-code scan, inspect pulls and inspects an image. */
@@ -1026,9 +1043,11 @@ export interface InstallPlan {
   name: string;
   vars: Record<string, string>;
   configFiles: ConfigFileBody[];
+  /** Set only for an app that takes module repositories at its first start. */
+  repos?: ModuleRepoEntry[];
 }
 
-export type InstallStep = 'create' | 'env' | 'config';
+export type InstallStep = 'create' | 'env' | 'config' | 'repos';
 
 export interface InstallResult {
   ok: boolean | null;
@@ -1039,7 +1058,9 @@ export interface InstallResult {
 
 /**
  * doInstall's calls in its order: POST /api/bots (as `dbm bots create --source`), PUT env (as `dbm env set`) when a
- * value is set, PUT config (as `dbm config set`) when there are files. A retry passes the bot an earlier run created.
+ * value is set, PUT config (as `dbm config set`) when there are files, PUT first-repos when there are module
+ * repositories. A retry passes the bot an earlier run created, and sends an empty repository list too: the earlier
+ * run's list may have been saved without an answer.
  */
 export async function installBot(
   client: Client,
@@ -1063,7 +1084,7 @@ export async function installBot(
   }
   const label = `${plan.name} (${botId})`;
   const warnings: string[] = [];
-  const save = async (step: 'env' | 'config', what: string, path: string, body: unknown): Promise<InstallResult | null> => {
+  const save = async (step: 'env' | 'config' | 'repos', what: string, path: string, body: unknown): Promise<InstallResult | null> => {
     onStep(step, 'running');
     const r = await call(client, 'PUT', path, body);
     if (r.ok === null) return { ok: null, botId, text: `The bot ${label} was created, but can't confirm its ${what} were saved: the manager did not answer (${r.text}).` };
@@ -1084,6 +1105,12 @@ export async function installBot(
     if (stop) return stop;
   } else {
     onStep('config', 'skipped');
+  }
+  if (plan.repos && (plan.repos.length > 0 || createdId)) {
+    const stop = await save('repos', 'module repositories', `/api/bots/${botId}/first-repos`, { repositories: plan.repos });
+    if (stop) return stop;
+  } else if (plan.repos) {
+    onStep('repos', 'skipped');
   }
   const warning = warnings.length ? ` Warning: ${warnings.join(' ')}` : '';
   return { ok: true, botId, text: `Bot instance ${label} created. Open it in the bot list and press S to install and run it.${warning}` };
@@ -2024,6 +2051,21 @@ export function setModuleRepo(client: Client, botId: string, repoId: string, bod
 /** DELETE /api/bots/:id/settings/repos/:repoId: the entry and its clone; modules installed from it stay. */
 export function removeModuleRepo(client: Client, botId: string, repoId: string): Promise<SettingsAnswer<Body>> {
   return settingsCall(client, 'DELETE', botId, `repos/${encodeURIComponent(repoId)}`, SETTINGS_TIMES.writeMs);
+}
+
+/** POST /api/bots/:id/first-repos/:entry/retry: a waiting repository is tried again without a restart of the bot. */
+export async function retryWaitingRepo(client: Client, botId: string, entryId: string): Promise<SettingsAnswer<Body>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/first-repos/${encodeURIComponent(entryId)}/retry`, {}, SETTINGS_TIMES.readMs);
+  if (r.ok === true && failed(r.value)) return { ok: false, text: bodyError(r.value, 'the manager gave no reason') };
+  return r;
+}
+
+/** DELETE /api/bots/:id/first-repos/:entry: the manager forgets it; `maybeSent` when an earlier try got no settled answer. */
+export async function dropWaitingRepo(client: Client, botId: string, entryId: string): Promise<SettingsAnswer<{ maybeSent: boolean }>> {
+  const r = await call(client, 'DELETE', `/api/bots/${botId}/first-repos/${encodeURIComponent(entryId)}`, undefined, SETTINGS_TIMES.readMs);
+  if (r.ok !== true) return r;
+  if (failed(r.value)) return { ok: false, text: bodyError(r.value, 'the manager gave no reason') };
+  return { ok: true, value: { maybeSent: r.value.maybeSent === true } };
 }
 
 /** An installed module as the bot's GET /api/appstore/installed lists it, with the repository id it came from. */

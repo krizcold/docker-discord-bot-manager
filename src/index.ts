@@ -17,6 +17,7 @@ import { startFleetBackupScheduler, stopFleetBackupScheduler, waitForInFlightLan
 import { parkInterruptedReplicaSeeds } from './instance/fleetReplica';
 import { startFleetCopyWatch, stopFleetCopyWatch } from './instance/fleetCopyWatch';
 import { startMemorySend, stopMemorySend } from './instance/memorySend';
+import { startFirstRepos, stopFirstRepos } from './instance/firstRepos';
 import { startFleetSwitchTick, stopFleetSwitchTick } from './instance/fleetSwitch';
 import './instance/fleetMove';
 import { startMaintenanceReconciler, stopMaintenanceReconciler } from './instance/maintenance';
@@ -122,6 +123,7 @@ async function main(): Promise<void> {
   startFleetBackupScheduler();
   startFleetCopyWatch();
   startMemorySend();
+  startFirstRepos();
   startFleetSwitchTick();
 
   // Start Docker<->registry state reconciler (polls only while UI clients are connected)
@@ -144,6 +146,7 @@ function shutdown(signal: string): void {
   stopFleetBackupScheduler();
   stopFleetCopyWatch();
   stopMemorySend();
+  stopFirstRepos();
   stopFleetSwitchTick();
   stopMaintenanceReconciler();
   void waitForInFlightLanes(SHUTDOWN_LANE_WAIT_MS).then(lane => {

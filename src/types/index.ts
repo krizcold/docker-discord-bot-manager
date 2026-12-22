@@ -444,6 +444,7 @@ export interface InstanceConfig {
   fleetLogin?: { password: string };   // this machine's own login (smdb_copy_<id>) on every database of its lineage; never leaves this manager
   fleetServerCert?: { cert: string; key: string }; // this machine's database's server certificate and private key (encrypted at rest); kept across a rebuild, a move and Remove replica
   fleetCopyAlerts?: Record<string, FleetBackupAlert>; // the owner's messages about this machine's copy, by held|stopped|rebuilt
+  firstRepos?: FirstRepo[];            // module repositories given at the install that the bot does not have yet
 
   // Detection (for git source)
   botType?: BotType;
@@ -477,6 +478,23 @@ export interface InstanceConfig {
   // Metadata
   createdAt: string;
   updatedAt: string;
+}
+
+/** A module repository the install form asked for, kept until the running bot has it (firstRepos.ts). */
+export interface FirstRepo {
+  id: string;
+  name: string;
+  url: string;
+  branch: string;
+  /** Encrypted at rest; '' when its key was lost, absent for a public repository. */
+  token?: string;
+  /** In answers only, in place of the token. */
+  hasToken?: boolean;
+  /** The last add that no answer settled: when it went out and the container start it went to. */
+  sent?: { at: number; start: string };
+  /** The container start the bot refused it in; it is sent again in the next one. */
+  refused?: string;
+  error?: string;
 }
 
 export type BotRunState = 'running' | 'maintenance' | 'off';

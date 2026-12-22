@@ -19,6 +19,7 @@ vi.mock('../../src/instance/fleetBackup', () => ({
 vi.mock('../../src/instance/fleetReplica', () => ({ parkInterruptedReplicaSeeds: async () => {} }));
 vi.mock('../../src/instance/fleetCopyWatch', () => ({ startFleetCopyWatch: mark('copy-watch-start'), stopFleetCopyWatch: mark('copy-watch-stop') }));
 vi.mock('../../src/instance/memorySend', () => ({ startMemorySend: () => {}, stopMemorySend: () => {} }));
+vi.mock('../../src/instance/firstRepos', () => ({ startFirstRepos: mark('first-repos-start'), stopFirstRepos: mark('first-repos-stop') }));
 vi.mock('../../src/instance/migrate', () => ({ resumeMigrations: () => {} }));
 vi.mock('../../src/instance/maintenance', () => ({ startMaintenanceReconciler: () => {}, stopMaintenanceReconciler: () => {} }));
 vi.mock('../../src/docker/stateReconciler', () => ({ startStateReconciler: mark('state-reconciler-start'), stopStateReconciler: () => {} }));
@@ -38,17 +39,20 @@ afterAll(() => {
 });
 
 describe('the manager entry point', () => {
-  it('starts the copy watch at startup and stops it on SIGTERM', async () => {
+  it('starts the copy watch and the pass over the module repositories at startup and stops both on SIGTERM', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
     await import('../../src/index');
     await vi.waitFor(() => expect(h.events).toContain('state-reconciler-start'), TEST_WAIT_MS);
     expect(h.events).toContain('copy-watch-start');
     expect(h.events).not.toContain('copy-watch-stop');
+    expect(h.events).toContain('first-repos-start');
+    expect(h.events).not.toContain('first-repos-stop');
     const term = added('SIGTERM');
     expect(term).toHaveLength(1);
     (term[0] as () => void)();
     expect(h.events).toContain('copy-watch-stop');
+    expect(h.events).toContain('first-repos-stop');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), TEST_WAIT_MS);
   });
 });

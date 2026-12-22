@@ -50,6 +50,7 @@ import { listCorruptCopies } from '../../config/storeFile';
 import { hasAppHooks } from '../../instance/appHookClient';
 import { dataPlace } from '../../instance/dataPlace';
 import { findAppCapabilities } from '../../config/appCapabilities';
+import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
 import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';
 
@@ -1535,6 +1536,74 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const { target, from, to, overwrite } = req.body as { target?: string; from?: string; to?: string; overwrite?: boolean };
       if (typeof from !== 'string' || typeof to !== 'string') { res.status(400).json({ success: false, error: 'from and to are required' }); return; }
       res.json(await terminal.fsRename(req.params.id, target || 'host', from, to, { overwrite: overwrite === true }));
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /**
+   * PUT /api/bots/:id/first-repos - The install form's module repositories, kept until the running bot has them
+   * (firstRepos.ts). Body: { repositories: [{ name, url, branch?, githubToken? }] }, in place of the ones that wait.
+   */
+  router.put('/:id/first-repos', (req: Request, res: Response) => {
+    try {
+      const bot = containerManager.getBot(req.params.id);
+      if (!bot) {
+        res.status(404).json({ success: false, error: 'Bot not found' });
+        return;
+      }
+      if (!findAppCapabilities(bot.sourceUrl)?.firstRepos) {
+        res.status(409).json({ success: false, error: `${bot.displayName} takes no module repositories at its first start. Nothing was saved.` });
+        return;
+      }
+      const given = (req.body as { repositories?: unknown } | undefined)?.repositories;
+      const text = (v: unknown): v is string | undefined => v === undefined || typeof v === 'string';
+      if (!Array.isArray(given) || given.some(r => !r || typeof r !== 'object' || ![r.name, r.url, r.branch, r.githubToken].every(text))) {
+        res.status(400).json({ success: false, error: 'repositories must be a list of { name, url, branch, githubToken }. Nothing was saved.' });
+        return;
+      }
+      const repos: ModuleRepoEntry[] = given.map(r => ({
+        name: (r.name ?? '').trim(), url: (r.url ?? '').trim(), branch: (r.branch ?? '').trim() || 'main', ...(r.githubToken ? { githubToken: r.githubToken } : {}),
+      }));
+      const refusal = moduleReposRefusal(repos);
+      if (refusal) {
+        res.status(400).json({ success: false, error: `${refusal} Nothing was saved.` });
+        return;
+      }
+      containerManager.setFirstRepos(bot.id, repos);
+      broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(bot.id)));
+      res.json({ success: true });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  const FIRST_REPO_GONE = { success: false, error: 'This module repository no longer waits: the bot has it, or it was dropped' };
+
+  /** POST /api/bots/:id/first-repos/:entry/retry - A refused entry is tried again at the next pass, not at the bot's next start. */
+  router.post('/:id/first-repos/:entry/retry', (req: Request, res: Response) => {
+    try {
+      if (!containerManager.patchFirstRepo(req.params.id, req.params.entry, { refused: null, error: null })) {
+        res.status(404).json(FIRST_REPO_GONE);
+        return;
+      }
+      broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
+      res.json({ success: true });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /** DELETE /api/bots/:id/first-repos/:entry - The manager forgets it; `maybeSent`: an add with no settled answer may still put it in the bot. */
+  router.delete('/:id/first-repos/:entry', (req: Request, res: Response) => {
+    try {
+      const dropped = containerManager.dropFirstRepo(req.params.id, req.params.entry);
+      if (!dropped) {
+        res.status(404).json(FIRST_REPO_GONE);
+        return;
+      }
+      broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
+      res.json({ success: true, maybeSent: !!dropped.sent });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

@@ -1,6 +1,6 @@
-import { addModuleRepo, ModuleRepo, readInstalledModules, readModuleRepos, refreshModuleRepo, removeModuleRepo, setModuleRepo } from './api';
+import { addModuleRepo, dropWaitingRepo, ModuleRepo, readInstalledModules, readModuleRepos, refreshModuleRepo, removeModuleRepo, retryWaitingRepo, setModuleRepo, WaitingRepo } from './api';
 import { readFailText, SectionContext, SectionCore, SectionExit, SettingsKey, SettingsSection, SettingsView } from './botsettings';
-import { timeIn, When } from './dbtext';
+import { timeIn, waitingRepoText, When } from './dbtext';
 import { Dialog } from './dialog';
 import { editField, field, Field, showField } from './field';
 import { wrap } from './install';
@@ -17,7 +17,7 @@ type Stage = 'list' | 'add' | 'edit' | 'ask';
 
 const plainUrl = (url: string): string => url.replace(/\/\/([^@]+)@/, '//');
 
-/** Module repositories: the App Store repositories the bot installs modules from. */
+/** Module repositories: the App Store repositories the bot installs modules from, then the install form's that it does not have yet. */
 export class ReposSection implements SettingsSection {
   readonly title = 'Module repositories';
   stage: Stage = 'list';
@@ -44,6 +44,7 @@ export class ReposSection implements SettingsSection {
     this.core.notice = null;
     this.stage = 'list';
     void this.read();
+    this.core.session.reread();
   }
 
   close(): void {
@@ -73,16 +74,21 @@ export class ReposSection implements SettingsSection {
       this.repos = r.value;
       this.error = null;
       const at = pickedId === undefined ? -1 : r.value.findIndex((x) => x.id === pickedId);
-      this.pick = at >= 0 ? at : Math.min(this.pick, Math.max(r.value.length - 1, 0));
+      this.pick = at >= 0 ? at : Math.min(this.pick, Math.max(r.value.length + this.waiting().length - 1, 0));
     } else this.error = readFailText('module repositories', r);
     this.core.session.changed();
   }
 
-  private picked(): ModuleRepo | undefined {
-    return this.error ? undefined : this.repos?.[this.pick];
+  private waiting(): WaitingRepo[] {
+    return this.core.session.bot(this.core.botId)?.firstRepos ?? [];
   }
 
   private reread = (): Promise<void> => this.read();
+
+  private rereadWaiting = async (): Promise<void> => {
+    this.core.session.reread();
+    await this.read();
+  };
 
   private openAdd(): void {
     this.closeForm();
@@ -196,6 +202,34 @@ export class ReposSection implements SettingsSection {
     });
   }
 
+  private retry(w: WaitingRepo): void {
+    void this.core.write({
+      busy: `Asking the manager to try the repository ${w.name} again.`,
+      what: `the next try of the repository ${w.name}`,
+      past: 'asked for',
+      failed: `Could not ask for another try of the repository ${w.name}`,
+      send: () => retryWaitingRepo(this.core.session.client, this.core.botId, w.id),
+      done: () => `Asked the manager to try the repository ${w.name} again; R reads the outcome.`,
+      reread: this.rereadWaiting,
+    });
+  }
+
+  private askDrop(w: WaitingRepo): void {
+    this.ask('Drop a module repository', [
+      `Drop the repository ${w.name} (${plainUrl(w.url)}) of the install?`,
+      '',
+      `The manager forgets the entry${w.hasToken ? ' and its token' : ''} and no longer adds it to ${this.core.name}.`,
+    ], 'Y Drop', () => void this.core.write({
+      busy: `Dropping the repository ${w.name}.`,
+      what: `the repository ${w.name}`,
+      past: 'dropped',
+      failed: `Could not drop the repository ${w.name}`,
+      send: () => dropWaitingRepo(this.core.session.client, this.core.botId, w.id),
+      done: (v) => `The repository ${w.name} was dropped.${v.maybeSent ? " The manager can't confirm whether an earlier try still adds it to the bot; press R to read the list." : ''}`,
+      reread: this.rereadWaiting,
+    }));
+  }
+
   private ask(head: string, text: string[], yes: string, act: () => void): void {
     this.stage = 'ask';
     this.dialog = new Dialog([head, ''], (width) => text.flatMap((t) => (t ? wrap(t, width) : [''])), yes, () => {
@@ -288,7 +322,7 @@ export class ReposSection implements SettingsSection {
     const k = input.toLowerCase();
     if (k === 'q') return 'quit';
     if (k === 'r') {
-      void this.read();
+      void this.rereadWaiting();
       return undefined;
     }
     if (this.core.busy()) return undefined;
@@ -297,11 +331,22 @@ export class ReposSection implements SettingsSection {
       return undefined;
     }
     const list = this.error ? [] : this.repos ?? [];
-    if (list.length === 0) return undefined;
-    const r = list[Math.min(this.pick, list.length - 1)];
-    if (key.upArrow) this.pick = (this.pick + list.length - 1) % list.length;
-    else if (key.downArrow) this.pick = (this.pick + 1) % list.length;
-    else if (k === 'e') this.openEdit(r);
+    const waiting = this.waiting();
+    const count = list.length + waiting.length;
+    if (count === 0) return undefined;
+    const pick = Math.min(this.pick, count - 1);
+    if (key.upArrow || key.downArrow) {
+      this.pick = (pick + (key.upArrow ? count - 1 : 1)) % count;
+      return undefined;
+    }
+    if (pick >= list.length) {
+      const w = waiting[pick - list.length];
+      if (k === 'f') this.retry(w);
+      else if (k === 'x') this.askDrop(w);
+      return undefined;
+    }
+    const r = list[pick];
+    if (k === 'e') this.openEdit(r);
     else if (input === ' ') this.toggle(r);
     else if (k === 'f') this.refresh(r);
     else if (k === 'x') void this.askRemove(r);
@@ -309,14 +354,26 @@ export class ReposSection implements SettingsSection {
     return undefined;
   }
 
+  private waitingDetails(w: WaitingRepo, width: number): string[] {
+    return this.fieldRows([
+      ['Address', plainUrl(w.url) || '-'],
+      ['Branch', w.branch || '-'],
+      ['Token', w.hasToken ? 'set' : 'not set'],
+      ['Not added', waitingRepoText(w)],
+    ], width);
+  }
+
   private details(r: ModuleRepo, width: number): string[] {
-    const rows: Array<[string, string]> = [
+    return this.fieldRows([
       ['Address', plainUrl(r.url) || '-'],
       ['Branch', r.branch || '-'],
       ['On', r.enabled ? 'yes' : 'no'],
       ['Token', r.githubToken ? 'set' : 'not set'],
       ['Last read', r.lastRefreshed ? this.when(Date.parse(r.lastRefreshed)) : 'never'],
-    ];
+    ], width);
+  }
+
+  private fieldRows(rows: Array<[string, string]>, width: number): string[] {
     return rows.flatMap(([label, value]) => wrap(value, Math.max(width - LABEL, 10)).map((l, i) => (i === 0 ? label.padEnd(LABEL) : ' '.repeat(LABEL)) + l));
   }
 
@@ -343,17 +400,27 @@ export class ReposSection implements SettingsSection {
     }
     const head = [`Module repositories of ${this.core.name}`, ''];
     const readKeys = ['R Read again', 'Esc Back', 'Q Quit'];
-    if (this.error) return { body: [...head, ...wrap(this.error, width), ...busyLines], keys: ['A Add', ...readKeys].join('  '), notice };
-    if (!this.repos) return { body: [...head, `Reading the module repositories of ${this.core.name}.`], keys: 'Esc Back  Q Quit', notice };
-    if (this.repos.length === 0) return { body: [...head, 'No module repositories. Press A to add one.', ...busyLines], keys: ['A Add', ...readKeys].join('  '), notice };
-    const pick = Math.min(this.pick, this.repos.length - 1);
-    const r = this.repos[pick];
-    const below = ['', ...this.details(r, width), ...busyLines, ...(this.reading ? ['', 'Reading the list again.'] : [])];
-    const rows = this.repos.map((x, i) => `${i === pick ? '>' : ' '} ${x.name.padEnd(24)} ${(x.branch || '-').padEnd(12)} ${x.enabled ? 'on ' : 'off'}  ${x.githubToken ? 'token set' : 'no token'}`.slice(0, width));
+    const waiting = this.waiting();
+    const list = this.error ? [] : this.repos ?? [];
+    if (this.error) {
+      head.push(...wrap(this.error, width));
+      if (waiting.length === 0) return { body: [...head, ...busyLines], keys: ['A Add', ...readKeys].join('  '), notice };
+      head.push('');
+    } else if (!this.repos) return { body: [...head, `Reading the module repositories of ${this.core.name}.`], keys: 'Esc Back  Q Quit', notice };
+    if (list.length + waiting.length === 0) return { body: [...head, 'No module repositories. Press A to add one.', ...busyLines], keys: ['A Add', ...readKeys].join('  '), notice };
+    const pick = Math.min(this.pick, list.length + waiting.length - 1);
+    const r: ModuleRepo | undefined = list[pick];
+    const below = ['', ...(r ? this.details(r, width) : this.waitingDetails(waiting[pick - list.length], width)), ...busyLines, ...(this.reading ? ['', 'Reading the list again.'] : [])];
+    const states = [
+      ...list.map((x) => ({ x, state: `${x.enabled ? 'on ' : 'off'}  ${x.githubToken ? 'token set' : 'no token'}` })),
+      ...waiting.map((x) => ({ x, state: 'not in the bot yet' })),
+    ];
+    const rows = states.map(({ x, state }, i) => `${i === pick ? '>' : ' '} ${x.name.padEnd(24)} ${(x.branch || '-').padEnd(12)} ${state}`.slice(0, width));
     const space = Math.max(room - head.length - below.length, 2);
     const first = Math.max(0, Math.min(pick - space + 1, rows.length - space));
     const keys = running
       ? readKeys
+      : !r ? ['F Try again', 'X Drop', 'A Add', 'Up/Down Pick', ...readKeys]
       : ['E Edit', `Space Turn ${r.enabled ? 'off' : 'on'}`, 'F Fetch modules', 'X Remove', ...(r.githubToken ? ['T Clear token'] : []), 'A Add', 'Up/Down Pick', ...readKeys];
     return {
       body: [...head, ...rows.slice(first, first + space), ...below],

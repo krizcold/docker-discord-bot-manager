@@ -113,6 +113,8 @@ export interface AppCapabilityManifest {
   hooks?: AppHooksSpec;
   /** The manager offers Bot settings only for an app that declares its console. */
   console?: AppConsoleSpec;
+  /** The app installs modules from repositories and takes a list of them at its first start (its console's `appstore repos` and `appstore repo-add`); the install form asks for it. */
+  firstRepos?: true;
 }
 
 /** The lifecycle actions an app implementing the hook contract must serve. */
@@ -256,6 +258,7 @@ const superModularDiscordBot: AppCapabilityManifest = {
     stateFile: 'maintenance.json',
   },
   console: { command: ['node', '/app/dist/cli/smdb.js'] },
+  firstRepos: true,
 };
 
 export const APP_CAPABILITIES: AppCapabilityManifest[] = [

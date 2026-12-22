@@ -2,7 +2,7 @@ import * as path from 'path';
 import {
   BackupAlert, BackupConfigAnswer, BackupFamilyStatus, Bot, ConnectionsAnswer, CutDismissAnswer, FleetBackupStatus, Held, KeptAnswer, KeptOpView, KeptSetView, MemoryAnswer, MigrateView, Outcome, RestoreAnswer,
   MachineLogin, RestorePreview, ReplicaAnswer, ReplicationStatus, SeedView,
-  SwitchAnswer,
+  SwitchAnswer, WaitingRepo,
 } from './api';
 
 /** A line of the Database screen; error marks an error message. */
@@ -174,9 +174,29 @@ export function pendingBadges(bot: Bot): Badge[] {
   return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates only the containers whose definition changed; Restart recreates everything.', danger: false }];
 }
 
-/** The card's badges before the database ones: lane, cut, pending. */
+/** Why a module repository of the install form is not in the bot yet. */
+export function waitingRepoText(r: WaitingRepo): string {
+  if (r.error) {
+    const error = /[.!?]$/.test(r.error) ? r.error : `${r.error}.`;
+    return `${error} ${r.refused ? "The manager tries it again at the bot's next start." : 'The manager keeps trying while the bot runs.'}`;
+  }
+  return r.sent ? 'The manager sent it to the bot and has no answer yet.' : 'The manager adds it once the bot runs.';
+}
+
+export function waitingRepoBadges(bot: Bot): Badge[] {
+  const waiting = bot.firstRepos ?? [];
+  if (waiting.length === 0) return [];
+  const one = waiting.length === 1;
+  return [{
+    text: one ? '1 module repository from the install is not in the bot yet:' : `${waiting.length} module repositories from the install are not in the bot yet:`,
+    title: waiting.map((r) => `${one ? '' : `${r.name}: `}${waitingRepoText(r)}`).join('\n'),
+    danger: waiting.some((r) => !!r.refused),
+  }];
+}
+
+/** The card's badges before the database ones: lane, cut, pending, waiting module repositories. */
 export function botNoteBadges(bot: Bot, when: When): Badge[] {
-  return [...laneBadges(bot, when), ...cutOpBadges(bot, when), ...pendingBadges(bot)];
+  return [...laneBadges(bot, when), ...cutOpBadges(bot, when), ...pendingBadges(bot), ...waitingRepoBadges(bot)];
 }
 
 /** The bot's dismiss outcome (dismissCutOp). */

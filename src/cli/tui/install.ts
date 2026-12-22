@@ -9,6 +9,7 @@ import { EditRequest } from './editbody';
 import { editField, Field, field, FieldKey, showField } from './field';
 import { GuidedBlock } from './guided';
 import { VaultPicker } from './vaultpick';
+import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
 
 export type InstallScreen = 'sources' | 'addsource' | 'details' | 'detecterror' | 'form' | 'installing';
 
@@ -38,6 +39,21 @@ interface EnvRow {
   vault: boolean;
 }
 
+interface RepoRow {
+  id: number;
+  name: Field;
+  url: Field;
+  branch: Field;
+  token: Field;
+}
+
+const REPO_PARTS: Array<{ part: 'name' | 'url' | 'branch' | 'token'; label: string }> = [
+  { part: 'name', label: 'Name' },
+  { part: 'url', label: 'Address' },
+  { part: 'branch', label: 'Branch' },
+  { part: 'token', label: 'Token' },
+];
+
 type NameState =
   | { kind: 'idle' }
   | { kind: 'checking'; name: string }
@@ -65,6 +81,7 @@ const STEP_TEXT: Record<InstallStep, string> = {
   create: 'Create the bot',
   env: 'Save the environment variables',
   config: 'Save the config files',
+  repos: 'Save the module repositories',
 };
 
 // A mirror of the server's sanitizeName.
@@ -119,11 +136,14 @@ export class InstallWizard {
   rows: EnvRow[] = [];
   imageNote = false;
   readonly cfg: ConfigFileList;
+  /** The app takes module repositories at its first start; without the mark the form has no such section. */
+  takesRepos = false;
+  repos: RepoRow[] = [];
   focus = 'name';
   scanning = false;
   createdBotId: string | null = null;
   lastFailure: string | null = null;
-  steps: Record<InstallStep, StepState> = { create: 'waiting', env: 'waiting', config: 'waiting' };
+  steps: Record<InstallStep, StepState> = { create: 'waiting', env: 'waiting', config: 'waiting', repos: 'waiting' };
   private seq = 0;
   private nextRow = 0;
   private readonly pollMs: number;
@@ -281,6 +301,8 @@ export class InstallWizard {
       path: cf.inContainerPath, body: cf.rawBody || '', enabled: true, manifest: cf.manifest, format: cf.format, parsed: cf.parsed,
       ...(cf.repoReadOnly !== undefined ? { repoReadOnly: cf.repoReadOnly } : {}),
     })));
+    this.takesRepos = envs.moduleRepos === true;
+    this.repos = [];
     this.focus = 'name';
   }
 
@@ -328,7 +350,9 @@ export class InstallWizard {
   private focusables(): string[] {
     const out = ['name'];
     for (const row of this.rows) if (this.editable(row) && this.shown(row)) out.push(`k${row.id}`, `v${row.id}`);
-    out.push(...this.cfg.focusables(), 'addcf', 'install');
+    out.push(...this.cfg.focusables(), 'addcf');
+    if (this.takesRepos) out.push(...this.repos.flatMap((r) => REPO_PARTS.map(({ part }) => `repo:${part}:${r.id}`)), 'addrepo');
+    out.push('install');
     return out;
   }
 
@@ -350,6 +374,19 @@ export class InstallWizard {
   private focusedRow(): EnvRow | undefined {
     const m = /^[kv](\d+)$/.exec(this.focus);
     return m ? this.rows.find((r) => r.id === Number(m[1])) : undefined;
+  }
+
+  private focusedRepo(): { row: RepoRow; part: (typeof REPO_PARTS)[number]['part'] } | undefined {
+    const [kind, part, id] = this.focus.split(':');
+    const row = kind === 'repo' ? this.repos.find((r) => r.id === Number(id)) : undefined;
+    const known = REPO_PARTS.find((p) => p.part === part);
+    return row && known ? { row, part: known.part } : undefined;
+  }
+
+  private repoEntries(): ModuleRepoEntry[] {
+    return this.repos.map((r) => ({
+      name: r.name.text.trim(), url: r.url.text.trim(), branch: r.branch.text.trim() || 'main', ...(r.token.text ? { githubToken: r.token.text } : {}),
+    }));
   }
 
   // onNameInput: the live check, run when the cursor leaves the name field.
@@ -566,6 +603,11 @@ export class InstallWizard {
       this.say(`${outOfBounds.join(' ')} Nothing was created.`);
       return undefined;
     }
+    const badRepo = moduleReposRefusal(this.repoEntries());
+    if (badRepo) {
+      this.say(`${badRepo} Nothing was created.`);
+      return undefined;
+    }
     // guidedReadyToSave: every form change must be in its file, and a value the save would clear is confirmed first.
     const blocks = this.cfg.blocks();
     for (const b of blocks) for (const sub of Object.keys(b.drafts)) b.leave(sub);
@@ -596,9 +638,9 @@ export class InstallWizard {
     const configFiles: ConfigFileBody[] = this.cfg.collect();
     const source = this.source!;
     this.screen = 'installing';
-    this.steps = { create: 'waiting', env: 'waiting', config: 'waiting' };
+    this.steps = { create: 'waiting', env: 'waiting', config: 'waiting', repos: 'waiting' };
     this.say(null);
-    const result = await installBot(this.client, { sourceId: source.id, name, vars, configFiles }, this.createdBotId, (step, state) => {
+    const result = await installBot(this.client, { sourceId: source.id, name, vars, configFiles, ...(this.takesRepos ? { repos: this.repoEntries() } : {}) }, this.createdBotId, (step, state) => {
       this.steps[step] = state;
       this.changed();
     });
@@ -735,6 +777,29 @@ export class InstallWizard {
         this.focus = this.cfg.add();
         this.changed();
       }
+      return undefined;
+    }
+    if (this.focus === 'addrepo') {
+      if (key.return) {
+        const added: RepoRow = { id: this.nextRow++, name: field(), url: field(), branch: field('main'), token: field() };
+        this.repos.push(added);
+        this.focus = `repo:name:${added.id}`;
+        this.changed();
+      }
+      return undefined;
+    }
+    const repo = this.focusedRepo();
+    if (repo && c === 'd') {
+      const at = this.focusables().indexOf(`repo:name:${repo.row.id}`);
+      this.repos = this.repos.filter((r) => r !== repo.row);
+      this.focus = this.focusables()[at];
+      this.changed();
+      return undefined;
+    }
+    if (repo && !c && !key.return) {
+      const next = editField(repo.row[repo.part], input, key, forwardDelete);
+      if (next) repo.row[repo.part] = next;
+      this.changed();
       return undefined;
     }
     if (this.cfg.owns(this.focus) && c === 'd') {
@@ -874,7 +939,7 @@ export class InstallWizard {
           body: [
             `Installing ${this.name.text.trim()} from ${this.source ? sourceName(this.source) : ''}`,
             '',
-            ...(['create', 'env', 'config'] as InstallStep[]).map((s) => `${STEP_TEXT[s].padEnd(34)}${this.stepText(s)}`),
+            ...(['create', 'env', 'config', ...(this.takesRepos ? ['repos'] : [])] as InstallStep[]).map((s) => `${STEP_TEXT[s].padEnd(34)}${this.stepText(s)}`),
           ],
           keys: 'Waiting for the manager',
           notice,
@@ -987,6 +1052,25 @@ export class InstallWizard {
     return lines;
   }
 
+  private repoLines(inner: number): Line[] {
+    const labelWidth = 13;
+    const width = Math.max(inner - 2 - labelWidth, 12);
+    const text = "The bot's devs can install modules only from these repositories and the official one. You can change the list later: open the bot, K, Module repositories.";
+    return [
+      { text: '' },
+      { text: 'Module repositories' },
+      ...wrap(text, inner, '  ').map((t) => ({ text: t })),
+      ...this.repos.flatMap((r) => [
+        ...REPO_PARTS.map(({ part, label }) => {
+          const shown = showField(r[part], width, part === 'token');
+          return { text: `  ${label.padEnd(labelWidth)}${shown.text}`, focus: `repo:${part}:${r.id}`, col: 2 + labelWidth + shown.col };
+        }),
+        { text: '    The token is for a private repository; leave it empty for a public one.' },
+      ]),
+      { text: '  Add a module repository', focus: 'addrepo' },
+    ];
+  }
+
   private formView(inner: number, room: number, notice: string | undefined): WizardView {
     if (this.confirm) return { body: wrap(this.confirm.text, inner), keys: 'Y Continue  any other key Cancel', notice };
     const all: Line[] = [];
@@ -1022,6 +1106,7 @@ export class InstallWizard {
     if (this.cfg.files.length === 0) push('  None.');
     all.push(...this.cfg.lines(inner, this.focus));
     push('  Add config file', { focus: 'addcf' });
+    if (this.takesRepos) all.push(...this.repoLines(inner));
     push('');
     push('  Install', { focus: 'install' });
 
@@ -1045,6 +1130,8 @@ export class InstallWizard {
     if (this.focus === 'name') return ['Tab Next', 'Ctrl+R Default name', ...(this.envsOffered() ? ['Ctrl+L Load envs'] : []), 'Esc Back'].join('  ');
     if (this.focus === 'install') return 'Enter Install  Up Previous  Esc Back';
     if (this.focus === 'addcf') return 'Enter Add config file  Tab Next  Esc Back';
+    if (this.focus === 'addrepo') return 'Enter Add a module repository  Tab Next  Esc Back';
+    if (this.focusedRepo()) return 'Ctrl+D Remove repository  Tab Next  Esc Back';
     if (this.cfg.owns(this.focus)) return [this.cfg.keys(this.focus), 'Tab Next', 'Esc Back'].filter(Boolean).join('  ');
     const choose = this.focus.startsWith('v') && row?.hint?.options?.length ? ['Left/Right Choose'] : [];
     // Ctrl+G is named on the line under a generate row, so the bar keeps to 75 columns with the vault key.

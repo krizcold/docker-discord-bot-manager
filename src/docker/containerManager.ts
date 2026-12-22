@@ -16,7 +16,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 const execAsync = promisify(exec);
 import {
-  InstanceConfig, InstanceRegistry, BotStatus, BotSourceType, DeploymentMode,
+  InstanceConfig, FirstRepo, InstanceRegistry, BotStatus, BotSourceType, DeploymentMode,
   CreateInstanceRequest, CreateDockerImageInstanceRequest, UpdateInstanceRequest,
   DetectionResult, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
@@ -95,6 +95,7 @@ import { generateStatusPageHtml } from '../templates/statusPage';
 import * as configFileManager from '../config/configFileManager';
 import * as envManager from '../env/manager';
 import { findAppCapabilities } from '../config/appCapabilities';
+import type { ModuleRepoEntry } from '../config/moduleRepos';
 import { databaseHostIn, namesDatabaseOf, readDatabaseUrl, URL_FORM, DatabaseUrlForm } from '../config/databaseUrl';
 import { writePrivateFile } from '../config/fileModes';
 import { redactSecrets, urlPassword } from '../config/secretText';
@@ -236,6 +237,9 @@ function decryptRecordSecrets(inst: InstanceConfig): void {
   if (inst.fleetDb?.handover?.code !== undefined) {
     inst.fleetDb.handover.code = decryptRecordSecret(inst.id, 'fleetDb.handover.code', inst.fleetDb.handover.code) ?? '';
   }
+  for (const r of inst.firstRepos || []) {
+    if (r.token !== undefined) r.token = decryptRecordSecret(inst.id, `firstRepos.${r.id}.token`, r.token, 'restore the key, or drop the repository and add it in Bot settings') ?? '';
+  }
   for (const set of inst.keptSets || []) {
     const at = `keptSets.${set.id}`;
     if (set.db && set.db.password !== undefined) set.db.password = decryptRecordSecret(inst.id, `${at}.db.password`, set.db.password, 'restore the key') ?? '';
@@ -322,6 +326,7 @@ function saveMovingStash(registry: InstanceRegistry, instance: InstanceConfig, c
 /** The record's own credentials and the env store's sensitive values (passwords inside URLs included). */
 export function recordSecrets(inst: InstanceConfig): string[] {
   const secrets = [inst.updateToken, inst.fleetDb?.replication?.password, inst.fleetDb?.password, inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code, inst.fleetLogin?.password, inst.fleetServerCert?.key];
+  secrets.push(...(inst.firstRepos ?? []).map(r => r.token));
   // A message can quote a key's lines without the rest of it.
   secrets.push(...(inst.fleetServerCert?.key ?? '').split('\n').map(l => l.trim()).filter(l => l.length >= 16 && !l.startsWith('-----')));
   const codes = [inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code];
@@ -353,7 +358,7 @@ export function recordSecrets(inst: InstanceConfig): string[] {
  */
 function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
   const has = typeof inst.fleetDbReplicaSeed?.lastError === 'string' && inst.fleetDbReplicaSeed.lastError !== '';
-  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.fleetJoin?.pending?.error && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text) return inst;
+  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.fleetJoin?.pending?.error && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text && !inst.firstRepos?.some(r => r.error)) return inst;
   const secrets = recordSecrets(inst);
   const scrub = <T extends { lastError?: string }>(r: T | undefined): T | undefined =>
     r && typeof r.lastError === 'string' ? { ...r, lastError: redactSecrets(r.lastError, secrets) } : r;
@@ -390,6 +395,7 @@ function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
   if (out.migrateLast?.text) out.migrateLast = { ...out.migrateLast, text: redactSecrets(out.migrateLast.text, secrets) };
   if (out.keptOp) out.keptOp = scrub(out.keptOp);
   if (out.keptLast?.text) out.keptLast = { ...out.keptLast, text: redactSecrets(out.keptLast.text, secrets) };
+  if (out.firstRepos) out.firstRepos = out.firstRepos.map(r => (r.error ? { ...r, error: redactSecrets(r.error, secrets) } : r));
   return out;
 }
 
@@ -416,6 +422,9 @@ function withRecordSecretsEncrypted(inst: InstanceConfig): InstanceConfig {
   }
   if (out.fleetLogin) {
     out.fleetLogin = { ...out.fleetLogin, password: encryptedOrStashed(inst.id, 'fleetLogin.password', out.fleetLogin.password) ?? '' };
+  }
+  if (out.firstRepos) {
+    out.firstRepos = out.firstRepos.map(r => (r.token === undefined ? r : { ...r, token: encryptedOrStashed(inst.id, `firstRepos.${r.id}.token`, r.token) ?? '' }));
   }
   if (out.keptSets) {
     out.keptSets = out.keptSets.map((set) => {
@@ -471,6 +480,9 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): (InstanceConf
   }
   if (out.fleetLogin) {
     out.fleetLogin = { password: '' };
+  }
+  if (inst.firstRepos) {
+    out.firstRepos = inst.firstRepos.map(({ token, ...r }) => ({ ...r, hasToken: token !== undefined }));
   }
   out.keptSets = (inst.keptSets || []).map((set) => {
     const kept = { ...set };
@@ -813,6 +825,44 @@ export function updateInstanceAutoUpdate(botId: string, autoUpdate: boolean, aut
   registry.instances[botId] = instance;
   saveRegistry(registry);
   return instance;
+}
+
+/** Keeps the module repositories of the install form on the record until the bot has them; a second call replaces the first one's. */
+export function setFirstRepos(botId: string, repos: ModuleRepoEntry[]): InstanceConfig | null {
+  const registry = loadRegistry();
+  const instance = registry.instances[botId];
+  if (!instance) return null;
+  instance.firstRepos = repos.map(r => ({ id: uuidv4(), name: r.name, url: r.url, branch: r.branch, ...(r.githubToken ? { token: r.githubToken } : {}) }));
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+  return instance;
+}
+
+/** One registry save of an entry's state (null removes a field); false when the entry is gone. */
+export function patchFirstRepo(botId: string, entryId: string, patch: { sent?: FirstRepo['sent'] | null; refused?: string | null; error?: string | null }): boolean {
+  const registry = loadRegistry();
+  const instance = registry.instances[botId];
+  const at = instance?.firstRepos?.findIndex(r => r.id === entryId) ?? -1;
+  if (at < 0) return false;
+  const was = instance.firstRepos![at];
+  const next = Object.fromEntries(Object.entries({ ...was, ...patch }).filter(([, v]) => v !== null && v !== undefined)) as unknown as FirstRepo;
+  if (JSON.stringify(next) === JSON.stringify(was)) return true;
+  instance.firstRepos![at] = next;
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+  return true;
+}
+
+/** Takes an entry off the record and returns it, or null when it is gone already. */
+export function dropFirstRepo(botId: string, entryId: string): FirstRepo | null {
+  const registry = loadRegistry();
+  const instance = registry.instances[botId];
+  const entry = instance?.firstRepos?.find(r => r.id === entryId);
+  if (!entry) return null;
+  instance.firstRepos = instance.firstRepos!.filter(r => r !== entry);
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+  return entry;
 }
 
 /**

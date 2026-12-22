@@ -13,6 +13,7 @@ import { buildWizardEnvList, repoBindModes } from '../../env/envList';
 import { getDeploymentMode } from '../../casaos/detector';
 import { frontingGatewayDropped } from '../../templates/pcsProcessing';
 import { applyTemplateModifiers } from '../../config/templateModifiers';
+import { findAppCapabilities } from '../../config/appCapabilities';
 import { findManifest, sanitizeSeedRows, manifestHasInFileToken } from '../../config/installManifests';
 import { parseConfig } from '../../config/configSerializer';
 import { envVarsFromImageConfig, DetectedEnvVar } from '../../env/manager';
@@ -256,6 +257,7 @@ export function createSourceRoutes(wss: WebSocketServer): Router {
         tier2Ran: scanSource || !hasEnvExample,
         hasEnvExample,
         sourceScan: sourceScan || null,
+        ...(findAppCapabilities(source.url)?.firstRepos ? { moduleRepos: true } : {}),
       });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });

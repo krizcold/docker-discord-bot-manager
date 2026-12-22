@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 // Runs the whole setup.sh (and update.sh) in a temporary clone, with every program that reaches the machine replaced by
 // a stub on PATH. The stub docker keeps its state in files of $FAKE and writes each call to $FAKE/log.
@@ -25,7 +26,8 @@ compose)
   case "$1" in
   build) exit "$(cat "$FAKE/build-exit")";;
   rm) : > "$FAKE/$p"; grep -vx discordbotmanagerapp "$FAKE/running" > "$FAKE/r2"; mv "$FAKE/r2" "$FAKE/running";;
-  up) echo discordbotmanagerapp > "$FAKE/$p"; [ $p = ${WEB} ] && printf 'caddy\\nauthelia\\n' >> "$FAKE/$p"; cat "$FAKE/$p" > "$FAKE/running";;
+  restart) exit "$(cat "$FAKE/restart-exit")";;
+  up) [ "$(cat "$FAKE/up-exit")" = 0 ] || exit 1; env | grep zq7 >> "$FAKE/log"; echo discordbotmanagerapp > "$FAKE/$p"; [ $p = ${WEB} ] && printf 'caddy\\nauthelia\\n' >> "$FAKE/$p"; cat "$FAKE/$p" > "$FAKE/running";;
   config) [ $p = ${WEB} ] && echo authelia;;
   esac;;
 ps) if [ "$2" = -a ]; then cat "$FAKE/\${4##*=}"; else cat "$FAKE/running"; fi;;
@@ -45,7 +47,7 @@ exec)
 logs) cat "$FAKE/caddy-log";;
 run)
   case "$*" in
-  *argon2*) cat >/dev/null; echo '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA';;
+  *argon2*) env | grep zq7 >> "$FAKE/log"; cat >> "$FAKE/hashed"; [ -e "$FAKE/no-hash" ] || echo '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$new'$(grep -c '' "$FAKE/hashed");;
   *) printf 'Random Value: %064d\\n' 7;;
   esac;;
 esac
@@ -63,6 +65,7 @@ exit 0`,
   timedatectl: 'echo Europe/Madrid',
   ss: 'exit 0',
   qrencode: 'cat >/dev/null',
+  getent: 'grep "^$2 " "$FAKE/dns" | sed "s/^[^ ]* //"',
 };
 
 let tmp: string;
@@ -76,6 +79,9 @@ const posix = (p: string): string => (process.platform === 'win32' ? `/${p[0].to
 const set = (name: string, text: string): void => fs.writeFileSync(path.join(fake, name), text);
 const stub = (name: string, body: string): void => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
 const envFile = (): string => fs.readFileSync(path.join(clone, '.env'), 'utf8');
+const usersFile = (): string => path.join(clone, 'authelia/users_database.yml');
+const users = (): string => fs.readFileSync(usersFile(), 'utf8');
+const hashed = (): string[] => fs.readFileSync(path.join(fake, 'hashed'), 'utf8').split('\n').slice(0, -1);
 const saveEnv = (text: string): void => fs.writeFileSync(path.join(clone, '.env'), text);
 
 beforeEach(() => {
@@ -89,8 +95,8 @@ beforeEach(() => {
   expect(setup.split('[ -S /var/run/docker.sock ]')).toHaveLength(2);
   fs.writeFileSync(path.join(clone, 'setup.sh'), setup.replace('[ -S /var/run/docker.sock ]', 'true'));
   fs.copyFileSync(UPDATE, path.join(clone, 'update.sh'));
-  for (const f of ['log', 'running', 'nets', 'members', 'manager-dir', 'lane', 'caddy-log', 'ufw-refuses', WEB, LOCAL]) set(f, '');
-  for (const f of ['build-exit', 'dbm-exit', 'cert-exit']) set(f, '0');
+  for (const f of ['log', 'running', 'nets', 'members', 'manager-dir', 'lane', 'caddy-log', 'ufw-refuses', 'hashed', 'dns', WEB, LOCAL]) set(f, '');
+  for (const f of ['up-exit', 'restart-exit', 'build-exit', 'dbm-exit', 'cert-exit']) set(f, '0');
   set('ufw-status', 'Status: active\n');
 });
 
@@ -116,8 +122,16 @@ function setup(answers: string[], args: string[] = []): Result {
 }
 
 const PW = ['secret-pw', 'secret-pw'];
-// web pages, data directory, sslip.io, detected IP, email, MFA, password
-const yes = (): string[] => ['y', posix(data), '1', '', 'owner@example.com', '', ...PW];
+const DEVS_PW = ['devs-pw', 'devs-pw'];
+const KEEP = ['', '', '', '', '', ''];
+const HASH = '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$';
+const account = (name: string, display: string, hash: string, group: string): string =>
+  `  ${name}:\n    disabled: false\n    displayname: '${display}'\n    password: '${hash}'\n    email: 'o@example.com'\n    groups:\n      - '${group}'\n`;
+const ADMIN = account('admin', 'Administrator', `${HASH}oldadmin`, 'admins');
+const DEVS = account('devs', 'Devs', `${HASH}olddevs`, 'devs');
+const ACCOUNTS = `users:\n${ADMIN}${DEVS}`;
+// web pages, data directory, sslip.io, detected IP, email, MFA, admin password, devs' password
+const yes = (): string[] => ['y', posix(data), '1', '', 'owner@example.com', '', ...PW, ...DEVS_PW];
 const no = (): string[] => ['n', posix(data)];
 const has = (r: Result, text: string): boolean => r.calls.some((c) => c.includes(text));
 const upWeb = 'compose -f docker-compose.remote.yml up -d';
@@ -134,7 +148,7 @@ function installed(project: string, dir: string): void {
   set('members', 'discordbotmanagerapp\ncaddy\nauthelia\n');
   fs.mkdirSync(path.join(clone, 'authelia/secrets'), { recursive: true });
   for (const s of ['JWT_SECRET', 'SESSION_SECRET', 'STORAGE_ENCRYPTION_KEY']) fs.writeFileSync(path.join(clone, 'authelia/secrets', s), 'k');
-  fs.writeFileSync(path.join(clone, 'authelia/users_database.yml'), 'users: old\n');
+  fs.writeFileSync(usersFile(), ACCOUNTS);
   saveEnv(`HOST_DATA_DIR=${posix(dir)}\nAUTHELIA_HOST=${HOST}\nCOOKIE_DOMAIN=${HOST.slice(5)}\nACME_EMAIL=o@example.com\nTZ=UTC\nBOT_DOMAIN_BASE=${HOST.slice(5)}\nACCESS_POLICY=two_factor\n`);
 }
 
@@ -274,7 +288,7 @@ describe('setup.sh without web pages (M4)', () => {
     expect(has(r, 'docker-compose.remote.yml')).toBe(false);
     expect(r.calls.filter((c) => /^ufw allow/.test(c))).toEqual(['ufw allow 22/tcp']);
     expect(fs.existsSync(path.join(clone, 'authelia/secrets'))).toBe(false);
-    expect(fs.readFileSync(path.join(clone, 'authelia/users_database.yml'), 'utf8')).toContain('REPLACE_WITH_GENERATED_HASH');
+    expect(users()).toContain('REPLACE_WITH_GENERATED_HASH');
     expect(r.out).toContain('Done.');
   }, TIMEOUT);
 
@@ -299,7 +313,7 @@ describe('setup.sh without web pages (M4)', () => {
     expect(r.calls.some((c) => / down( |$)|network rm|volume rm/.test(c))).toBe(false);
     expect(fs.readFileSync(path.join(fake, WEB), 'utf8')).toBe('');
     expect(fs.existsSync(path.join(data, 'instances.json'))).toBe(true);
-    expect(fs.readFileSync(path.join(clone, 'authelia/users_database.yml'), 'utf8')).toBe('users: old\n');
+    expect(users()).toBe(ACCOUNTS);
     expect(r.out).toContain('sudo ufw delete allow 80/tcp');
   }, TIMEOUT);
 
@@ -312,7 +326,7 @@ describe('setup.sh without web pages (M4)', () => {
     expect(has(r, upWeb)).toBe(true);
     expect(fs.readFileSync(path.join(fake, LOCAL), 'utf8')).toBe('');
     expect(envFile()).toContain(`AUTHELIA_HOST=${HOST}\n`);
-    expect(fs.readFileSync(path.join(clone, 'authelia/users_database.yml'), 'utf8')).toBe('users: old\n');
+    expect(users()).toBe(ACCOUNTS);
   }, TIMEOUT);
 
   it('a build that fails leaves the present stack and .env as they are', () => {
@@ -353,6 +367,222 @@ describe('setup.sh without web pages (M4)', () => {
   }, TIMEOUT);
 });
 
+describe("setup.sh and the admin's and the devs' accounts (S6-2)", () => {
+  const parsed = (): unknown => parse(users());
+  const both = (admin: string, devs: string, email = 'o@example.com'): unknown => ({
+    users: {
+      admin: { disabled: false, displayname: 'Administrator', password: HASH + admin, email, groups: ['admins'] },
+      devs: { disabled: false, displayname: 'Devs', password: HASH + devs, email, groups: ['devs'] },
+    },
+  });
+
+  it('a new server asks for both passwords and puts each account in its own group alone', () => {
+    const r = setup(yes());
+    expect(r.status, r.out).toBe(0);
+    expect(hashed()).toEqual(['secret-pw', 'devs-pw']);
+    expect(parsed()).toEqual(both('new1', 'new2', 'owner@example.com'));
+    expect(has(r, 'restart authelia')).toBe(false);
+  }, TIMEOUT);
+
+  it('asks for it in the words of the design, and --help names the switch', () => {
+    expect(fs.readFileSync(path.join(clone, 'setup.sh'), 'utf8')).toContain("Set the devs' password (the bot's devs type it, with the user name devs, before they sign in with Discord): ");
+    expect(bash('setup.sh', ['--help'], '').out).toContain('--reset-devs-password');
+  }, TIMEOUT);
+
+  it('a re-run asks for neither and leaves the file as it is', () => {
+    installed(WEB, data);
+    const r = setup(KEEP);
+    expect(r.status, r.out).toBe(0);
+    expect(hashed()).toEqual([]);
+    expect(users()).toBe(ACCOUNTS);
+    expect(has(r, 'restart authelia')).toBe(false);
+  }, TIMEOUT);
+
+  for (const [flag, admin, devs] of [['--reset-password', 'new1', 'olddevs'], ['--reset-devs-password', 'oldadmin', 'new1']]) {
+    it(`${flag} asks for one password and keeps the other account's hash`, () => {
+      installed(WEB, data);
+      const r = setup([...KEEP, ...PW], [flag]);
+      expect(r.status, r.out).toBe(0);
+      expect(hashed()).toEqual(['secret-pw']);
+      expect(parsed()).toEqual(both(admin, devs));
+      expect(has(r, 'restart authelia')).toBe(true);
+    }, TIMEOUT);
+  }
+
+  it("a file without a devs account asks for that password alone and keeps the admin's hash", () => {
+    installed(WEB, data);
+    fs.writeFileSync(usersFile(), `# by hand\nusers:\n${ADMIN}`);
+    const r = setup([...KEEP, ...DEVS_PW]);
+    expect(r.status, r.out).toBe(0);
+    expect(hashed()).toEqual(['devs-pw']);
+    expect(parsed()).toEqual(both('oldadmin', 'new1'));
+  }, TIMEOUT);
+
+  it('reads a file written by hand: other quotes, a comment, and a devs account that still has the placeholder', () => {
+    installed(WEB, data);
+    fs.writeFileSync(usersFile(), `users:\n    "devs":\n        password: '$argon2id$v=19$m=65536,t=3,p=4$REPLACE_WITH_GENERATED_HASH'\n        displayname: Devs\n    'admin':\n        displayname: Me\n        # password: 'x'\n        password: "${HASH}oldadmin"   # mine\n`);
+    const r = setup([...KEEP, ...DEVS_PW]);
+    expect(r.status, r.out).toBe(0);
+    expect(hashed()).toEqual(['devs-pw']);
+    expect(parsed()).toEqual(both('oldadmin', 'new1'));
+  }, TIMEOUT);
+
+  it('"no" to web pages asks for neither, on a new server and with both switches', () => {
+    const before = users();
+    const r = setup(no(), ['--reset-password', '--reset-devs-password']);
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain('--reset-devs-password');
+    expect(r.out).toContain('change nothing');
+    expect(hashed()).toEqual([]);
+    expect(users()).toBe(before);
+  }, TIMEOUT);
+
+  it('two answers that differ, or an empty one, ask again', () => {
+    installed(WEB, data);
+    const r = setup([...KEEP, 'one', 'two', '', '', ...DEVS_PW], ['--reset-devs-password']);
+    expect(r.status, r.out).toBe(0);
+    expect(hashed()).toEqual(['devs-pw']);
+  }, TIMEOUT);
+
+  it('a password reaches the hasher as typed, and no argument, variable, file or output holds it', () => {
+    const odd = (who: string): string => `  ${who} zq7 "a" 'b' $HOME $(id) \`id\` \\n \\\\ %s * `;
+    const [admin, devs] = [odd('admin'), odd('devs')];
+    const r = setup([...yes().slice(0, 6), admin, admin, devs, devs]);
+    expect(r.status, r.out).toBe(0);
+    expect(hashed()).toEqual([admin, devs]);
+    expect(r.out).not.toContain('zq7');
+    const holding = fs.readdirSync(tmp, { recursive: true, encoding: 'utf8' })
+      .filter((f) => !f.startsWith('bin') && fs.statSync(path.join(tmp, f)).isFile() && fs.readFileSync(path.join(tmp, f), 'utf8').includes('zq7'));
+    expect(holding).toEqual([path.join('fake', 'hashed')]);
+  }, TIMEOUT);
+
+  it('a running Authelia reads the new password also when the stack does not start afterwards', () => {
+    installed(WEB, data);
+    set('up-exit', '1');
+    const r = setup([...KEEP, ...DEVS_PW], ['--reset-devs-password']);
+    expect(r.status).not.toBe(0);
+    expect(parsed()).toEqual(both('oldadmin', 'new1'));
+    expect(has(r, 'restart authelia')).toBe(true);
+    expect(r.out).toContain('[ok] Authelia restarted with the new password.');
+  }, TIMEOUT);
+
+  it('an Authelia that does not restart is reported, with the command to do it', () => {
+    installed(WEB, data);
+    set('restart-exit', '1');
+    const r = setup([...KEEP, ...DEVS_PW], ['--reset-devs-password']);
+    expect(r.out).toContain("so it may still accept the old one. Run: sudo docker compose -f docker-compose.remote.yml restart authelia");
+    expect(r.out).not.toContain('Authelia restarted');
+  }, TIMEOUT);
+
+  it('a contact email with an apostrophe is written as typed', () => {
+    const answers = yes();
+    answers[4] = "o'brien@example.com";
+    const r = setup(answers);
+    expect(r.status, r.out).toBe(0);
+    expect(parsed()).toEqual(both('new1', 'new2', "o'brien@example.com"));
+  }, TIMEOUT);
+
+  describe('another account in the file', () => {
+    const PARTNER = account('partner', 'Partner', `${HASH}partner`, 'admins');
+
+    for (const [what, text, args] of [
+      ['a file without devs', `users:\n${ADMIN}${PARTNER}`, []],
+      ['--reset-password', `${ACCOUNTS}${PARTNER}`, ['--reset-password']],
+      ['one written on one line', `${ACCOUNTS}  "partner": { disabled: false }\n`, ['--reset-devs-password']],
+    ] as const) {
+      it(`is named before it would be removed; Enter changes nothing, y goes on (${what})`, () => {
+        installed(WEB, data);
+        fs.writeFileSync(usersFile(), text);
+        const kept = setup([...KEEP, ''], [...args]);
+        expect(kept.status).not.toBe(0);
+        expect(kept.out).toMatch(/^ {6}partner$/m);
+        expect(kept.out).not.toMatch(/^ {6}(admin|devs)$/m);
+        expect(kept.out).toContain('Nothing was changed.');
+        expect(users()).toBe(text);
+        expect(hashed()).toEqual([]);
+        expect(has(kept, ' up -d')).toBe(false);
+        const gone = setup([...KEEP, 'y', ...PW], [...args]);
+        expect(gone.status, gone.out).toBe(0);
+        expect(Object.keys(parse(users()).users)).toEqual(['admin', 'devs']);
+      }, TIMEOUT);
+    }
+
+    it('is not asked about when no password changes', () => {
+      installed(WEB, data);
+      fs.writeFileSync(usersFile(), `${ACCOUNTS}${PARTNER}`);
+      const r = setup(KEEP);
+      expect(r.status, r.out).toBe(0);
+      expect(users()).toBe(`${ACCOUNTS}${PARTNER}`);
+    }, TIMEOUT);
+  });
+
+  it('a disabled devs account stays disabled when the admin gets a new password, and opens with a new one of its own', () => {
+    installed(WEB, data);
+    fs.writeFileSync(usersFile(), `users:\n${ADMIN}${DEVS.replace('disabled: false', 'disabled: true  # left')}`);
+    const state = (): unknown[] => ['admin', 'devs'].map((n) => parse(users()).users[n].disabled);
+    expect(setup([...KEEP, ...PW], ['--reset-password']).status).toBe(0);
+    expect(state()).toEqual([false, true]);
+    expect(setup([...KEEP, ...PW], ['--reset-devs-password']).status).toBe(0);
+    expect(state()).toEqual([false, false]);
+  }, TIMEOUT);
+
+  it('a hash that cannot be made, or a file that cannot be written, leaves both accounts as they were', () => {
+    installed(WEB, data);
+    set('no-hash', '');
+    const unhashed = setup([...KEEP, ...DEVS_PW], ['--reset-devs-password']);
+    expect(unhashed.status).not.toBe(0);
+    expect(users()).toBe(ACCOUNTS);
+    fs.rmSync(path.join(fake, 'no-hash'));
+    stub('mv', 'exit 1');
+    const unwritten = setup([...KEEP, ...DEVS_PW], ['--reset-devs-password']);
+    expect(unwritten.status).not.toBe(0);
+    expect(unwritten.out).toContain('Could not write authelia/users_database.yml, so both passwords stay as they were.');
+    expect(users()).toBe(ACCOUNTS);
+    expect(fs.readdirSync(path.join(clone, 'authelia/secrets')).sort()).toEqual(['JWT_SECRET', 'SESSION_SECRET', 'STORAGE_ENCRYPTION_KEY']);
+  }, TIMEOUT);
+});
+
+describe('setup.sh with a domain: the DNS check', () => {
+  const answers = (): string[] => ['y', posix(data), '2', 'example.com', '', 'owner@example.com', '', ...PW, ...DEVS_PW];
+  const LOGIN = 'auth.dbot.example.com 203.0.113.10 STREAM\n';
+
+  it('a server that only the login name reaches gets the record the dev sites need', () => {
+    set('dns', LOGIN);
+    const r = setup(answers());
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain('[ok] auth.dbot.example.com resolves to 203.0.113.10.');
+    expect(r.out).toMatch(/\[!\] Could not confirm check\.dev\.dbot\.example\.com -> 203\.0\.113\.10 \(got 'nothing'\).*\*\.dev\.dbot\.example\.com/);
+    expect(r.out).not.toContain('no other records');
+  }, TIMEOUT);
+
+  it('says nothing more when a name two levels down resolves too', () => {
+    set('dns', `${LOGIN}check.dev.dbot.example.com 203.0.113.10 STREAM\n`);
+    const r = setup(answers());
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain('[ok] check.dev.dbot.example.com resolves to 203.0.113.10.');
+    expect(r.out).not.toContain('Could not confirm');
+  }, TIMEOUT);
+
+  const ONE_RECORD = '    - One DNS A record covers the login page and every bot: *.dbot.example.com -> this server. No apex *. record.\n';
+  const SECOND_RECORD = "    - If only check.dev.dbot.example.com keeps failing, the bots' dev sites need a second A record: *.dev.dbot.example.com -> this server.\n";
+  const RECONFIGURE = '    - Reconfigure any time';
+
+  it('the closing reminder names one record when one is enough', () => {
+    set('dns', `${LOGIN}check.dev.dbot.example.com 203.0.113.10 STREAM\n`);
+    const r = setup(answers());
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(ONE_RECORD + RECONFIGURE);
+    expect(r.out).not.toContain('second A record');
+  }, TIMEOUT);
+
+  it('the closing reminder names both records after the run asked for the second', () => {
+    set('dns', LOGIN);
+    const r = setup(answers());
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(ONE_RECORD + SECOND_RECORD + RECONFIGURE);
+  }, TIMEOUT);
+});
+
 describe('setup.sh: the lows', () => {
   it('--reset-password writes nothing while the manager is busy', () => {
     installed(WEB, data);
@@ -361,12 +591,12 @@ describe('setup.sh: the lows', () => {
     const r = setup(['', '', '', '', '', '', ...PW], ['--reset-password']);
     expect(r.status).not.toBe(0);
     expect(r.out).toContain('The stack was not recreated: an update is running on a');
-    expect(fs.readFileSync(path.join(clone, 'authelia/users_database.yml'), 'utf8')).toBe('users: old\n');
+    expect(users()).toBe(ACCOUNTS);
     expect(envFile()).toBe(before);
     expect(r.calls.some((c) => c.startsWith('ufw'))).toBe(false);
     set('lane', '');
     expect(setup(['', '', '', '', '', '', ...PW], ['--reset-password']).status).toBe(0);
-    expect(fs.readFileSync(path.join(clone, 'authelia/users_database.yml'), 'utf8')).toContain('$argon2id$');
+    expect(users()).toContain(`${HASH}new`);
   }, TIMEOUT);
 
   it('shows what ufw answered, and reports no open port it refused', () => {
@@ -433,6 +663,11 @@ describe('the README on installing a server', () => {
   it('refreshes the package lists before it installs git (M5)', () => {
     expect(readme).toMatch(/^sudo apt-get update && sudo apt-get install -y git\b/m);
     expect(readme).not.toMatch(/^sudo apt-get install -y git/m);
+  });
+
+  it("names the devs' password and its switch", () => {
+    expect(readme).toContain("**devs' password**");
+    expect(readme).toContain('--reset-devs-password');
   });
 
   it('says that the first question can leave the web pages out', () => {

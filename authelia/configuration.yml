@@ -21,7 +21,7 @@ identity_validation:
 
 authentication_backend:
   password_reset:
-    disable: true          # single admin, no SMTP; reset by re-hashing via the CLI
+    disable: true          # no SMTP; reset with setup.sh --reset-password / --reset-devs-password
   file:
     path: '/config/users_database.yml'
     watch: false
@@ -38,17 +38,24 @@ authentication_backend:
         key_length: 32
         salt_length: 16
 
-# Default deny; allowed access requires an admin login, on the bot web UIs
-# (<name>.<BOT_DOMAIN_BASE>, e.g. <name>.dbot.<domain>) gated via Caddy
-# forward_auth. The factor count comes from setup.sh's MFA question:
-# ACCESS_POLICY=two_factor|one_factor (compose defaults it to two_factor). The bot
-# rule is the only rule and is emitted only when BOT_DOMAIN_BASE is set (env returns
-# '' when unset, so the `if` is false and no `*.` rule - which Authelia would reject -
-# is produced); setup.sh always sets it.
+# Default deny. Caddy asks these rules through forward_auth, and the first rule that
+# matches decides. '*.<base>' also matches '<name>.dev.<base>', so the dev rule stands
+# first: it admits the groups admins and devs with the password alone. The general rule
+# covers the bot web UIs (<name>.<BOT_DOMAIN_BASE>, e.g. <name>.dbot.<domain>) and
+# admits the group admins only; its factor count comes from setup.sh's MFA question:
+# ACCESS_POLICY=two_factor|one_factor (compose defaults it to two_factor). Both rules
+# are emitted only when BOT_DOMAIN_BASE is set (env returns '' when unset, so the `if`
+# is false and no `*.` rule - which Authelia would reject - is produced); setup.sh
+# always sets it.
 access_control:
   default_policy: 'deny'
   rules:
     {{- if env "BOT_DOMAIN_BASE" }}
+    - domain: '*.dev.{{ env "BOT_DOMAIN_BASE" }}'
+      policy: 'one_factor'
+      subject:
+        - 'group:admins'
+        - 'group:devs'
     - domain: '*.{{ env "BOT_DOMAIN_BASE" }}'
       policy: '{{ env "ACCESS_POLICY" }}'
       subject:
@@ -68,9 +75,9 @@ session:
       authelia_url: 'https://{{ env "AUTH_HOST" }}'
       name: 'authelia_session'
       same_site: 'lax'
-      inactivity: '5m'
-      expiration: '1h'
-      remember_me: '1M'
+      inactivity: '1h'
+      expiration: '8h'
+      remember_me: -1        # off
 
 regulation:
   modes:

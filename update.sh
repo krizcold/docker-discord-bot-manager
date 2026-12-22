@@ -54,7 +54,7 @@ docker compose -f "$COMPOSE" up -d || sh ./stack-recover.sh "" "$COMPOSE" up -d 
 # compose recreates Authelia only when its image or compose config changed, not when its
 # bind-mounted files did, so restart it when the pull changed them.
 if [ "$(auth_hash)" != "$old_auth" ] && docker compose -f "$COMPOSE" config --services 2>/dev/null | grep -qx authelia; then
-  info "Authelia's configuration changed - restarting Authelia (this logs every admin session out)..."
+  info "Authelia's configuration changed - restarting Authelia (this logs everyone out)..."
   docker compose -f "$COMPOSE" restart authelia || die "Restarting Authelia failed - run:  docker compose -f $COMPOSE restart authelia"
   ok "Authelia restarted."
 fi

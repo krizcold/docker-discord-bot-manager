@@ -25,6 +25,7 @@ PUID=1000
 PGID=1000
 SECRET_NAMES="JWT_SECRET SESSION_SECRET STORAGE_ENCRYPTION_KEY"
 RESET_PASSWORD=0
+RESET_DEVS_PASSWORD=0
 RESET_MFA=0
 
 umask 077   # secrets, .env and users_database.yml are created 0600 from the first write
@@ -40,18 +41,20 @@ usage() {
   cat <<EOF
 Bot Manager server installer.
 
-  Usage: sudo ./setup.sh [--reset-password] [--reset-mfa] [-h|--help]
+  Usage: sudo ./setup.sh [--reset-password] [--reset-devs-password] [--reset-mfa] [-h|--help]
 
 It first asks whether the bots get public web pages (Caddy auto-TLS + Authelia login) or none.
 Re-run any time to reconfigure (e.g. change that answer, or switch sslip.io <-> your own domain).
-  --reset-password   Set a new admin password even if one is already configured.
-  --reset-mfa        Register a fresh TOTP device (invalidates the old one).
+  --reset-password        Set a new admin password even if one is already configured.
+  --reset-devs-password   Set a new password for the account the bots' devs share (user name devs).
+  --reset-mfa             Register a fresh TOTP device (invalidates the old one).
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --reset-password) RESET_PASSWORD=1 ;;
+    --reset-devs-password) RESET_DEVS_PASSWORD=1 ;;
     --reset-mfa) RESET_MFA=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; die "Unknown argument: $1" ;;
@@ -62,7 +65,7 @@ done
 # Reads existing .env (KEY=value) so re-runs keep stable defaults.
 env_get() { [ -f "$ENV_FILE" ] || return 0; sed -n "s/^$1=//p" "$ENV_FILE" | head -n1; }
 
-read_secret() { local __v; read -rsp "$2" __v || die "stdin closed (non-interactive run); run setup.sh from an interactive shell"; printf '\n' >&2; printf -v "$1" '%s' "$__v"; }
+read_secret() { local __v; IFS= read -rsp "$2" __v || die "stdin closed (non-interactive run); run setup.sh from an interactive shell"; printf '\n' >&2; printf -v "$1" '%s' "$__v"; }
 
 authelia_cli() { docker run --rm "$AUTHELIA_IMAGE" authelia "$@"; }
 # Extract the value by shape, so a labelled or bare CLI output both parse.
@@ -78,6 +81,105 @@ gen_hash() {
         salt="$(head -c 16 /dev/urandom | base64 | tr -d "\n=+/" | head -c 22)"
         printf "%s" "$pw" | argon2 "$salt" -id -t 3 -k 65536 -p 4 -l 32 -e' 2>/dev/null \
     | grep -oE '\$argon2id\$[^[:space:]]+' | head -n1
+}
+
+# Asks for a password twice and puts its hash in the variable named by $1.
+ask_password() {
+  local pw pw2 hash
+  while :; do
+    read_secret pw  "$2"
+    read_secret pw2 "Confirm password: "
+    [ -n "$pw" ] || { warn "Password cannot be empty."; continue; }
+    [ "$(printf '%s' "$pw" | wc -c)" -lt 128 ] || { warn "Password must be under 128 bytes (the argon2 hasher reads no more)."; continue; }
+    [ "$pw" = "$pw2" ] || { warn "Passwords do not match."; continue; }
+    break
+  done
+  info "Hashing the password ..."
+  hash="$(gen_hash "$pw")"
+  [ -n "$hash" ] || die "Failed to generate the password hash. No password was changed."
+  printf -v "$1" '%s' "$hash"
+}
+
+# The value of the field $2 of the account $1 in the accounts file; without arguments, the name of every account.
+read_accounts() {
+  [ -f "$USERS_DB" ] || return 0
+  awk -v want="${1:-}" -v key="${2:-}" '
+    function plain(s,  q, n) {
+      q = substr(s, 1, 1)
+      if (q == "\"" || q == "\047") { s = substr(s, 2); n = index(s, q); return n ? substr(s, 1, n - 1) : "" }
+      sub(/[ \t].*$/, "", s)
+      return s
+    }
+    { sub(/\r$/, "") }
+    /^[ \t]*(#|$)/ { next }
+    { match($0, /^ */); at = RLENGTH; line = substr($0, at + 1) }
+    at == 0 { in_users = (line ~ /^users:/); level = 0; next }
+    !in_users { next }
+    !level { level = at }
+    at == level { name = line; sub(/:([ \t].*)?$/, "", name); name = plain(name); field = 0; if (want == "") print name; next }
+    name != want { next }
+    !field { field = at }
+    at == field && sub("^" key ":[ \t]+", "", line) { print plain(line); exit }
+  ' "$USERS_DB"
+}
+
+# The password hash of an account; nothing when it has none or still has the placeholder.
+account_hash() { read_accounts "$1" password | grep -v 'REPLACE_WITH_GENERATED_HASH' | grep -E '^\$[A-Za-z0-9$=,+/._-]+$'; }
+
+account_disabled() {
+  case "$(read_accounts "$1" disabled)" in [Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) echo true ;; *) echo false ;; esac
+}
+
+# write_accounts knows two accounts, so any other one is lost when it writes the file.
+confirm_other_accounts() {
+  local others go
+  others="$(read_accounts | grep -vxE 'admin|devs')" || return 0
+  warn "$USERS_DB has other accounts. Setting a password writes the file again with admin and devs alone, which removes:"
+  sed 's/^/      /' <<<"$others" >&2
+  say  "    To keep one, copy its lines first, put them back under users: afterwards, and restart Authelia." >&2
+  read -rp "Remove them and go on? [y/N]: " go
+  case "$go" in [Yy]*) : ;; *) die "The accounts were left as they are. Nothing was changed." ;; esac
+}
+
+# Written beside the secrets and moved into place, so a write that fails leaves the present accounts.
+write_accounts() {
+  local new q="'" email
+  email="${ACME_EMAIL//$q/$q$q}"
+  new="$(mktemp "$SECRETS_DIR/accounts.XXXXXX")" || return 1
+  if cat > "$new" <<EOF && mv -f "$new" "$USERS_DB"
+# The accounts of the login in front of the bots' web pages (Authelia). Generated by setup.sh.
+# 'password' is an argon2id hash. authelia/configuration.yml says what each group opens.
+users:
+  admin:
+    disabled: ${ADMIN_DISABLED}
+    displayname: 'Administrator'
+    password: '${ADMIN_HASH}'
+    email: '${email}'
+    groups:
+      - 'admins'
+  devs:
+    disabled: ${DEVS_DISABLED}
+    displayname: 'Devs'
+    password: '${DEVS_HASH}'
+    email: '${email}'
+    groups:
+      - 'devs'
+EOF
+  then return 0; fi
+  rm -f "$new"
+  return 1
+}
+
+# Authelia reads the accounts file only when it starts, and compose does not recreate it when that file changed.
+restart_authelia() {
+  local running
+  if running="$(docker ps --format '{{.Names}}')" && ! grep -qx authelia <<<"$running"; then return 0; fi
+  info "Restarting Authelia to load the new password (for: $new_passwords) ..."
+  if docker compose -f "$COMPOSE_FILE" restart authelia >/dev/null 2>&1; then
+    ok "Authelia restarted with the new password."
+  else
+    warn "Could not restart Authelia, so it may still accept the old one. Run: sudo docker compose -f $COMPOSE_FILE restart authelia"
+  fi
 }
 
 detect_public_ip() {
@@ -358,7 +460,7 @@ if [ "$WEB" -eq 1 ]; then
   COMPOSE_FILE="$WEB_COMPOSE"; OTHER_COMPOSE="$LOCAL_COMPOSE"; other_containers="$local_containers"
 else
   COMPOSE_FILE="$LOCAL_COMPOSE"; OTHER_COMPOSE="$WEB_COMPOSE"; other_containers="$web_containers"
-  [ "$RESET_PASSWORD$RESET_MFA" = "00" ] || warn "Without web pages there is no login, so --reset-password and --reset-mfa change nothing."
+  [ "$RESET_PASSWORD$RESET_DEVS_PASSWORD$RESET_MFA" = "000" ] || warn "Without web pages there is no login, so --reset-password, --reset-devs-password and --reset-mfa change nothing."
   if [ -n "$other_containers" ]; then
     guests="$(web_stack_guests "$other_containers")" || die "Docker did not say what else uses the web stack's network, so it was not taken down. Nothing was changed."
     if [ -n "$guests" ]; then
@@ -401,7 +503,7 @@ check_data_dir "$HOST_DATA_DIR" "$data_dir_in_use"
 TZ_VAL="$(timedatectl show -p Timezone --value 2>/dev/null)"; [ -n "$TZ_VAL" ] || TZ_VAL="$(env_get TZ)"; [ -n "$TZ_VAL" ] || TZ_VAL="UTC"
 
 # ── Web pages: hostname, contact email, login ─────────────────────────────────
-need_password=0
+new_passwords=""
 if [ "$WEB" -eq 1 ]; then
   prev_cookie_domain="$(env_get COOKIE_DOMAIN)"
   prev_domain_base="$(env_get BOT_DOMAIN_BASE)"
@@ -437,10 +539,18 @@ if [ "$WEB" -eq 1 ]; then
     info "Point ONE DNS record at this server${vps_ip:+ ($vps_ip)}:"
     say  "    A   *.$BOT_DOMAIN_BASE   -> ${vps_ip:-<server IP>}   (covers the login page and every bot; leaves $BASE_DOMAIN free)"
     read -rp "Press Enter once DNS is set (or to continue and set it later) ... " _
+    dev_record=""
     if [ -n "$vps_ip" ]; then
       resolved="$(getent ahostsv4 "$AUTHELIA_HOST" 2>/dev/null | awk '{print $1; exit}')"
       if [ "$resolved" = "$vps_ip" ]; then ok "$AUTHELIA_HOST resolves to $vps_ip."
       else warn "Could not confirm $AUTHELIA_HOST -> $vps_ip (got '${resolved:-nothing}'). If DNS is still propagating, or sits behind a proxy/floating IP, this may be fine; TLS needs it to resolve to this server."; fi
+      dev_name="check.dev.$BOT_DOMAIN_BASE"
+      resolved="$(getent ahostsv4 "$dev_name" 2>/dev/null | awk '{print $1; exit}')"
+      if [ "$resolved" = "$vps_ip" ]; then ok "$dev_name resolves to $vps_ip."
+      else
+        dev_record="*.dev.$BOT_DOMAIN_BASE"
+        warn "Could not confirm $dev_name -> $vps_ip (got '${resolved:-nothing}'). The bots' dev sites have names of that form. If only this name keeps failing, add a second A record: $dev_record -> $vps_ip."
+      fi
     fi
   else
     info "Detecting this server's public IPv4 ..."
@@ -475,22 +585,23 @@ if [ "$WEB" -eq 1 ]; then
     *) ACCESS_POLICY="two_factor" ;;
   esac
 
-  if [ "$RESET_PASSWORD" -eq 1 ]; then need_password=1
-  elif [ ! -f "$USERS_DB" ] || grep -q 'REPLACE_WITH_GENERATED_HASH' "$USERS_DB"; then need_password=1; fi
-fi
-
-if [ "$need_password" -eq 1 ]; then
-  while :; do
-    read_secret ADMIN_PW  "Set a NEW admin password (the bots' web pages log in as admin / this password): "
-    read_secret ADMIN_PW2 "Confirm password: "
-    [ -n "$ADMIN_PW" ] || { warn "Password cannot be empty."; continue; }
-    [ "$(printf '%s' "$ADMIN_PW" | wc -c)" -lt 128 ] || { warn "Password must be under 128 bytes (the argon2 hasher reads no more)."; continue; }
-    [ "$ADMIN_PW" = "$ADMIN_PW2" ] || { warn "Passwords do not match."; continue; }
-    break
-  done
-  info "Hashing the admin password ..."
-  ADMIN_HASH="$(gen_hash "$ADMIN_PW")"
-  [ -n "$ADMIN_HASH" ] || die "Failed to generate the password hash."
+  ADMIN_HASH="$(account_hash admin)"
+  DEVS_HASH="$(account_hash devs)"
+  ADMIN_DISABLED="$(account_disabled admin)"
+  DEVS_DISABLED="$(account_disabled devs)"
+  [ -n "$ADMIN_HASH" ] || RESET_PASSWORD=1
+  [ -n "$DEVS_HASH" ] || RESET_DEVS_PASSWORD=1
+  [ "$RESET_PASSWORD$RESET_DEVS_PASSWORD" = "00" ] || confirm_other_accounts
+  if [ "$RESET_PASSWORD" -eq 1 ]; then
+    ask_password ADMIN_HASH "Set a NEW admin password (the bots' web pages log in as admin / this password): "
+    ADMIN_DISABLED=false
+    new_passwords="admin"
+  fi
+  if [ "$RESET_DEVS_PASSWORD" -eq 1 ]; then
+    ask_password DEVS_HASH "Set the devs' password (the bot's devs type it, with the user name devs, before they sign in with Discord): "
+    DEVS_DISABLED=false
+    new_passwords="${new_passwords:+$new_passwords, }devs"
+  fi
 fi
 
 # ── Build before anything stops ───────────────────────────────────────────────
@@ -533,26 +644,15 @@ if [ "$WEB" -eq 1 ]; then
   ok "Authelia secrets present and non-empty (3)."
 fi
 
-if [ "$need_password" -eq 1 ]; then
-  cat > "$USERS_DB" <<EOF
-# Single admin user for the bots' web pages behind Authelia. Generated by setup.sh.
-# 'password' is an argon2id hash; the user must stay in group 'admins'.
-users:
-  admin:
-    disabled: false
-    displayname: 'Administrator'
-    password: '${ADMIN_HASH}'
-    email: '${ACME_EMAIL}'
-    groups:
-      - 'admins'
-EOF
-  chmod 600 "$USERS_DB" 2>/dev/null || true
-  ok "Wrote $USERS_DB"
+if [ -n "$new_passwords" ]; then
+  write_accounts || die "Could not write $USERS_DB, so both passwords stay as they were."
+  ok "Wrote $USERS_DB (new password for: $new_passwords)"
+  restart_authelia
 elif [ "$WEB" -eq 1 ]; then
-  ok "Admin password already configured (use --reset-password to change it)."
+  ok "The admin's and the devs' passwords are already configured (--reset-password and --reset-devs-password change them)."
 fi
 
-# Keep the locally-written admin hash from blocking future `git pull` updates.
+# Keep the locally-written password hashes from blocking future `git pull` updates.
 git -c safe.directory='*' update-index --skip-worktree authelia/users_database.yml 2>/dev/null || true
 
 if [ "$WEB" -eq 1 ] && [ -n "$prev_cookie_domain" ] && [ "$prev_cookie_domain" != "$COOKIE_DOMAIN" ]; then
@@ -572,17 +672,6 @@ write_env
 info "Starting the stack (the first build can take a few minutes) ..."
 deploy_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 docker compose -f "$COMPOSE_FILE" up -d || die "docker compose up failed, so the manager may not be running. Fix the error above and re-run this script."
-
-if [ "$need_password" -eq 1 ]; then
-  # Authelia runs with watch: false and the users file is a bind mount, so a content
-  # change does not alter the compose config hash - a running container keeps the old password.
-  info "Restarting Authelia to load the new admin password ..."
-  if docker compose -f "$COMPOSE_FILE" restart authelia >/dev/null 2>&1; then
-    ok "Authelia restarted with the new password."
-  else
-    warn "Could not restart Authelia - run 'docker compose -f $COMPOSE_FILE restart authelia' so the new password takes effect."
-  fi
-fi
 
 info "Waiting for containers to settle ..."
 sleep 6
@@ -681,7 +770,10 @@ $mfa_line
 
   Reminders:
     - If TLS fails: open inbound 80 + 443 in Contabo's external firewall panel (separate from this host).
-$( [ "$domain_choice" = "2" ] && printf '    - One DNS A record covers it all: the wildcard *.dbot. -> this server (the login page and every bot live under it). No apex *. record, no other records.\n' )
-    - Reconfigure any time (including switching domain mode, or turning web pages off): sudo ./setup.sh
 EOF
+if [ "$domain_choice" = "2" ]; then
+  say "    - One DNS A record covers the login page and every bot: *.$BOT_DOMAIN_BASE -> this server. No apex *. record."
+  [ -z "$dev_record" ] || say "    - If only $dev_name keeps failing, the bots' dev sites need a second A record: $dev_record -> this server."
+fi
+say "    - Reconfigure any time (including switching domain mode, or turning web pages off): sudo ./setup.sh"
 if [ -n "$other_containers" ]; then say "    - A bot installed earlier gets its web address at its next Update or Build."; fi

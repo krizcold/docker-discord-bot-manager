@@ -634,7 +634,7 @@ async function doManagerUpdate(
   }
   emit('[Update] Recreate launched - waiting for the manager to restart...', 'info');
   if (restartAuthelia) {
-    emit("[Update] Authelia's configuration changed, so the recreate also restarts Authelia; that logs every admin session out. " +
+    emit("[Update] Authelia's configuration changed, so the recreate also restarts Authelia; that logs everyone out. " +
       `The manager checks only that the restart command succeeds; if the new Authelia settings do not apply, run on the host:  docker compose -f ${self.composeFile} restart authelia`, 'warning');
   }
   onRestarting(newHead, { composeFile: self.composeFile, imageId: newImageId });

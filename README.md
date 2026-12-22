@@ -86,7 +86,7 @@ Runs the manager on a VPS. `setup.sh` first asks whether the bots get public web
 | HTTPS | TCP | 443 | Any |
 | HTTP/3 (optional) | UDP | 443 | Any |
 
-Add the SSH rule **before** applying the firewall to the VPS, or you will lock yourself out (SSH is also how you open the manager). 80/443 must stay open to the world: 80 serves the Let's Encrypt challenge, and nothing answers on either port except Caddy, with everything behind it gated by the Authelia MFA login. If the panel has IPv6 sources, mirror the same rules for `::/0`.
+Add the SSH rule **before** applying the firewall to the VPS, or you will lock yourself out (SSH is also how you open the manager). 80/443 must stay open to the world: 80 serves the Let's Encrypt challenge, and nothing answers on either port except Caddy, with everything behind it gated by the Authelia login. If the panel has IPv6 sources, mirror the same rules for `::/0`.
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git   # fresh Ubuntu server images ship without git
@@ -97,9 +97,15 @@ sudo ./setup.sh
 
 A real `git clone` (not a ZIP download) is required: the manager's self-update pulls this checkout.
 
-Its first question is `Should this server have web pages for its bots?` (Enter accepts yes on a new server). With `n` the only other question is the **data directory**. With `y` it asks for the **data directory** (Enter accepts `/opt/dbm/data`), **sslip.io or your own domain**, a **contact email**, **whether login requires MFA** (default yes; `n` = password-only, handy for prototyping), and your **admin password**. It does the rest itself: it installs Docker if missing, opens the firewall (detecting your SSH port first so enabling it cannot lock you out), **generates the Authelia secrets and the argon2 password hash**, writes `.env` and `users_database.yml`, starts the stack (restarting Authelia whenever it writes a new admin hash, so the password takes effect), and registers the admin TOTP device server-side, printing its QR code at the end (see **First login** below). It prints "Done." only after the manager answered and Caddy and Authelia stayed up; otherwise it names what does not work and exits with an error. Re-run it any time to reconfigure (including turning web pages on or off, switching sslip.io <-> a domain, or `--reset-password` / `--reset-mfa`).
+Its first question is `Should this server have web pages for its bots?` (Enter accepts yes on a new server). With `n` the only other question is the **data directory**. With `y` it asks for the **data directory** (Enter accepts `/opt/dbm/data`), **sslip.io or your own domain**, a **contact email**, **whether login requires MFA** (default yes; `n` = password-only, handy for prototyping), your **admin password**, and the **devs' password** (each typed twice). It does the rest itself: it installs Docker if missing, opens the firewall (detecting your SSH port first so enabling it cannot lock you out), **generates the Authelia secrets and the argon2 password hashes**, writes `users_database.yml` when you set a password (a running Authelia is restarted right after, so the password takes effect), writes `.env`, starts the stack, and registers the admin TOTP device server-side, printing its QR code at the end (see **First login** below). It prints "Done." only after the manager answered and Caddy and Authelia stayed up; otherwise it names what does not work and exits with an error. Re-run it any time to reconfigure (including turning web pages on or off, switching sslip.io <-> a domain, or `--reset-password` / `--reset-devs-password` / `--reset-mfa`).
 
-**Turning web pages on or off:** re-run `sudo ./setup.sh` and give the other answer. It builds the new stack first, then stops the manager's containers and starts the other set. The bots keep running, and the data, the certificates, the admin password and the authenticator stay. Other sites that use the web stack's network are listed first, and nothing is taken down until you confirm. A bot's web address changes at its next Update or Build.
+**DNS for your own domain:** add one A record, `*.dbot.<your-domain>`, that points at the server; it covers the login page and every bot. The bots' dev sites have names like `check.dev.dbot.<your-domain>`. If setup.sh keeps warning that it could not confirm that name, and only that one, add a second A record, `*.dev.dbot.<your-domain>`, to the same address. sslip.io needs no record.
+
+**The two accounts:** `admin` is yours and opens every page behind the login. `devs` is shared by the people who develop your bots: it opens only addresses under `dev.<base>`, with the password alone, and is refused at a bot's ordinary address. A re-run keeps both passwords and asks for the devs' password when the server has no `devs` account yet. When a dev leaves, run `sudo ./setup.sh --reset-devs-password` and give the new password to the others; the admin password stays. A login ends after 1 hour without activity and after 8 hours in all.
+
+**Other accounts** in `authelia/users_database.yml` are removed when a password is set. setup.sh lists them and asks first; Enter stops and leaves the file as it is. To keep one, copy its lines before you answer `y`, put them back under `users:` afterwards, and run `sudo docker compose -f docker-compose.remote.yml restart authelia`.
+
+**Turning web pages on or off:** re-run `sudo ./setup.sh` and give the other answer. It builds the new stack first, then stops the manager's containers and starts the other set. The bots keep running, and the data, the certificates, both passwords and the authenticator stay. Other sites that use the web stack's network are listed first, and nothing is taken down until you confirm. A bot's web address changes at its next Update or Build.
 
 **The data directory** cannot be changed by answering another folder: while the present one holds data, setup.sh stops and prints the commands that move it.
 
@@ -130,9 +136,19 @@ You do **not** need any of this if you ran `setup.sh` above - these are the equi
      | sed -n 's/^Random Value: //p' | tr -d '\n' > ./authelia/secrets/$f; done
    chmod 700 ./authelia/secrets && chmod 600 ./authelia/secrets/*
    ```
-3. **Admin password** -> generate an argon2id hash, then edit `authelia/users_database.yml`: replace the `$argon2id$...REPLACE...` placeholder on the `password:` line with the generated hash, and set a real `email:` (kept for future SMTP; the MFA-enrollment link is read from a file in step 5):
+3. **Admin and devs' passwords** -> generate an argon2id hash for each (run the command twice), then edit `authelia/users_database.yml`: replace the `$argon2id$...REPLACE...` placeholder on the `password:` line with the admin's hash, and set a real `email:` (kept for future SMTP; the MFA-enrollment link is read from a file in step 5):
    ```bash
    docker run --rm -it authelia/authelia:4.39.20 authelia crypto hash generate argon2
+   ```
+   Then add the devs' account under `admin`, in the group `devs` alone:
+   ```yaml
+     devs:
+       disabled: false
+       displayname: 'Devs'
+       password: '<the devs hash>'
+       email: 'you@example.com'
+       groups:
+         - 'devs'
    ```
 4. **Create a file named `.env`** in the same folder as `docker-compose.remote.yml` (Compose auto-loads it; a different name needs `--env-file`):
    ```env
@@ -141,10 +157,10 @@ You do **not** need any of this if you ran `setup.sh` above - these are the equi
    COOKIE_DOMAIN=dbot.203-0-113-5.sslip.io
    ACME_EMAIL=you@example.com
    TZ=Europe/Madrid
-   BOT_DOMAIN_BASE=dbot.203-0-113-5.sslip.io   # per-bot HTTPS hosts (<name>.<base>); Authelia's only rule covers them
+   BOT_DOMAIN_BASE=dbot.203-0-113-5.sslip.io   # per-bot HTTPS hosts (<name>.<base>); Authelia's rules cover them
    ```
-   **Critical:** `AUTHELIA_HOST` and the bot hosts MUST be subdomains of `COOKIE_DOMAIN` - note the **dots** (`auth.dbot.203-0-113-5.sslip.io`, NOT `auth-dbot-203-0-113-5...`). A label glued on with a hyphen makes them *siblings* of `COOKIE_DOMAIN`, so the browser won't share the Authelia session cookie and login loops forever. (sslip.io maps any `<labels>.203-0-113-5.sslip.io` to `203.0.113.5`.) `BOT_DOMAIN_BASE` is required here: it is the only host Authelia lets through.
-   For a real domain: `AUTHELIA_HOST=auth.dbot.example.com`, `COOKIE_DOMAIN=dbot.example.com`, `BOT_DOMAIN_BASE=dbot.example.com`, and a single wildcard A record `*.dbot.example.com` at the VPS - it covers the auth portal and every bot. The whole system lives under the dedicated `dbot.` sub-level, so `example.com`, all its other subdomains, AND the session cookie stay entirely separate from the rest of your domain (`manager` and `auth` are reserved bot names so a bot can never shadow them). You do not edit `authelia/configuration.yml` - it reads these from the env. Caddy issues a **separate** certificate per hostname on demand; there is no wildcard certificate (that would need a DNS-01 challenge, which this stack does not set up), so each bot subdomain triggers its own Let's Encrypt issuance.
+   **Critical:** `AUTHELIA_HOST` and the bot hosts MUST be subdomains of `COOKIE_DOMAIN` - note the **dots** (`auth.dbot.203-0-113-5.sslip.io`, NOT `auth-dbot-203-0-113-5...`). A label glued on with a hyphen makes them *siblings* of `COOKIE_DOMAIN`, so the browser won't share the Authelia session cookie and login loops forever. (sslip.io maps any `<labels>.203-0-113-5.sslip.io` to `203.0.113.5`.) `BOT_DOMAIN_BASE` is required here: Authelia lets through only hosts under it.
+   For a real domain: `AUTHELIA_HOST=auth.dbot.example.com`, `COOKIE_DOMAIN=dbot.example.com`, `BOT_DOMAIN_BASE=dbot.example.com`, and a wildcard A record `*.dbot.example.com` at the VPS for the auth portal and every bot. Then look up `check.dev.dbot.example.com`, a name like those of the bots' dev sites: if it does not resolve to the VPS while `auth.dbot.example.com` does, add a second A record, `*.dev.dbot.example.com`. The whole system lives under the dedicated `dbot.` sub-level, so `example.com`, all its other subdomains, AND the session cookie stay entirely separate from the rest of your domain (`manager`, `auth` and `dev` are reserved bot names so a bot can never shadow them). You do not edit `authelia/configuration.yml` - it reads these from the env. Caddy issues a **separate** certificate per hostname on demand; there is no wildcard certificate (that would need a DNS-01 challenge, which this stack does not set up), so each bot subdomain triggers its own Let's Encrypt issuance.
 5. **Run**, open the manager, and enroll MFA:
    ```bash
    BUILD_COMMIT=$(git rev-parse HEAD) docker compose -f docker-compose.remote.yml up -d
@@ -204,7 +220,7 @@ On Yundera/CasaOS the platform updates the manager. On a standalone (Windows or 
   ./update.ps1              # Windows (set $env:HOST_DATA_DIR first for the standalone stack)
   ```
 
-Both keep your local admin hash and `.env` and recreate the whole stack (the manager image is rebuilt; Caddy/Authelia are pinned images that `compose up -d` recreates only when their image or compose config changed). Both pick the remote stack when `.env` holds `AUTHELIA_HOST`, else the standalone stack. When an update changes Authelia's `configuration.yml` or `users_database.yml`, the update also restarts Authelia so the new settings apply; that restart logs every admin session out. Managed bots are separate compose projects, so they keep running.
+Both keep your local password hashes and `.env` and recreate the whole stack (the manager image is rebuilt; Caddy/Authelia are pinned images that `compose up -d` recreates only when their image or compose config changed). Both pick the remote stack when `.env` holds `AUTHELIA_HOST`, else the standalone stack. When an update changes Authelia's `configuration.yml` or `users_database.yml`, the update also restarts Authelia so the new settings apply; that restart logs everyone out. Managed bots are separate compose projects, so they keep running.
 
 ---
 

@@ -86,7 +86,7 @@ if ((Get-AuthHash) -ne $oldAuth) {
   $services = docker compose -f $compose config --services 2>$null
   $ErrorActionPreference = $prevEap
   if ($services -contains 'authelia') {
-    Write-Host "==> Authelia's configuration changed - restarting Authelia (this logs every admin session out)..."
+    Write-Host "==> Authelia's configuration changed - restarting Authelia (this logs everyone out)..."
     docker compose -f $compose restart authelia
     if ($LASTEXITCODE -ne 0) { throw "Restarting Authelia failed (exit $LASTEXITCODE) - run:  docker compose -f $compose restart authelia" }
     Write-Host "[ok] Authelia restarted."

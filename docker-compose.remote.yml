@@ -8,7 +8,7 @@
 # Setup: run `sudo ./setup.sh` (automates all of the below; see README "Server on Linux").
 # To do it by hand instead (README "Server on Linux"):
 #   1. create ./authelia/secrets/{JWT_SECRET,SESSION_SECRET,STORAGE_ENCRYPTION_KEY}
-#   2. put an argon2id hash in ./authelia/users_database.yml
+#   2. put the argon2id hashes of the accounts admin and devs in ./authelia/users_database.yml
 #   3. create a .env with HOST_DATA_DIR, AUTHELIA_HOST, COOKIE_DOMAIN, BOT_DOMAIN_BASE, ACME_EMAIL, TZ
 #   4. open inbound TCP 80 + 443 (and Contabo's external firewall if enabled)
 #   5. BUILD_COMMIT=$(git rev-parse HEAD) docker compose -f docker-compose.remote.yml up -d
@@ -40,7 +40,7 @@ services:
       TZ: ${TZ:-UTC}
       HOST_DATA_DIR: ${HOST_DATA_DIR:?set HOST_DATA_DIR to an absolute host path, e.g. /opt/dbm/data}
       # Base for per-bot HTTPS hosts (<botname>.<base>, a dedicated sub-level like dbot.<domain>) via the same Caddy;
-      # usually the same value as COOKIE_DOMAIN. Set it on this stack: Authelia's one access rule covers *.<base>.
+      # usually the same value as COOKIE_DOMAIN. Set it on this stack: Authelia's access rules cover *.<base> and *.dev.<base>.
       BOT_DOMAIN_BASE: ${BOT_DOMAIN_BASE:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -91,10 +91,11 @@ services:
       # with server.address). The .env key stays AUTHELIA_HOST.
       AUTH_HOST: ${AUTHELIA_HOST}
       COOKIE_DOMAIN: ${COOKIE_DOMAIN}
-      # two_factor (default) or one_factor (password-only; setup.sh's MFA question)
+      # two_factor (default) or one_factor (password-only; setup.sh's MFA question).
+      # The *.dev. access rule is always password-only.
       ACCESS_POLICY: ${ACCESS_POLICY:-two_factor}
-      # Bot web UIs live under this base (<name>.<BOT_DOMAIN_BASE>); the *. access
-      # rule in configuration.yml is emitted only when it is set.
+      # Bot web UIs live under this base (<name>.<BOT_DOMAIN_BASE>); the access
+      # rules in configuration.yml are emitted only when it is set.
       BOT_DOMAIN_BASE: ${BOT_DOMAIN_BASE:-}
       AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /secrets/JWT_SECRET
       AUTHELIA_SESSION_SECRET_FILE: /secrets/SESSION_SECRET

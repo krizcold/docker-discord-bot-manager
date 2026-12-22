@@ -219,12 +219,12 @@ describe('the setup admin password hash', () => {
       const long = 'x'.repeat(128);
       fs.writeFileSync(inputs, [long, long, 'short-pw', 'short-pw', ''].join('\n'));
       const setup = fs.readFileSync(process.env.B06_SETUP || path.resolve(__dirname, '../../setup.sh'), 'utf8');
-      const loop = /^  while :; do\n    read_secret ADMIN_PW [\s\S]*?^  done$/m.exec(setup)![0];
+      const loop = /^  while :; do\n    read_secret pw [\s\S]*?^  done$/m.exec(setup)![0];
       const script = 'exec 3< "$1"\n'
         + 'read_secret() { IFS= read -r v <&3 || exit 3; eval "$1=\\$v"; }\n'
         + 'warn() { printf "%s\\n" "$*" >&2; }\n'
-        + loop + '\nprintf "%s" "$ADMIN_PW"\n';
-      const run = spawnSync('sh', ['-c', script, 'sh', inputs.replace(/\\/g, '/')], { encoding: 'utf8' });
+        + loop + '\nprintf "%s" "$pw"\n';
+      const run = spawnSync('sh', ['-c', script, 'sh', inputs.replace(/\\/g, '/'), 'Password: '], { encoding: 'utf8' });
       expect(run.status).toBe(0);
       expect(run.stdout).toBe('short-pw');
       expect(run.stderr).toMatch(/under 128 bytes/);

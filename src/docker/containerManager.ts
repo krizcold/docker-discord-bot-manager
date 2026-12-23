@@ -26,7 +26,7 @@ import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
 import { stampOf } from '../instance/backupFiles';
 import * as botReport from '../instance/botReport';
-import { AppAnswer, InPlace, StartedAgain, clearUpdatePhase, endUpdate, confirmedToRun, isRestarting, newOneEnded, runText, setUpdatePhase, tellOwner, UPDATE_TEXT } from '../instance/updateOutcome';
+import { AppAnswer, BackLane, InPlace, StartedAgain, clearUpdatePhase, endUpdate, confirmedToRun, isRestarting, newOneEnded, runText, setUpdatePhase, silentReason, tellOwner, UPDATE_TEXT } from '../instance/updateOutcome';
 import type { AppMemory } from '../instance/memoryRoom';
 import * as dockerClient from './dockerClient';
 import { DockerLogFn } from './outputStream';
@@ -583,8 +583,11 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null };
 /** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed. */
 export type BuildResult = LaneResult & { commit?: string; unfetched?: true };
-/** `requireFetch`: a source that cannot be fetched fails the build; without it the build goes on with the clone as it is. */
-export interface BuildOptions { requireFetch?: boolean }
+/**
+ * `requireFetch`: a source that cannot be fetched fails the build; without it the build takes the newest commit fetched before.
+ * `commit`: builds this commit of the clone and fetches nothing; the clone is back on its branch when the build returns.
+ */
+export interface BuildOptions { requireFetch?: boolean; commit?: string }
 
 // A transient status with no live op was left by an op whose closing write was
 // refused, or one that died with the manager while the boot reset could not
@@ -6020,7 +6023,7 @@ export async function restartBot(botId: string, opts: ResumeOption = {}): Promis
 
 // ─── Pull & Rebuild (Instance Update) ───
 
-/** How long an Update waits for the new version's report, and how long a waiting report may stand after the start. */
+/** How long an Update waits for the report of a version it started, and how long a waiting report may stand after the start. */
 export const UPDATE_CHECK = { boundMs: 10 * 60_000, waitingMs: 60_000 };
 
 export interface UpdateOptions extends ResumeOption {
@@ -6065,6 +6068,7 @@ async function resumeUpdate(botId: string, instance: InstanceConfig): Promise<La
   const lane: InstanceLane = { ...instance.lane, wasRunning: instance.lane.wasRunning && instance.maintenance?.state !== 'off' };
   noteResumed(botId, 'update');
   if (lane.step === 'start') return startAndCheck(botId, lane);
+  if (isGoingBack(lane)) return goBack(botId, lane);
   setUpdatePhase(botId, lane, 'building');
   return runUpdate(botId, instance, lane, { cut: true });
 }
@@ -6109,7 +6113,7 @@ function updateStart(botId: string): Promise<LaneResult> {
 
 /**
  * An Update from its written lane to its recorded end: build, start, check. `cut`: it runs again after a restart of the
- * manager, so its first run may have written the compose already, and a source it cannot fetch is built as it is.
+ * manager, so its first run may have written the compose already, and a source it cannot fetch is built from its newest fetched commit.
  */
 async function runUpdate(botId: string, instance: InstanceConfig, lane: InstanceLane, { owed, cut }: { owed?: boolean; cut?: boolean }): Promise<LaneResult> {
   const emit = updateEmit(botId);
@@ -6164,38 +6168,59 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   return startAndCheck(botId, starting, build.warning);
 }
 
-/** The Update from its step start on: the start, the check of the new version, and the recorded end. */
+/** The start of the version just built. When it fails, docker is read once, and what Apply needs is recorded from that answer. */
+async function startBuilt(botId: string, compared: Compared, emit: EmitFn): Promise<{ started: LaneResult; failed?: AppAnswer }> {
+  const started = await updateStart(botId);
+  if (started.success) return { started };
+  const answer = await appAfterUpdate(botId, compared);
+  if (answer.app === 'before' || answer.app === 'other') {
+    try {
+      setPendingApply(botId, true);
+    } catch (err) {
+      emit(`[Update] It could not be recorded that the built version is not applied, so Apply may not be offered: ${errorText(err)}`, 'warning');
+    }
+  }
+  if (confirmedToRun(answer) && getBot(botId)?.status !== 'running') {
+    const unrecorded = recordStatusAfterDockerStep(botId, 'running');
+    if (unrecorded) emit(`[Update] It could not be recorded that the bot runs, so Apply may not be offered: ${unrecorded}`, 'warning');
+  }
+  return { started, failed: answer };
+}
+
+/** The report that ends the check of the version whose start just returned; null when none came within the bound. */
+function checkStarted(botId: string, version: string, emit: EmitFn): Promise<botReport.BotReport | null> {
+  const since = Date.now();
+  emit(`[Update] ${version} was started; the update waits until the bot reports that it is online, ${Math.round(UPDATE_CHECK.boundMs / 60_000)} minutes at most`, 'info');
+  return botReport.waitForReport(botId, since, UPDATE_CHECK.boundMs, UPDATE_CHECK.waitingMs);
+}
+
+/** The Update from its step start on: the start, the check of the new version, going back when it is not online, and the recorded end. */
 async function startAndCheck(botId: string, lane: InstanceLane, buildWarning?: string): Promise<LaneResult> {
   const emit = updateEmit(botId);
   setUpdatePhase(botId, lane, 'starting');
-  const started = await updateStart(botId);
-  if (!started.success) {
-    const answer = await appAfterUpdate(botId, { container: lane.container });
-    if (answer.app === 'before' || answer.app === 'other') {
-      try {
-        setPendingApply(botId, true);
-      } catch (err) {
-        emit(`[Update] It could not be recorded that the new version is not applied, so Apply may not be offered: ${errorText(err)}`, 'warning');
-      }
-    }
-    if (confirmedToRun(answer) && getBot(botId)?.status !== 'running') {
-      const unrecorded = recordStatusAfterDockerStep(botId, 'running');
-      if (unrecorded) emit(`[Update] It could not be recorded that the bot runs, so Apply may not be offered: ${unrecorded}`, 'warning');
-    }
-    return finishUpdate(botId, lane, answer.app === 'before' ? 'failed' : 'not-online', UPDATE_TEXT.startFailed(lane.to, started.error || 'no reason given', answer), answer, emit);
-  }
+  const { started, failed } = await startBuilt(botId, { container: lane.container }, emit);
+  if (failed) return finishUpdate(botId, lane, failed.app === 'before' ? 'failed' : 'not-online', UPDATE_TEXT.startFailed(lane.to, started.error || 'no reason given', failed), failed, emit);
   let why: string | null = null;
   let online = false;
   let detail: string | undefined;
   if (lane.expect) {
-    const since = Date.now();
     setUpdatePhase(botId, lane, 'checking');
-    emit(`[Update] The new version was started; the update waits until the bot reports that it is online, ${Math.round(UPDATE_CHECK.boundMs / 60_000)} minutes at most`, 'info');
-    const report = await botReport.waitForReport(botId, since, UPDATE_CHECK.boundMs, UPDATE_CHECK.waitingMs);
+    const report = await checkStarted(botId, 'The new version', emit);
     online = report?.state === 'online';
     if (report?.state === 'online') detail = report.detail;
     else if (!report) why = UPDATE_TEXT.silent(UPDATE_CHECK.boundMs);
-    else why = report.detail || (report.state === 'held' ? UPDATE_TEXT.heldSilently : UPDATE_TEXT.waitsSilently);
+    else why = report.detail || silentReason(report.state);
+  }
+  if (why !== null && lane.from && lane.to && lane.from !== lane.to) {
+    const back: BackLane = { ...lane, from: lane.from, step: 'back', reason: scrubbedRecordText(botId, why) };
+    let unsaved: string | null = null;
+    try {
+      writeLane(botId, back);
+    } catch (err) {
+      unsaved = errorText(err);
+    }
+    if (unsaved === null) return goBack(botId, back);
+    emit(`[Update] The version from before is not built again, because that step could not be recorded: ${unsaved}`, 'warning');
   }
   const answer = await appAfterUpdate(botId, { container: lane.container });
   if (why !== null) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.notOnline(lane.to, why, runText(answer, true)), answer, emit);
@@ -6206,11 +6231,47 @@ async function startAndCheck(botId: string, lane: InstanceLane, buildWarning?: s
   return finishUpdate(botId, lane, 'updated', text.join(' '), answer, emit, withWarning(started, buildWarning ?? null), online);
 }
 
+const isGoingBack = (lane: InstanceLane): lane is BackLane => lane.step === 'back' && !!lane.from && !!lane.reason;
+
+/** The Update from its step back on: the commit that ran before is built again, started and checked, and the end is recorded. */
+async function goBack(botId: string, lane: BackLane): Promise<LaneResult> {
+  const emit = updateEmit(botId);
+  setUpdatePhase(botId, lane, 'going-back');
+  emit(`[Update] The new version did not come online; the version from before, ${lane.from.slice(0, 7)}, is built again`, 'warning');
+  const instance = getBot(botId);
+  const refusal = updatePreflightRefusal(botId) ?? (instance && sourceRefusal(instance));
+  const build: BuildResult = refusal ?? await buildBotImpl(botId, { commit: lane.from }).catch(failedBy);
+  if (!build.success) {
+    const place = await versionInPlace(botId);
+    const fromInPlace = 'commit' in place && place.commit === lane.from;
+    const compared: Compared = fromInPlace ? { commit: lane.from } : 'swapped';
+    let answer = await appAfterUpdate(botId, compared);
+    let again: StartedAgain | undefined;
+    if (lane.wasRunning && fromInPlace && answer.app === 'down') {
+      emit('[Update] The build failed and the bot does not run; starting the version from before, which is in place', 'warning');
+      const started = await updateStart(botId);
+      again = started.success ? {} : { error: started.error };
+      answer = await appAfterUpdate(botId, compared);
+    }
+    return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backNotBuilt(lane, build.error || 'no reason given', place, answer, again), answer, emit);
+  }
+  const { started, failed } = await startBuilt(botId, 'swapped', emit);
+  if (failed) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backNotStarted(lane, started.error || 'no reason given', runText(failed, true)), failed, emit);
+  const report = await checkStarted(botId, 'The version from before', emit);
+  const answer = await appAfterUpdate(botId, 'swapped');
+  const online = report?.state === 'online';
+  if ((online || !report) && (answer.app === 'down' || isRestarting(answer))) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backWentDown(lane, runText(answer, true)), answer, emit);
+  const text = [online ? UPDATE_TEXT.wentBack(lane, report.detail) : UPDATE_TEXT.backNotOnline(lane, report)];
+  if (!confirmedToRun(answer, online) || (!online && newOneEnded(answer))) text.push(runText(answer, true));
+  return finishUpdate(botId, lane, online ? 'went-back' : 'not-online', text.join(' '), answer, emit, undefined, online);
+}
+
 /**
  * What tells whether a running app container holds the version from before: no start was made, the container that ran
- * before the start (absent: none was seen), or the commit of the version in place, which may not be known.
+ * before the start (absent: none was seen), or the commit of the version in place, which may not be known. `swapped`:
+ * the new version was started, so the container is no longer told as the one from before.
  */
-type Compared = 'unswapped' | 'unread' | { container: string | undefined } | { commit: string };
+type Compared = 'unswapped' | 'swapped' | 'unread' | { container: string | undefined } | { commit: string };
 
 /** Docker's one answer about the app container at the end of an Update: the text, the lane and the owner's message all follow from it. */
 async function appAfterUpdate(botId: string, compared: Compared): Promise<AppAnswer> {
@@ -6219,7 +6280,7 @@ async function appAfterUpdate(botId: string, compared: Compared): Promise<AppAns
   if (appId === null) return { app: 'down' };
   let app: 'before' | 'other';
   if (compared === 'unswapped') app = 'before';
-  else if (compared === 'unread') app = 'other';
+  else if (compared === 'unread' || compared === 'swapped') app = 'other';
   else if ('container' in compared) app = appId === compared.container ? 'before' : 'other';
   else {
     const label = await dockerClient.containerLabel(appId, IMAGE_COMMIT_LABEL);
@@ -6232,8 +6293,8 @@ async function appAfterUpdate(botId: string, compared: Compared): Promise<AppAns
 }
 
 /**
- * Saves how the Update ended and the end of its lane in one write, has the owner told when the bot is not confirmed
- * online or the new container already ended once, and answers the Update. `online`: the new version reported that it is.
+ * Saves how the Update ended and the end of its lane in one write, has the owner told when the bot went back, is not
+ * confirmed online or its new container already ended once, and answers the Update. `online`: the started version reported that it is.
  */
 function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['result'], text: string, answer: AppAnswer, emit: EmitFn, good: LaneResult = { success: true }, online = false): LaneResult {
   const shown = scrubbedRecordText(botId, text);
@@ -6247,7 +6308,7 @@ function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['
       endUpdate(inst, {
         id: lane.id, result, ...(lane.from ? { from: lane.from } : {}), ...(lane.to ? { to: lane.to } : {}),
         startedAt: lane.startedAt, finishedAt, text: shown,
-      }, owed, result === 'not-online' || (!online && (owed || (result === 'updated' && newOneEnded(answer)))));
+      }, owed, result === 'not-online' || result === 'went-back' || (!online && (owed || (result === 'updated' && newOneEnded(answer)))));
       inst.updatedAt = finishedAt;
       saveRegistry(registry);
       void tellOwner(botId);
@@ -6454,11 +6515,11 @@ async function finishBuild(botId: string, emit: EmitFn, statusBefore: BotStatus,
   return { success: true, warning };
 }
 
-/** One run of a build: the caller's options, the commit once it is pinned, and the database it added when it did. */
-interface BuildRun { requireFetch: boolean; commit: string | null; unfetched?: true; minted?: MintedDatabase }
+/** One run of a build: the caller's options (`at`: the commit to build in place of the newest one), the commit once it is pinned, and the database it added when it did. */
+interface BuildRun { requireFetch: boolean; at?: string; commit: string | null; unfetched?: true; minted?: MintedDatabase }
 
 async function buildBotImpl(botId: string, opts: BuildOptions = {}): Promise<BuildResult> {
-  const run: BuildRun = { requireFetch: opts.requireFetch === true, commit: null };
+  const run: BuildRun = { requireFetch: opts.requireFetch === true, ...(opts.commit ? { at: opts.commit } : {}), commit: null };
   const result = await runBuild(botId, run);
   return { ...result, ...(run.commit ? { commit: run.commit } : {}), ...(run.unfetched ? { unfetched: true } : {}) };
 }
@@ -6824,7 +6885,17 @@ async function pinCompanionsForBuild(botId: string, content: string, emit: EmitF
 
 function buildGitInstance(instance: InstanceConfig, emit: EmitFn, isCasaOS: boolean, run: BuildRun): Promise<LaneResult> {
   if (!instance.sourceId) return buildGitInstanceHeld(instance, emit, isCasaOS, run);
-  return sourceManager.withSourceLock(instance.sourceId, () => buildGitInstanceHeld(instance, emit, isCasaOS, run));
+  const { sourceId } = instance;
+  return sourceManager.withSourceLock(sourceId, async () => {
+    try {
+      return await buildGitInstanceHeld(instance, emit, isCasaOS, run);
+    } finally {
+      if (run.at) {
+        await sourceManager.resetSourceToOrigin(sourceId).catch(err =>
+          emit(`[Fetch] Warning: the source could not be put back on its newest commit (${errorText(err)}); its next fetch tries again`, 'warning'));
+      }
+    }
+  });
 }
 
 async function buildGitInstanceHeld(
@@ -6842,8 +6913,18 @@ async function buildGitInstanceHeld(
   let repoPath: string;
   if (instance.sourceId) {
     repoPath = sourceManager.getSourceRepoPath(instance.sourceId);
-    emit('[Fetch] Pulling latest commits from origin...', 'info');
-    try {
+    if (run.at) {
+      emit(`[Fetch] Building commit ${run.at.slice(0, 7)} of the source; nothing is fetched`, 'info');
+      try {
+        await sourceManager.resetSourceTo(instance.sourceId, run.at);
+      } catch (err) {
+        const error = `the source could not be set to that commit: ${errorText(err).trim()}`;
+        emit(`[Error] Build failed: ${error}`, 'error');
+        await stampFailureFromDocker(botId, instance.status);
+        return { success: false, error };
+      }
+    } else try {
+      emit('[Fetch] Pulling latest commits from origin...', 'info');
       const fetchResult = await sourceManager.fetchSourceHeld(instance.sourceId);
       if (fetchResult.hasUpdates) {
         emit(`[Fetch] Source updated with ${fetchResult.behindBy} new commit(s)`, 'success');
@@ -6863,7 +6944,7 @@ async function buildGitInstanceHeld(
       try {
         await sourceManager.restoreCheckout(instance.sourceId);
       } catch (resetErr) {
-        const error = `the source could not be fetched, and its files here could not be put back to their commit (${errorText(resetErr)})`;
+        const error = `the source could not be fetched, and its files here could not be put on the newest commit fetched before (${errorText(resetErr)})`;
         emit(`[Error] Build failed: ${error}`, 'error');
         await stampFailureFromDocker(botId, instance.status);
         return { success: false, error };

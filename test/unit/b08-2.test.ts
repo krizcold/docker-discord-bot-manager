@@ -34,7 +34,7 @@ vi.mock('simple-git', async () => {
         h.events.push('fetch-end');
       },
       status: async () => ({ behind: h.head === h.remote ? 0 : 1, ahead: 0, files: [] }),
-      revparse: async (args: string[]) => (args[0] === 'HEAD' ? h.head : 'main'),
+      revparse: async (args: string[]) => (args[0] === 'HEAD' ? h.head : args[0].includes('origin/') ? h.remote : 'main'),
       log: async () => ({ latest: { hash: h.head, message: 'm', date: 'd' } }),
       raw: async (args: string[]) => { if (args[0] === 'reset') h.head = h.remote; return ''; },
     };
@@ -112,6 +112,37 @@ describe('a fetch that moves the checkout', () => {
     expect(result.copyError).toContain('bbbbbbb');
     expect(sourceManager.getSource(id)!.lastCommitHash).toBe('b'.repeat(40));
     expect(await sourceManager.readSourceHead(id)).toBe('b'.repeat(40));
+  });
+});
+
+describe('NM92: a fetch that brings nothing new', () => {
+  /** Puts a compose with this name in the clone, which the raw and the compose copy take over when they are made. */
+  const compose = (id: string, name: string) => fs.writeFileSync(path.join(sourceManager.getSourceRepoPath(id), 'docker-compose.yml'), `name: ${name}\nservices: {}\n`);
+  const copied = (id: string) => path.join(sourceManager.getSourceRawPath(id), 'docker-compose.yml');
+
+  it('records the commit a cut fetch left to restoreCheckout, and copies its files', async () => {
+    const id = await newSource();
+    const recorded = sourceManager.getSource(id)!.lastCommitHash;
+    h.remote = 'd'.repeat(40);
+    await sourceManager.withSourceLock(id, () => sourceManager.restoreCheckout(id));
+    compose(id, 'moved');
+    expect(await sourceManager.readSourceHead(id)).toBe('d'.repeat(40));
+    expect(sourceManager.getSource(id)!.lastCommitHash).toBe(recorded);
+    expect(await sourceManager.fetchSource(id)).toEqual({ hasUpdates: false, behindBy: 0 });
+    expect(sourceManager.getSource(id)).toMatchObject({ lastCommitHash: 'd'.repeat(40), lastCommitMessage: 'm', lastCommitDate: 'd', composeName: 'moved' });
+    expect(fs.readFileSync(copied(id), 'utf-8')).toContain('name: moved');
+  });
+
+  it('writes only the time of the check when the recorded commit is the one the clone stands at, and copies nothing', async () => {
+    const id = await newSource();
+    const { lastChecked: _before, ...record } = sourceManager.getSource(id)!;
+    compose(id, 'untracked');
+    await new Promise(r => setTimeout(r, 5));
+    expect(await sourceManager.fetchSource(id)).toEqual({ hasUpdates: false, behindBy: 0 });
+    const { lastChecked, ...after } = sourceManager.getSource(id)!;
+    expect(after).toEqual(record);
+    expect(lastChecked).not.toBe(_before);
+    expect(fs.existsSync(copied(id))).toBe(false);
   });
 });
 

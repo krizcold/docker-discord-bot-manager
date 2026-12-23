@@ -54,7 +54,7 @@ export async function updateCheck(bot: InstanceConfig): Promise<Record<string, u
 
   const checked = await fetchedInTime(bot.sourceId);
   if (!sourceManager.getSource(bot.sourceId)) return cantConfirm(UPDATE_SOURCE_MISSING);
-  const head = await sourceManager.readSourceHead(bot.sourceId);
+  const head = await sourceManager.readSourceHead(bot.sourceId, 'origin');
   if (head === null) return cantConfirm(UPDATE_HEAD_UNREAD);
   if (!bot.lastBuiltCommit) return cantConfirm(UPDATE_BUILT_UNKNOWN);
   if (bot.lastBuiltCommit !== head) {

@@ -200,7 +200,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         if (bot.sourceId) {
           source = sourceManager.getSource(bot.sourceId);
           if (source && bot.lastBuiltCommit) {
-            if (!heads.has(bot.sourceId)) heads.set(bot.sourceId, sourceManager.readSourceHead(bot.sourceId));
+            if (!heads.has(bot.sourceId)) heads.set(bot.sourceId, sourceManager.readSourceHead(bot.sourceId, 'origin'));
             const head = await heads.get(bot.sourceId)!;
             sourceHead = head;
             if (head === null) {
@@ -347,7 +347,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         if (source) {
           repoInfo = await sourceManager.getSourceRepoInfo(bot.sourceId);
           if (bot.lastBuiltCommit) {
-            const head = await sourceManager.readSourceHead(bot.sourceId);
+            const head = await sourceManager.readSourceHead(bot.sourceId, 'origin');
             if (head === null) updateCantConfirm = UPDATE_HEAD_UNREAD;
             else updateAvailable = bot.lastBuiltCommit !== head;
           } else {

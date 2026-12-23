@@ -40,6 +40,12 @@ const plain = (error: string): string => error.trim().replace(/^Error: /, '');
 const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
 /** An error or a report's detail as it stands inside a sentence. */
 const reason = (text: string): string => plain(text).replace(/\s*\n\s*/g, ' ').replace(/\.$/, '');
+const detailText = (detail?: string): string => (detail ? ` ${sentence(detail.charAt(0).toUpperCase() + detail.slice(1))}` : '');
+
+/** The lane of an Update that goes back. */
+export type BackLane = InstanceLane & { from: string; reason: string };
+/** What every ending of going back begins with. */
+const wentWrong = (lane: BackLane): string => `${newVersion(lane.to)} did not come online (${reason(lane.reason)}). The version from before, ${short(lane.from)},`;
 
 /** The start of the version in place that a failed Update made because the bot was down: `error` when it failed. */
 export interface StartedAgain { place?: InPlace; error?: string }
@@ -89,7 +95,7 @@ export const UPDATE_TEXT = {
   builtNotStarted: (to: string | undefined, error: string, runs: string): string =>
     `Built ${to ? short(to) : 'the new version'}, but it was not started: ${reason(error)}. ${runs} Restart applies the new version.`,
   updated: (to: string | undefined, at: number, detail?: string): string =>
-    `Updated${to ? ` to ${short(to)}` : ''} on ${utcText(at)}.${detail ? ` ${sentence(detail.charAt(0).toUpperCase() + detail.slice(1))}` : ''}`,
+    `Updated${to ? ` to ${short(to)}` : ''} on ${utcText(at)}.${detailText(detail)}`,
   inMaintenance: 'The bot is in Maintenance: the new version was started in maintenance, and its normal start was not checked.',
   notOnline: (to: string | undefined, why: string, runs: string): string =>
     `${newVersion(to)} was started but did not come online (${reason(why)}). ${runs} Push a fix, then press Update.`,
@@ -101,28 +107,52 @@ export const UPDATE_TEXT = {
     return `${newVersion(to)} was built, but its start failed (${reason(error)}). ${runText(answer, true)} ${retry} fails again, push a fix, then press Update.`;
   },
   wentDown: (to: string | undefined, answer: AppAnswer): string => `${newVersion(to)} was started, but its container did not stay up. ${runText(answer, true)} Push a fix, then press Update.`,
+  /** `answer` compares the listed container with the version from before when that one is in place; `before` then means that it holds another. `again`: that version was started, because the bot was down. */
+  backNotBuilt: (lane: BackLane, error: string, place: InPlace, answer: AppAnswer, again?: StartedAgain): string => {
+    const commit = 'commit' in place ? place.commit : null;
+    const starts = answer.app === 'before' || (answer.app === 'down' && !again) ? ' and starts with the next start' : '';
+    const placed = commit !== null && commit === lane.to ? ', so the new version is still in place.'
+      : commit === lane.from ? `; the version from before is in place${starts}.`
+        : `. ${inPlaceText(place)}`;
+    return `${wentWrong(lane)} could not be built again (${reason(error)})${placed} ${runText('restarts' in answer ? { ...answer, app: 'other' } : answer, true, again)} Push a fix, then press Update.`;
+  },
+  backNotStarted: (lane: BackLane, error: string, runs: string): string => `${wentWrong(lane)} was built again, but its start failed: ${sentence(reason(error))} ${runs}`,
+  /** `report` is null when the version from before said nothing that ends the check. */
+  backNotOnline: (lane: BackLane, report: { state: string; detail?: string } | null): string => {
+    const says = !report ? "it has not reported that it is online, so this can't be confirmed"
+      : report.detail ? `it says: ${reason(report.detail)}` : silentReason(report.state);
+    return `${wentWrong(lane)} was built again and started, but ${sentence(says)}`;
+  },
+  backWentDown: (lane: BackLane, runs: string): string => `${wentWrong(lane)} was built again and started, but its container did not stay up. ${runs} Push a fix, then press Update.`,
+  wentBack: (lane: BackLane, detail?: string): string => `${wentWrong(lane)} was built again and is online.${detailText(detail)}`,
   silent: (boundMs: number): string => `it did not report that it is online within ${Math.round(boundMs / 60_000)} minutes`,
-  heldSilently: 'it stopped trying and gave no reason',
-  waitsSilently: 'it waits for something and did not say what',
 };
+
+/** What is said of a version that reported `held` or `waiting` without a detail. */
+export function silentReason(state: string): string {
+  return state === 'held' ? 'it stopped trying and gave no reason' : 'it waits for something and did not say what';
+}
 
 /**
  * The outcome and the end of the lane, for one save: a lane that stays is the reminder of the start it owes. With
  * `tell` the owner is owed a message, unless the last one sent told the same result of the same commit. A message an
- * earlier Update still owes stays owed.
+ * earlier Update still owes stays owed. An outcome without a commit leaves `skipCommit` as it is.
  */
 export function endUpdate(inst: InstanceConfig, outcome: UpdateOutcome, laneStays: boolean, tell: boolean): void {
   inst.lastUpdate = outcome;
+  if (outcome.result === 'updated') delete inst.skipCommit;
+  else if (outcome.to) inst.skipCommit = outcome.to;
   const key = `${inst.id}:update:${outcome.result}:${outcome.to ?? outcome.id}`;
   if (tell && !(inst.ownerMessage?.sent && inst.ownerMessage.key === key)) {
-    const text = `An update of ${inst.displayName} ended on ${utcText(Date.parse(outcome.finishedAt))}, and the bot was not confirmed online then. ${outcome.text}`;
+    const ended = outcome.result === 'went-back' ? 'the bot went back to the version from before' : 'the bot was not confirmed online then';
+    const text = `An update of ${inst.displayName} ended on ${utcText(Date.parse(outcome.finishedAt))}, and ${ended}. ${outcome.text}`;
     inst.ownerMessage = { key, text, sent: false };
   }
   if (laneStays && inst.lane) inst.lane = { ...inst.lane, ended: true };
   else delete inst.lane;
 }
 
-export type UpdatePhase = 'building' | 'starting' | 'checking';
+export type UpdatePhase = 'building' | 'starting' | 'checking' | 'going-back';
 interface RunningUpdate { id: string; phase: UpdatePhase; startedAt: string }
 
 const running = new Map<string, RunningUpdate>();

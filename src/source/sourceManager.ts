@@ -406,12 +406,23 @@ export function withSourceLock<T>(sourceId: string, fn: () => Promise<T>): Promi
   return run;
 }
 
-/** The checkout's HEAD commit, or null when it cannot be read. */
-export async function readSourceHead(sourceId: string): Promise<string | null> {
+/** The newest commit the clone fetched for the source's branch, as git names it; null while the branch is not known. */
+function originRef(sourceId: string): string | null {
+  const branch = getSource(sourceId)?.branch;
+  return branch ? `refs/remotes/origin/${branch}` : null;
+}
+
+/**
+ * The checkout's HEAD commit, or with `origin` the newest commit fetched for the source's branch; null when it cannot be
+ * read. They differ while a build holds the checkout at an older commit, so only the build reads the checkout's.
+ */
+export async function readSourceHead(sourceId: string, at: 'checkout' | 'origin' = 'checkout'): Promise<string | null> {
   const repoPath = getSourceRepoPath(sourceId);
   if (!fs.existsSync(path.join(repoPath, '.git'))) return null;
   try {
-    const hash = String(await simpleGit(repoPath).revparse(['HEAD'])).trim();
+    const ref = at === 'origin' ? originRef(sourceId) : 'HEAD';
+    if (!ref) return null;
+    const hash = String(await simpleGit(repoPath).revparse([ref])).trim();
     return /^[0-9a-f]{7,64}$/i.test(hash) ? hash : null;
   } catch {
     return null;
@@ -430,15 +441,34 @@ export async function sourceHoldsCommit(sourceId: string, commit: string): Promi
 }
 
 /**
- * Puts a clone's files back to the commit HEAD names, without the network: a reset cut halfway leaves files of two
- * commits under the old HEAD. For a caller that holds withSourceLock.
+ * Puts a clone's files at the newest commit fetched for its branch, without the network, and at the commit HEAD names
+ * when that one cannot be read: a cut can leave the clone at an older commit, or files of two commits under one HEAD.
+ * For a caller that holds withSourceLock.
  */
 export async function restoreCheckout(sourceId: string): Promise<void> {
   const repoPath = getSourceRepoPath(sourceId);
   if (!fs.existsSync(path.join(repoPath, '.git'))) return;
+  const commit = await readSourceHead(sourceId, 'origin') ?? 'HEAD';
   const git = simpleGit(repoPath);
-  await git.raw(['reset', '--hard', 'HEAD']);
+  await git.raw(['reset', '--hard', commit]);
   await git.raw(['clean', '-fd']);
+}
+
+/** Puts a clone's files at a commit it holds, without the network. For a caller that holds withSourceLock. */
+export async function resetSourceTo(sourceId: string, commit: string): Promise<void> {
+  const repoPath = getSourceRepoPath(sourceId);
+  if (!fs.existsSync(path.join(repoPath, '.git'))) throw new Error('the source has no clone here');
+  const git = simpleGit(repoPath);
+  await git.raw(['reset', '--hard', commit]);
+  await git.raw(['clean', '-fd']);
+}
+
+/** Puts a clone that resetSourceTo moved back on its branch's newest fetched commit. For a caller that holds withSourceLock. */
+export async function resetSourceToOrigin(sourceId: string): Promise<void> {
+  const ref = originRef(sourceId);
+  const repoPath = getSourceRepoPath(sourceId);
+  if (!ref || !fs.existsSync(path.join(repoPath, '.git'))) throw new Error('the source has no clone here');
+  await simpleGit(repoPath).raw(['reset', '--hard', ref]);
 }
 
 /**
@@ -540,16 +570,22 @@ export async function fetchSourceHeld(sourceId: string): Promise<FetchResult> {
   const behindBy = status.behind || 0;
   const aheadOrDirty = (status.ahead || 0) > 0 || status.files.length > 0;
 
-  if (behindBy > 0 || aheadOrDirty) {
+  const diverged = behindBy > 0 || aheadOrDirty;
+
+  if (diverged) {
     // Source repos are read-only mirrors of origin. Any local divergence
     // (commits, modified files, untracked files) is wiped via hard reset
     // so we never hit merge conflicts during fetch.
     console.log(`[SourceManager] Source ${sourceId} diverged (behind=${behindBy}, ahead=${status.ahead || 0}, dirty=${status.files.length}), hard-resetting to origin/${source.branch}`);
     await git.raw(['reset', '--hard', `origin/${source.branch}`]);
     await git.raw(['clean', '-fd']);
+  }
 
+  // After a cut fetch, restoreCheckout moves the clone without the record.
+  const headCommit = await readHeadCommit(repoPath);
+  const unrecorded = !!headCommit && headCommit.hash !== getSource(sourceId)?.lastCommitHash;
+  if (diverged || unrecorded) {
     // Recorded before the copies, which can throw, so the registry never names a commit the checkout left.
-    const headCommit = await readHeadCommit(repoPath);
     const registry = loadSourceRegistry();
     const s = registry.sources[sourceId];
     if (s) {
@@ -592,16 +628,17 @@ function recordCloneFailure(sourceId: string, reason: string): void {
 }
 
 /**
- * Count commits between `fromCommit` and the source repo's HEAD.
+ * Count commits between `fromCommit` and the newest commit fetched for the source's branch.
  * Returns 0 if the commit is unreachable, missing, or the repo isn't cloned.
  */
 export async function getCommitsBehind(sourceId: string, fromCommit: string): Promise<number> {
   const repoPath = getSourceRepoPath(sourceId);
-  if (!fromCommit || !fs.existsSync(path.join(repoPath, '.git'))) return 0;
+  const newest = originRef(sourceId);
+  if (!fromCommit || !newest || !fs.existsSync(path.join(repoPath, '.git'))) return 0;
 
   try {
     const git: SimpleGit = simpleGit(repoPath);
-    const result = await git.raw(['rev-list', '--count', `${fromCommit}..HEAD`]);
+    const result = await git.raw(['rev-list', '--count', `${fromCommit}..${newest}`]);
     return parseInt(result.trim(), 10) || 0;
   } catch {
     return 0;

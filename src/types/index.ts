@@ -461,6 +461,7 @@ export interface InstanceConfig {
   pendingApply?: boolean;              // a build finished while the project ran; Start (in place) or Restart applies it
   lane?: InstanceLane | null;          // a lane in flight, cut short, or ended with a start owed; null in a browser copy once cleared
   lastUpdate?: UpdateOutcome;          // how the last Update ended
+  skipCommit?: string;                 // the last commit whose Update did not end updated; the auto-update skips it
   ownerMessage?: OwnerMessage;         // the last message an Update's end owed the owner
   maintenance?: MaintenanceRecord | null; // the operator's state order; absent = Running, settled; null in a browser copy
   migrate?: MigrateRecord | null;      // an open data migration; absent = none; null in a browser copy
@@ -637,14 +638,16 @@ export interface InstanceLane {
   startedAt: string;
   interrupted?: boolean;
   resumed?: boolean;
-  /** Of an update or build: what it does now. */
-  step?: 'build' | 'start';
+  /** Of an update or build: what it does now. `back`: an update builds the commit `from` again and starts it. */
+  step?: 'build' | 'start' | 'back';
   /** Of an update: the commit the running container was built from, when the clone holds it. */
   from?: string;
   /** Of an update: the commit its build pinned, known from step start on. */
   to?: string;
   /** Of an update at step start: the version before had said "online", so the new one has to say it too. */
   expect?: boolean;
+  /** Of an update at step back: why the new version is not online. */
+  reason?: string;
   /** Of an update: the app container that ran before the start. */
   container?: string;
   /** The operation is over and the bot is still owed a start. */
@@ -654,8 +657,8 @@ export interface InstanceLane {
 export interface UpdateOutcome {
   /** The id of the update's lane. */
   id: string;
-  /** failed: the bot was not swapped. */
-  result: 'updated' | 'failed' | 'not-online';
+  /** failed: the bot was not swapped; went-back: the version from before was built again and is online. */
+  result: 'updated' | 'failed' | 'not-online' | 'went-back';
   from?: string;
   /** The commit the build pinned; absent when it pinned none. */
   to?: string;

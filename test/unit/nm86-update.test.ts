@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // NM86: an Update builds beside the running bot, applies the build in place, waits for the bot's own report when the
 // version before it had said "online", and records how it ended together with the lane.
@@ -104,7 +104,19 @@ beforeEach(() => {
   forgetReport('b1');
   Object.assign(CHECK, { boundMs: LONG, waitingMs: LONG });
 });
+afterEach(() => { allowBack?.(); allowBack = undefined; });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
+
+let allowBack: (() => void) | undefined;
+/** Until the test ends, step back cannot be saved, so a new version that is not online stays in place (NM92 has the cases of going back). */
+function refuseBack(): void {
+  const write = atomicFile.writeFileAtomic;
+  const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+    if (/"step":\s*"back"/.test(String(data))) throw new Error('ENOSPC');
+    return write(file, data, ...rest);
+  });
+  allowBack = () => refused.mockRestore();
+}
 
 /** b1 runs commit A and said "online"; the source stands at B. */
 async function onlineBot(): Promise<void> {
@@ -264,6 +276,7 @@ describe.each(['docker', 'casaos'] as const)('NM86 an Update whose build fails (
 describe('NM86 4. the check of the new version', () => {
   it('held ends it at once, with the reason, and the new version stays', async () => {
     await onlineBot();
+    refuseBack();
     const update = containerManager.pullAndRebuild('b1');
     await checking();
     expect(stored().lane).toMatchObject({ op: 'update', step: 'start', from: A, to: B, expect: true });
@@ -302,6 +315,7 @@ describe('NM86 4. the check of the new version', () => {
 
   it('silence ends it at the bound, and an online from before the start returned is not counted', async () => {
     await onlineBot();
+    refuseBack();
     CHECK.boundMs = 80;
     fake.onUp = () => recordReport('b1', 'online');
     expect((await containerManager.pullAndRebuild('b1')).error).toMatch(/did not come online \(it did not report that it is online within .+\)\. The bot's container runs\. Push a fix/);
@@ -712,6 +726,7 @@ describe("NM86 docker's one answer at the end of an Update", () => {
 
   it.each(['running', 'count', 'restarting', 'unsaid', 'silent', 'ended', 'gone'] as const)('the new version does not come online (%s)', async (shown) => {
     await onlineBot();
+    refuseBack();
     const update = containerManager.pullAndRebuild('b1');
     await checking();
     show(shown);
@@ -846,6 +861,7 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     const write = atomicFile.writeFileAtomic;
     const seen = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
       if (String(file).endsWith('instances.json') && JSON.parse(String(data)).instances.b1.lastUpdate) atEnd ||= fake.calls.length;
+      if (/"step":\s*"back"/.test(String(data))) throw new Error('ENOSPC');
       return write(file, data, ...rest);
     });
     let from = 0;

@@ -48,6 +48,18 @@ it('a checkout cut halfway to another commit is put back to the commit HEAD name
   await expect(sourceManager.restoreCheckout('src2')).resolves.toBeUndefined();
 }, 40_000);
 
+it('NM92: a checkout that stands behind the newest commit fetched for its branch is put on that commit, without the network', async () => {
+  const head = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', head);
+  fs.writeFileSync(path.join(h.dir, 'sources.json'), JSON.stringify({ sources: { src1: { id: 'src1', url: 'https://example.invalid/x', branch: 'main' } } }));
+  git('reset', '-q', '--hard', 'HEAD~1');
+  fs.writeFileSync(path.join(repo, 'added.txt'), 'new');
+  await sourceManager.restoreCheckout('src1');
+  expect(git('rev-parse', 'HEAD')).toBe(head);
+  expect(fs.readFileSync(path.join(repo, 'bot.txt'), 'utf-8')).toBe('old');
+  expect(fs.existsSync(path.join(repo, 'added.txt'))).toBe(false);
+}, 40_000);
+
 it('a lock file a cut git operation left is removed, and the next reset works; a clone without one is left alone', () => {
   const source = (id: string) => ({ id, url: 'https://example.invalid/x', branch: 'main' });
   fs.writeFileSync(path.join(h.dir, 'sources.json'), JSON.stringify({ sources: { src1: source('src1'), src2: source('src2') } }));

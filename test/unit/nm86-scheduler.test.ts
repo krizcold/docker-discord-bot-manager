@@ -16,6 +16,9 @@ vi.mock('../../src/source/sourceManager', () => ({
   fetchSource: async () => { st.onFetch?.(); return { hasUpdates: false, behindBy: 0 }; },
 }));
 
+import { endUpdate } from '../../src/instance/updateOutcome';
+import type { InstanceConfig, UpdateOutcome } from '../../src/types';
+
 const OLD = 'a'.repeat(40);
 const BAD = 'b'.repeat(40);
 const FIX = 'c'.repeat(40);
@@ -33,7 +36,9 @@ async function tick(): Promise<number> {
   updater.stopInstanceUpdater();
   return st.rebuilt;
 }
-const last = (result: string, to?: string) => ({ id: 'u1', result, ...(to ? { to } : {}), startedAt: '', finishedAt: '', text: '' });
+/** An Update of the bot ends so, recorded as the manager records it. */
+const ended = (result: UpdateOutcome['result'], to?: string) =>
+  endUpdate(st.bot as unknown as InstanceConfig, { id: 'u1', result, ...(to ? { to } : {}), startedAt: '', finishedAt: '', text: '' }, false, false);
 
 beforeEach(() => {
   st.onFetch = null;
@@ -42,27 +47,39 @@ beforeEach(() => {
 });
 
 describe('NM86 11. the scheduled update', () => {
-  it.each(['failed', 'not-online'])('skips a commit whose update ended %s and takes the next one', async (result) => {
-    st.bot.lastUpdate = last(result, BAD);
+  it.each(['failed', 'not-online', 'went-back'] as const)('skips a commit whose update ended %s and takes the next one', async (result) => {
+    ended(result, BAD);
     expect(await tick()).toBe(0);
     st.head = FIX;
     expect(await tick()).toBe(1);
   });
 
   it('reads an outcome that arrived while the source was fetched', async () => {
-    st.onFetch = () => { st.bot.lastUpdate = last('failed', BAD); };
+    st.onFetch = () => { ended('failed', BAD); };
     expect(await tick()).toBe(0);
   });
 
   it('takes a commit when the last update ended updated, or failed before it knew its commit', async () => {
-    st.bot.lastUpdate = last('updated', OLD);
+    ended('updated', OLD);
     expect(await tick()).toBe(1);
-    st.bot.lastUpdate = last('failed');
+    ended('failed');
+    expect(await tick()).toBe(1);
+  });
+
+  it.each(['failed', 'not-online', 'went-back'] as const)('NM92: a commit whose update ended %s is skipped also after an update that failed before it knew its commit, until one ends updated', async (result) => {
+    ended(result, BAD);
+    ended('failed');
+    expect(await tick()).toBe(0);
+    st.head = FIX;
+    expect(await tick()).toBe(1);
+    st.head = BAD;
+    ended('updated', OLD);
     expect(await tick()).toBe(1);
   });
 
   it('after a cut update that failed when it was run again, waits for a new commit and then updates', async () => {
-    Object.assign(st.bot, { lastBuiltCommit: null, lastUpdate: last('failed', BAD) });
+    st.bot.lastBuiltCommit = null;
+    ended('failed', BAD);
     expect(await tick()).toBe(0);
     st.head = FIX;
     expect(await tick()).toBe(1);
@@ -71,7 +88,7 @@ describe('NM86 11. the scheduled update', () => {
   it('with no built commit: nothing without an earlier update, and nothing for the commit the last one updated to', async () => {
     st.bot.lastBuiltCommit = null;
     expect(await tick()).toBe(0);
-    st.bot.lastUpdate = last('updated', BAD);
+    ended('updated', BAD);
     expect(await tick()).toBe(0);
   });
 });

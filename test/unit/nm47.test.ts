@@ -20,6 +20,8 @@ const h = vi.hoisted(() => {
     runs: [] as string[],
     snaps: {} as Record<string, string>,
     refuseCert: false,
+    /** Refuses the registry write that marks the address list due. */
+    refuseDue: false,
   };
 });
 
@@ -29,6 +31,10 @@ vi.mock('../../src/config/storeFile', async (importOriginal) => {
     ...real,
     writeFileAtomic: (file: string, data: string, mode?: number) => {
       if (h.refuseCert && file.endsWith('instances.json') && data.includes('fleetServerCert')) throw new Error('ENOSPC: no space left on device');
+      if (h.refuseDue && file.endsWith('instances.json')) {
+        const saved = JSON.parse(data).instances.a?.fleetJoin;
+        if (saved && !saved.addressesReadAt) throw new Error('ENOSPC');
+      }
       return real.writeFileAtomic(file, data, mode);
     },
   };
@@ -122,7 +128,9 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
   return { ...real, startFleetDbSidecar: async () => ({ success: true }) };
 });
 
+import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import YAML from 'yaml';
 import { redactSecrets } from '../../src/config/secretText';
@@ -134,7 +142,7 @@ import { heldMessage, heldText, joinView, lastVerdict, runFleetCopyTick } from '
 import { rejoinComposed, resetSwitchState, switchTick } from '../../src/instance/fleetSwitch';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { joinStateLines } from '../../src/cli/tui/dbtext';
-import { pairFault, type ServerPair } from '../../src/instance/serverCert';
+import { keepFound, keepPair, keptPair, newPair, PAIR_READ_SCRIPT, pairFault, parsePair, type ServerPair } from '../../src/instance/serverCert';
 import { disk, fpOf, put, resetDisk, selfSigned } from './cert-fake';
 import { docker, fakeJoinCode, fakeJoinRecord, resetDocker } from './join-fake';
 
@@ -202,7 +210,7 @@ beforeEach(() => {
   resetDisk();
   resetSwitchState();
   releaseFleetBackupBusy(ID);
-  Object.assign(h, { peers: {}, lists: {}, runs: [], snaps: {}, refuseCert: false });
+  Object.assign(h, { peers: {}, lists: {}, runs: [], snaps: {}, refuseCert: false, refuseDue: false });
   warns.length = 0;
   logs.length = 0;
   Object.assign(COPY_WAIT, { ms: 30, pauseMs: 5 });
@@ -863,6 +871,113 @@ describe('F2: the address list is read where the main moved', () => {
     expect(join()).toMatchObject({ addresses: [cRow], readFrom: { ...C, machine: 'yundera' }, generation: 3 });
     expect(computeEnvList(bot())![0]).toContain(name16(MAIN.cert));
   });
+
+  const MAIN_RECOVERS = 'The database at main.invalid:15432 follows another database itself, so it cannot be joined; copy the join code from the manager of the machine that holds the main database.';
+  const FOUND_NONE = ' The manager also tried the other databases of the list and found the main at none of them: ';
+  const CANT_CONFIRM = " The manager can't confirm which one is the main, so the address list was taken from none of them.";
+
+  it("a Join that cannot read the list keeps the row of the code's own address when its certificate is the code's", async () => {
+    const own = { host: 'main.invalid', port: 15432, slot: null, cert: MAIN.cert.trim(), machine: 'contabo' };
+    listOf([own, cRow], { readFrom: { ...C, machine: 'yundera' }, generation: 3 });
+    h.lists['main.invalid:15432'] = { rows: [], fail: 'ERROR:  x' };
+    expect((await joinFleet(bot(), fakeJoinCode(CODE))).success).toBe(true);
+    expect(join().addresses).toEqual([own, cRow]);
+  });
+
+  it("the code's host with the same generation as the read before is still the main: read there alone", async () => {
+    listOf([cCopyRow, dRow], { generation: 2 });
+    h.lists['main.invalid:15432'] = { rows: [cCopyRow, dRow], gen: '2|contabo|2026-12-01T06:20:00Z' };
+    await runFleetCopyTick(Date.now());
+    expect(h.runs).toEqual(['main main.invalid:15432', 'list main.invalid:15432']);
+    expect(join().addressesReadAt).toBeGreaterThan(HOUR_AGO);
+    expect(join().generation).toBe(2);
+    expect(join().readFrom).toBeUndefined();
+    expect(join().addressesError).toBeUndefined();
+  });
+
+  it('a search that finds no main names each database once, with its own reason', async () => {
+    listOf([cCopyRow, dRow], { generation: 4 });
+    delete certs['main.invalid:15432'];
+    await runFleetCopyTick(Date.now());
+    expectKept([cCopyRow, dRow]);
+    expect(join().addressesError).toBe(`Can't reach the main at main.invalid:15432 (connect ECONNREFUSED); nothing was changed. The main's machine must accept connections on that port. A machine that cannot open a port can be the main only when it runs alone.${FOUND_NONE}d.invalid:15436 (it follows another database); c.invalid:15435 (it accepts writes, but holds generation 3, below the 4 this machine read before).`);
+  });
+
+  it("the code's host that accepts writes and gave no generation is not read a second time", async () => {
+    listOf([cCopyRow, dRow], { generation: 3 });
+    h.lists['main.invalid:15432'] = { rows: [], gen: '' };
+    h.peers['main.invalid:15432'] = writable(2);
+    await runFleetCopyTick(Date.now());
+    expectKept([cCopyRow, dRow]);
+    expect(peerRuns()).toEqual(['peer c.invalid:15435', 'peer d.invalid:15436']);
+    expect(join().addressesError).toContain('2 databases accept writes: main.invalid:15432 (generation not read) and c.invalid:15435 (generation 3).');
+  });
+
+  it.each([
+    ['follows', ['9999|2|0/5000000|', 'true', '9|yundera|2026-12-01T20:30:00Z', '0']],
+    ['accepts writes', writable(9, '9999')],
+  ])("another database that %s at the second read of the code's host does not count", async (_n, answer) => {
+    docker.main.inRecovery = true;
+    h.peers['main.invalid:15432'] = answer;
+    await runFleetCopyTick(Date.now());
+    expect(peerRuns()).toContain('peer main.invalid:15432');
+    expect(join()).toMatchObject({ addresses: [cRow, dRow], generation: 3, readFrom: { ...C, machine: 'yundera' } });
+    expect(join().addressesError).toBeUndefined();
+  });
+
+  it("the code's host promoted between its two reads, level with another main: neither is taken", async () => {
+    docker.main.inRecovery = true;
+    h.peers['main.invalid:15432'] = writable(3);
+    await runFleetCopyTick(Date.now());
+    expectKept([cCopyRow, dRow]);
+    expect(join().addressesError).toBe(`${MAIN_RECOVERS} 2 databases accept writes: main.invalid:15432 (generation 3) and c.invalid:15435 (generation 3).${CANT_CONFIRM}`);
+  });
+
+  it("the code's host promoted between its two reads, above the others: the list stays until the next read", async () => {
+    docker.main.inRecovery = true;
+    h.peers['main.invalid:15432'] = writable(4);
+    await runFleetCopyTick(Date.now());
+    expectKept([cCopyRow, dRow]);
+    expect(join().addressesError).toBe(`${MAIN_RECOVERS}${FOUND_NONE}d.invalid:15436 (it follows another database); c.invalid:15435 (it accepts writes, but holds generation 3, below the 4 at main.invalid:15432).`);
+  });
+
+  it("only the code's host accepts writes and it gave no generation: the search names no second main", async () => {
+    listOf([cCopyRow, dRow], { generation: 3 });
+    h.lists['main.invalid:15432'] = { rows: [], gen: '' };
+    h.peers['c.invalid:15435'] = recovery(3);
+    await runFleetCopyTick(Date.now());
+    expectKept([cCopyRow, dRow]);
+    expect(join().addressesError).toBe(`The database at main.invalid:15432 accepts writes but did not give its generation, so the address list was not taken from it.${FOUND_NONE}c.invalid:15435 (it follows another database); d.invalid:15436 (it follows another database).`);
+  });
+
+  it('a list of the moved main without a generation records the one its probe gave', async () => {
+    docker.main.inRecovery = true;
+    h.lists['c.invalid:15435'] = { rows: [cRow, dRow], gen: '' };
+    await runFleetCopyTick(Date.now());
+    expect(join()).toMatchObject({ addresses: [cRow, dRow], generation: 3, readFrom: { ...C, machine: 'yundera' } });
+  });
+
+  it('a generation recorded while a read runs stays when that read gives none', async () => {
+    listOf([]);
+    h.lists['main.invalid:15432'] = { rows: [], gen: '' };
+    const start = bot();
+    const fetch = certSource.fetch;
+    certSource.fetch = async (host: string, port: number) => {
+      containerManager.updateInstanceFleetJoin(ID, { ...join(), generation: 5 });
+      return fetch(host, port);
+    };
+    await refreshJoin(start);
+    expect(join().addressesReadAt).toBeGreaterThan(HOUR_AGO);
+    expect(join().generation).toBe(5);
+  });
+
+  it('a second read from the same moved main is not logged again', async () => {
+    docker.main.inRecovery = true;
+    await runFleetCopyTick(Date.now());
+    await refreshJoin(bot());
+    expect(h.runs.filter(r => r === 'list c.invalid:15435')).toHaveLength(2);
+    expect(logs.filter(l => l.includes('the address list was read from'))).toHaveLength(1);
+  });
 });
 
 describe('NM48: the lanes that read the main of a copy whose main moved', () => {
@@ -967,5 +1082,163 @@ describe('F3: when the list is due', () => {
     await runFleetCopyTick(Date.now());
     expect(h.runs).toContain('list main.invalid:15432');
     expect(refreshDue(join())).toBe(false);
+  });
+
+  it('a list that could not be marked due is logged with the reason, and the seed ends well', async () => {
+    put(VOL, selfSigned(COPY_HOST));
+    h.refuseDue = true;
+    expect(await reseed()).toEqual({ success: true, started: true });
+    await seeded();
+    expect(warns).toContain('[FleetReplica] a: the address list could not be marked for a new read (ENOSPC); the hourly read still runs');
+    expect(refreshDue(join())).toBe(false);
+  });
+});
+
+describe('F1: the kept pair in the registry', () => {
+  it('the secrets of a record hold the key and its lines of 16 characters or more, without its header and footer', () => {
+    write(member());
+    expect(containerManager.recordSecrets(bot())).toEqual([fakeJoinCode(CODE), 'Own-Machine-Secret-01', 'replpass', 'app,pa%ss']);
+    const key = ['-----BEGIN PRIVATE KEY-----', `${'A'.repeat(17)}\r`, 'B'.repeat(16), 'C'.repeat(15), `${'D'.repeat(20)}-----`, '-----END PRIVATE KEY-----', ''].join('\n');
+    write({ ...member(), fleetServerCert: { cert: MAIN.cert, key } });
+    expect(containerManager.recordSecrets(bot())).toEqual([
+      fakeJoinCode(CODE), 'Own-Machine-Secret-01', key, 'A'.repeat(17), 'B'.repeat(16), `${'D'.repeat(20)}-----`, 'replpass', 'app,pa%ss',
+    ]);
+  });
+
+  it('a record without the key reads as a key that no longer decrypts', () => {
+    write(copy({ fleetServerCert: { cert: selfSigned(COPY_HOST).cert } }));
+    expect(bot().fleetServerCert?.key).toBe('');
+    expect(keptPair(ID, COPY_HOST)).toEqual({ pair: null, fault: 'its private key no longer decrypts' });
+  });
+
+  it('a save into a registry that cannot be read is refused with that reason', () => {
+    fs.writeFileSync(REGISTRY, '{');
+    expect(() => containerManager.updateInstanceFleetServerCert(ID, MAIN)).toThrow(/^The instance registry \(instances\.json\) cannot be read/);
+  });
+
+  it('a save for a bot that is gone is refused with that reason', () => {
+    expect(() => containerManager.updateInstanceFleetServerCert('nobody', MAIN)).toThrow(new Error('the bot is no longer in the registry'));
+  });
+
+  it('a pair that is kept already is not written again', () => {
+    const pair = selfSigned(COPY_HOST);
+    keepPair(ID, pair);
+    expect(bot().fleetServerCert).toEqual(pair);
+    const text = rawText();
+    keepPair(ID, { ...pair });
+    expect(rawText()).toBe(text);
+  });
+
+  it('a found pair that cannot serve at the address is not kept', () => {
+    const other = selfSigned('other.invalid');
+    expect(keepFound(ID, other.cert + other.key, COPY_HOST)).toBe(false);
+    expect(bot().fleetServerCert).toBeUndefined();
+  });
+
+  it('a found pair that serves at the address is kept, and the answer says so', () => {
+    const pair = selfSigned(COPY_HOST);
+    expect(keepFound(ID, pair.cert + pair.key, COPY_HOST)).toBe(true);
+    expect(bot().fleetServerCert).toEqual(pair);
+  });
+});
+
+describe('F1: a pair is read, checked and made', () => {
+  const pair = selfSigned(COPY_HOST);
+  const never = async () => ({ ok: false, error: 'x' });
+
+  it('a key headed EC PRIVATE KEY is read and can serve', () => {
+    const key = crypto.createPrivateKey(pair.key).export({ type: 'sec1', format: 'pem' }) as string;
+    expect(key).toMatch(/^-----BEGIN EC PRIVATE KEY-----/);
+    expect(parsePair(pair.cert + key)).toEqual({ cert: pair.cert, key });
+    expect(pairFault({ cert: pair.cert, key }, COPY_HOST)).toBeNull();
+  });
+
+  it('a certificate alone or a key alone is no pair', () => {
+    expect(parsePair(pair.cert)).toBeNull();
+    expect(parsePair(pair.key)).toBeNull();
+  });
+
+  it('a certificate is expired from the moment it ends', () => {
+    const { validTo } = new crypto.X509Certificate(pair.cert);
+    const end = Date.parse(validTo);
+    expect(pairFault(pair, COPY_HOST, end - 1)).toBeNull();
+    expect(pairFault(pair, COPY_HOST, end)).toBe(`it expired on ${validTo}`);
+  });
+
+  it('a new pair is made in a folder of its own inside the temp folder', async () => {
+    let dir = '';
+    try {
+      await newPair(COPY_HOST, async d => { dir = d; return never(); });
+      expect(path.dirname(dir)).toBe(path.resolve(os.tmpdir()));
+      expect(path.basename(dir)).toMatch(/^fleet-cert-/);
+    } finally {
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([['made', true], ['not made', false]])('the folder with the private key is gone after a pair was %s', async (_n, made) => {
+    let dir = '';
+    try {
+      const answer = await newPair(COPY_HOST, async d => {
+        dir = d;
+        fs.writeFileSync(path.join(d, 'server.key'), pair.key);
+        fs.writeFileSync(path.join(d, 'server.crt'), pair.cert);
+        return made ? { ok: true } : never();
+      });
+      expect(answer).toEqual(made ? { ok: true, pair } : { ok: false, error: 'x' });
+      expect(dir).not.toBe('');
+      expect(fs.existsSync(dir)).toBe(false);
+    } finally {
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a failure without a text says that no reason was given', async () => {
+    expect(await newPair(COPY_HOST, async () => ({ ok: false }))).toEqual({ ok: false, error: 'no reason given' });
+  });
+
+  it('a folder that is gone already does not replace the answer', async () => {
+    expect(await newPair(COPY_HOST, async d => { fs.rmSync(d, { recursive: true }); return never(); })).toEqual({ ok: false, error: 'x' });
+  });
+});
+
+describe("F1: how a copy's pair is read and installed", () => {
+  it('the pair of a running copy is read with sh -c in its container', async () => {
+    put(VOL, selfSigned(COPY_HOST));
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    expect(disk.args.filter(a => a.includes(PAIR_READ_SCRIPT))).toEqual([['exec', COPY_C, 'sh', '-c', PAIR_READ_SCRIPT]]);
+  });
+
+  it('Remove replica of a copy whose volume is gone does not run a container on it', async () => {
+    disk.of = {};
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    expect(disk.reads).toEqual([]);
+  });
+
+  it('a pair read that printed the pair and then failed keeps nothing', async () => {
+    put(VOL, selfSigned(COPY_HOST));
+    disk.of = {};
+    disk.failAfterPrint = true;
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    expect(disk.reads).toEqual([`run ${VOL}`]);
+    expect(bot().fleetServerCert).toBeUndefined();
+  });
+
+  it('Remove replica of a cleared copy does not read its volume, which can hold a part of the main', async () => {
+    put(VOL, selfSigned(COPY_HOST));
+    disk.of = {};
+    write(copy({ fleetDbReplica: { ...REPLICA, copyCleared: true } }));
+    expect((await fleetReplica.removeFleetReplica(bot())).success).toBe(true);
+    expect(disk.reads).toEqual([]);
+    expect(bot().fleetServerCert).toBeUndefined();
+  });
+
+  it('a pair that cannot be written into the volume stops the seed with the file and the reason', async () => {
+    put(VOL, selfSigned(COPY_HOST));
+    disk.putFail = 'server.key';
+    expect(await reseed()).toEqual({ success: true, started: true });
+    await settled();
+    expect(bot().fleetDbReplicaSeed?.lastError).toBe("standby cert install failed (server.key): sh: can't create /var/lib/postgresql/data/server.key: No space left on device");
+    expect(bot().fleetDbReplica?.copyCleared).toBe(true);
   });
 });

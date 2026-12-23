@@ -49,9 +49,15 @@ export const disk = {
   reads: [] as string[],
   /** openssl's error, when it fails. */
   opensslFail: '',
+  /** Every docker call answered for a known volume, as its arguments. */
+  args: [] as string[][],
+  /** A pair read prints both files and then fails. */
+  failAfterPrint: false,
+  /** The file whose write fails, by name. */
+  putFail: '',
 };
 export function resetDisk(): void {
-  Object.assign(disk, { vols: {}, of: {}, made: [], mainPair: null, unread: false, reads: [], opensslFail: '' });
+  Object.assign(disk, { vols: {}, of: {}, made: [], mainPair: null, unread: false, reads: [], opensslFail: '', args: [], failAfterPrint: false, putFail: '' });
 }
 export const put = (volume: string, pair: ServerPair): void => { disk.vols[volume] = { 'server.crt': pair.cert, 'server.key': pair.key }; };
 
@@ -72,6 +78,7 @@ function where(args: string[]): { volume: string; by: string } | null {
 export function diskAnswer(args: string[], stdin: string): Answer | null {
   const at = where(args);
   if (!at) return null;
+  disk.args.push([...args]);
   const text = args.join(' ');
   const files = disk.vols[at.volume];
   if (args[0] === 'run' && text.includes('-mindepth 1 -maxdepth 1 -exec rm -rf')) { if (files) disk.vols[at.volume] = {}; return null; }
@@ -82,9 +89,11 @@ export function diskAnswer(args: string[], stdin: string): Answer | null {
   if (text.includes('cat server.crt server.key')) {
     disk.reads.push(at.by);
     if (disk.unread || !files || !files['server.crt'] || !files['server.key'] || files['server.crt.new'] || files['server.key.new']) return no('cat: no such file');
-    return ok(files['server.crt'] + files['server.key']);
+    const both = files['server.crt'] + files['server.key'];
+    return disk.failAfterPrint ? { code: 1, out: both, err: 'read error' } : ok(both);
   }
   const write = /cat > \S*\/(server\.(?:key|crt)(?:\.new)?) &&/.exec(text);
+  if (write && write[1] === disk.putFail) return no(`sh: can't create /var/lib/postgresql/data/${write[1]}: No space left on device\n`);
   if (write) { (disk.vols[at.volume] ??= {})[write[1]] = stdin; return ok(); }
   if (text.includes('mv -f') && text.includes('server.key.new')) {
     for (const f of ['server.key', 'server.crt']) { files[f] = files[`${f}.new`]; delete files[`${f}.new`]; }

@@ -29,7 +29,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { disableFleetReplication as disableInLane, enableFleetReplication as enableInLane, ensureLocalTls, getJoinCode } from '../../src/instance/fleetReplication';
 import { decodeJoinCode } from '../../src/config/joinCode';
-import { pairFault, type ServerPair } from '../../src/instance/serverCert';
+import { PAIR_READ_SCRIPT, pairFault, type ServerPair } from '../../src/instance/serverCert';
 import { disk, fpOf, put, resetDisk, selfSigned } from './cert-fake';
 import { lane, resetLane } from './nm22-lane-fake';
 
@@ -184,5 +184,28 @@ describe('Enable and the kept pair', () => {
     expect(await enable()).toMatchObject({ success: true, certRotated: false });
     expect(installed()).toEqual(pair);
     expect(disk.made).toEqual([]);
+  });
+
+  it('the pair in use is read with sh -c in the container', async () => {
+    put(VOL, selfSigned(HOST));
+    expect((await enable()).success).toBe(true);
+    expect(disk.args.filter(a => a.includes(PAIR_READ_SCRIPT))).toEqual([['exec', 'm-fleet-postgres', 'sh', '-c', PAIR_READ_SCRIPT]]);
+  });
+
+  it('a certificate in place that does not read counts as another one: the answer says a new one was installed', async () => {
+    const pair = selfSigned(HOST);
+    disk.vols[VOL] = { 'server.crt': 'damaged\n', 'server.key': pair.key, 'server.crt.new': pair.cert };
+    write(pair);
+    expect(await enable()).toMatchObject({ success: true, certRotated: true });
+    expect(installed()).toEqual(pair);
+  });
+
+  it('both new files are moved into place by one sh -c in the container, the key first', async () => {
+    write(undefined, undefined);
+    expect((await enable()).success).toBe(true);
+    const at = '/var/lib/postgresql/data';
+    expect(disk.args.filter(a => a.join(' ').includes('mv -f') && a.join(' ').includes('server.key.new'))).toEqual([
+      ['exec', 'm-fleet-postgres', 'sh', '-c', `mv -f ${at}/server.key.new ${at}/server.key && mv -f ${at}/server.crt.new ${at}/server.crt`],
+    ]);
   });
 });

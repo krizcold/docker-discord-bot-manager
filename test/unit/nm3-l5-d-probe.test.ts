@@ -13,6 +13,8 @@ const h = vi.hoisted(() => {
     spawns: [] as Array<{ cmd: string; args: string[] }>,
     exec: (_args: string[]): { err: boolean; out: string; stderr: string } => ({ err: false, out: '', stderr: '' }),
     run: { code: 0, out: '', err: '' },
+    /** The client writes its output and ends only when it is killed. */
+    hang: false,
   };
 });
 
@@ -32,11 +34,12 @@ vi.mock('child_process', async (importOriginal) => {
     const child: any = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
-    child.kill = () => true;
+    const hang = h.hang;
+    child.kill = () => { if (hang) setTimeout(() => child.emit('close', 137), 1); return true; };
     setTimeout(() => {
       child.stdout.end(h.run.out);
       child.stderr.end(h.run.err);
-      setTimeout(() => child.emit('close', h.run.code), 1);
+      if (!hang) setTimeout(() => child.emit('close', h.run.code), 1);
     }, 2);
     return child;
   };
@@ -62,6 +65,7 @@ beforeEach(() => {
   h.execs = []; h.spawns = [];
   h.exec = () => ({ err: false, out: '', stderr: '' });
   h.run = { code: 0, out: '', err: '' };
+  h.hang = false;
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
 });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
@@ -197,6 +201,32 @@ describe('readAddresses', () => {
     h.run = { code: 3, out: JSON.stringify([row()]), err: 'psql:/dev/stdin:1: ERROR:  relation "smdb_manager.generation" does not exist\n' };
     const r = await readAddresses(instance, fakeJoin(), FIXTURE_PEM);
     expect(r).toMatchObject({ ok: true, generation: 0 });
+  });
+
+  it('a client that names the missing generation table and then runs into its time limit did not answer', async () => {
+    h.hang = true;
+    h.run = { code: 0, out: '[]\n', err: 'ERROR:  relation "smdb_manager.generation" does not exist\n' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const p = readAddresses(instance, fakeJoin(), FIXTURE_PEM);
+      let done = false;
+      p.then(() => { done = true; }, () => { done = true; });
+      for (let i = 0; i < 400 && !done; i++) await vi.advanceTimersByTimeAsync(250);
+      expect(done).toBe(true);
+      expect(await p).toEqual({ ok: false, reason: 'the database at main.invalid:15432 did not answer within 60 seconds' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a list without a generation line is read whole, also when a machine name looks like one', async () => {
+    const r = await read([row({ machine: 'rack 1|left' })]);
+    expect(r).toEqual({ ok: true, addresses: [{ host: 'h.invalid', port: 5432, slot: 'fleet_a', cert: pemBare, machine: 'rack 1|left' }] });
+  });
+
+  it('reads a generation of two digits', async () => {
+    h.run.out = '[]\n12|m|2026-12-12T20:05:00Z\n';
+    expect(await readAddresses(instance, fakeJoin(), FIXTURE_PEM)).toEqual({ ok: true, addresses: [], generation: 12 });
   });
 
   it('keeps a valid row with its slot, the trimmed certificate and a default machine name', async () => {

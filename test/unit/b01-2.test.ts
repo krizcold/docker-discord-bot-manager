@@ -25,6 +25,7 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   composeDown: async () => {},
   imageExists: async () => false,
   imageState: async () => 'absent',
+  imagesByLabel: async () => [],
   removeImage: async () => true,
   listProjectVolumes: () => [],
   removeVolume: () => true,

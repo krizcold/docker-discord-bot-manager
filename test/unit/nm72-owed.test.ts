@@ -68,7 +68,7 @@ import * as fs from 'fs';
 import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import { enableFleetReplication } from '../../src/instance/fleetReplication';
-import { DEFINITION_REASON, restartLine } from '../../src/instance/dbImagePin';
+import { restartLine } from '../../src/instance/dbImagePin';
 import { composeCalls, fake } from './nm72-fake';
 import { botFiles, DB, D_REF, E_REF } from './nm72-bot';
 import { rolesReadAnswer } from './roles-fake';
@@ -145,7 +145,7 @@ describe('NM72 the owed restart', () => {
     from = fake.calls.length;
     expect((await containerManager.restartBot(ID)).success).toBe(true);
     expect(composeCalls(from, 'up').filter(c => c.includes('--force-recreate'))).toEqual(['up -d --no-deps --force-recreate fleet-postgres']);
-    expect(restartLines(log)).toEqual([restartLine(DB, DEFINITION_REASON)]);
+    expect(restartLines(log)).toEqual([`[Database] Restarting the database container ${DB} to apply the manager's database settings changed in this release; the bots that use it lose their connection until it answers`]);
     expect(stored().fleetDb.definitionVersion).toBe(1);
     expect(fake.containers[DB].created).toBeGreaterThan(keep);
   }, 30_000);

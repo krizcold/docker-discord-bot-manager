@@ -152,7 +152,7 @@ describe.each(LANES)('NM73 the replication port in the %s lane', (lane) => {
     const from = fake.calls.length;
     await runLane(lane);
     expect(forced(from)).toEqual(['up -d --no-deps --force-recreate fleet-postgres']);
-    expect(restarts(log)).toEqual([restartLine(DB, portReason(String(PORT), false))]);
+    expect(restarts(log)).toEqual([`[Database] Restarting the database container ${DB} to apply the replication port ${PORT}, closed; the bots that use it lose their connection until it answers`]);
     expect(fake.containers[DB].created).toBeGreaterThan(before);
     expect(published(DB)).toEqual([]);
     expect(services()['fleet-postgres'].ports).toBeUndefined();

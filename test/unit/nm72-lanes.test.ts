@@ -69,7 +69,7 @@ import * as fs from 'fs';
 import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
-import { REPLICATION_REASON, WRITTEN_REASON } from '../../src/instance/dbImagePin';
+import { REPLICATION_REASON, resolveCompanionImage, WRITTEN_REASON } from '../../src/instance/dbImagePin';
 import { putBack, startOnNewDatabase } from '../../src/instance/keptData';
 import { composeCalls, fake } from './nm72-fake';
 import { botFiles, DB, D_REF, E_REF } from './nm72-bot';
@@ -307,4 +307,37 @@ describe('NM72 the standby and attach lanes write a digest', () => {
     expect(stored().fleetDb.image).toBe(E_REF);
     expect(composeCalls(from, 'up')).toEqual(['up -d fleet-postgres']);
   }, 30_000);
+});
+
+describe('NM109 the image a database service is written with', () => {
+  const where = { containerName: DB, tag: 'postgres:16-alpine' };
+
+  it('the digest of the record is a pin, and docker is not asked', async () => {
+    moveTagToE();
+    expect(await resolveCompanionImage({ ...where, recorded: D_REF })).toEqual({ image: D_REF, pinned: true, source: 'record' });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('the digest the deployed compose names is a pin when the record has none, and docker is not asked', async () => {
+    moveTagToE();
+    expect(await resolveCompanionImage({ ...where, deployed: D_REF })).toEqual({ image: D_REF, pinned: true, source: 'deployed' });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('a digest of another repository in the deployed compose is not taken for the database', async () => {
+    moveTagToE();
+    expect(await resolveCompanionImage({ ...where, deployed: `mongo@sha256:${'d'.repeat(64)}` })).toEqual({ image: E_REF, pinned: true, source: 'tag' });
+  });
+
+  it('a container docker does not answer for leaves the database on its tag, with docker\'s error', async () => {
+    fake.silent = ['container'];
+    expect(await resolveCompanionImage(where)).toEqual({ image: where.tag, pinned: false, source: 'none', error: 'Cannot connect to the Docker daemon' });
+  });
+
+  it('a missing tag that cannot be pulled leaves the database on its tag, with the reason of the failed pull', async () => {
+    expect(await resolveCompanionImage(where)).toEqual({
+      image: where.tag, pinned: false, source: 'none',
+      error: 'could not pull postgres:16-alpine: Error: pull access denied for postgres:16-alpine',
+    });
+  });
 });

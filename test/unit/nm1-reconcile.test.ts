@@ -322,6 +322,20 @@ describe('maintenance reconciler', () => {
   });
 });
 
+describe('NM106: the mark that a lane stopped the bot', () => {
+  it.each([
+    { name: 'a running bot with no mark', mark: undefined, app: true, asked: 1 },
+    { name: 'a stopped bot with the mark', mark: '2026-12-01T00:00:00.000Z', app: false, asked: 2 },
+  ])('the check takes no operation on $name', async ({ mark, app, asked }) => {
+    if (mark) h.inst.laneStoppedAt = mark;
+    h.app = app;
+    const locks: Array<string | null> = [];
+    h.onApp = () => { locks.push(h.lock); };
+    await pass();
+    expect(locks).toEqual(Array(asked).fill(null));
+  });
+});
+
 describe('round 2', () => {
   it('N2 a save that fails on every pass broadcasts once, then only when its text changes', async () => {
     setup(rec('running', { settled: false, hook: 'unconfirmed', login: 'not-managed' }), 'json');

@@ -27,6 +27,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { SWITCH_TIMING, takeOverMain } from '../../src/instance/fleetSwitch';
+import * as fleetJoin from '../../src/instance/fleetJoin';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import * as containerManager from '../../src/docker/containerManager';
 import { COPY_PEM, copyFixture, fake, freshDb, h, resetHarness, stored, writeRegistry } from './switch-harness';
@@ -89,6 +90,17 @@ describe('O3 Take over', () => {
   it('T3: the copy does not answer', async () => {
     h.copyFacts = { ok: false, reason: "the copy's database did not answer" };
     expect((await takeOverMain('c')).text).toBe(`The copy's database did not answer (the copy's database did not answer); start the instance and try again${NOTHING}`);
+  });
+
+  it('NM106: a joined copy that does not answer is refused without the wait for a started copy', async () => {
+    h.copyFacts = { ok: false, reason: "the copy's database did not answer" };
+    const waited = vi.spyOn(fleetJoin, 'readCopyFactsWhenUp');
+    try {
+      expect((await takeOverMain('c')).text).toBe(`The copy's database did not answer (the copy's database did not answer); start the instance and try again${NOTHING}`);
+      expect(waited).not.toHaveBeenCalled();
+    } finally {
+      waited.mockRestore();
+    }
   });
 
   it('T4: replay behind receive after the wait', async () => {

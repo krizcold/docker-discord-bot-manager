@@ -1,7 +1,7 @@
 // NM46: an old main that is rebuilt as a copy ends joined to the new main, with the mode key at postgres and the list
 // written, and no state between the two lets a lane start its bot on files or mint a database. The real registry, env
 // store, join admission, rejoin, watcher, switch and maintenance run here; docker, psql and the bot's hook are faked.
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -16,6 +16,8 @@ const h = vi.hoisted(() => {
     onWrite: null as ((file: string, data: string) => void) | null,
     /** Runs after each docker client call with its join-fake event name. */
     onEvent: null as ((event: string) => void) | null,
+    /** Answers a store file's state in place of the disk; null leaves it to the disk. */
+    onState: null as ((file: string) => import('../../src/config/storeFile').StoreFileState | null) | null,
     snapshots: [] as Array<{ reg: string; env: string }>,
     modeFail: '',
     /** The real start lane runs; only docker's compose up and the check after it are faked. */
@@ -29,6 +31,7 @@ vi.mock('../../src/config/storeFile', async (importOriginal) => {
   const nodePath = await import('path');
   return {
     ...real,
+    storeFileState: (file: string) => h.onState?.(file) ?? real.storeFileState(file),
     writeFileAtomic: (file: string, data: string, mode?: number) => {
       h.onWrite?.(file, data);
       real.writeFileAtomic(file, data, mode);
@@ -140,15 +143,15 @@ import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as fleetReplica from '../../src/instance/fleetReplica';
-import { certSource, COPY_WAIT, joinFleet } from '../../src/instance/fleetJoin';
+import { certSource, COPY_WAIT, joinFleet, readCopyFactsWhenUp, startOwedCopy } from '../../src/instance/fleetJoin';
 import { joinView, runFleetCopyTick } from '../../src/instance/fleetCopyWatch';
 import { rejoinComposed, resetSwitchState, switchTick, takeOverMain } from '../../src/instance/fleetSwitch';
 import { MAINTENANCE_TIMING, readKind, resetMaintenanceState, runMaintenanceOrder } from '../../src/instance/maintenance';
 import { runMigration } from '../../src/instance/migrate';
 import { admitNewStart, putBack } from '../../src/instance/keptData';
-import { joinOwed, joinOwedText, startsFromOff } from '../../src/instance/switchSql';
+import { joinOwed, joinOwedText, startsFromOff, switchStateRefusal } from '../../src/instance/switchSql';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
-import { docker, fakeJoin, fakeJoinCode, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
+import { docker, fakeJoin, fakeJoinCode, fakeJoinRecord, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
 import { TEST_WAIT_MS } from './wait';
 
 const REGISTRY = path.join(h.dir, 'instances.json');
@@ -244,6 +247,20 @@ async function expectHeld(text: RegExp): Promise<void> {
   expect(rawReg().fleetDb).toEqual(JSON.parse(before.reg).fleetDb);
 }
 const PENDING = /^This machine's own database was replaced by the one on .* \(main\.invalid:15432\), and the bot's database list is not written yet/;
+const REPLICA = {
+  containerName: 'a-fleet-postgres-replica', volume: 'a-fleet-postgres-replica-data', slot: 'fleet_standby_a', primaryHost: 'main.invalid', primaryPort: 15432,
+  publicHost: 'old.invalid', hostPort: 15433, certHost: 'old.invalid', user: 'smdb', db: 'smdb', seededAt: 1_700_000_000_000, seededBy: 1,
+};
+/** A copy with no join code, so the list is owed. */
+const broken = (over: Record<string, unknown> = {}) => writeState(main({
+  fleetDb: undefined, laneStoppedAt: undefined, envVars: { OTHER: 'kept' }, fleetDbReplica: REPLICA,
+  maintenance: { state: 'running', message: '', orderedAt: 'x', settled: true, hook: 'none', login: 'not-managed', savedByBot: 'maintenance' }, ...over,
+}), { OTHER: 'kept' });
+/** A pending join on a machine that holds no copy. */
+const owed = (over: Record<string, unknown> = {}) => writeState(main({
+  fleetDb: undefined, laneStoppedAt: undefined, fleetJoin: fakeJoinRecord({ pending: { since: MARK }, ...over }),
+}), { DATA_BACKEND: 'postgres', OTHER: 'kept' });
+const UNREACHED = (reason: string) => `Can't reach the main at main.invalid:15432 (${reason}); nothing was changed. The main's machine must accept connections on that port. A machine that cannot open a port can be the main only when it runs alone.`;
 
 beforeEach(() => {
   resetDocker();
@@ -251,7 +268,7 @@ beforeEach(() => {
   resetMaintenanceState();
   releaseFleetBackupBusy(ID);
   certSource.fetch = fixtureCert;
-  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, modeFail: '', copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
+  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, onState: null, modeFail: '', copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
   for (const list of [h.starts, h.execs, h.sync, h.snapshots, h.ups]) list.length = 0;
   Object.assign(COPY_WAIT, { ms: 30, pauseMs: 5 });
   Object.assign(MAINTENANCE_TIMING, { hookWaitMs: 20, hookWaitPauseMs: 1, hookWaitTryMs: 10, sessionPauseMs: 0 });
@@ -881,15 +898,7 @@ describe('R3: the mark that a lane stopped the running bot', () => {
 });
 
 describe('R4: the copy with no join code and no mode key, as the live fleet holds it', () => {
-  const REPLICA = {
-    containerName: 'a-fleet-postgres-replica', volume: 'a-fleet-postgres-replica-data', slot: 'fleet_standby_a', primaryHost: 'main.invalid', primaryPort: 15432,
-    publicHost: 'old.invalid', hostPort: 15433, certHost: 'old.invalid', user: 'smdb', db: 'smdb', seededAt: 1_700_000_000_000, seededBy: 1,
-  };
   const OWED = /^This machine holds a live copy of main\.invalid:15432's database and no join code, so the manager has no database list for the bot and does not start it; press Join with the current main's join code on the Database screen/;
-  const broken = (over: Record<string, unknown> = {}) => writeState(main({
-    fleetDb: undefined, laneStoppedAt: undefined, envVars: { OTHER: 'kept' }, fleetDbReplica: REPLICA,
-    maintenance: { state: 'running', message: '', orderedAt: 'x', settled: true, hook: 'none', login: 'not-managed', savedByBot: 'maintenance' }, ...over,
-  }), { OTHER: 'kept' });
   beforeEach(() => { broken(); });
 
   it('every lane refuses and points at Join', async () => {
@@ -968,5 +977,281 @@ describe('a copy in the half state becomes the main', () => {
     expect(bot().fleetJoin).toBeUndefined();
     expect(bot().fleetDb).toMatchObject({ containerName: 'a-fleet-postgres-replica', formerMain: { code: fakeJoinCode(), host: 'main.invalid', generation: 2 } });
     expect(rawReg().laneStoppedAt).toBe(MARK);
+  });
+});
+
+describe('NM106: the steps of an owed join', () => {
+  const copyStarts = () => h.execs.filter(c => c.includes('up -d'));
+  const unrecorded = (why: string) => `The join code is saved, but the manager could not record that the join finished (${why}), so the bot does not start yet. The manager tries again within 5 minutes; Join with the current main's join code tries now.`;
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('the wait for a started copy reads it a last time exactly at its limit, and not after', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
+    let done = false;
+    const read = readCopyFactsWhenUp({ containerName: 'x' }).then(r => { done = true; return r; });
+    await vi.advanceTimersByTimeAsync(29);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toBe(true);
+    expect(await read).toEqual({ ok: false, reason: 'its record has no database identity to read it with' });
+  });
+
+  it('Join starts no container for a copy whose volume was cleared', async () => {
+    broken({ fleetDbReplica: { ...REPLICA, copyCleared: true } });
+    docker.running = 'false';
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expect(copyStarts()).toEqual([]);
+  });
+
+  it('a stopped copy whose join is not owed is not started', async () => {
+    broken({ fleetJoin: fakeJoinRecord() });
+    docker.running = 'false';
+    expect(await startOwedCopy(bot())).toBeNull();
+    expect(copyStarts()).toEqual([]);
+  });
+
+  it.each([
+    { name: 'the start throws', reason: 'registry gone', apply: async () => { throw new Error('registry gone'); } },
+    { name: 'the start fails and gives no reason', reason: 'no reason given', apply: async () => ({ success: false }) },
+  ])('Join says the stopped copy did not start when $name', async ({ reason, apply }) => {
+    broken();
+    docker.running = 'false';
+    vi.spyOn(containerManager, 'applyFleetDbReplicaService').mockImplementationOnce(apply);
+    expect(await joinFleet(bot(), fakeJoinCode())).toEqual({
+      success: false,
+      error: `The copy on this machine is stopped and did not start (${reason}), so the manager can't confirm it belongs to the database in this join code; the bot's database list was not written. Once docker can start it, press Join with the current main's join code again.`,
+    });
+  });
+
+  it('a retry that fails for the recorded reason writes nothing', async () => {
+    owed();
+    docker.main.fail = 'psql: error: nm46 same reason';
+    await runFleetCopyTick();
+    expect(bot().fleetJoin?.pending?.error).toBe(UNREACHED('nm46 same reason'));
+    h.snapshots.length = 0;
+    docker.events.length = 0;
+    await runFleetCopyTick();
+    expect(docker.events).toContain('main-probe');
+    expect(h.snapshots).toEqual([]);
+  });
+
+  it('a reason that cannot be recorded is logged with the cause', async () => {
+    owed();
+    docker.main.fail = 'psql: error: nm46 unrecorded';
+    h.onWrite = (f, d) => { if (f.endsWith('instances.json') && d.includes('nm46 unrecorded')) throw new Error('ENOSPC'); };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await runFleetCopyTick();
+    expect(errors.mock.calls.map(c => c[0])).toContain(`[FleetCopy] a: the reason the join did not finish could not be recorded (ENOSPC): ${UNREACHED('nm46 unrecorded')}`);
+  });
+
+  it.each(['postgres', ' Postgres '])('a mode key that already reads "%s" is not written again', async value => {
+    broken({ envVars: { OTHER: 'kept', DATA_BACKEND: value } });
+    envManager.setEnvVars(ID, { DATA_BACKEND: value });
+    h.modeFail = 'ENOSPC';
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expect(bot().fleetJoin?.pending).toBeUndefined();
+    expect(env().DATA_BACKEND).toBe(value);
+  });
+
+  it('a join record that goes away before the end is no success', async () => {
+    broken();
+    h.onWrite = (f, d) => {
+      if (!f.endsWith('storage.json') || !d.includes('DATA_BACKEND_URL')) return;
+      h.onWrite = null;
+      fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...rawReg(), fleetJoin: undefined } } }, null, 2));
+    };
+    expect(await joinFleet(bot(), fakeJoinCode())).toEqual({ success: false, error: unrecorded('the join record is gone') });
+  });
+
+  it('a Database URL that changed before the end keeps the join owed', async () => {
+    broken();
+    vi.spyOn(containerManager, 'markPendingApplyIfRunning').mockImplementationOnce(async () => { envManager.setEnvVars(ID, { DATA_BACKEND_URL: OLD_URL }); });
+    expect(await joinFleet(bot(), fakeJoinCode())).toEqual({ success: false, error: unrecorded('the Database URL does not hold the database list') });
+    expect(bot().fleetJoin?.pending).toBeDefined();
+  });
+
+  it('a stored list with a line break after it still ends the join', async () => {
+    broken();
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    const stored = `${env().DATA_BACKEND_URL}\n`;
+    envManager.setEnvVars(ID, { DATA_BACKEND_URL: stored });
+    containerManager.updateInstanceFleetJoin(ID, { ...bot().fleetJoin!, pending: { since: MARK } });
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({ success: true });
+    expect(bot().fleetJoin?.pending).toBeUndefined();
+    expect(env().DATA_BACKEND_URL).toBe(stored);
+  });
+
+  it('Join on a bot with no state order says to press Start', async () => {
+    broken({ maintenance: undefined });
+    expect(await joinFleet(bot(), fakeJoinCode())).toMatchObject({
+      success: true, message: 'Joined the main at main.invalid:15432. The bot uses the 2 database address(es) from its next start; press Start on the bot screen to start it.',
+    });
+  });
+
+  it.each([
+    { name: 'a Join that is not owed', over: { fleetJoin: fakeJoinRecord(), envVars: { OTHER: 'kept', DATA_BACKEND: 'postgres' } }, opts: {}, end: 'nothing was changed. Start the instance and try again.' },
+    { name: "the watcher's own try", over: { fleetJoin: fakeJoinRecord({ pending: { since: MARK } }) }, opts: { auto: true }, end: "Join with the current main's join code starts a copy that is stopped." },
+  ])('$name reads a copy that does not answer once and does not wait for it', async ({ over, opts, end }) => {
+    broken(over);
+    COPY_WAIT.ms = 300;
+    docker.copy = null;
+    const r = await joinFleet(bot(), fakeJoinCode(), opts);
+    expect(r.success).toBe(false);
+    expect((r as { error: string }).error.endsWith(end)).toBe(true);
+    expect(docker.events.filter(e => e === 'copy-facts')).toHaveLength(1);
+  });
+
+  it('Join says what happens next when the owed list cannot be written', async () => {
+    broken();
+    h.onWrite = (f, d) => { if (f.endsWith('storage.json') && d.includes('DATA_BACKEND_URL')) throw new Error('EROFS'); };
+    expect(await joinFleet(bot(), fakeJoinCode())).toEqual({
+      success: false, error: "The join code is saved, but the Database URL could not be written (EROFS). The manager tries again within 5 minutes; Join with the current main's join code tries now.",
+    });
+  });
+});
+
+describe('NM106: what the watcher, Remove replica and the refusals say of an owed join', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const change = (over: Record<string, unknown>) => fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...rawReg(), ...over } } }, null, 2));
+  /** The watcher's lines about a join that did not finish. */
+  const failedLines = () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    return () => warn.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[FleetCopy] Contabo: joining'));
+  };
+  const FAILED = (reason: string) => `[FleetCopy] Contabo: joining main.invalid at main.invalid:15432 did not finish: ${UNREACHED(reason)}`;
+
+  it.each([
+    { name: 'the registry becomes unreadable', state: { kind: 'broken' as const, error: 'x' }, why: /^The instance registry \(instances\.json\) cannot be read/ },
+    { name: 'the bot leaves the registry', state: { kind: 'absent' as const }, why: /^the bot is no longer in the registry$/ },
+  ])('the end of the lane-stop mark says why it was not saved when $name after the mark was read', ({ state, why }) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let loads = 0;
+    h.onState = f => (f.endsWith('instances.json') && ++loads > 1 ? state : null);
+    expect(() => containerManager.clearLaneStop(ID)).toThrow(why);
+    h.onState = null;
+    expect(rawReg().laneStoppedAt).toBe(MARK);
+  });
+
+  it('the watcher tries no join and logs none when the kept code is gone', async () => {
+    owed({ code: '', host: 'nocode.invalid', machine: 'nocode.invalid', fp: '' });
+    const lines = failedLines();
+    await runFleetCopyTick();
+    expect(lines()).toEqual([]);
+    expect(bot().fleetJoin?.pending).toBeDefined();
+  });
+
+  it('the watcher logs a join that did not finish once per reason', async () => {
+    owed();
+    const lines = failedLines();
+    docker.main.fail = 'psql: error: nm46 reason one';
+    await runFleetCopyTick();
+    expect(lines()).toEqual([FAILED('nm46 reason one')]);
+    await runFleetCopyTick();
+    expect(lines()).toEqual([FAILED('nm46 reason one')]);
+    docker.main.fail = 'psql: error: nm46 reason two';
+    await runFleetCopyTick();
+    expect(lines()).toEqual([FAILED('nm46 reason one'), FAILED('nm46 reason two')]);
+  });
+
+  it('the watcher logs a join that finished and tells the open pages', async () => {
+    owed();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const told = vi.spyOn(containerManager, 'broadcastBotUpdated');
+    await runFleetCopyTick();
+    expect(log.mock.calls.map(c => c[0])).toContain('[FleetCopy] Contabo: joined main.invalid at main.invalid:15432; its database list is written');
+    expect(told.mock.calls).toEqual([[ID]]);
+    expect(bot().fleetJoin?.pending).toBeUndefined();
+  });
+
+  it('the watcher logs the same reason again when a later join is owed', async () => {
+    const lines = failedLines();
+    owed();
+    docker.main.fail = 'psql: error: nm46 reason three';
+    await runFleetCopyTick();
+    expect(lines()).toEqual([FAILED('nm46 reason three')]);
+    docker.main.fail = '';
+    await runFleetCopyTick();
+    expect(bot().fleetJoin?.pending).toBeUndefined();
+    owed();
+    docker.main.fail = 'psql: error: nm46 reason three';
+    await runFleetCopyTick();
+    expect(lines()).toEqual([FAILED('nm46 reason three'), FAILED('nm46 reason three')]);
+  });
+
+  it('the tick that finishes a join reads an address list the join could not read again', async () => {
+    owed({ addressesReadAt: undefined });
+    docker.addressFail = 'psql: error: ERROR:  out of memory';
+    await runFleetCopyTick();
+    expect(bot().fleetJoin?.pending).toBeUndefined();
+    expect(bot().fleetJoin?.addressesError).toBe('The list of the other databases could not be read from the main (ERROR:  out of memory); the manager tries again within 5 minutes.');
+  });
+
+  it('Remove of a joined copy that does not answer names both ways to stop it', async () => {
+    broken({ fleetJoin: fakeJoinRecord() });
+    h.copyMute = true;
+    expect((await fleetReplica.removeFleetReplica(bot())).error).toContain("stop the copy's container with docker stop a-fleet-postgres-replica (Stop refuses an instance that is not running), or Start the instance and then Stop it, then Remove replica");
+  });
+
+  it('Remove replica says the manager still tries to join when the kept code cannot be removed', async () => {
+    broken({ fleetJoin: fakeJoinRecord({ pending: { since: MARK } }) });
+    h.onWrite = (f, d) => { if (f.endsWith('instances.json') && JSON.parse(d).instances[ID].fleetJoin?.code === '') throw new Error('ENOSPC'); };
+    expect(await fleetReplica.removeFleetReplica(bot())).toEqual({
+      success: true, warning: 'The kept join code could not be removed (ENOSPC), so the manager still tries to join with it every 5 minutes.',
+    });
+  });
+
+  it.each([
+    { name: 'names its database', copy: REPLICA, running: 'true' as const, db: 'smdb' },
+    { name: 'names no database', copy: { ...REPLICA, db: undefined }, running: 'false' as const, db: '' },
+  ])('Remove of a copy with no join code, whose record $name, leaves a join record with no code', async ({ copy, running, db }) => {
+    broken({ fleetDbReplica: copy });
+    docker.running = running;
+    expect(await fleetReplica.removeFleetReplica(bot())).toMatchObject({ success: true });
+    expect(rawReg().fleetJoin).toEqual({
+      host: 'main.invalid', port: 15432, db, fp: '', machine: 'main.invalid', joinedAt: expect.any(String), code: '', pending: { since: expect.any(String) },
+    });
+  });
+
+  it('Finish retire touches no env key of an app that declares no database', async () => {
+    h.onWrite = f => { if (f.endsWith('storage.json') && !bot().fleetDb) throw new Error('EROFS'); };
+    await pasted();
+    await settled();
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, pinsUnretired: ['DATA_BACKEND_URL'] });
+    change({ sourceUrl: 'https://example.invalid/other/app' });
+    const writes: string[] = [];
+    h.onWrite = f => { if (f.endsWith('storage.json')) writes.push(f); };
+    await fleetReplica.finishPinsRetire(bot());
+    expect(writes).toEqual([]);
+    expect(env().DATA_BACKEND_URL).toBe(OLD_URL);
+  });
+
+  it('a join code pasted with line breaks still joins on a retry', async () => {
+    h.onEvent = e => { if (e === 'copy-up') { h.onEvent = null; docker.main.fail = 'psql: error: connection refused'; } };
+    const c = fakeJoinCode();
+    await fleetReplica.reseedStalePrimary(bot(), `${c.slice(0, 30)}\n ${c.slice(30)}`, 'old.invalid', 15433, true);
+    await settled();
+    expect(bot().fleetJoin?.pending).toBeDefined();
+    expect(bot().fleetJoin?.code).toBe(c);
+    docker.main.fail = '';
+    await runFleetCopyTick();
+    expectJoined();
+  });
+
+  it('the text of an owed join names a reason only when one is recorded, without its last full stop', () => {
+    const text = (why: string) => `This machine's own database was replaced by the one on main.invalid (main.invalid:15432), and the bot's database list is not written yet${why}, so the bot does not start; the manager tries again every 5 minutes, and Join with the current main's join code on the Database screen tries now`;
+    owed();
+    expect(joinOwedText(bot())).toBe(text(''));
+    owed({ pending: { since: MARK, error: 'The main did not answer.' } });
+    expect(joinOwedText(bot())).toBe(text(' (The main did not answer)'));
+  });
+
+  it('a bot in Off with an owed join may be put in Off again, and not in Maintenance', () => {
+    owed();
+    change({ maintenance: { ...main().maintenance, state: 'off' } });
+    expect(switchStateRefusal(bot(), 'off')).toBeNull();
+    expect(switchStateRefusal(bot(), 'maintenance')).toMatch(PENDING);
   });
 });

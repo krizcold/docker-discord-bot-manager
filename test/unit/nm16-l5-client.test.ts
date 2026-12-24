@@ -18,7 +18,7 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...mod, default: mod };
 });
 
-import { containerRestarts, imagesByLabel, listBotContainers, listBotContainersAsync, verifyComposeProjectRunning } from '../../src/docker/dockerClient';
+import { composeImages, containerRestarts, imagesByLabel, listBotContainers, listBotContainersAsync, readLogTail, verifyComposeProjectRunning } from '../../src/docker/dockerClient';
 
 const FORMAT = '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}|{{.Label "bot-id"}}|{{.Label "com.docker.compose.service"}}';
 const ARGV = ['ps', '-a', '--filter', 'label=managed-by=discord-bot-manager', '--format', FORMAT];
@@ -75,6 +75,29 @@ describe('NM86: what docker says about the restarts of a container', () => {
   ])('%s', async (_name, out, answer) => {
     d.out = out;
     expect(await containerRestarts('c1')).toEqual(answer);
+  });
+
+  it('a failure without a reason reads as no answer from docker', async () => {
+    d.fail = '\n';
+    expect(await containerRestarts('c1')).toEqual({ error: 'docker did not answer' });
+  });
+});
+
+describe('NM86: the error of a log read', () => {
+  it.each([
+    ['names what was thrown when it is no error', undefined, 'undefined'],
+    ['keeps the words of the prefix later in the reason', new Error('the reader said: Docker command failed: x'), 'the reader said: Docker command failed: x'],
+    ['loses the prefix and nothing of the reason when no space parts them', new Error('Docker command failed:x y'), 'x y'],
+  ])('%s', async (_name, thrown, error) => {
+    expect(await readLogTail('c1', 1, () => Promise.reject(thrown))).toEqual({ error });
+  });
+});
+
+describe('NM86: the images of a compose project', () => {
+  it('are read from the resolved config as JSON, without a service that is empty or has no image', async () => {
+    d.out = JSON.stringify({ services: { app: { image: 'redis:8' }, empty: null, built: {} } });
+    expect(await composeImages('/x/compose.yml', 'b1')).toEqual({ app: 'redis:8' });
+    expect(d.argv).toEqual([['compose', '-f', '/x/compose.yml', '-p', 'b1', 'config', '--format', 'json']]);
   });
 });
 

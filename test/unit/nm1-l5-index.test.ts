@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 
-const h = vi.hoisted(() => ({ started: 0, stopped: 0, dbStart: vi.fn(), dbStop: vi.fn(), boot: [] as string[] }));
+const h = vi.hoisted(() => ({ started: 0, stopped: 0, dbStart: vi.fn(), dbStop: vi.fn(), boot: [] as string[], locksError: '' }));
 
 vi.mock('child_process', () => { const mod = { execSync: () => '' }; return { ...mod, default: mod }; });
 vi.mock('../../src/webui/server', () => ({ startServer: () => { h.boot.push('server'); return { wss: { clients: new Set() } }; } }));
@@ -9,7 +9,10 @@ vi.mock('../../src/docker/dockerClient', () => ({ checkDockerConnection: async (
 vi.mock('../../src/docker/containerManager', () => ({
   syncContainerStates: async () => {}, resetTransientStatuses: () => { h.boot.push('mark'); }, resumeLanes: () => { h.boot.push('resume'); }, beginShutdown: () => {}, loadOpRecords: () => {},
 }));
-vi.mock('../../src/source/sourceManager', () => ({ seedDefaultSources: async () => {}, removeLeftGitLocks: () => { h.boot.push('locks'); } }));
+vi.mock('../../src/source/sourceManager', () => ({
+  seedDefaultSources: async () => {},
+  removeLeftGitLocks: () => { h.boot.push('locks'); if (h.locksError) throw new Error(h.locksError); },
+}));
 vi.mock('../../src/source/sourceUpdater', () => ({ startSourceUpdater: () => {}, stopSourceUpdater: () => {} }));
 vi.mock('../../src/instance/instanceUpdater', () => ({ startInstanceUpdater: () => {}, stopInstanceUpdater: () => {} }));
 vi.mock('../../src/instance/dbImageSchedule', () => ({ startDbImageSchedule: h.dbStart, stopDbImageSchedule: h.dbStop }));
@@ -70,6 +73,28 @@ describe('the manager entry point', () => {
       on.mockRestore();
       exit.mockRestore();
       log.mockRestore();
+    }
+  });
+
+  it('NM86: names a git lock removal that failed in the log and goes on with the start', async () => {
+    vi.resetModules();
+    h.boot.length = 0;
+    h.locksError = 'sources.json holds an empty entry';
+    const on = vi.spyOn(process, 'on').mockImplementation((() => process) as any);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await import('../../src/index');
+      await vi.waitFor(() => expect(h.boot).toContain('reconciler'), TEST_WAIT_MS);
+      expect(warn.mock.calls).toEqual([['[Init] Git lock removal did not complete: sources.json holds an empty entry']]);
+      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'reconciler']);
+    } finally {
+      h.locksError = '';
+      on.mockRestore();
+      exit.mockRestore();
+      log.mockRestore();
+      warn.mockRestore();
     }
   });
 });

@@ -311,6 +311,29 @@ describe('NM88: waitForReport', () => {
     vi.useRealTimers();
   });
 
+  it('NM86: a starting report that comes 60 seconds after since does not end it', async () => {
+    vi.useFakeTimers({ now: 9_000_000 });
+    const got = vi.fn();
+    waitForReport('w6', Date.now(), 10 * MIN).then(got);
+    await vi.advanceTimersByTimeAsync(MIN);
+    recordReport('w6', 'starting');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(got).not.toHaveBeenCalled();
+    recordReport('w6', 'online');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(got.mock.calls).toEqual([[{ state: 'online', at: 9_000_000 + MIN }]]);
+  });
+
+  it('NM86: a report that ends it early leaves no timer for a waiting report', async () => {
+    vi.useFakeTimers({ now: 9_500_000 });
+    const ended = waitForReport('w7', Date.now(), 10 * MIN);
+    expect(vi.getTimerCount()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    recordReport('w7', 'online');
+    await ended;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('3. answers a report that arrived between since and the call', async () => {
     vi.useFakeTimers({ now: 6_000_000 });
     recordReport('w2', 'held');

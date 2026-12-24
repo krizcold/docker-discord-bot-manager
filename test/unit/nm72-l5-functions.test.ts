@@ -3,17 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // The wait for a database server on a clock the test moves, and the functions of dbImagePin.ts that change a compose
 // or write a line, called directly, with the removal of named services of dockerClient.ts and of casaos/api.ts. A docker
 // call that gets no answer takes its whole time limit; a docker that is spawned does only what the test makes it do.
-const h = vi.hoisted(() => ({ now: 0, limits: [] as number[], pauses: [] as number[], answers: false, spawned: [] as string[][], kills: [] as string[], child: null as any }));
+const h = vi.hoisted(() => ({ now: 0, limits: [] as number[], pauses: [] as number[], answers: false, spawned: [] as string[][], kills: [] as string[], child: null as any, env: undefined as NodeJS.ProcessEnv | undefined, buildx: true }));
 
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
   const { EventEmitter } = await import('events');
-  const spawn = (_cmd: string, args: string[]) => {
+  const spawn = (_cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
     const child: any = new EventEmitter();
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
     child.kill = (signal: string) => { h.kills.push(signal); return true; };
     h.spawned.push(args);
+    h.env = opts?.env;
     h.child = child;
     return child;
   };
@@ -22,7 +23,11 @@ vi.mock('child_process', async (importOriginal) => {
     if (!h.answers) h.now += opts.timeout;
     queueMicrotask(() => (h.answers ? cb(null, '', '') : cb(new Error('no response'), '', 'no response')));
   };
-  const mod = { ...real, execFile, spawn };
+  const execSync = () => {
+    if (!h.buildx) throw new Error('no buildx');
+    return '';
+  };
+  const mod = { ...real, execFile, execSync, spawn };
   return { ...mod, default: mod };
 });
 
@@ -135,6 +140,63 @@ describe('NM111 the removal of named services of a compose project', () => {
   it('docker has three minutes to stop and remove the named services', async () => {
     await expect(dockerClient.composeRemoveServices('/x/compose.yml', 'b1', ['app'])).rejects.toThrow('no response');
     expect(h.limits).toEqual([180_000]);
+  });
+});
+
+describe('NM86 a compose run of docker mode', () => {
+  let log: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    Object.assign(h, { spawned: [], child: null, env: undefined, buildx: true });
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ['is set for an up that builds where buildx is there', { build: true }, true, '1'],
+    ['stays as it was for an up that builds without buildx', { build: true }, false, '0'],
+    ['stays as it was for an up that does not build', {}, true, '0'],
+  ])('DOCKER_BUILDKIT %s', async (_case, opts, buildx, value) => {
+    vi.stubEnv('DOCKER_BUILDKIT', '0');
+    h.buildx = buildx;
+    const run = dockerClient.composeUp('/x/compose.yml', 'b1', undefined, opts);
+    h.child.emit('close', 0);
+    await run;
+    expect(h.env?.DOCKER_BUILDKIT).toBe(value);
+  });
+
+  it.each<[string, () => Promise<void>, string]>([
+    ['up', () => dockerClient.composeUp('/x/compose.yml', 'b1'), 'up -d --remove-orphans'],
+    ['pull', () => dockerClient.composePull('/x/compose.yml', 'b1', ['app'], true), 'pull --policy missing app'],
+  ])('the log names the command when it starts and when it is completed: %s', async (what, start, command) => {
+    const run = start();
+    h.child.emit('close', 0);
+    await run;
+    expect(log.mock.calls).toEqual([
+      [`[Docker] Running: docker compose -f /x/compose.yml -p b1 ${command}`],
+      [`[Docker] Compose ${what} completed: b1`],
+    ]);
+  });
+
+  it.each([
+    ['the exit code alone when docker printed nothing', '', 'Docker compose up failed with exit code 1'],
+    ['all five lines docker printed', 'l1\nl2\nl3\nl4\nl5\n', 'Docker compose up failed with exit code 1:\nl1\nl2\nl3\nl4\nl5'],
+    ['the last five of six lines', 'l1\nl2\nl3\nl4\nl5\nl6\n', 'Docker compose up failed with exit code 1:\nl2\nl3\nl4\nl5\nl6'],
+  ])('the error of a failed up holds %s', async (_case, printed, message) => {
+    const run = dockerClient.composeUp('/x/compose.yml', 'b1').then(() => 'done', (e: Error) => e.message);
+    if (printed) h.child.stderr.emit('data', Buffer.from(printed));
+    h.child.emit('close', 1);
+    expect(await run).toBe(message);
+  });
+
+  it("a pull runs with the manager's environment", async () => {
+    vi.stubEnv('DOCKER_HOST', 'tcp://docker.test:2375');
+    const run = dockerClient.composePull('/x/compose.yml', 'b1', ['app'], false);
+    h.child.emit('close', 0);
+    await run;
+    expect(h.env?.DOCKER_HOST).toBe('tcp://docker.test:2375');
   });
 });
 

@@ -456,4 +456,22 @@ describe('NM86 the text of a build error', () => {
     const text = `${'a'.repeat(100)}\n${'b'.repeat(299)}`;
     expect(await buildError(text.split('\n'))).toBe(FAILED + text);
   });
+
+  it('keeps the first line of the last 400 characters when they begin at a line start', async () => {
+    const tail = ['b'.repeat(200), 'c'.repeat(199)];
+    expect(await buildError(['a', ...tail])).toBe(FAILED + tail.join('\n'));
+  });
+
+  it('does not begin with an empty line when the last 400 characters begin at a line break', async () => {
+    expect(await buildError(['a'.repeat(5), 'b'.repeat(399)])).toBe(FAILED + 'b'.repeat(399));
+  });
+
+  it('holds the last 60 lines of a build that printed more', async () => {
+    const lines = Array.from({ length: 61 }, (_, i) => `l${i}`);
+    expect(await buildError(lines)).toBe(FAILED + lines.slice(1).join('\n'));
+  });
+
+  it('is the exit code alone when the build printed nothing', async () => {
+    expect(await buildError([])).toBe('Docker build failed with exit code 1');
+  });
 });

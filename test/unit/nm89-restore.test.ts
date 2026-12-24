@@ -7,7 +7,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm89-restore-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, storeRows: '', storeFails: false, storeReads: 0, execs: [] as Array<{ cmd: string; args: string[]; opts: unknown }> };
+  return { dir, storeRows: '', storeFails: false, storeReads: [] as string[][], storeCode: 0, onStoreRead: null as null | (() => void), execs: [] as Array<{ cmd: string; args: string[]; opts: unknown }> };
 });
 
 vi.mock('child_process', async (importOriginal) => {
@@ -16,8 +16,9 @@ vi.mock('child_process', async (importOriginal) => {
   const { EventEmitter } = require('events') as typeof import('events');
   const { PassThrough } = require('stream') as typeof import('stream');
   const toc = fakes.withTocFake(base.spawn);
-  const storeRead = () => {
-    h.storeReads++;
+  const storeRead = (args: string[]) => {
+    h.storeReads.push([...args]);
+    h.onStoreRead?.();
     const child: any = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
@@ -27,12 +28,12 @@ vi.mock('child_process', async (importOriginal) => {
     setTimeout(() => {
       child.stdout.end(h.storeFails ? '' : h.storeRows);
       child.stderr.end(h.storeFails ? 'pg_restore: error: could not read from input file' : '');
-      setTimeout(() => child.emit('close', h.storeFails ? 1 : 0), 2);
+      setTimeout(() => child.emit('close', h.storeCode || (h.storeFails ? 1 : 0)), 2);
     }, 2);
     return child;
   };
   const spawn = (cmd: string, args: string[], opts?: any) => {
-    if (cmd === 'docker' && args.includes('pg_restore') && args.includes('-t') && args[args.indexOf('-t') + 1] === 'meta') return storeRead();
+    if (cmd === 'docker' && args.includes('pg_restore') && args.includes('-t') && args[args.indexOf('-t') + 1] === 'meta') return storeRead(args);
     // The restore's own dbm_meta transaction comes after the drop; the Off order's calls are nm31-run's.
     if (fakes.isMetaTx(args) && !fakes.claimDb.dropSeen) return base.spawn(cmd, args, opts);
     return toc(cmd, args, opts);
@@ -64,6 +65,7 @@ import * as envManager from '../../src/env/manager';
 import * as fleetReplication from '../../src/instance/fleetReplication';
 import * as dbLogin from '../../src/instance/dbLogin';
 import * as fleetBackup from '../../src/instance/fleetBackup';
+import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as maintenance from '../../src/instance/maintenance';
 import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, putBack } from '../../src/instance/keptData';
 import { damageTiming, prepareNewDatabase, readDamage } from '../../src/instance/setAside';
@@ -111,7 +113,7 @@ beforeEach(async () => {
   damageTiming.gapMs = 1;
   logText = `LOG:  starting PostgreSQL 16.4\n${PANIC}\nLOG:  database system is shut down\n`;
   exit = '1|false|';
-  Object.assign(h, { storeRows: metaRows('store-a'), storeFails: false, storeReads: 0 });
+  Object.assign(h, { storeRows: metaRows('store-a'), storeFails: false, storeReads: [], storeCode: 0, onStoreRead: null });
   await seedMain();
   answerDatabase();
   db.login = { ok: true, login: { inRecovery: false, canLogin: false, sessions: 0 } };
@@ -826,6 +828,68 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(stored().keptSets).toHaveLength(1);
   });
 
+  const asideOf = (volume: string) => `The volume ${volume} was set aside unchanged under Kept data, and the new database holds none of the bot's data: restore a dump into it before choosing Running, or put the kept data back`;
+
+  it('a refusal after the set-aside says why and what was switched, and nothing else', async () => {
+    fs.writeFileSync(MARKER(), JSON.stringify({ live: 'postgres', storeId: 'store-mine' }));
+    h.storeRows = metaRows('store-other');
+    expect((await restore({ setAside: true })).error).toBe(`The dump ${FILE} was not restored: it holds another store than the one this bot's data folder records. ${asideOf(oldVolume)}`);
+  });
+
+  it('is refused after the yes while a backup runs, and sets nothing aside', async () => {
+    expect(claimFleetBackupBusy('a')).toBe(true);
+    try {
+      expect(await restore({ setAside: true })).toMatchObject({ success: false, error: 'A backup operation is already in progress' });
+      expect(isFleetBackupBusy('a')).toBe(true);
+      expect(stored().fleetDb.volume).toBe(oldVolume);
+      expect(stored().keptSets).toBeUndefined();
+    } finally {
+      releaseFleetBackupBusy('a');
+    }
+  });
+
+  it('holds the backup slot while the volume is set aside and the new database is brought up', async () => {
+    const atStop: boolean[] = [];
+    const atUp: boolean[] = [];
+    docker.overrides.unshift({ match: (a) => { if (a[0] === 'stop') atStop.push(isFleetBackupBusy('a')); return false; }, answer: { ok: true } });
+    run.execOverrides.push({ match: (c) => { if (/ up -d/.test(c)) atUp.push(isFleetBackupBusy('a')); return false; }, answer: { ok: true } });
+    upFails();
+    expect((await restore({ setAside: true })).success).toBe(false);
+    expect([...new Set(atStop)]).toEqual([true]);
+    expect([...new Set(atUp)]).toEqual([true]);
+    expect(isFleetBackupBusy('a')).toBe(false);
+  });
+
+  it('a new database that keeps restarting is not offered for a second set-aside', async () => {
+    const first = oldVolume;
+    const order = maintenance.runOrderInOp;
+    vi.spyOn(maintenance, 'runOrderInOp').mockImplementation(async (...a) => {
+      const r = await order(...a);
+      oldVolume = stored().fleetDb.volume;
+      run.volumes[oldVolume] = 'exists';
+      return r;
+    });
+    const r = await restore({ setAside: true });
+    expect(oldVolume).not.toBe(first);
+    expect(r.success).toBe(false);
+    expect(r.confirm).toBeUndefined();
+    expect(r.error).toBe(`The database keeps restarting, so nothing was restored. ${asideOf(first)}`);
+    expect(stored().keptSets).toHaveLength(1);
+  });
+
+  it('the answer beside the question says why nothing was restored and that nothing was changed', async () => {
+    const r = await restore();
+    expect(r.confirm?.kind).toBe('set-aside');
+    expect(r.error).toBe('The database keeps restarting, so nothing was restored. Nothing was changed');
+  });
+
+  it('a Start is no longer refused while the question is prepared', async () => {
+    const holds: unknown[] = [];
+    docker.overrides.unshift({ match: (a) => { if (a[0] === 'logs') holds.push(containerManager.databaseHoldRefusal('a', 'Start')); return false; }, answer: { ok: true } });
+    expect((await restore()).confirm?.kind).toBe('set-aside');
+    expect(holds).toEqual([null]);
+  });
+
   it('a secret in the question about a dump of another store and in its cancel is replaced', async () => {
     envManager.setEnvVars('a', { API_TOKEN: oldVolume });
     fs.writeFileSync(MARKER(), JSON.stringify({ live: 'postgres', storeId: 'store-mine' }));
@@ -1463,6 +1527,35 @@ describe('NM89 H8: a dump of another install', () => {
       expect(stored().fleetRestoreError.text).toContain('Bot b');
     });
 
+    it('names both bots when neither id could be cleared', async () => {
+      run.beforeRename = (_f, to) => { if (to.endsWith('.backend.json')) throw new Error('EACCES: permission denied'); };
+      const r = await restore({ otherStore: true });
+      run.beforeRename = null;
+      const unclear = (who: string, file: string) => `the store id ${who} recorded could not be cleared (${file} could not be written (EACCES: permission denied)), so ${who} refuses the restored database until a restore clears it`;
+      expect(r.success).toBe(false);
+      expect(r.error).toContain(`The dump ${FILE} was restored, but ${unclear('the bot', MARKER())}; ${unclear('Bot b', MARKER_B())}. The bot stays off, and Running is refused`);
+    });
+
+    it('the log names each bot whose store id was cleared', async () => {
+      expect((await restore({ otherStore: true })).success).toBe(true);
+      for (const who of ['Bot a', 'Bot b']) {
+        expect(vi.mocked(console.log)).toHaveBeenCalledWith(`[FleetBackup] Restore of ${FILE} on ${CONTAINER}: the store id ${who} recorded was cleared; it takes the restored store at its next start`);
+      }
+    });
+
+    it('an operation on the second bot is named also while the backup slot of this one is taken', async () => {
+      let end = () => {};
+      const op = containerManager.withExternalBotOp('b', 'update', () => new Promise<void>((r) => { end = r; }));
+      expect(claimFleetBackupBusy('a')).toBe(true);
+      try {
+        expect((await restore()).error).toBe("Operation 'update' is running on Bot b, which shares this database; wait for it before restoring a dump (nothing was changed)");
+      } finally {
+        releaseFleetBackupBusy('a');
+        end();
+        await op;
+      }
+    });
+
     it('an unreadable record of the second bot refuses the restore by name', async () => {
       fs.writeFileSync(MARKER_B(), '{ broken');
       const r = await restore({ otherStore: true });
@@ -1517,6 +1610,79 @@ describe('NM89 H8: a dump of another install', () => {
         + `Restoring it replaces everything in this bot's database${shared} with what the dump holds. `
         + `After the restore the manager clears ${cleared}, so that the restored store is taken at the next start; without that the database is refused.`,
     });
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('Run the main here again restores a dump of another store without a question', async () => {
+    h.storeRows = metaRows('store-other');
+    const r: any = await containerManager.withExternalBotOp('a', 'run-again', () => fleetBackup.restoreUnderLane('a', FILE, 'run-again'));
+    expect(r.error).toBeUndefined();
+    expect(r.confirm).toBeUndefined();
+    expect(r.success).toBe(true);
+    expect(claimDb.dropSeen).toBe(true);
+    expect(h.storeReads).toEqual([]);
+    expect(marker()).toEqual(FULL);
+  });
+
+  it('an unreadable record of this bot refuses the restore and calls it this bot', async () => {
+    fs.writeFileSync(MARKER(), 'null');
+    expect((await restore()).error).toBe(`The manager can't confirm that the dump is a backup of this bot, so the restore was refused, and nothing was changed: ${MARKER()} could not be read (it does not hold a JSON object)`);
+  });
+
+  it('reads the store id in the dump once for two bots on the database', async () => {
+    share('b');
+    h.storeRows = metaRows('store-other');
+    expect((await restore()).confirm?.text).toContain('the data folders of this bot and of Bot b record');
+    expect(h.storeReads).toHaveLength(1);
+  });
+
+  it('reads the store id from the data of the one table, with a time limit', async () => {
+    h.storeRows = metaRows('store-other');
+    await restore();
+    expect(h.storeReads).toEqual([['exec', '-i', CONTAINER, 'timeout', '-s', 'KILL', '600', 'pg_restore', '--data-only', '-n', 'smdb_data', '-t', 'meta', '-f', '-']]);
+  });
+
+  it('a read of the store id that runs past its limit refuses with that reason', async () => {
+    h.storeCode = 137;
+    h.onStoreRead = () => {
+      const real = Date.now;
+      vi.spyOn(Date, 'now').mockImplementation(() => real() + 600_000);
+    };
+    expect((await restore()).error).toBe(`The dump ${FILE} could not be read, so the restore was refused, and nothing was changed: reading its store id took more than 10 minutes`);
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('a dump pg_restore cannot read for its store id refuses by the name of the dump', async () => {
+    h.storeFails = true;
+    expect((await restore()).error).toBe(`The dump ${FILE} could not be read, so the restore was refused, and nothing was changed: pg_restore exited with code 1: pg_restore: error: could not read from input file`);
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it.each([
+    ['this bot', true, [], "this bot's data folder"],
+    ['one other bot', false, ['b'], 'the data folder of Bot b'],
+    ['two other bots', false, ['b', 'c'], 'the data folder of Bot b, Bot c'],
+  ] as Array<[string, boolean, string[], string]>)('the refusal of a dump of another store names the data folder of %s', async (_name, own, others, whose) => {
+    if (!own) fs.writeFileSync(MARKER(), JSON.stringify({ ...FULL, storeId: null }));
+    others.forEach(share);
+    h.storeRows = metaRows('store-other');
+    const r = await restore();
+    expect(r.success).toBe(false);
+    expect(r.error).toBe(`The dump ${FILE} was not restored, and nothing was changed: it holds another store than the one ${whose} records`);
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('docker does not answer for one bot after another was stopped and did not start again', async () => {
+    share('b');
+    share('c');
+    h.storeRows = metaRows('store-mine');
+    vi.mocked(containerManager.runningInstanceContainers).mockImplementation(async (id: string) => (id === 'c' ? null : id === 'b' ? ['botb-app'] : []));
+    vi.spyOn(containerManager, 'stopBot').mockResolvedValue({ success: true } as any);
+    vi.spyOn(containerManager, 'startBot').mockResolvedValue({ success: false, error: 'no such image' } as any);
+    const r = await restore();
+    expect(r.success).toBe(false);
+    expect(r.error).toBe('Docker could not say whether instance Bot c is running, so the restore was refused; these instances were stopped and could not be restarted: Bot b (start them by hand)');
+    expect(r.steps.stopped).toEqual(['b']);
     expect(claimDb.dropSeen).toBe(false);
   });
 

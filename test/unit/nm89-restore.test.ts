@@ -678,6 +678,56 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(r.error).toBe(notReady(KEPT_TEXT.nUpMount(['volume other'], stored().fleetDb.volume) + KEPT_TEXT.nUpStopped(CONTAINER, false, true)));
   });
 
+  const lastGeneration = (generation: number) => patchRegistry('a', { fleetDb: { ...stored().fleetDb, switchNotice: { generation, machine: 'm', since: null, state: 'not-owed' } } });
+  const raisesGeneration = (input: string) => /INSERT INTO smdb_manager\.generation AS g/.test(input);
+
+  it.each([
+    ['the roles of the new database cannot be set up', () => { db.roles = { ok: false, cls: 'other', error: 'the role smdb is not a plain login' }; },
+      'its roles could not be set up (the role smdb is not a plain login)'],
+    ['the new database is a live copy in recovery', () => { db.roles = { ok: false, cls: 'in-recovery' }; },
+      'its roles could not be set up (the database is a live copy in recovery)'],
+    ['the checksums of the new database cannot be read', () => { db.checksums = { ok: false, stderr: 'psql: error: connection to server on socket failed' }; },
+      "the manager can't confirm that it has data checksums on (psql: error: connection to server on socket failed)"],
+    ['the new database has no checksums', () => { db.checksums = { ok: true, stdout: 'off\n' }; },
+      'it does not have data checksums on, so it was not made from an empty volume by this restore'],
+    ['the last generation cannot be written into the new database', () => {
+      lastGeneration(5);
+      const answered = run.psql!;
+      run.psql = c => (raisesGeneration(c.input) ? { code: 1, stderr: 'ERROR:  permission denied for schema smdb_manager' } : answered(c));
+    }, 'its generation could not be raised to the last one recorded (ERROR:  permission denied for schema smdb_manager)'],
+    ['the login of the bot cannot be blocked in the new database', () => { vi.mocked(dbLogin.blockBotLogin).mockResolvedValueOnce({ ok: false, cls: 'other', error: 'permission denied' } as any); },
+      "the bot's Off is not confirmed on it (The bot is stopped, but Off is not confirmed: the database login could not be blocked (permission denied), so any other process of this bot can still log in to the database. Choose Off again to retry.)"],
+    ['a step on the new database throws', () => { vi.mocked(fleetReplication.provisionManagedRoles).mockRejectedValue(new Error('the connection was cut')); },
+      'an unexpected error (the connection was cut)'],
+  ] as Array<[string, () => void, string]>)('stops before the drop and says why when %s', async (_name, setup, why) => {
+    setup();
+    expect((await restore({ setAside: true })).error).toBe(notReady(why));
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('a last generation of 1 is not written into the new database', async () => {
+    lastGeneration(1);
+    claimDb.fail = 'toc';
+    expect((await restore({ setAside: true })).error).toContain('could not be read');
+    expect(run.psqlCalls.filter(c => c.login === 'dbm_meta' && raisesGeneration(c.input))).toEqual([]);
+  });
+
+  it('a restore that goes on after the set-aside stops when docker does not say whether the bot runs', async () => {
+    upFails();
+    await restore({ setAside: true });
+    run.execOverrides.length = 0;
+    app.a = null;
+    expect((await restore()).error).toBe(notReady("the bot's Off could not be confirmed on it (Docker did not say whether the bot is running, so nothing was changed; retry in a moment)"));
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('without the yes nothing is set aside', async () => {
+    expect(await prepareNewDatabase('a', FILE, false, 'restore')).toBeNull();
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
+    expect(docker.calls.filter(a => a[0] === 'stop')).toEqual([]);
+  });
+
   const standsAside = (text: string) => {
     expect(text).not.toMatch(/nothing was changed/i);
     expect(text).toContain(oldVolume);
@@ -887,7 +937,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
         const dismissed = fleetBackup.dismissShownRestoreNotice('a', at).error!;
         up = false;
         const notReady = (await next()).error;
-        expect(notReady).toContain('no space left on device');
+        expect(notReady).toBe(`The volume ${oldVolume} was set aside and is no longer under Kept data, and the new database is not ready: it did not start (Error: no space left on device). No backup was changed and nothing was restored. Restore a dump again to go on; until then Running is refused`);
         up = true;
         claimDb.fail = 'toc';
         const refused = (await next()).error;
@@ -1347,6 +1397,44 @@ describe('NM89 H8: a dump of another install', () => {
     const s = await restore({ otherStore: true });
     expect(s.success).toBe(false);
     expect(s.error).toContain('could not read from input file');
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('a record that exists and cannot be read refuses the restore', async () => {
+    fs.rmSync(MARKER());
+    fs.mkdirSync(MARKER());
+    h.storeRows = metaRows('store-other');
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(`${MARKER()} could not be read (EISDIR`);
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it.each(['null', '5', '["store-mine"]'])('a record that holds %s and no JSON object refuses the restore', async (text) => {
+    fs.writeFileSync(MARKER(), text);
+    h.storeRows = metaRows('store-other');
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(`${MARKER()} could not be read (it does not hold a JSON object)`);
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('a record that names the earlier store again after the write is a restore that did not finish', async () => {
+    h.storeRows = metaRows('store-other');
+    run.afterRename = (_f, to) => { if (to === MARKER()) fs.writeFileSync(MARKER(), JSON.stringify(FULL)); };
+    const r = await restore({ otherStore: true });
+    run.afterRename = null;
+    const said = `the store id the bot recorded could not be cleared (${MARKER()} still records the earlier store after the write), so the bot refuses the restored database until a restore clears it`;
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(said);
+    expect(stored().fleetRestoreError.text).toContain(said);
+  });
+
+  it.each(['b', 'f', 'n', 'r', 't', 'v'])('a dump whose store id holds the control character of the COPY escape %s refuses the restore', async (c) => {
+    h.storeRows = metaRows(`store\\${c}mine`);
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('its store id could not be read');
     expect(claimDb.dropSeen).toBe(false);
   });
 });

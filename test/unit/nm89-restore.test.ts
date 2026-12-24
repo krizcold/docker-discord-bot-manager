@@ -437,7 +437,108 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     const r = await restore({ setAside: true });
     expect(r.success).toBe(false);
     expect(r.confirm).toBeUndefined();
+    expect(r.error).toBe(`The manager can't confirm that the volume ${oldVolume} is damaged, so it was not set aside. Its container runs; after a power cut a database can take minutes to accept connections, so wait a few minutes and try again; nothing was changed`);
     expect(stored().fleetDb.volume).toBe(oldVolume);
+  });
+
+  const readNow = () => readDamage({ containerName: CONTAINER, volume: oldVolume });
+  const readsOfDocker = () => h.execs.filter(c => c.args.join(' ').includes('.RestartCount')).length;
+
+  it('white space at the end of a log line is not in the reason', async () => {
+    logText = `LOG:  starting PostgreSQL 16.4\n${PANIC} \r\n`;
+    expect(await readNow()).toEqual({ damaged: true, reason: PANIC });
+  });
+
+  it('a full disk is named when the start wrote other lines beside it', async () => {
+    logText = 'LOG:  starting PostgreSQL 16.4\nPANIC:  could not write to file "pg_wal/xlogtemp.29": No space left on device\n';
+    expect(await readNow()).toEqual({ damaged: false, why: 'The disk is full; free space on it, then try again' });
+  });
+
+  it.each([
+    ['has text before the restart count', 'x3|1|false|'],
+    ['has a second line', '3|128|false|first line\nsecond line'],
+  ])('an answer of docker that %s proves nothing', async (_name, answer) => {
+    docker.overrides.unshift({ match: a => a[0] === 'inspect' && a.join(' ').includes('.RestartCount'), answer: { ok: true, stdout: `${answer}\n` } });
+    expect(await readNow()).toEqual({ damaged: false });
+  });
+
+  it('offers after twelve restarts too', async () => {
+    restarts = 12;
+    expect((await restore()).confirm?.kind).toBe('set-aside');
+  });
+
+  it('a database that runs at the first read is read again, and its end is seen', async () => {
+    let states = 0;
+    docker.overrides.unshift({ match: a => a[0] === 'inspect' && a.join(' ').includes('.State.Restarting'), answer: () => ({ ok: true, stdout: `true ${++states > 1}\n` }) });
+    expect(await readNow()).toEqual({ damaged: true, reason: PANIC });
+    expect(readsOfDocker()).toBe(2);
+  });
+
+  it('a database that goes on running is read ten times', async () => {
+    replaying = true;
+    logText = 'LOG:  starting PostgreSQL 16.4\n';
+    await readNow();
+    expect(readsOfDocker()).toBe(10);
+  });
+
+  it('a running database whose log holds two failed starts is read once', async () => {
+    replaying = true;
+    logText = `${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}`;
+    expect(await readNow()).toEqual({ damaged: true, reason: PANIC });
+    expect(readsOfDocker()).toBe(1);
+  });
+
+  it('claims nothing when docker does not say how the container is', async () => {
+    docker.overrides.unshift({ match: a => a[0] === 'inspect' && a.join(' ').includes('.State.Restarting'), answer: { ok: false, stderr: 'Cannot connect to the Docker daemon' } });
+    expect(await readNow()).toEqual({ damaged: false });
+  });
+
+  it('an old error in the log proves nothing after a clean stop', async () => {
+    exit = '0|false|';
+    expect(await readNow()).toEqual({ damaged: false });
+  });
+
+  it.each(['absent', 'unknown'] as const)('claims nothing about a volume that docker reports as %s', async (state) => {
+    run.volumes[oldVolume] = state;
+    expect(await readNow()).toEqual({ damaged: false });
+  });
+
+  it('the time stamp in front of the error is not in the reason', async () => {
+    logText = `LOG:  starting PostgreSQL 16.4\n2026-12-20 04:00:05.123 UTC [1] ${PANIC}\n`;
+    expect(await readNow()).toEqual({ damaged: true, reason: PANIC });
+  });
+
+  it('a log line with a carriage return inside is given whole', async () => {
+    logText = `LOG:  starting PostgreSQL 16.4\nstartup\rcheck ${PANIC}\n`;
+    expect(await readNow()).toEqual({ damaged: true, reason: `startup\rcheck ${PANIC}` });
+  });
+
+  it('the reason has 300 characters at most', async () => {
+    const line = `${PANIC} ${'x'.repeat(400)}`;
+    logText = `LOG:  starting PostgreSQL 16.4\n${line}\n`;
+    expect(await readNow()).toEqual({ damaged: true, reason: line.slice(0, 300) });
+  });
+
+  const RETIRING = '2026-12-20T03:00:00.000Z';
+  it.each([
+    ['an Update of the bot did not finish', () => patchRegistry('a', { lane: { op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-20T03:00:00.000Z', interrupted: true } }), 'Its update did not finish; finish it first; nothing was changed'],
+    ['the removal of its database did not finish', () => patchRegistry('a', { fleetDb: { ...stored().fleetDb, retiringAt: RETIRING } }), `${containerManager.unfinishedRetireRefusal(RETIRING)}; nothing was changed`],
+    ['docker does not say whether the bot runs', () => { app.a = null; }, 'Docker did not say whether the bot is running; nothing was changed; try again in a moment'],
+  ])('no set-aside when %s', async (_name, setup, why) => {
+    setup();
+    const r = await restore();
+    expect(r.confirm).toBeUndefined();
+    expect(r.error).toBe(`The database keeps restarting, so nothing was restored. The database ends with this error at every start: ${PANIC}. ${why}`);
+    expect((await restore({ setAside: true })).error).toBe(why);
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
+  });
+
+  it('no set-aside when the Database URL names another database', async () => {
+    envManager.setEnvVars('a', { DATA_BACKEND_URL: envManager.getEnvVars('a').DATA_BACKEND_URL.replace(CONTAINER, 'other-postgres') });
+    expect((await restore({ setAside: true })).error).toBe(KEPT_TEXT.aUrlOther('other-postgres', CONTAINER));
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
   });
 
   const standsAside = (text: string) => {

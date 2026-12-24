@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The wait for a database server on a clock the test moves, and the functions of dbImagePin.ts that change a compose
-// or write a line, called directly. A docker call that gets no answer takes its whole time limit.
+// or write a line, called directly, with dockerClient.ts's removal of named services. A docker call that gets no answer
+// takes its whole time limit.
 const h = vi.hoisted(() => ({ now: 0, limits: [] as number[], pauses: [] as number[], answers: false }));
 
 vi.mock('child_process', async (importOriginal) => {
@@ -15,6 +16,7 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...mod, default: mod };
 });
 
+import * as dockerClient from '../../src/docker/dockerClient';
 import * as dbPin from '../../src/instance/dbImagePin';
 
 describe('NM109 the wait for a database server', () => {
@@ -108,5 +110,19 @@ describe('NM109 the definition version label', () => {
     const svc = { labels: 'x' };
     dbPin.setDefinitionLabel(svc, 1);
     expect(svc.labels).toEqual({ 'dbm.definition-version': '1' });
+  });
+});
+
+describe('NM111 the removal of named services of a compose project', () => {
+  beforeEach(() => { Object.assign(h, { limits: [], answers: false }); });
+
+  it('with no service named, docker is not asked, since it would remove every service of the project', async () => {
+    await expect(dockerClient.composeRemoveServices('/x/compose.yml', 'b1', [])).resolves.toBeUndefined();
+    expect(h.limits).toEqual([]);
+  });
+
+  it('docker has three minutes to stop and remove the named services', async () => {
+    await expect(dockerClient.composeRemoveServices('/x/compose.yml', 'b1', ['app'])).rejects.toThrow('no response');
+    expect(h.limits).toEqual([180_000]);
   });
 });

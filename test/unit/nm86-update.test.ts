@@ -1013,6 +1013,29 @@ describe('NM86 6. an Update of a bot that is down', () => {
   }, 40_000);
 });
 
+it('NM111: on CasaOS, a start whose app waits for a condition fails when the app ends right after it', async () => {
+  h.mode = 'casaos';
+  fake.health.cache = 'late';
+  repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n    depends_on:\n      cache:\n        condition: service_healthy\n  cache:\n    image: redis:7\n');
+  await runningBot(false);
+  for (const c of Object.values(fake.containers)) c.state = 'exited';
+  h.onVerify = () => ['b1-app-1: exited (Exited (1) 1 second ago)'];
+  expect(await containerManager.startBot('b1')).toMatchObject({
+    success: false,
+    error: "Error: Failed to deploy via docker compose: docker compose up exited 0 but containers aren't running: b1-app-1: exited (Exited (1) 1 second ago)",
+  });
+}, 40_000);
+
+it('NM111: on CasaOS, a Restart whose app ends right after its start fails and names the container', async () => {
+  h.mode = 'casaos';
+  await runningBot(false);
+  h.onVerify = () => ['b1-app-1: exited (Exited (1) 2 seconds ago)'];
+  expect(await containerManager.restartBot('b1')).toMatchObject({
+    success: false,
+    error: expect.stringContaining("Failed to deploy via docker compose: docker compose up exited 0 but containers aren't running: b1-app-1: exited (Exited (1) 2 seconds ago)"),
+  });
+}, 40_000);
+
 describe('NM86 Stop during an Update', () => {
   const BUSY = /Operation 'update' is already in progress/;
   it.each(['build', 'start', 'check'] as const)('during the %s: Stop is refused, and the Update ends as it would have', async (step) => {

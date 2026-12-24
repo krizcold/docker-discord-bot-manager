@@ -109,6 +109,19 @@ async function runningBot(key = 'fleet-postgres-replica'): Promise<void> {
   fake.images['postgres:16-alpine'] = { id: 'sha256:new', digests: [`postgres@sha256:${DIGEST_E}`] };
 }
 
+/** A bot whose generated compose holds a mongo database that no record names, built and started; answers the container's name. */
+async function mongoBot(): Promise<string> {
+  fs.rmSync(path.join(h.repo, 'docker-compose.yml'));
+  fs.writeFileSync(path.join(h.repo, 'package.json'), JSON.stringify({ name: 'g', dependencies: { mongodb: '6.0.0' } }));
+  writeBot({ fleetDb: undefined, envVars: {}, sourceUrl: 'https://github.com/x/generated-bot' });
+  envManager.setEnvVars('b1', {});
+  fake.images['mongo:7'] = { id: 'sha256:m1', digests: [] };
+  expect((await containerManager.buildBot('b1')).success).toBe(true);
+  expect(services().mongo).toMatchObject({ image: 'mongo:7', labels: { 'managed-by': 'discord-bot-manager', 'service-type': 'database', 'dbm.definition-version': '1' } });
+  expect((await containerManager.startBot('b1')).success).toBe(true);
+  return services().mongo.container_name;
+}
+
 /** The app's services, the database's left out: the app service, and on CasaOS its status page too. */
 const appKey = () => {
   const keys = Object.keys(services()).filter(k => services()[k].container_name !== DB);
@@ -194,15 +207,7 @@ describe('NM72 the lanes that stay as they were', () => {
   }, 30_000);
 
   it('a database the generated compose holds (mongo here) is kept and pinned by its own repository', async () => {
-    fs.rmSync(path.join(h.repo, 'docker-compose.yml'));
-    fs.writeFileSync(path.join(h.repo, 'package.json'), JSON.stringify({ name: 'g', dependencies: { mongodb: '6.0.0' } }));
-    writeBot({ fleetDb: undefined, envVars: {}, sourceUrl: 'https://github.com/x/generated-bot' });
-    envManager.setEnvVars('b1', {});
-    fake.images['mongo:7'] = { id: 'sha256:m1', digests: [] };
-    expect((await containerManager.buildBot('b1')).success).toBe(true);
-    expect(services().mongo).toMatchObject({ image: 'mongo:7', labels: { 'managed-by': 'discord-bot-manager', 'service-type': 'database', 'dbm.definition-version': '1' } });
-    const name = services().mongo.container_name;
-    expect((await containerManager.startBot('b1')).success).toBe(true);
+    const name = await mongoBot();
     fake.images.m1 = { id: 'sha256:m1', digests: [`mongo@sha256:${DIGEST_D}`] };
     fake.images['mongo:7'] = { id: 'sha256:m2', digests: [`mongo@sha256:${DIGEST_E}`] };
     const db = { ...fake.containers[name] };
@@ -279,6 +284,110 @@ describe('NM100 what the bot log says of a Restart', () => {
     expect((await containerManager.restartBot('b1')).success).toBe(true);
     expect(texts()).toContain('[Compose] Network b1_default Removed');
   }, 30_000);
+
+  it("NM111: compose's output of the start reaches the log", async () => {
+    await runningBot('fleet-postgres');
+    prints('up', 'Container b1-app Started');
+    const texts = logged();
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(texts()).toContain('[Compose] Container b1-app Started');
+  }, 30_000);
+});
+
+describe('NM111 a Restart that keeps the database asks docker whether the app still runs', () => {
+  it('an app that still runs after its removal stops the Restart, which counts its containers and starts nothing', async () => {
+    await runningBot('fleet-postgres');
+    fake.extra = (cmd, args) => {
+      if (cmd !== 'docker') return undefined;
+      if (args[0] === 'compose' && args.includes('rm')) return { code: 0, out: '', err: '' };
+      if (args[0] === 'ps' && args.includes('label=com.docker.compose.service=app')) return { code: 0, out: 'aaa111\n \nbbb222\n', err: '' };
+      return undefined;
+    };
+    const from = fake.calls.length;
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: false, error: 'The stop failed: 2 containers of the project still run' });
+    expect(composeCalls(from, 'up')).toEqual([]);
+  }, 30_000);
+
+  it('the question has a limit of 10 seconds', async () => {
+    await runningBot('fleet-postgres');
+    fake.limits = [];
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    const asked = fake.limits.filter(l => l.call.startsWith('ps -q') && l.call.includes('service=app'));
+    expect([...new Set(asked.map(l => l.timeout))]).toEqual([10_000]);
+  }, 30_000);
+});
+
+describe('NM111 the definition version of a database no record names', () => {
+  const LONG = 'mongod --setParameter diagnosticDataCollectionEnabled=false --setParameter logLevel=0 --quiet';
+  const VERSION = 'dbm.definition-version';
+  const forced = (from: number) => composeCalls(from, 'up').filter(c => c.includes('--force-recreate'));
+  /** Sets or removes the label, and gives the service a command longer than the width YAML folds at. */
+  const editMongo = (version?: string) => {
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    if (version === undefined) delete c.services.mongo.labels[VERSION];
+    else c.services.mongo.labels[VERSION] = version;
+    c.services.mongo.command = LONG;
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+  };
+
+  it('one without the label gets it with no restart, and a long command stays on one line', async () => {
+    const name = await mongoBot();
+    editMongo();
+    const db = { ...fake.containers[name] };
+    const from = fake.calls.length;
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(services().mongo.labels[VERSION]).toBe('1');
+    expect(fs.readFileSync(composeFile(), 'utf-8')).toContain(`command: ${LONG}\n`);
+    expect(forced(from)).toEqual([]);
+    expect(fake.containers[name]).toEqual(db);
+  }, 30_000);
+
+  it('one with an older version is recreated once, the log says why, and the label is brought up to date', async () => {
+    const name = await mongoBot();
+    editMongo('0');
+    const log = vi.spyOn(containerManager.getBotLogCollector('b1'), 'addLog');
+    log.mockClear();
+    let from = fake.calls.length;
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(forced(from)).toEqual(['up -d --no-deps --force-recreate mongo']);
+    expect(log.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[Database] Restarting the database container'))).toEqual([
+      `[Database] Restarting the database container ${name} to apply the manager's database settings changed in this release; the bots that use it lose their connection until it answers`,
+    ]);
+    expect(services().mongo.labels[VERSION]).toBe('1');
+    expect(fs.readFileSync(composeFile(), 'utf-8')).toContain(`command: ${LONG}\n`);
+    from = fake.calls.length;
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(forced(from)).toEqual([]);
+  }, 30_000);
+});
+
+describe('NM111 which database services a start pins', () => {
+  it.each(['docker', 'casaos'] as const)('a database the Restart keeps stays on its tag in the file and in the record (%s mode)', async (mode) => {
+    h.mode = mode;
+    await runningBot('fleet-postgres');
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(services()['fleet-postgres'].image).toBe('postgres:16-alpine');
+    expect(stored().fleetDb.image).toBeUndefined();
+  }, 30_000);
+
+  it('a database the start creates is pinned to the digest its tag names, in the file and in the record', async () => {
+    await runningBot('fleet-postgres');
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    expect((await containerManager.startBot('b1')).success).toBe(true);
+    expect(services()['fleet-postgres'].image).toBe(`postgres@sha256:${DIGEST_E}`);
+    expect(stored().fleetDb.image).toBe(`postgres@sha256:${DIGEST_E}`);
+  }, 30_000);
+
+  it('a service labelled as a database whose image is of no database engine keeps its tag and is started', async () => {
+    await runningBot('fleet-postgres');
+    fake.images['redis:7'] = { id: 'sha256:r1', digests: [`redis@sha256:${DIGEST_D}`] };
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    c.services.store = { image: 'redis:7', container_name: 'b1-store', labels: { 'managed-by': 'discord-bot-manager', 'service-type': 'database' } };
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
+    expect(services().store.image).toBe('redis:7');
+    expect(fake.containers['b1-store'].state).toBe('running');
+  }, 30_000);
 });
 
 // A file mode says nothing on Windows.
@@ -289,4 +398,26 @@ it.skipIf(process.platform === 'win32')('NM100: a start of a docker-image bot ma
   fs.chmodSync(composeFile(), 0o644);
   expect((await containerManager.startBot('b1')).success).toBe(true);
   expect(fs.statSync(composeFile()).mode & 0o777).toBe(0o600);
+}, 30_000);
+
+it.skipIf(process.platform === 'win32')('NM111: a start of a git bot makes its compose readable by the manager account only', async () => {
+  writeBot({ fleetDb: undefined, envVars: {} });
+  envManager.setEnvVars('b1', { DATA_BACKEND: 'file' });
+  expect((await containerManager.buildBot('b1')).success).toBe(true);
+  fs.chmodSync(composeFile(), 0o644);
+  expect((await containerManager.startBot('b1')).success).toBe(true);
+  expect(fs.statSync(composeFile()).mode & 0o777).toBe(0o600);
+}, 30_000);
+
+it.skipIf(process.platform === 'win32')('NM111: a CasaOS start of a docker-image bot leaves the mode of the CasaOS compose as it was', async () => {
+  h.mode = 'casaos';
+  writeBot({ sourceType: 'docker-image', imageRef: 'example/bot:1', fleetDb: undefined, envVars: {} });
+  envManager.setEnvVars('b1', { DATA_BACKEND: 'file' });
+  const body = YAML.stringify({ services: { app: { image: 'example/bot:1' } } });
+  fs.writeFileSync(path.join(h.dir, 'bots', 'b1', 'docker-compose.yml'), body);
+  fs.mkdirSync(path.dirname(composeFile()), { recursive: true });
+  fs.writeFileSync(composeFile(), body);
+  fs.chmodSync(composeFile(), 0o644);
+  expect((await containerManager.startBot('b1')).success).toBe(true);
+  expect(fs.statSync(composeFile()).mode & 0o777).toBe(0o644);
 }, 30_000);

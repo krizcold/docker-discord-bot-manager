@@ -330,6 +330,50 @@ describe('NM109 what docker says about a database container and its image', () =
   });
 });
 
+describe('NM111 the image written into the deployed compose', () => {
+  const NO_SERVICE = { error: `the deployed compose has no service for ${DB}` };
+  const write = () => containerManager.setDeployedServiceImage('b1', DB, E_REF);
+  const text = () => fs.readFileSync(composeFile(), 'utf-8');
+  const editServices = (fn: (services: Record<string, any>) => Record<string, any>) => {
+    const c = YAML.parse(text());
+    c.services = fn(c.services);
+    fs.writeFileSync(composeFile(), YAML.stringify(c, { lineWidth: 0 }));
+  };
+
+  it('an empty compose is answered as one with no service for the database', () => {
+    fs.writeFileSync(composeFile(), '');
+    expect(write()).toEqual(NO_SERVICE);
+  });
+
+  it('a service with no body before the database is passed over', () => {
+    editServices(({ 'fleet-postgres': db, ...rest }) => ({ ...rest, side: null, 'fleet-postgres': db }));
+    expect(write()).toMatchObject({ appName: 'b1', service: 'fleet-postgres' });
+    expect(services()['fleet-postgres'].image).toBe(E_REF);
+  });
+
+  it.each(['fleet-postgres;id', '$(id)fleet-postgres'])('a database service under the key %s, which holds shell characters, is refused and the file is left as it is', (key) => {
+    editServices(({ 'fleet-postgres': db, ...rest }) => ({ ...rest, [key]: db }));
+    const before = text();
+    expect(write()).toEqual(NO_SERVICE);
+    expect(text()).toBe(before);
+  });
+
+  it('a long text elsewhere in the file stays on one line', () => {
+    const long = Array.from({ length: 30 }, (_, i) => `word${i}`).join(' ');
+    editServices(s => ({ ...s, side: { image: 'busybox', command: long } }));
+    expect(write()).toMatchObject({ service: 'fleet-postgres' });
+    expect(text()).toContain(`command: ${long}\n`);
+    expect(services()['fleet-postgres'].image).toBe(E_REF);
+  });
+
+  it('a file that names the image already is not written again', () => {
+    expect(write()).toMatchObject({ service: 'fleet-postgres' });
+    fs.utimesSync(composeFile(), 1_000_000, 1_000_000);
+    expect(write()).toMatchObject({ service: 'fleet-postgres' });
+    expect(fs.statSync(composeFile()).mtimeMs).toBe(1_000_000_000);
+  });
+});
+
 describe('NM110 what the image step refuses, and the bots its question names', () => {
   const REPLICA = 'b1-fleet-postgres-replica';
   const COPY = { containerName: REPLICA, volume: 'b1-fleet-postgres-replica-data', user: 'smdb', db: 'smdb', slot: 's1', primaryHost: 'main.invalid', primaryPort: 5432, certHost: REPLICA, image: D_REF, definitionVersion: 1 };
@@ -389,6 +433,17 @@ describe('NM110 what the image step refuses, and the bots its question names', (
     fake.pullTo = { id: 'sha256:m2', digests: [M_E] };
     fake.versions['sha256:m2'] = '8.0.1';
     expect(await post({ service: 'mongo', confirm: true })).toEqual(refused('mongo:7 on this machine is MongoDB 8.0.1, which cannot open the data in the volume of b1-mongo; nothing was changed'));
+  }, 30_000);
+
+  it.each([
+    ['short', 'b1-mongo-data:/data/db'],
+    ['long', { type: 'volume', source: 'b1-mongo-data', target: '/data/db' }],
+  ])('NM111: a database service with its volume in the %s form has that volume named where the refusal names its data', async (_form, volume) => {
+    addMongo();
+    addService('mongo', { ...services().mongo, volumes: [volume] });
+    fake.pullTo = { id: 'sha256:m2', digests: [M_E] };
+    fake.versions['sha256:m2'] = '8.0.1';
+    expect(await post({ service: 'mongo', confirm: true })).toEqual(refused('mongo:7 on this machine is MongoDB 8.0.1, which cannot open the data in b1-mongo-data; nothing was changed'));
   }, 30_000);
 
   it('a bot that does not exist is answered with that reason', async () => {

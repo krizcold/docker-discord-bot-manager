@@ -440,6 +440,28 @@ describe('NM86 a service that has done its work', () => {
   }, 40_000);
 });
 
+it('NM111: on CasaOS, a start after a reboot that also owes the database a restart checks the project only once the app is up', async () => {
+  h.mode = 'casaos';
+  await runningBot();
+  const file = `${h.dir}/instances.json`;
+  const registry = JSON.parse(fs.readFileSync(file, 'utf-8'));
+  registry.instances.b1.fleetDb.restartOwed = 'the replication settings';
+  fs.writeFileSync(file, JSON.stringify(registry));
+  for (const c of Object.values(fake.containers)) c.state = 'exited';
+  h.realCheck = true;
+  const from = fake.calls.length;
+  expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+  expect(composeCalls(from, 'up').filter(c => c.includes('--force-recreate'))).toEqual(['up -d --no-deps --force-recreate fleet-postgres']);
+}, 40_000);
+
+it('NM111: an up of named services with no flags asks docker for those services alone', async () => {
+  await runningBot(false);
+  const from = fake.calls.length;
+  const r = await casaosApi.deployApp('b1', botCompose(), undefined, undefined, { services: ['app'] });
+  expect(composeCalls(from, 'up')).toEqual(['up -d app']);
+  expect(r).toEqual({ success: true });
+}, 40_000);
+
 describe('NM86 the limit on a CasaOS start', () => {
   it.each([['service_started', undefined], ['service_healthy', 30 * 60_000]] as const)('with %s every call has the limit %s', async (condition, limit) => {
     h.mode = 'casaos';

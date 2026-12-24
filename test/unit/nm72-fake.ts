@@ -13,7 +13,7 @@ type Image = { id: string; digests: string[]; named?: string[]; labels?: Record<
 
 export const fake = {
   calls: [] as string[],
-  /** The time limit given to each execFile with a callback, in order. */
+  /** The time limit given to each execFile with a callback and to each promisified exec, in order. */
   limits: [] as Array<{ call: string; timeout?: number }>,
   containers: {} as Record<string, Container>,
   images: {} as Record<string, Image>,
@@ -411,8 +411,10 @@ export function childProcessMock(real: typeof import('child_process')): Record<s
     setImmediate(() => done?.(r.err, r.out, r.err ? (r.err as any).stderr : ''));
     return new EventEmitter();
   };
-  exec[util.promisify.custom] = (cmd: string) => {
-    const r = run(fromShell(cmd));
+  exec[util.promisify.custom] = (cmd: string, opts?: { timeout?: number }) => {
+    const argv = fromShell(cmd);
+    fake.limits.push({ call: argv?.join(' ') ?? cmd, timeout: opts?.timeout });
+    const r = run(argv);
     return r.err ? Promise.reject(r.err) : Promise.resolve({ stdout: r.out, stderr: '' });
   };
   const execFileSync = (file: string, args: string[]) => {

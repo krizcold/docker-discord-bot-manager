@@ -291,6 +291,13 @@ describe('NM74 U sends the digest its question answered', () => {
     expect(f.calls.map((c) => c.body)).toEqual([{ which: 'main', confirm: true, only: digest }, { which: 'main', confirm: true }]);
   });
 
+  it('NM111: the confirmed update goes to the image route of the bot\'s database, and its answer comes back', async () => {
+    const f = fake().on('POST', '/api/bots/b1/database/image', ok({ success: true, restarted: true }));
+    const answer = await updateDbImage(f.client, 'b1', 'main');
+    expect(f.paths()).toEqual(['POST /api/bots/b1/database/image']);
+    expect(answer).toEqual({ ok: true, value: { success: true, restarted: true } });
+  });
+
   it('the question\'s Y on the Database screen sends the previewed to.image', async () => {
     const B = '/api/bots/b1';
     const digest = `postgres@sha256:${'e'.repeat(64)}`;

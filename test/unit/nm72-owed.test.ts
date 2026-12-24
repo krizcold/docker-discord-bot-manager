@@ -66,6 +66,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => {
 
 import * as fs from 'fs';
 import YAML from 'yaml';
+import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import { enableFleetReplication } from '../../src/instance/fleetReplication';
 import { restartLine } from '../../src/instance/dbImagePin';
@@ -336,5 +337,229 @@ describe('NM72 the owed restart', () => {
     expect((await containerManager.startBot(ID)).success).toBe(true);
     expect(composeCalls(from, 'up').filter(c => c.includes('--force-recreate'))).toEqual([]);
     expect(stored().fleetDb.restartOwed).toBeUndefined();
+  }, 30_000);
+});
+
+describe('NM111 what a rewritten database service holds, and what a database start pins, applies and logs', () => {
+  const TAG = 'postgres:16-alpine';
+  const REASON = 'the replication settings';
+  const FENCED = { fence: 'lane', retireRetry: true, handedOver: true };
+  const editServices = (fn: (services: Record<string, any>) => Record<string, any> | void) => {
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    c.services = fn(c.services) ?? c.services;
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+  };
+  const setImage = (image: unknown) => editServices(s => { s['fleet-postgres'].image = image; });
+  const record = () => containerManager.getBot(ID)!.fleetDb!;
+  /** The compose and the record name no digest, and the tag names a newer build than the one the container runs. */
+  const onTag = () => {
+    setImage(TAG);
+    setRecord({ image: undefined });
+    fake.images[TAG] = { id: 'sha256:new', digests: [E_REF] };
+  };
+  /** Docker shows the database container on its recorded volume, which the answer names. */
+  const showVolume = (): string => {
+    const volume = stored().fleetDb.volume;
+    const base = fake.extra;
+    fake.extra = (cmd, args, stdin) => {
+      if (cmd === 'docker' && args[0] === 'container' && args[1] === 'inspect' && args.some(a => a.includes('.Mounts'))) return { code: 0, out: `volume ${volume}\n`, err: '' };
+      return base?.(cmd, args, stdin);
+    };
+    return volume;
+  };
+
+  it.each([
+    ['the digest the file names when the record has none', D_REF, undefined],
+    ['the digest of the record when the file names the tag', TAG, D_REF],
+  ])('a rewritten database service gets %s', async (_name, inFile, inRecord) => {
+    await runningBot();
+    setImage(inFile);
+    expect(await containerManager.writeFleetDbService(ID, { ...record(), image: inRecord })).toEqual({ success: true });
+    expect(services()['fleet-postgres'].image).toBe(D_REF);
+  }, 30_000);
+
+  it('a rewritten database service whose image is not text gets the tag', async () => {
+    await runningBot();
+    setImage(16);
+    expect(await containerManager.writeFleetDbService(ID, { ...record(), image: undefined })).toEqual({ success: true });
+    expect(services()['fleet-postgres'].image).toBe(TAG);
+  }, 30_000);
+
+  it('the rewrite of the database service passes over a service with no body before it', async () => {
+    await runningBot();
+    editServices(({ 'fleet-postgres': db, ...rest }) => ({ ...rest, side: null, 'fleet-postgres': db }));
+    expect(await containerManager.writeFleetDbService(ID, record())).toEqual({ success: true });
+    expect(services()['fleet-postgres'].container_name).toBe(DB);
+    expect(services().side).toBeNull();
+  }, 30_000);
+
+  it("a database started on its tag for want of a digest is named in the manager's log and in the bot's log", async () => {
+    await runningBot();
+    onTag();
+    fake.images['sha256:old'] = { id: 'sha256:old', digests: [] };
+    fake.images[TAG] = { id: 'sha256:old', digests: [] };
+    fake.containers[DB].state = 'exited';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const log = logged();
+    expect(await containerManager.startFleetDbSidecar(ID)).toMatchObject({ success: true });
+    const line = `[Database] The image of ${DB} has no registry digest on this machine, so its database container is written with ${TAG} and is not pinned`;
+    expect(warn.mock.calls.map(c => c[0])).toContain(line);
+    expect(log).toHaveBeenCalledWith(line, 'warning');
+  }, 30_000);
+
+  it('a running database on its tag is left as it is by a start under a fence: nothing is pinned', async () => {
+    h.fenced = true;
+    await runningBot();
+    onTag();
+    const from = fake.calls.length;
+    expect(await containerManager.startFleetDbSidecar(ID, FENCED)).toEqual({ success: true, fence: 'files' });
+    expect(composeCalls(from, 'up')).toEqual(['up -d --no-recreate fleet-postgres']);
+    expect(services()['fleet-postgres'].image).toBe(TAG);
+    expect(stored().fleetDb.image).toBeUndefined();
+  }, 30_000);
+
+  it('a running database on its tag is pinned before a start under a fence that also creates it on its volume, and is not recreated', async () => {
+    h.fenced = true;
+    await runningBot();
+    onTag();
+    const dataVolume = showVolume();
+    const { created } = fake.containers[DB];
+    const from = fake.calls.length;
+    expect(await containerManager.startFleetDbSidecar(ID, { ...FENCED, dataVolume })).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual(['up --no-start fleet-postgres', 'up -d --no-recreate fleet-postgres']);
+    expect(fake.containers[DB]).toMatchObject({ imageId: 'sha256:old', state: 'running', created });
+    expect(services()['fleet-postgres'].image).toBe(D_REF);
+    expect(stored().fleetDb.image).toBe(D_REF);
+  }, 30_000);
+
+  it.each([
+    ['stays owed when the database was running', 'running', 'up -d --no-recreate fleet-postgres', REASON],
+    ['is met when the database was stopped', 'exited', 'up -d fleet-postgres', undefined],
+  ] as const)('an owed restart after a start under a fence %s', async (_name, state, up, left) => {
+    h.fenced = true;
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    fake.containers[DB].state = state;
+    const { created } = fake.containers[DB];
+    const from = fake.calls.length;
+    expect(await containerManager.startFleetDbSidecar(ID, FENCED)).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual([up]);
+    expect(fake.containers[DB]).toMatchObject({ state: 'running', created });
+    expect(stored().fleetDb.restartOwed).toBe(left);
+  }, 30_000);
+
+  it('an owed restart stays owed after a kept-data start of a database that was running', async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    const dataVolume = showVolume();
+    const { created } = fake.containers[DB];
+    expect(await containerManager.startFleetDbSidecar(ID, { dataVolume })).toMatchObject({ success: true });
+    expect(fake.containers[DB]).toMatchObject({ state: 'running', created });
+    expect(stored().fleetDb.restartOwed).toBe(REASON);
+  }, 30_000);
+
+  it('an owed restart recreates a stopped database container and says so in the bot log', async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    fake.containers[DB].state = 'exited';
+    const { created } = fake.containers[DB];
+    const log = logged();
+    const from = fake.calls.length;
+    expect(await containerManager.startFleetDbSidecar(ID)).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual(['up -d --force-recreate fleet-postgres']);
+    expect(restartLines(log)).toEqual([restartLine(DB, REASON)]);
+    expect(fake.containers[DB].state).toBe('running');
+    expect(fake.containers[DB].created).toBeGreaterThan(created);
+    expect(stored().fleetDb.restartOwed).toBeUndefined();
+  }, 30_000);
+
+  it('an owed restart of a database container that is gone creates it with the plain up and speaks of no restart', async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    delete fake.containers[DB];
+    const log = logged();
+    const from = fake.calls.length;
+    expect(await containerManager.startFleetDbSidecar(ID)).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual(['up -d fleet-postgres']);
+    expect(restartLines(log)).toEqual([]);
+    expect(fake.containers[DB].state).toBe('running');
+    expect(stored().fleetDb.restartOwed).toBeUndefined();
+  }, 30_000);
+
+  it("the restart line of a database start is in the manager's own log too", async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await containerManager.startFleetDbSidecar(ID)).toMatchObject({ success: true });
+    expect(out.mock.calls.map(c => c[0])).toContain(`[Database] Restarting the database container ${DB} to apply ${REASON}; the bots that use it lose their connection until it answers`);
+  }, 30_000);
+});
+
+describe('NM111 what a start of the bot writes, applies and logs for its database', () => {
+  const REASON = 'the replication settings';
+  const editDatabase = (fn: (svc: Record<string, any>) => void) => {
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    fn(c.services['fleet-postgres']);
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+  };
+
+  it('a Restart with nothing to change for the database succeeds while the compose cannot be written, and names what it did not apply', async () => {
+    await runningBot();
+    const write = storeFile.writeFileKeepingOwner;
+    vi.spyOn(storeFile, 'writeFileKeepingOwner').mockImplementation((file, ...rest) => {
+      if (file.endsWith('docker-compose.yml')) throw new Error('ENOSPC');
+      return write(file, ...rest);
+    });
+    expect(await containerManager.restartBot(ID)).toMatchObject({ success: true, notApplied: ['environment variables (Error: ENOSPC)'] });
+  }, 30_000);
+
+  it("the restart line of a Restart is in the manager's own log too", async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect((await containerManager.restartBot(ID)).success).toBe(true);
+    expect(out.mock.calls.map(c => c[0])).toContain(restartLine(DB, REASON));
+  }, 30_000);
+
+  it("a database that does not answer after its restart is named in the manager's own log with both reasons that stay owed", async () => {
+    await runningBot();
+    setRecord({ restartOwed: `${REASON} and the manager's 4 reserved connections` });
+    fake.unready = [DB];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await containerManager.restartBot(ID);
+    expect(warn.mock.calls.map(c => c[0])).toContain(`[Database] The database container ${DB} did not answer within 0 seconds of its start, so ${REASON} and the manager's 4 reserved connections stays owed and the next start restarts it again`);
+  }, 30_000);
+
+  it('an owed restart of a database service that is built and names no image is applied and cleared', async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    editDatabase(svc => { delete svc.image; svc.build = './db'; });
+    const from = fake.calls.length;
+    expect(await containerManager.restartBot(ID)).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up').filter(c => c.includes('--force-recreate'))).toEqual(['up -d --no-deps --force-recreate fleet-postgres']);
+    expect(stored().fleetDb.restartOwed).toBeUndefined();
+  }, 30_000);
+
+  it('the readiness check after an owed restart names the user and the database of the record', async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    const from = fake.calls.length;
+    expect((await containerManager.restartBot(ID)).success).toBe(true);
+    expect([...new Set(fake.calls.slice(from).filter(c => c.includes('pg_isready')))]).toEqual([`exec ${DB} pg_isready -h 127.0.0.1 -U smdb -d smdb`]);
+  }, 30_000);
+
+  it('a start that writes the digest of the record into the compose does not save the record again', async () => {
+    await runningBot();
+    editDatabase(svc => { svc.image = 'postgres:16-alpine'; });
+    expect((await containerManager.stopBot(ID)).success).toBe(true);
+    const write = storeFile.writeFileAtomic;
+    let starting = 0;
+    vi.spyOn(storeFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (file.endsWith('instances.json') && JSON.parse(String(data)).instances[ID].status === 'starting' && ++starting > 1) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    expect(await containerManager.startBot(ID)).toMatchObject({ success: true });
+    expect(starting).toBe(1);
+    expect(services()['fleet-postgres'].image).toBe(D_REF);
   }, 30_000);
 });

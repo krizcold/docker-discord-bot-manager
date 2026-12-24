@@ -311,6 +311,17 @@ describe('NM72 the standby and attach lanes write a digest', () => {
     expect(stored().fleetDbReplica.image).toBeUndefined();
   }, 30_000);
 
+  it.each([
+    ['nothing', undefined, REPLICATION_REASON],
+    ['another reason', WRITTEN_REASON, `${WRITTEN_REASON} and ${REPLICATION_REASON}`],
+    ['another reason and the replication settings', `${WRITTEN_REASON} and ${REPLICATION_REASON}`, `${WRITTEN_REASON} and ${REPLICATION_REASON}`],
+  ])('NM111: the main made of a copy that owed %s owes the replication settings once, after what the copy owed', async (_name, owed, expected) => {
+    await fileBot();
+    editRecord(inst => { inst.fleetDbReplica = { ...replica, ...(owed ? { restartOwed: owed } : {}) }; });
+    expect(containerManager.adoptFleetDbReplicaAsPrimary('b1')).toEqual({ success: true });
+    expect(stored().fleetDb.restartOwed).toBe(expected);
+  }, 30_000);
+
   it('an attached database is written with the digest the tag names, and the new record holds it', async () => {
     await fileBot();
     moveTagToE();

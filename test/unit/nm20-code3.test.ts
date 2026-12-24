@@ -376,6 +376,17 @@ describe('the provisioning target and RES-LOW', () => {
     await fleetReplication.provisionManagedRoles(bot(), { reread: true });
     expect(warned).toHaveLength(1);
   });
+
+  it('NM111: a restart for the reserved connections that cannot be recorded is logged with the reason', async () => {
+    arrange({ fleetDb: { ...fleetDb, containerName: 'res-unsaved-pg' } });
+    h.roles = [LOW_RESERVED, LOW_RESERVED];
+    vi.spyOn(containerManager, 'markRestartOwed').mockImplementation(() => { throw new Error('ENOSPC'); });
+    expect(await fleetReplication.provisionManagedRoles(bot(), { reread: true })).toEqual({ ok: true, wrote: [], reserved: 3 });
+    expect(warned).toEqual([
+      "[Database] res-unsaved-pg: reserved_connections is 3, below the 4 the manager's logins need; the next start of the bot restarts the database container with it",
+      '[Database] res-unsaved-pg: the restart it needs could not be recorded: ENOSPC',
+    ]);
+  });
 });
 
 describe('the maintenance check (C25, C26, L3, U2, S6)', () => {

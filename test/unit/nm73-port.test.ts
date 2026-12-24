@@ -196,6 +196,15 @@ describe.each(LANES)('NM73 the replication port in the %s lane', (lane) => {
   }, 30_000);
 });
 
+it('NM111: a database restarted for its port alone that does not answer is named with nothing owed after it', async () => {
+  await runningBot();
+  setRecord({ replication: REPLICATION });
+  fake.unready = [DB];
+  const log = logged();
+  await containerManager.restartBot(ID);
+  expect(lines(log, `[Database] The database container ${DB} did not answer`)).toEqual([`[Database] The database container ${DB} did not answer within 0 seconds of its start`]);
+}, 30_000);
+
 /** b1 built and started with no managed database, then given a standby that opens its port. */
 async function standbyBot(): Promise<void> {
   fake.images['postgres:16-alpine'] = { id: 'sha256:old', digests: [D_REF] };

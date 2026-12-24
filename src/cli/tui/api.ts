@@ -245,10 +245,10 @@ export interface Container {
 const WAIT_MS = 120_000;
 const BUILD_WAIT_MS = 30 * 60_000;
 
-// The same routes, events and limits as the dbm verbs in commands.ts.
+// The same routes and events as the dbm verbs in commands.ts. A start or restart builds first when the image is missing, so it has a build's limit.
 const LIFECYCLE: Record<Exclude<ActionKind, 'stop'>, { route: string; success: string; fail: string; waitMs: number }> = {
-  start: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: WAIT_MS },
-  restart: { route: 'restart', success: 'bot:restarted', fail: 'bot:restart-failed', waitMs: WAIT_MS },
+  start: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: BUILD_WAIT_MS },
+  restart: { route: 'restart', success: 'bot:restarted', fail: 'bot:restart-failed', waitMs: BUILD_WAIT_MS },
   build: { route: 'build', success: 'bot:built', fail: 'bot:build-failed', waitMs: BUILD_WAIT_MS },
   update: { route: 'update', success: 'bot:rebuilt', fail: 'bot:pull-failed', waitMs: BUILD_WAIT_MS },
   apply: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: WAIT_MS },

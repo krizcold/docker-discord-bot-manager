@@ -282,7 +282,7 @@ export class Session {
     if (kind === 'stop') {
       result = await stopBot(this.client, bot);
     } else {
-      const follows = kind === 'build' || kind === 'update';
+      const follows = kind !== 'apply';
       result = await lifecycleAction(this.client, bot, kind, follows ? () => this.follow(run, bot) : undefined);
     }
     run.result = result;

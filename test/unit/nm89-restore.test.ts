@@ -826,6 +826,18 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(stored().keptSets).toHaveLength(1);
   });
 
+  it('a secret in the question about a dump of another store and in its cancel is replaced', async () => {
+    envManager.setEnvVars('a', { API_TOKEN: oldVolume });
+    fs.writeFileSync(MARKER(), JSON.stringify({ live: 'postgres', storeId: 'store-mine' }));
+    h.storeRows = metaRows('store-other');
+    const { confirm } = await restore({ setAside: true });
+    const aside = "The volume *** was set aside unchanged under Kept data, and the new database holds none of the bot's data: restore a dump into it before choosing Running, or put the kept data back";
+    expect(confirm.kind).toBe('other-store');
+    expect(confirm.text).toContain(`${aside}. The dump ${FILE} comes from another install of the bot`);
+    expect(confirm.text).not.toContain(oldVolume);
+    expect(confirm.cancelled).toBe(`Cancelled: nothing was restored. ${aside}.`);
+  });
+
   it('after a restore that failed past the drop: the notice and the next warning name the dump taken before it, and the volume as the partial one', async () => {
     damaged = false;
     claimDb.fail = 'ensure';
@@ -1481,6 +1493,31 @@ describe('NM89 H8: a dump of another install', () => {
   it('a dump with no store id asks too', async () => {
     h.storeRows = metaRows(null);
     expect((await restore()).confirm?.kind).toBe('other-store');
+  });
+
+  const share = (id: string) => {
+    seedBot({ sourceUrl: SMDB }, id);
+    envManager.setEnvVars(id, { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: envManager.getEnvVars('a').DATA_BACKEND_URL });
+    fs.mkdirSync(dataDirOf(id), { recursive: true });
+    fs.writeFileSync(path.join(dataDirOf(id), '.backend.json'), JSON.stringify(FULL));
+  };
+  it.each([
+    ['this bot alone', true, [], "this bot's data folder records", '', 'the recorded store id'],
+    ['this bot and one other', true, ['b'], 'the data folders of this bot and of Bot b record', ' (Bot b also uses it)', 'each of those recorded store ids'],
+    ['this bot and two others', true, ['b', 'c'], 'the data folders of this bot and of Bot b, Bot c record', ' (Bot b, Bot c also use it)', 'each of those recorded store ids'],
+    ['one other bot', false, ['b'], 'the data folder of Bot b records', ' (Bot b also uses it)', 'the recorded store id'],
+    ['two other bots', false, ['b', 'c'], 'the data folder of Bot b, Bot c records', ' (Bot b, Bot c also use it)', 'each of those recorded store ids'],
+  ] as Array<[string, boolean, string[], string, string, string]>)('the whole question for a dump with no store id when a store is recorded by %s', async (_name, own, others, whose, shared, cleared) => {
+    if (!own) fs.writeFileSync(MARKER(), JSON.stringify({ ...FULL, storeId: null }));
+    others.forEach(share);
+    h.storeRows = metaRows(null);
+    expect((await restore()).confirm).toEqual({
+      kind: 'other-store',
+      text: `The dump ${FILE} holds no store id, and ${whose} one, so the manager can't confirm that the dump is a backup of this database. `
+        + `Restoring it replaces everything in this bot's database${shared} with what the dump holds. `
+        + `After the restore the manager clears ${cleared}, so that the restored store is taken at the next start; without that the database is refused.`,
+    });
+    expect(claimDb.dropSeen).toBe(false);
   });
 
   it('an unreadable record or an unreadable dump refuses with the reason', async () => {

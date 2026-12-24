@@ -382,6 +382,49 @@ describe('NM89 M9: a stopped database under a running bot', () => {
     await at(2 * MIN);
     expect(h.starts).toEqual(['database-start']);
   });
+
+  it('a manager restart keeps the alert of a database that is down, and the owner is not told twice', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.startError = 'port 5432 is in use';
+    await at(0);
+    await at(MIN);
+    const before = stored().fleetBackupAlerts['main:down'];
+    expect(before).toMatchObject({ dm: 'sent' });
+    expect(h.sent).toHaveLength(1);
+    fb = await restartedManager();
+    tick = startedWithTick(fb);
+    await at(2 * MIN);
+    expect(h.starts).toHaveLength(1);
+    expect(stored().fleetBackupAlerts?.['main:down']).toEqual(before);
+    await at(3 * MIN);
+    expect(h.starts).toHaveLength(2);
+    expect(h.sent).toHaveLength(1);
+    expect(stored().fleetBackupAlerts['main:down']).toMatchObject({ kind: 'down', since: before.since, dm: 'sent' });
+  });
+
+  it('a tick during a shutdown leaves the line about the database on the screen', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.startError = 'port 5432 is in use';
+    await at(0);
+    await at(MIN);
+    expect(await shownDown()).toMatchObject({ error: 'port 5432 is in use' });
+    const cm = await import('../../src/docker/containerManager');
+    vi.spyOn(cm, 'isShuttingDown').mockReturnValue(true);
+    await at(2 * MIN);
+    expect(await shownDown()).toMatchObject({ since: NOW, error: 'port 5432 is in use' });
+    expect(h.starts).toHaveLength(1);
+  });
+
+  it('the copy is not shown as down when the main is', async () => {
+    seedBot({ fleetDb: PRIMARY, fleetDbReplica: REPLICA });
+    docker.running['bot-a-replica'] = false;
+    h.startError = 'port 5432 is in use';
+    await at(0);
+    await at(MIN);
+    const status: any = fb.fleetBackupStatus((await import('../../src/docker/containerManager')).getBot('a')!);
+    expect(status.main.down).toMatchObject({ error: 'port 5432 is in use' });
+    expect(status.copy).toMatchObject({ family: 'copy', down: null });
+  });
 });
 let fleetBackupGuardsNow: typeof fleetBackupGuards;
 
@@ -460,6 +503,54 @@ describe('NM89 M11: back up now', () => {
     seedBot({});
     expect((await now()).error).toMatch(/no database/);
     expect(callsWith('pg_dump')).toEqual([]);
+  });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['a seed of the copy runs', { fleetDbReplica: REPLICA, fleetDbReplicaSeed: { purpose: 'reseed-standby', phase: 'seeding', startedAt: NOW, updatedAt: NOW } }, 'A seed of this copy is running; its backups start after it finishes'],
+    ['a Start on a new database is open', { fleetDb: PRIMARY, keptOp: { op: 'new-start', set: 's', stamp: 's', parts: ['db'], sharers: [], step: 'db-out' } }, "This bot's Start on a new database or Put back did not finish; finish it on the Database screen first"],
+  ])('says why it is refused while %s', async (_name, record, reason) => {
+    seedBot(record);
+    expect(await now()).toEqual({ success: false, error: `${reason}. No backup was made` });
+    expect(callsWith('pg_dump')).toEqual([]);
+  });
+
+  it('is refused while the manager shuts down, and starts no dump', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const cm = await import('../../src/docker/containerManager');
+    vi.spyOn(cm, 'isShuttingDown').mockReturnValue(true);
+    expect(await now()).toEqual({ success: false, error: 'The manager is shutting down, so this was refused and nothing was changed; retry once it is back up' });
+    expect(callsWith('pg_dump')).toEqual([]);
+  });
+
+  it('says that a bot does not exist', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    expect(await (fb as any).backupNow('gone')).toEqual({ success: false, error: 'Bot not found. No backup was made' });
+  });
+
+  it('holds the backup slot while it runs, and a second request is refused', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const guards = await import('../../src/instance/fleetBackupGuards');
+    const first = now();
+    const held = guards.isFleetBackupBusy('a');
+    const second = await now();
+    const done = await first;
+    expect(held).toBe(true);
+    expect(second).toEqual({ success: false, error: 'A backup, a restore or another operation on this database is in progress; wait for it to finish. No backup was made' });
+    expect(done).toEqual({ success: true, file: `daily-${stampText(NOW)}.dump` });
+    expect(guards.isFleetBackupBusy('a')).toBe(false);
+  });
+
+  it('a failed one leaves the hour to the schedule also when the schedule dumped in an earlier hour', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const daily = `daily-${stampText(NOW - 60 * MIN)}.dump`;
+    await at(-60 * MIN);
+    expect(dumps()).toEqual([daily]);
+    setNow(NOW);
+    docker.dumps.push({ code: 1, stderr: 'pg_dump: error: connection lost' });
+    expect((await now()).success).toBe(false);
+    expect(dumps()).toEqual([daily]);
+    await tickOnce(fb, tick);
+    expect(dumps()).toEqual([daily, `hourly-${stampText(NOW)}.dump`]);
   });
 
   it('dumps the live copy on a machine that holds one', async () => {

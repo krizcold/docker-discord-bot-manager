@@ -319,6 +319,88 @@ describe('NM86 9. request-update answers once the update is admitted or refused'
     await restart;
     expect(during).toBe('restart');
   }, 40_000);
+
+  /** Presses Update on b1, whose Update is admitted as u1 and then ends as `end` says; the route's answer is the admission's. */
+  async function pressed(end: () => containerManager.LaneResult): Promise<void> {
+    writeBot(false, { status: 'running' });
+    const update = vi.spyOn(containerManager, 'pullAndRebuild').mockImplementation(async (_id, opts) => { opts?.onAdmitted?.('u1'); return end(); });
+    try {
+      expect(await press()).toEqual({ status: 200, body: { success: true, message: 'Update started', updateId: 'u1' } });
+    } finally {
+      update.mockRestore();
+    }
+  }
+  /** The frames sent, once there are two: the request's and the end's. */
+  const frames = async () => {
+    await vi.waitFor(() => expect(h.events).toHaveLength(2), { timeout: 5000, interval: 5 });
+    return h.events;
+  };
+
+  it("the manager's log says that the bot itself asked for the update", async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await pressed(() => ({ success: true }));
+      expect(log.mock.calls.map(c => String(c[0])).filter(l => l === '' || l.startsWith('[API]'))).toEqual(['[API] Bot b1 requested self-update']);
+    } finally {
+      log.mockRestore();
+    }
+  }, 40_000);
+
+  it('the message sent when an update is admitted names the bot', async () => {
+    await pressed(() => ({ success: true }));
+    expect((await frames())[0]).toEqual({ type: 'bot:update-requested', data: { id: 'b1' } });
+  }, 40_000);
+
+  it('an update that throws after its admission is sent as failed, with the error', async () => {
+    await pressed(() => { throw new Error('the disk is full'); });
+    expect((await frames())[1]).toEqual({ type: 'bot:pull-failed', data: { id: 'b1', error: 'the disk is full' } });
+  }, 40_000);
+
+  it("the message of a finished update holds the bot's record without its token", async () => {
+    await pressed(() => ({ success: true }));
+    const { type, data } = (await frames())[1];
+    expect(type).toBe('bot:rebuilt');
+    expect(data).toMatchObject({ id: 'b1', status: 'running', activeOp: null });
+    expect(data).toEqual({ ...containerManager.withoutRecordSecrets(containerManager.getBot('b1')), activeOp: null });
+    expect(data).not.toHaveProperty('updateToken');
+  }, 40_000);
+
+  it('the message of an update that finished with a warning holds the warning', async () => {
+    const warning = 'The manager could not record how the update ended: ENOSPC';
+    await pressed(() => ({ success: true, warning }));
+    expect((await frames())[1]).toMatchObject({ type: 'bot:rebuilt', data: { id: 'b1', warning } });
+  }, 40_000);
+
+  it('the message of a failed update names the bot and the reason', async () => {
+    const error = 'The update did not start: no route.';
+    await pressed(() => ({ success: false, error }));
+    expect((await frames())[1]).toEqual({ type: 'bot:pull-failed', data: { id: 'b1', error } });
+  }, 40_000);
+
+  it('an error after the admission is logged as one of an admitted update', async () => {
+    const fault = new Error('boom');
+    const record = vi.spyOn(containerManager, 'withoutRecordSecrets').mockImplementation(() => { throw fault; });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await pressed(() => ({ success: true }));
+      await vi.waitFor(() => expect(error).toHaveBeenCalled(), { timeout: 5000, interval: 5 });
+      expect(error.mock.calls).toEqual([['[Hooks] Error after an update was admitted:', fault]]);
+      expect(types()).toEqual(['bot:update-requested']);
+    } finally {
+      error.mockRestore();
+      record.mockRestore();
+    }
+  }, 40_000);
+
+  it('update-status that fails answers 500 with the reason', async () => {
+    writeBot(false);
+    const read = vi.spyOn(updateOutcome, 'updateStatus').mockImplementation(() => { throw new Error('boom'); });
+    try {
+      expect(await call('GET', 'update-status')).toEqual({ status: 500, body: { success: false, error: 'Error: boom' } });
+    } finally {
+      read.mockRestore();
+    }
+  }, 40_000);
 });
 
 describe('NM86 10. updates carries checked', () => {
@@ -376,6 +458,34 @@ describe('NM86 10. updates carries checked', () => {
     });
     FETCH.boundMs = LONG;
     expect(await check()).toMatchObject({ checked: true });
+  }, 40_000);
+
+  it('a fetch that takes too long is logged with the bound in seconds', async () => {
+    writeBot(false, { lastBuiltCommit: A });
+    FETCH.boundMs = 40;
+    let free!: () => void;
+    h.fetchGate = new Promise<void>(resolve => { free = resolve; });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await check();
+      expect(warn.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[API]'))).toEqual(['[API] Failed to fetch source for update check: Error: no answer within 0.04 s']);
+    } finally {
+      free();
+      warn.mockRestore();
+    }
+  }, 40_000);
+
+  it('a check whose fetch was in time leaves no timer behind', async () => {
+    writeBot(false, { lastBuiltCommit: A });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const answer = hooks.updateCheck(containerManager.getBot('b1')!);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(await answer).toMatchObject({ checked: true, hasUpdates: false });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   }, 40_000);
 });
 

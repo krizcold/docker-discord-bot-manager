@@ -391,6 +391,49 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(fs.readFileSync(composePathOf('a'), 'utf-8')).toBe(compose);
   });
 
+  it('a registry that cannot be saved and a compose that cannot be put back are both told', async () => {
+    let writes = 0;
+    run.beforeRename = (_f, to) => {
+      if (to.endsWith('instances.json')) throw new Error('ENOSPC: no space left on device');
+      if (to.endsWith('docker-compose.yml') && ++writes === 2) throw new Error('EACCES: permission denied');
+    };
+    const r = await restore({ setAside: true });
+    run.beforeRename = null;
+    expect(r.error).toBe("The volume could not be recorded under Kept data (ENOSPC: no space left on device; the database's service could not be written back into the deployed compose either (EACCES: permission denied), and an Update of the bot writes it again), so it was not set aside and the bot's records name it as before");
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
+  });
+
+  describe('the registry changed before the volume is recorded under Kept data', () => {
+    const registryFile = () => path.join(h.dir, 'instances.json');
+    const at = '2026-12-20T06:00:00.000Z';
+    const newBuild = () => vi.fn((s: any): any => ({
+      set: { id: 's', keptAt: at, by: 'restore', folder: null, db: s.fleetDb },
+      fleetDb: { ...s.fleetDb, volume: 'v-new' },
+      notice: { file: FILE, text: 't', at, doubt: true, aside: true },
+    }));
+
+    it('a registry that cannot be read is named, not called a missing bot', () => {
+      const build = newBuild();
+      fs.writeFileSync(registryFile(), '{"instances": {"a": ');
+      expect(() => containerManager.setFleetDbAside('a', oldVolume, build)).toThrow('The instance registry (instances.json) cannot be read');
+      expect(build).not.toHaveBeenCalled();
+    });
+
+    it('a bot that is gone is named as that', () => {
+      const build = newBuild();
+      expect(() => containerManager.setFleetDbAside('nobody', oldVolume, build)).toThrow(/^the bot is no longer in the registry$/);
+      expect(build).not.toHaveBeenCalled();
+    });
+
+    it('a volume the bot no longer uses is not set aside', () => {
+      const before = fs.readFileSync(registryFile(), 'utf-8');
+      expect(() => containerManager.setFleetDbAside('a', 'v-other', newBuild())).toThrow(/^the bot no longer uses the volume v-other$/);
+      expect(fs.readFileSync(registryFile(), 'utf-8')).toBe(before);
+      expect(composeVolume()).toBe(oldVolume);
+    });
+  });
+
   it.each([
     ['the disk is full', () => { logText = 'FATAL:  could not write lock file "postmaster.pid": No space left on device\n'; }, /disk is full/],
     ['the container ran out of memory', () => { exit = '137|true|'; }, /memory/],
@@ -1250,6 +1293,17 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       const two = containerManager.keptDeleteRefusal('a')!;
       expect(two).toContain('(2 under Kept data on its Database screen)');
       expect(two).toContain('Put back or delete the rest first');
+    });
+
+    it('the refusal of the bot\'s delete names both volumes when two were set aside', () => {
+      const first = stored().keptSets[0];
+      patchRegistry('a', { keptSets: [first, { ...first, id: 'x', db: { ...first.db, volume: 'v-two' } }] });
+      expect(containerManager.keptDeleteRefusal('a')).toBe(`This bot keeps earlier data (2 under Kept data on its Database screen); nothing was changed. The volumes ${oldVolume} and v-two cannot be dumped because their databases do not start, so Delete leaves them on the disk. If nothing in them is needed any more, remove them in a shell with docker volume rm ${oldVolume} v-two, which deletes their data for good, then use Delete under Kept data, which takes them off the list; if a Delete of one is open, choose Keep it first`);
+    });
+
+    it('the refusal of the bot\'s delete does not tell to remove the volume of a kept database that starts', () => {
+      patchRegistry('a', { keptSets: [{ ...stored().keptSets[0], by: 'put-back' }] });
+      expect(containerManager.keptDeleteRefusal('a')).toBe('This bot keeps earlier data (1 under Kept data on its Database screen); put back or delete each first; nothing was changed');
     });
   });
 

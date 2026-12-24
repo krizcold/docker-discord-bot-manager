@@ -189,6 +189,57 @@ describe('NM89 M9: a stopped database under a running bot', () => {
     await at(3 * MIN);
     expect(h.starts).toHaveLength(1);
   });
+
+  it('is left alone while a database operation holds the bot, and is started after it ends', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const cm = await import('../../src/docker/containerManager');
+    cm.holdForDatabaseLane(['a'], 'A database restore');
+    await at(0);
+    await at(MIN);
+    await at(2 * MIN);
+    expect(h.starts).toEqual([]);
+    cm.releaseDatabaseLane(['a']);
+    await at(3 * MIN);
+    await at(4 * MIN);
+    expect(h.starts).toEqual(['database-start']);
+  });
+
+  it('is left alone while the migration of another bot on the same database is open', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    seedBot({ migrate: { to: 'postgres', phase: 'waiting', sharers: ['a'] } }, 'b');
+    await at(0);
+    await at(MIN);
+    await at(2 * MIN);
+    expect(h.starts).toEqual([]);
+  });
+
+  it('is left alone when another operation takes the backup slot just before the start, and the slot stays taken', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    const cm = await import('../../src/docker/containerManager');
+    const guards = await import('../../src/instance/fleetBackupGuards');
+    let taken = false;
+    vi.spyOn(cm, 'appContainerRunning').mockImplementation(async () => {
+      if (!taken) taken = guards.claimFleetBackupBusy('a');
+      return true;
+    });
+    await at(MIN);
+    expect(taken).toBe(true);
+    expect(h.starts).toEqual([]);
+    expect(guards.isFleetBackupBusy('a')).toBe(true);
+    guards.releaseFleetBackupBusy('a');
+  });
+
+  it('is left alone when the bot stops just before the start', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    const cm = await import('../../src/docker/containerManager');
+    let reads = 0;
+    vi.spyOn(cm, 'appContainerRunning').mockImplementation(async () => ++reads === 1);
+    await at(MIN);
+    expect(h.starts).toEqual([]);
+    expect(reads).toBe(2);
+  });
 });
 let fleetBackupGuardsNow: typeof fleetBackupGuards;
 

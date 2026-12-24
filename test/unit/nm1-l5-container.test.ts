@@ -156,6 +156,16 @@ describe('updateInstanceMaintenance', () => {
     expect(err?.message).toMatch(/instances\.json/);
     expect(err?.message).not.toContain('no longer in the registry');
   });
+
+  it.each([
+    ['goes', 'open', undefined],
+    ['goes', 'blocked', undefined],
+    ['stays', 'not-managed', true],
+  ])('the mark of a database that could not start %s with a settled order whose login is %s', (_what, login, left) => {
+    writeRegistry(record({ fleetDb: { ...fleetDb, noStart: true } }));
+    containerManager.updateInstanceMaintenance('b1', { ...rec, login });
+    expect(readB1().fleetDb.noStart).toBe(left);
+  });
 });
 
 describe('startFleetDbSidecar role warning', () => {

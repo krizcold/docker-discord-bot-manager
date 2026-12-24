@@ -360,6 +360,33 @@ describe('NM86 the names, the labels and the answer of a build', () => {
     expect(r.error).toMatch(/apt-get update .*\.\.\."? ?.*(did not complete successfully: exit code: 2|returned a non-zero code: 2)$/);
   }, 40_000);
 
+  it('NM113: a build whose database keeps its recorded image does not save the record for it', async () => {
+    repoFile('docker-compose.yml', compose());
+    await runningBot();
+    const recorded = stored().fleetDb.image;
+    // Between the pin's read of the container's key and the image build, only the pin could save the registry.
+    let open = false;
+    let opened = false;
+    let saves = 0;
+    fake.extra = (_cmd, args) => {
+      if (args[0] === 'container' && args.some(a => a.includes('com.docker.compose.service'))) open = opened = true;
+      return undefined;
+    };
+    fake.onBuild = () => { open = false; };
+    const write = atomicFile.writeFileAtomic;
+    const counted = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, ...rest) => {
+      if (open && String(file).endsWith('instances.json')) saves++;
+      return write(file, ...rest);
+    });
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    } finally {
+      counted.mockRestore();
+    }
+    expect({ opened, open, saves }).toEqual({ opened: true, open: false, saves: 0 });
+    expect(stored().fleetDb.image).toBe(recorded);
+  }, 40_000);
+
   it('a build that fails after its commit was pinned still answers that commit', async () => {
     await runningBot();
     fake.buildFail = () => failure(TS_LINE);

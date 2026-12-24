@@ -73,7 +73,7 @@ import { REPLICATION_REASON, resolveCompanionImage, WRITTEN_REASON } from '../..
 import { putBack, startOnNewDatabase } from '../../src/instance/keptData';
 import { composeCalls, fake } from './nm72-fake';
 import { botFiles, DB, D_REF, E_REF } from './nm72-bot';
-import { FLEET_DB, SMDB } from './migrate-fake';
+import { COMPANION_URL, FLEET_DB, SMDB } from './migrate-fake';
 
 const { registryPath, stored, composeFile, services, reset, runningBot } = botFiles(h);
 const REPLICA = 'b1-fleet-postgres-replica';
@@ -331,6 +331,52 @@ describe('NM72 the standby and attach lanes write a digest', () => {
     expect(svc.image).toBe(E_REF);
     expect(stored().fleetDb.image).toBe(E_REF);
     expect(composeCalls(from, 'up')).toEqual(['up -d fleet-postgres']);
+  }, 30_000);
+
+  it('NM113: an attached database whose record holds D is written with D while the tag names E', async () => {
+    await fileBot();
+    editRecord(inst => { inst.fleetDb = { ...FLEET_DB, password: 'pw', image: D_REF }; });
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'file', DATA_BACKEND_URL: COMPANION_URL });
+    moveTagToE();
+    expect(await containerManager.attachFleetDbService('b1')).toEqual({ success: true });
+    expect(services()['fleet-postgres'].image).toBe(D_REF);
+    expect(stored().fleetDb.image).toBe(D_REF);
+  }, 30_000);
+
+  it("NM113: an attached database with no digest to be had is written with the tag, and the manager's own log says so with the reason", async () => {
+    await fileBot();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await containerManager.attachFleetDbService('b1')).toEqual({ success: true });
+      expect(warn.mock.calls.map(c => c[0])).toContain(`[Database] The registry digest for ${DB} could not be read (could not pull postgres:16-alpine: Error: pull access denied for postgres:16-alpine), so its database container is written with postgres:16-alpine and is not pinned`);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(services()['fleet-postgres'].image).toBe('postgres:16-alpine');
+    expect(stored().fleetDb.image).toBeUndefined();
+  }, 30_000);
+});
+
+describe('NM113 the labels and the key a build writes the managed database with', () => {
+  it('the managed database gets no definition version label: its record holds the version', async () => {
+    await runningBot();
+    expect(services()['fleet-postgres'].labels).toEqual({ 'managed-by': 'discord-bot-manager', 'bot-id': 'b1', 'service-type': 'fleet-database' });
+  }, 30_000);
+
+  it('the key the container was made under wins over the key of the deployed compose', async () => {
+    await runningBot();
+    fake.containers[DB].service = 'fleet-postgres-replica';
+    expect((await containerManager.buildBot('b1')).success).toBe(true);
+    expect(services()['fleet-postgres-replica']?.container_name).toBe(DB);
+    expect(services()['fleet-postgres']).toBeUndefined();
+  }, 30_000);
+
+  it.each(['fleet-postgres;id', '$(id)fleet-postgres'])('a container key with shell characters is not written into the compose (%s)', async (key) => {
+    await runningBot();
+    fake.containers[DB].service = key;
+    expect((await containerManager.buildBot('b1')).success).toBe(true);
+    expect(services()['fleet-postgres']?.container_name).toBe(DB);
+    expect(services()[key]).toBeUndefined();
   }, 30_000);
 });
 

@@ -450,6 +450,37 @@ describe('NM110 what the image step refuses, and the bots its question names', (
     expect(await previewDatabaseImage('nobody', 'main')).toEqual({ success: false, error: 'Bot not found' });
   }, 30_000);
 
+  it("NM113: the question is refused while another bot's data migration is open on the same database", async () => {
+    addSharer();
+    editBot((_b1, all) => {
+      all.b2.migrate = { to: 'postgres', from: 'file', destination: null, companion: true, jobId: 'mgr-c1', jobIds: ['mgr-c1'], posted: true, started: 1, kept: 0, phase: 'following', loginOpened: false, openedAt: 'x', text: 't', sharers: ['b1'], sharersStopped: [] };
+    });
+    await refusedWithNoCall({ which: 'main' }, "B2's data migration to Postgres is open on the database this bot uses, so this bot's database setup cannot change until that migration ends; nothing was changed");
+  }, 30_000);
+
+  it.each([
+    ['a text with a space', 'a b'],
+    ['a number', 7],
+  ])('NM113: a service that is no service name is a bad request and starts nothing: %s', async (_name, service) => {
+    const from = fake.calls.length;
+    expect(await post({ service, confirm: true })).toEqual({ status: 400, body: { success: false, error: "service must name a database service of the bot's compose" } });
+    expect(fake.calls.slice(from)).toEqual([]);
+  }, 30_000);
+
+  it('NM113: the route answers a bot that does not exist as not found', async () => {
+    editBot((_b1, all) => { delete all.b1; });
+    expect(await post({ which: 'main' })).toEqual({ status: 404, body: { success: false, error: 'Bot not found' } });
+  }, 30_000);
+
+  it('NM113: a step that throws is answered as a server error with the reason', async () => {
+    const broken = vi.spyOn(containerManager, 'getBot').mockImplementation(() => { throw new Error('registry broke'); });
+    try {
+      expect(await post({ which: 'main' })).toEqual({ status: 500, body: { success: false, error: 'Error: registry broke' } });
+    } finally {
+      broken.mockRestore();
+    }
+  }, 30_000);
+
   it('a main database whose removal did not finish is refused with the time it began', async () => {
     setRecord({ retiringAt: '2026-12-01T00:00:00.000Z' });
     await refusedWithNoCall({ which: 'main', confirm: true }, 'The fleet database of this instance was being removed (since 2026-12-01T00:00:00.000Z) and the removal did not finish, so its volume may already be gone and a start would create an empty database in its place. Run the decommission or the re-seed again to finish it; nothing was changed');

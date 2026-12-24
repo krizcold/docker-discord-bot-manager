@@ -2,7 +2,7 @@ import path from 'path';
 import { describe, expect, it } from 'vitest';
 import type { BackupFamilyStatus, Bot, Outcome } from '../../src/cli/tui/api';
 import {
-  backupAlertLines, backupStatusLines, connectionLineText, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText,
+  backupAlertLines, backupStatusLines, connectionLineText, dbImageLines, dbImageOutcome, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText,
   replicaLines, replicationLines, seedBannerLines, seedPurposeText, stateLineText, switchLines, timeIn,
 } from '../../src/cli/tui/dbtext';
 import { family, HOUR, T0 } from './m4-fake';
@@ -163,5 +163,70 @@ describe('m4 dbtext: the top lines, seed, replication and move', () => {
     expect(switchLines(main, good({ lines: ['x'], generation: { machine: 'a', generation: 3 }, peerCheck: { state: 'failed', text } }))).toEqual([
       { text: 'This database is the main: a, generation 3.' }, { text, error: true }, { text: 'x' }]);
     expect(texts(switchLines(main, good({ lines: ['x'], generation: { machine: 'a', generation: 3 } })))).toEqual(['This database is the main: a, generation 3.', 'x']);
+  });
+});
+
+describe('NM113 dbtext: the question of the database image step', () => {
+  const D = `postgres@sha256:${'d'.repeat(64)}`;
+  const E = `postgres@sha256:${'e'.repeat(64)}`;
+  const D12 = `postgres@sha256:${'d'.repeat(12)}`;
+  const E12 = `postgres@sha256:${'e'.repeat(12)}`;
+  const p = { container: 'smdb-db-b1', from: { image: D, version: '16.4' }, to: { image: E, version: '16.6' }, bots: ['mybot'], copiesFirst: false };
+
+  it('names the container, both versions with short digests and the one bot it disconnects, and no copies', () => {
+    expect(dbImageLines(p)).toEqual([
+      'Update the database image?',
+      `The database container smdb-db-b1 moves from PostgreSQL 16.4 (${D12}) to PostgreSQL 16.6 (${E12}). This restarts it: mybot loses the connection to the database until it answers again. Its data stays on its volume; if it does not answer within 30 seconds, it is started again on the image it ran before.`,
+    ]);
+  });
+
+  it('advises updating the copies on other machines first when there are any', () => {
+    expect(dbImageLines({ ...p, copiesFirst: true }).slice(2)).toEqual([
+      'This database has copies on other machines: PostgreSQL advises updating the copies first. Each machine keeps its own image until this step runs there.',
+    ]);
+  });
+
+  it('names every bot of a shared database, in the plural', () => {
+    expect(dbImageLines({ ...p, bots: ['mybot', 'other'] })[1]).toContain('This restarts it: mybot, other lose the connection to the database until it answers again.');
+  });
+
+  it('says that a version could not be read', () => {
+    expect(dbImageLines({ ...p, from: { image: D, version: null } })[1]).toContain(`moves from an unread PostgreSQL version (${D12}) to PostgreSQL 16.6 (${E12}).`);
+  });
+
+  it('says that the images could not be read when the answer holds none, and invents no container name', () => {
+    expect(dbImageLines({ bots: ['mybot'] })[1]).toContain('The database container  moves from an unread image to an unread image. This restarts it: mybot loses');
+  });
+
+  it('says "this bot" when the answer names no bot', () => {
+    expect(dbImageLines({ ...p, bots: [] })[1]).toContain('This restarts it: this bot lose');
+  });
+
+  it('shows a reference that does not end in its digest whole', () => {
+    expect(dbImageLines({ ...p, from: { image: `${D}-old`, version: '16.4' } })[1]).toContain(`moves from PostgreSQL 16.4 (${D}-old) to`);
+  });
+});
+
+describe('NM113 dbtext: the outcome of the database image step', () => {
+  it('no answer from the manager is told as can\'t confirm', () => {
+    expect(dbImageOutcome({ ok: null, text: 'timeout' })).toEqual({
+      ok: null, text: "No answer from the manager; can't confirm whether the database image was updated. Check the bot's log before trying again.",
+    });
+  });
+
+  it('a refusal is told with its reason, and as not updated when it has none', () => {
+    expect(dbImageOutcome({ ok: false, text: 'boom' })).toEqual({ ok: false, text: 'boom' });
+    expect(dbImageOutcome(good({ success: false, error: 'The pull failed' }))).toEqual({ ok: false, text: 'The pull failed' });
+    expect(dbImageOutcome(good({ success: false }))).toEqual({ ok: false, text: 'The database image was not updated' });
+  });
+
+  it('a success is told in the manager\'s words', () => {
+    expect(dbImageOutcome(good({ success: true, message: 'The database container smdb-db-b1 runs PostgreSQL 16.6 and answers' }))).toEqual({
+      ok: true, text: 'The database container smdb-db-b1 runs PostgreSQL 16.6 and answers.',
+    });
+  });
+
+  it('a success with no message says that the step finished', () => {
+    expect(dbImageOutcome(good({ success: true }))).toEqual({ ok: true, text: 'The database image step finished.' });
   });
 });

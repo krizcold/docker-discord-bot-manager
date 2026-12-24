@@ -69,7 +69,7 @@ import YAML from 'yaml';
 import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import { enableFleetReplication } from '../../src/instance/fleetReplication';
-import { restartLine } from '../../src/instance/dbImagePin';
+import { restartLine, WRITTEN_REASON } from '../../src/instance/dbImagePin';
 import { composeCalls, fake } from './nm72-fake';
 import { botFiles, DB, D_REF, E_REF } from './nm72-bot';
 import { rolesReadAnswer } from './roles-fake';
@@ -148,6 +148,7 @@ describe('NM72 the owed restart', () => {
     expect(composeCalls(from, 'up').filter(c => c.includes('--force-recreate'))).toEqual(['up -d --no-deps --force-recreate fleet-postgres']);
     expect(restartLines(log)).toEqual([`[Database] Restarting the database container ${DB} to apply the manager's database settings changed in this release; the bots that use it lose their connection until it answers`]);
     expect(stored().fleetDb.definitionVersion).toBe(1);
+    expect(stored().fleetDb.restartOwed).toBeUndefined();
     expect(fake.containers[DB].created).toBeGreaterThan(keep);
   }, 30_000);
 
@@ -492,6 +493,85 @@ describe('NM111 what a rewritten database service holds, and what a database sta
     const out = vi.spyOn(console, 'log').mockImplementation(() => {});
     expect(await containerManager.startFleetDbSidecar(ID)).toMatchObject({ success: true });
     expect(out.mock.calls.map(c => c[0])).toContain(`[Database] Restarting the database container ${DB} to apply ${REASON}; the bots that use it lose their connection until it answers`);
+  }, 30_000);
+
+  it('NM113: writing the service of another container leaves the database of the bot owing nothing', async () => {
+    await runningBot();
+    fake.containers['b1-other'] = { ...fake.containers[DB] };
+    expect(await containerManager.writeFleetDbService(ID, { ...record(), containerName: 'b1-other' })).toEqual({ success: true });
+    expect(Object.values(services()).map(s => s.container_name)).toContain('b1-other');
+    expect(stored().fleetDb.restartOwed).toBeUndefined();
+  }, 30_000);
+
+  it('NM113: a database that is stopped while its service is rewritten owes the restart too', async () => {
+    await runningBot();
+    fake.containers[DB].state = 'exited';
+    expect(await containerManager.writeFleetDbService(ID, { ...record(), password: 'another-pw' })).toEqual({ success: true });
+    expect(stored().fleetDb.restartOwed).toBe('the database service written for its volume');
+  }, 30_000);
+
+  it('NM113: the sync of a changed environment passes over a service with no body before the database', async () => {
+    await runningBot();
+    editServices(({ 'fleet-postgres': db, ...rest }) => ({ ...rest, side: null, 'fleet-postgres': db }));
+    expect(containerManager.syncComposeEnvVars(containerManager.getBot(ID)!, composeFile())).toBeNull();
+    expect(services()['fleet-postgres'].container_name).toBe(DB);
+  }, 30_000);
+
+  it('NM113: a build passes over a service with no body before the database in the deployed compose', async () => {
+    await runningBot();
+    editServices(({ 'fleet-postgres': db, ...rest }) => ({ ...rest, side: null, 'fleet-postgres': db }));
+    expect(await containerManager.buildBot(ID)).toMatchObject({ success: true });
+    expect(services()['fleet-postgres'].container_name).toBe(DB);
+  }, 30_000);
+});
+
+describe('NM113 what the record of a database says is owed', () => {
+  const REASON = 'the replication settings';
+
+  it('a change to a record that is gone is refused and makes no record; one to a record that is there is saved', async () => {
+    await runningBot();
+    expect(containerManager.updateCompanionRecord('nobody', 'fleetDb', { image: E_REF })).toBe(false);
+    expect(containerManager.updateCompanionRecord(ID, 'fleetDbReplica', { image: E_REF })).toBe(false);
+    expect(stored().fleetDbReplica).toBeUndefined();
+    expect(containerManager.updateCompanionRecord(ID, 'fleetDb', { image: E_REF })).toBe(true);
+    expect(stored().fleetDb.image).toBe(E_REF);
+  }, 30_000);
+
+  it('a value given as undefined keeps the one the record holds', async () => {
+    await runningBot();
+    containerManager.updateCompanionRecord(ID, 'fleetDb', { image: undefined, restartOwed: REASON });
+    expect(stored().fleetDb).toMatchObject({ image: D_REF, restartOwed: REASON });
+  }, 30_000);
+
+  it('a second reason is kept beside the first, and one that is owed already is not named twice', async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    for (const time of ['first', 'second']) {
+      containerManager.markRestartOwed(ID, 'fleetDb', WRITTEN_REASON);
+      expect(stored().fleetDb.restartOwed, time).toBe('the replication settings and the database service written for its volume');
+    }
+  }, 30_000);
+
+  it('the reasons a recreate did not apply stay owed', async () => {
+    await runningBot();
+    setRecord({ restartOwed: "the replication settings and the manager's 4 reserved connections and the database service written for its volume" });
+    containerManager.clearOwedRestart(ID, 'fleetDb', REASON);
+    expect(stored().fleetDb.restartOwed).toBe("the manager's 4 reserved connections and the database service written for its volume");
+  }, 30_000);
+
+  it("a recreate that cannot be recorded stays owed, and the manager's own log says that the next start recreates the database again", async () => {
+    await runningBot();
+    setRecord({ restartOwed: REASON });
+    const write = storeFile.writeFileAtomic;
+    vi.spyOn(storeFile, 'writeFileAtomic').mockImplementation((file, ...rest) => {
+      if (file.endsWith('instances.json')) throw new Error('ENOSPC');
+      return write(file, ...rest);
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(() => containerManager.clearOwedRestart(ID, 'fleetDb', REASON)).not.toThrow();
+    expect(stored().fleetDb.restartOwed).toBe(REASON);
+    expect(warn.mock.calls.map(c => c[0])).toEqual([`[Database] ${ID}: the database container was recreated, but that could not be recorded, so the next start recreates it again: ENOSPC`]);
   }, 30_000);
 });
 

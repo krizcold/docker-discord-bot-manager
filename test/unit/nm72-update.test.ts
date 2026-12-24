@@ -66,6 +66,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof imp
 import * as fs from 'fs';
 import * as path from 'path';
 import YAML from 'yaml';
+import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { answer, composeCalls, DIGEST_D, DIGEST_E, fake, resetFake } from './nm72-fake';
@@ -387,6 +388,63 @@ describe('NM111 which database services a start pins', () => {
     expect((await containerManager.restartBot('b1')).success).toBe(true);
     expect(services().store.image).toBe('redis:7');
     expect(fake.containers['b1-store'].state).toBe('running');
+  }, 30_000);
+});
+
+describe('NM113 the database services of a build and of a Restart', () => {
+  it('a build after a Stop keeps the database under the key the deployed compose has for it', async () => {
+    await runningBot();
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    expect(fake.containers[DB]).toBeUndefined();
+    expect((await containerManager.buildBot('b1')).success).toBe(true);
+    expect(services()['fleet-postgres-replica']?.container_name).toBe(DB);
+    expect(services()['fleet-postgres']).toBeUndefined();
+  }, 30_000);
+
+  it('a build leaves a service labelled as a database on its tag when its image is of no database engine', async () => {
+    fs.writeFileSync(path.join(h.repo, 'docker-compose.yml'), 'services:\n  app:\n    build: .\n  store:\n    image: redis:7\n    labels:\n      service-type: database\n');
+    fake.images['redis:7'] = { id: 'sha256:r1', digests: [`redis@sha256:${DIGEST_D}`] };
+    writeBot({ fleetDb: undefined, envVars: {} });
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'file' });
+    expect((await containerManager.buildBot('b1')).success).toBe(true);
+    expect(services().store.labels).toMatchObject({ 'managed-by': 'discord-bot-manager', 'service-type': 'database' });
+    expect(services().store.image).toBe('redis:7');
+  }, 30_000);
+
+  it('CasaOS: a long command stays on one line in the compose a build writes', async () => {
+    h.mode = 'casaos';
+    const long = Array.from({ length: 30 }, (_, i) => `word${i}`).join(' ');
+    fs.writeFileSync(path.join(h.repo, 'docker-compose.yml'), `services:\n  app:\n    build: .\n    command: ${long}\n`);
+    fake.images['postgres:16-alpine'] = { id: 'sha256:old', digests: [] };
+    writeBot();
+    expect((await containerManager.buildBot('b1')).success).toBe(true);
+    expect(fs.readFileSync(composeFile(), 'utf-8')).toContain(`command: ${long}\n`);
+  }, 30_000);
+
+  it('a Restart of a bot recorded as failed that still runs leaves a database no record names running', async () => {
+    const name = await mongoBot();
+    const reg = JSON.parse(fs.readFileSync(registryPath(), 'utf-8'));
+    reg.instances.b1.status = 'error';
+    fs.writeFileSync(registryPath(), JSON.stringify(reg));
+    const db = { ...fake.containers[name] };
+    const from = fake.calls.length;
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(fake.calls.slice(from).filter(c => c.startsWith('stop '))).toEqual([]);
+    expect(fake.containers[name]).toEqual(db);
+  }, 30_000);
+
+  it('CasaOS: a start of a git bot sets no file mode on the CasaOS compose', async () => {
+    h.mode = 'casaos';
+    writeBot({ fleetDb: undefined, envVars: {} });
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'file' });
+    expect((await containerManager.buildBot('b1')).success).toBe(true);
+    const write = vi.spyOn(storeFile, 'writeFileKeepingOwner');
+    try {
+      expect((await containerManager.startBot('b1')).success).toBe(true);
+      expect([...new Set(write.mock.calls.filter(c => c[0] === composeFile()).map(c => c[2]))]).toEqual([undefined]);
+    } finally {
+      write.mockRestore();
+    }
   }, 30_000);
 });
 

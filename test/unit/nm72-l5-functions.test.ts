@@ -1,21 +1,32 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The wait for a database server on a clock the test moves, and the functions of dbImagePin.ts that change a compose
-// or write a line, called directly, with dockerClient.ts's removal of named services. A docker call that gets no answer
-// takes its whole time limit.
-const h = vi.hoisted(() => ({ now: 0, limits: [] as number[], pauses: [] as number[], answers: false }));
+// or write a line, called directly, with the removal of named services of dockerClient.ts and of casaos/api.ts. A docker
+// call that gets no answer takes its whole time limit; a docker that is spawned does only what the test makes it do.
+const h = vi.hoisted(() => ({ now: 0, limits: [] as number[], pauses: [] as number[], answers: false, spawned: [] as string[][], kills: [] as string[], child: null as any }));
 
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
+  const { EventEmitter } = await import('events');
+  const spawn = (_cmd: string, args: string[]) => {
+    const child: any = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = (signal: string) => { h.kills.push(signal); return true; };
+    h.spawned.push(args);
+    h.child = child;
+    return child;
+  };
   const execFile = (_cmd: string, _args: string[], opts: { timeout: number }, cb: (err: Error | null, out: string, stderr: string) => void) => {
     h.limits.push(opts.timeout);
     if (!h.answers) h.now += opts.timeout;
     queueMicrotask(() => (h.answers ? cb(null, '', '') : cb(new Error('no response'), '', 'no response')));
   };
-  const mod = { ...real, execFile };
+  const mod = { ...real, execFile, spawn };
   return { ...mod, default: mod };
 });
 
+import * as casaosApi from '../../src/casaos/api';
 import * as dockerClient from '../../src/docker/dockerClient';
 import * as dbPin from '../../src/instance/dbImagePin';
 
@@ -124,5 +135,75 @@ describe('NM111 the removal of named services of a compose project', () => {
   it('docker has three minutes to stop and remove the named services', async () => {
     await expect(dockerClient.composeRemoveServices('/x/compose.yml', 'b1', ['app'])).rejects.toThrow('no response');
     expect(h.limits).toEqual([180_000]);
+  });
+});
+
+describe('NM113 the removal of named services of a CasaOS app', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Object.assign(h, { spawned: [], kills: [], child: null });
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** The answer stays 'none' until the removal gives one, so a removal that never answers fails an assertion. */
+  const start = (services = ['app']) => {
+    const got = { answer: 'none' as unknown, log: [] as string[] };
+    void casaosApi.composeRemoveServices('b1', '/x/compose.yml', services, l => { got.log.push(l); }).then(r => { got.answer = r; });
+    return got;
+  };
+  const passes = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  const prints = (stream: 'stdout' | 'stderr', text: string) => { h.child[stream].emit('data', Buffer.from(text)); };
+
+  it('with no service named, docker is not started, since it would remove every service of the app', async () => {
+    const got = start([]);
+    await passes(0);
+    expect(got.answer).toEqual({ success: true });
+    expect(h.spawned).toEqual([]);
+  });
+
+  it('a removal that worked is a success, every line docker printed is logged, and nothing is stopped later', async () => {
+    const got = start();
+    expect(h.spawned).toEqual([['compose', '-p', 'b1', '-f', '/x/compose.yml', 'rm', '-s', '-f', 'app']]);
+    prints('stdout', 'Container b1-app-1 Stopped');
+    prints('stderr', 'Container b1-app-1 Removed');
+    h.child.emit('close', 0);
+    await passes(0);
+    expect(got).toEqual({ answer: { success: true }, log: ['Container b1-app-1 Stopped', 'Container b1-app-1 Removed'] });
+    await passes(120_000);
+    expect(h.kills).toEqual([]);
+  });
+
+  it("a failed removal is answered with the exit code and docker's last five lines", async () => {
+    const got = start();
+    prints('stdout', 'l1\nl2\n');
+    prints('stderr', 'l3\nl4\nl5\nl6\n');
+    h.child.emit('close', 1);
+    await passes(0);
+    expect(got.answer).toEqual({ success: false, error: 'docker compose rm failed (exit code 1):\nl2\nl3\nl4\nl5\nl6' });
+  });
+
+  it('a failed removal that printed nothing is answered with the exit code alone', async () => {
+    const got = start();
+    h.child.emit('close', 17);
+    await passes(0);
+    expect(got.answer).toEqual({ success: false, error: 'docker compose rm failed (exit code 17)' });
+  });
+
+  it('a removal that does not end is stopped after two minutes and answered as timed out', async () => {
+    const got = start();
+    await passes(119_999);
+    expect({ answer: got.answer, kills: h.kills }).toEqual({ answer: 'none', kills: [] });
+    await passes(1);
+    expect({ answer: got.answer, kills: h.kills }).toEqual({ answer: { success: false, error: 'Compose rm timed out after 120s' }, kills: ['SIGTERM'] });
+  });
+
+  it('after an error is answered, nothing more is logged and nothing is stopped', async () => {
+    const got = start();
+    prints('stdout', 'half a line');
+    h.child.emit('error', new Error('kill EPERM'));
+    h.child.emit('close', 1);
+    await passes(120_000);
+    expect(got).toEqual({ answer: { success: false, error: 'Failed to start compose rm: kill EPERM' }, log: [] });
+    expect(h.kills).toEqual([]);
   });
 });

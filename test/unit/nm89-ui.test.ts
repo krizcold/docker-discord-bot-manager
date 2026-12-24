@@ -23,11 +23,12 @@ async function screen(replies: Array<Record<string, unknown>>, bot = mainBot()) 
   } } as unknown as Client;
   const session = new Session(f.client, () => T0);
   await session.refresh();
-  const db = new DatabaseScreen(client, () => {}, 'b1', session as any, { limitMs: 500, timeZone: 'UTC' });
+  const reports: unknown[] = [];
+  const db = new DatabaseScreen(client, () => {}, 'b1', session as any, { limitMs: 500, timeZone: 'UTC' }, (r) => { reports.push(r); });
   (db as any).got.backups = { ok: true, value: { success: true, backups: [{ file: FILE, size: 1, mtime: T0 }] } };
   const text = () => db.view(100, PAGE).body.join(' ').replace(/\s+/g, ' ');
   const until = (what: string) => vi.waitFor(() => expect(text() + (db.notice ?? '')).toContain(what), { timeout: TEST_WAIT_MS, interval: 5 });
-  return { db, sent, asked, text, until, calls: f.calls, keys: () => db.view(100, PAGE).keys };
+  return { db, sent, asked, text, until, reports, on: f.on, calls: f.calls, keys: () => db.view(100, PAGE).keys };
 }
 const press = (db: DatabaseScreen, input: string, key: Record<string, boolean> = {}) => { db.view(100, PAGE); (db as any).keyIn(input, key, false); };
 
@@ -122,6 +123,68 @@ describe('NM100: U on the Database screen', () => {
     expect(s.keys()).toContain(KEY);
     press(s.db, 'u');
     await vi.waitFor(() => expect(posts(s.calls)).toEqual([{ which }]), { timeout: TEST_WAIT_MS, interval: 5 });
+  });
+
+  const PREVIEW = {
+    success: true, container: 'smdb-db-b1', from: { image: `postgres@sha256:${'d'.repeat(64)}`, version: '16.4' },
+    to: { image: `postgres@sha256:${'e'.repeat(64)}`, version: '16.6' }, same: false, bots: ['mybot'], copiesFirst: false,
+  };
+  const reported = (s: { reports: unknown[] }, ok: boolean, text: string) =>
+    vi.waitFor(() => expect(s.reports).toEqual([{ ok, text }]), { timeout: TEST_WAIT_MS, interval: 5 });
+
+  it('NM113: says that it reads the newest image while it waits, and Esc does not leave', async () => {
+    const s = await screen([]);
+    s.on('POST', IMAGE, ok(PREVIEW));
+    press(s.db, 'u');
+    const v = s.db.view(100, PAGE);
+    expect(v.notice).toBe('Reading the newest database image on this machine.');
+    expect(v.keys).toBe('Waiting for the manager');
+    await s.until('Update the database image?');
+  });
+
+  it('NM113: a read refused with no reason says that the image could not be read', async () => {
+    const s = await screen([]);
+    s.on('POST', IMAGE, ok({ success: false }));
+    press(s.db, 'u');
+    await reported(s, false, 'The database image could not be read');
+  });
+
+  it.each([['names the container', 'smdb-db-b1'], ['invents no name for a container the answer leaves out', undefined]])(
+    'NM113: a database on the newest image is told so with no question, and the text %s', async (_n, container) => {
+      const s = await screen([]);
+      s.on('POST', IMAGE, ok({ ...PREVIEW, container, same: true }));
+      press(s.db, 'u');
+      await reported(s, true, `The database container ${container ?? ''} already runs the newest postgres:16-alpine on this machine; nothing was restarted.`);
+      expect(posts(s.calls)).toEqual([{ which: 'main' }]);
+    });
+
+  it('NM113: the question names the key that starts the update', async () => {
+    const s = await screen([]);
+    s.on('POST', IMAGE, ok(PREVIEW));
+    press(s.db, 'u');
+    await s.until('Update the database image?');
+    expect(s.keys()).toBe('Y Update  any other key Cancel');
+  });
+
+  it('NM113: says that it updates the image while it waits, and Esc does not leave', async () => {
+    const s = await screen([]);
+    s.on('POST', IMAGE, (body) => ok((body as { confirm?: boolean }).confirm ? { success: true, message: 'done' } : PREVIEW));
+    press(s.db, 'u');
+    await s.until('Update the database image?');
+    press(s.db, 'y');
+    const v = s.db.view(100, PAGE);
+    expect(v.notice).toBe('Updating the database image.');
+    expect(v.keys).toBe('Waiting for the manager');
+    await reported(s, true, 'done.');
+  });
+
+  it('NM113: a screen closed before the question says that nothing was restarted', async () => {
+    const s = await screen([]);
+    s.on('POST', IMAGE, ok(PREVIEW));
+    press(s.db, 'u');
+    s.db.close();
+    await reported(s, true, 'The screen closed before the question; nothing was restarted.');
+    expect(posts(s.calls)).toEqual([{ which: 'main' }]);
   });
 });
 

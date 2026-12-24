@@ -462,6 +462,13 @@ it('NM111: an up of named services with no flags asks docker for those services 
   expect(r).toEqual({ success: true });
 }, 40_000);
 
+it('NM113: in docker mode, an up of named services with no flags asks docker for those services alone', async () => {
+  await runningBot(false);
+  const from = fake.calls.length;
+  await dockerClient.composeUp(botCompose(), 'b1', undefined, { services: ['app'] });
+  expect(composeCalls(from, 'up')).toEqual(['up -d app']);
+}, 40_000);
+
 describe('NM86 the limit on a CasaOS start', () => {
   it.each([['service_started', undefined], ['service_healthy', 30 * 60_000]] as const)('with %s every call has the limit %s', async (condition, limit) => {
     h.mode = 'casaos';

@@ -73,6 +73,14 @@ describe.each(modes)('NM19 spawn sites, %s', (mode) => {
     expect(faults).toEqual([]);
   });
 
+  it('composeRemoveServices answers its start failure', async () => {
+    const { composeRemoveServices } = await import('../../src/casaos/api');
+    const r = await settleOf(() => composeRemoveServices('app', '/x/compose.yml', ['app'], undefined, 500));
+    await settle();
+    expect(r.value).toEqual({ success: false, error: `Failed to start compose rm: ${reason}` });
+    expect(faults).toEqual([]);
+  });
+
   for (const name of ['buildImage', 'pullImage', 'composeUp'] as const) {
     it(`${name} rejects with the reason`, async () => {
       const dc = await import('../../src/docker/dockerClient');

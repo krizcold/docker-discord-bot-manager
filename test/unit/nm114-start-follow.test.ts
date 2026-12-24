@@ -152,6 +152,85 @@ describe('NM114 a start that needs no build', () => {
   });
 });
 
+describe('NM118 an Apply whose end comes after minutes', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('that builds first shows the build\'s lines, then its end and its result', async () => {
+    const { m, session, seen, run } = begin('apply');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(m.posts).toEqual(['/api/bots/b1/start']);
+    expect(m.followed).toEqual([LOG]);
+    m.frame(line('[Build] The bot image is missing, running build first...'));
+    m.frame(status('start'));
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(seen.result).toBeUndefined();
+    expect(session.busy('b1')).toBe(true);
+    m.frame(line('Step 4/4 : CMD node dist'));
+    expect(run().progress).toEqual({ lines: ['[Build] The bot image is missing, running build first...', 'Step 4/4 : CMD node dist'], end: null });
+    m.frame(done('start'));
+    m.endLog();
+    m.event('bot:started');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(run().progress?.end).toEqual({ ok: true, text: 'The apply finished. Bot status: running.' });
+    expect(seen.result).toEqual({ ok: true, text: 'Applied the pending change to mybot.' });
+    expect(session.notice).toBe('Applied the pending change to mybot.');
+    expect(session.busy('b1')).toBe(false);
+  });
+
+  it('that fails after minutes names the manager\'s reason', async () => {
+    const { m, seen, run } = begin('apply');
+    await vi.advanceTimersByTimeAsync(10 + 5 * MINUTE);
+    m.frame(line('[Start] The apply failed; the previous build keeps running and the new one stays unapplied', 'warning'));
+    m.frame(failed('start', 'Error: Build failed: npm ci exited 1'));
+    m.endLog();
+    m.event('bot:start-failed', { error: 'Error: Build failed: npm ci exited 1' });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(run().progress).toEqual({
+      lines: ['Warning: [Start] The apply failed; the previous build keeps running and the new one stays unapplied'],
+      end: { ok: false, text: 'The apply failed: Error: Build failed: npm ci exited 1' },
+    });
+    expect(seen.result).toEqual({ ok: false, text: 'Could not apply the pending change to mybot: Error: Build failed: npm ci exited 1' });
+  });
+
+  it('with no completion event says can\'t confirm at the build\'s limit and gets no end line', async () => {
+    const { m, seen, run } = begin('apply');
+    await vi.advanceTimersByTimeAsync(10);
+    m.frame(status('start'));
+    m.frame(line('Step 1/4 : FROM node:20-alpine'));
+    await vi.advanceTimersByTimeAsync(29 * MINUTE);
+    expect(seen.result).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(seen.result).toEqual({ ok: null, text: "can't confirm whether the pending change was applied to mybot: no completion event within 1800 s; it may still be running." });
+    expect(run().progress).toEqual({ lines: ['Step 1/4 : FROM node:20-alpine'], end: null });
+  });
+});
+
+describe('NM118 an Apply that needs no build', () => {
+  const applied = (frames: Frame[]) => script({
+    reply: (method, path) => (method === 'POST' && path === '/api/bots/b1/start' ? ok({ success: true, message: 'Starting bot', opId: nextOpId() }) : ok(listBody([bot()]))),
+    events: (_path, opId) => [{ type: 'bot:started', data: { ...bot(), opId } }],
+    streams: { [LOG]: { frames, then: 'end' } },
+  });
+
+  it('shows the few lines and the end of a log that ended before it was opened', async () => {
+    const s = new Session(fakeClient(applied([line('[Start] Starting mybot...', 'system'), line('[Success] mybot is now running!', 'success'), done('start')])), () => 0);
+    expect(await s.act(b1, 'apply')).toEqual({ ok: true, text: 'Applied the pending change to mybot.' });
+    await pollUntil(() => s.runs.get('b1')?.progress?.end, 20);
+    expect(s.runs.get('b1')?.progress).toEqual({
+      lines: ['[Start] Starting mybot...', '[Success] mybot is now running!'],
+      end: { ok: true, text: 'The apply finished. Bot status: running.' },
+    });
+  });
+
+  it('leaves the name of another operation whose end the log carries', async () => {
+    const s = new Session(fakeClient(applied([done('build')])), () => 0);
+    await s.act(b1, 'apply');
+    await pollUntil(() => s.runs.get('b1')?.progress?.end, 20);
+    expect(s.runs.get('b1')?.progress?.end).toEqual({ ok: true, text: 'The build finished. Bot status: running.' });
+  });
+});
+
 describe('NM114 build and update', () => {
   for (const [kind, success, text, end] of [
     ['build', 'bot:built', 'Built mybot.', 'The build finished. Bot status: stopped.'],
@@ -175,10 +254,10 @@ describe('NM114 the Start screen', () => {
   const App = createApp(ink);
   const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 
-  async function pressStart(event: (opId: string) => { type: string; data: unknown }, frames: Frame[]) {
+  async function pressStart(event: (opId: string) => { type: string; data: unknown }, frames: Frame[], over: Record<string, unknown> = { status: 'stopped' }, key = 's') {
     const sc = script({
       reply: (method, path) => (method === 'POST' && path === '/api/bots/b1/start' ? ok({ success: true, message: 'Starting bot', opId: nextOpId() })
-        : path === '/api/bots' ? ok(listBody([bot({ status: 'stopped' })])) : refused(404, { success: false, error: 'Bot not found' })),
+        : path === '/api/bots' ? ok(listBody([bot(over)])) : refused(404, { success: false, error: 'Bot not found' })),
       events: (_path, opId) => [event(opId)],
       streams: { [LOG]: { frames, then: 'end' } },
     });
@@ -186,7 +265,7 @@ describe('NM114 the Start screen', () => {
     await session.refresh();
     const view = render(createElement(App, { machine: 'box1', session, onHandOff: vi.fn(), canHandOff: false, now: () => 0 }));
     await tick();
-    for (const k of ['\r', 's']) {
+    for (const k of ['\r', key]) {
       view.stdin.write(k);
       await tick();
     }
@@ -213,6 +292,17 @@ describe('NM114 the Start screen', () => {
     ]);
     await v.until('The start failed: compose up exited 1');
     await v.until('Could not start mybot: compose up exited 1');
+    v.close();
+  });
+
+  it('NM118 A Apply shows the log, an end line that names the apply, and the result', async () => {
+    const v = await pressStart((opId) => ({ type: 'bot:started', data: { ...bot(), opId } }), [
+      line('[Build] The bot image is missing, running build first...'), done('start'),
+    ], { pendingApply: true }, 'a');
+    await v.until('Apply mybot');
+    await v.until('[Build] The bot image is missing, running build first...');
+    await v.until('The apply finished. Bot status: running.');
+    await v.until('Applied the pending change to mybot.');
     v.close();
   });
 });

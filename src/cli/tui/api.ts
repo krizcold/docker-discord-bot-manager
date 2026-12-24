@@ -242,16 +242,15 @@ export interface Container {
   app?: boolean;
 }
 
-const WAIT_MS = 120_000;
 const BUILD_WAIT_MS = 30 * 60_000;
 
-// The same routes and events as the dbm verbs in commands.ts. A start or restart builds first when the image is missing, so it has a build's limit.
+// The same routes and events as the dbm verbs in commands.ts. A start, restart or apply builds first when the image is missing, so it has a build's limit.
 const LIFECYCLE: Record<Exclude<ActionKind, 'stop'>, { route: string; success: string; fail: string; waitMs: number }> = {
   start: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: BUILD_WAIT_MS },
   restart: { route: 'restart', success: 'bot:restarted', fail: 'bot:restart-failed', waitMs: BUILD_WAIT_MS },
   build: { route: 'build', success: 'bot:built', fail: 'bot:build-failed', waitMs: BUILD_WAIT_MS },
   update: { route: 'update', success: 'bot:rebuilt', fail: 'bot:pull-failed', waitMs: BUILD_WAIT_MS },
-  apply: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: WAIT_MS },
+  apply: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: BUILD_WAIT_MS },
 };
 
 export function botName(bot: Bot): string {
@@ -417,6 +416,12 @@ export function buildFrameLine(frame: Frame): { line?: string; key?: string; end
   if (typeof d.message !== 'string') return {};
   const prefix = type === 'error' ? 'Error: ' : type === 'warning' ? 'Warning: ' : '';
   return { line: prefix + d.message, ...(typeof d.key === 'string' ? { key: d.key } : {}) };
+}
+
+/** buildFrameLine for an Apply: the manager runs it as its start, so the end line names the apply. */
+export function applyFrameLine(frame: Frame): ReturnType<typeof buildFrameLine> {
+  const d = frame.data as Record<string, unknown> | null;
+  return buildFrameLine(d?.op === 'start' ? { ...frame, data: { ...d, op: 'apply' } } : frame);
 }
 
 /** One line per container-log frame; an `end` frame ends the stream with docker logs' exit. */

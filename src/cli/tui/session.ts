@@ -15,7 +15,7 @@ import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
 import type { WebAuthScreen } from './webauth';
 import {
-  ActionKind, ActionResult, Bot, botName, buildFrameLine, buildLogPath, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
+  ActionKind, ActionResult, applyFrameLine, Bot, botName, buildFrameLine, buildLogPath, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
   StreamLines, stopBot, VERSION_READ_MS,
 } from './api';
 
@@ -282,8 +282,7 @@ export class Session {
     if (kind === 'stop') {
       result = await stopBot(this.client, bot);
     } else {
-      const follows = kind !== 'apply';
-      result = await lifecycleAction(this.client, bot, kind, follows ? () => this.follow(run, bot) : undefined);
+      result = await lifecycleAction(this.client, bot, kind, () => this.follow(run, bot));
     }
     run.result = result;
     this.notice = result.text;
@@ -297,7 +296,7 @@ export class Session {
     run.progress = progress;
     const abort = new AbortController();
     this.aborts.add(abort);
-    void followStream(this.client, buildLogPath(bot), buildFrameLine, progress, () => this.changed(), abort.signal)
+    void followStream(this.client, buildLogPath(bot), run.kind === 'apply' ? applyFrameLine : buildFrameLine, progress, () => this.changed(), abort.signal)
       .finally(() => this.aborts.delete(abort));
   }
 

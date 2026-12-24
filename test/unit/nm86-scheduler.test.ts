@@ -77,6 +77,14 @@ describe('NM86 11. the scheduled update', () => {
     expect(await tick()).toBe(1);
   });
 
+  it('NM92: a commit that failed and then ended updated is not skipped any more, also when the build of it was not recorded', async () => {
+    ended('failed', BAD);
+    expect(st.bot.skipCommit).toBe(BAD);
+    ended('updated', BAD);
+    expect(st.bot).not.toHaveProperty('skipCommit');
+    expect(await tick()).toBe(1);
+  });
+
   it('after a cut update that failed when it was run again, waits for a new commit and then updates', async () => {
     st.bot.lastBuiltCommit = null;
     ended('failed', BAD);

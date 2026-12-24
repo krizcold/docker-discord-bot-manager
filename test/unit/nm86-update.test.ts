@@ -96,6 +96,7 @@ const patchRecord = (patch: Record<string, unknown>) => {
   Object.assign(reg.instances.b1, patch);
   fs.writeFileSync(file, JSON.stringify(reg));
 };
+const logged = () => containerManager.getBotLogCollector('b1').getLogs().map(e => e.message);
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 beforeEach(() => {
@@ -331,6 +332,16 @@ describe('NM86 4. the check of the new version', () => {
     expect(stored().lastUpdate).toMatchObject({ result: 'failed', to: B });
     expect(stored().lane).toBeUndefined();
     expect(stored().pendingApply).toBe(true);
+  }, 40_000);
+
+  it('the bot went down during the build and the start fails: it is recorded as failed, not as running, and no build waits for Apply', async () => {
+    await onlineBot();
+    fake.onBuild = () => { delete fake.containers['b1-app-1']; };
+    fake.upFail = /./;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.endsWith(`). The bot does not run. ${RESTART}`), r.error).toBe(true);
+    expect(stored().status).toBe('error');
+    expect(stored().pendingApply).toBeUndefined();
   }, 40_000);
 
   it('docker does not answer the question before the start: failed, the bot runs on', async () => {
@@ -722,6 +733,55 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     expectEnd('failed', r.error!, false, false);
     expect(await offered()).toContain('A Apply');
     expect(canApply(stored(), false)).toBe(true);
+  }, 40_000);
+
+  it.each([
+    ['the mark of the build', (b: any) => b.pendingApply === true, '[Update] It could not be recorded that the built version is not applied, so Apply may not be offered: ENOSPC'],
+    ['the status', (b: any) => b.status === 'running', '[Update] It could not be recorded that the bot runs, so Apply may not be offered: ENOSPC'],
+  ] as const)('the same, and %s cannot be saved after the failed start: the log has the one line that says so', async (_name, refusedRecord, line) => {
+    await onlineBot();
+    patchRecord({ status: 'error' });
+    let built = false;
+    let upTried = false;
+    fake.onBuild = () => { built = true; };
+    fake.onUp = () => { upTried = true; };
+    fake.upFail = /./;
+    fake.extra = (cmd, args) => {
+      if (!built || cmd !== 'docker' || args[0] !== 'ps') return undefined;
+      return upTried && stored().status !== 'starting' ? undefined : { code: 1, out: '', err: 'no answer' };
+    };
+    const write = atomicFile.writeFileAtomic;
+    const refusedWrite = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && refusedRecord(JSON.parse(String(data)).instances.b1)) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    try {
+      const r = await containerManager.pullAndRebuild('b1');
+      expect(r.error!.endsWith(`${RUNS_BEFORE} ${APPLY}`), r.error).toBe(true);
+    } finally {
+      refusedWrite.mockRestore();
+    }
+    expect(logged().filter(l => l.includes('It could not be recorded') || l === '')).toEqual([line]);
+  }, 40_000);
+
+  it('the start fails, the record says "running" already and nothing can be saved after that: the log does not say that the status could not be recorded', async () => {
+    await onlineBot();
+    let upTried = false;
+    fake.upFail = /./;
+    fake.onUp = () => { upTried = true; };
+    const write = atomicFile.writeFileAtomic;
+    const refusedWrite = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && upTried && stored().status === 'running') throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    try {
+      const r = await containerManager.pullAndRebuild('b1');
+      expect(r.error!.endsWith('The manager could not record how the update ended: ENOSPC'), r.error).toBe(true);
+    } finally {
+      refusedWrite.mockRestore();
+    }
+    expect(stored().status).toBe('running');
+    expect(logged().filter(l => l.includes('It could not be recorded'))).toEqual([]);
   }, 40_000);
 
   it.each(['running', 'count', 'restarting', 'unsaid', 'silent', 'ended', 'gone'] as const)('the new version does not come online (%s)', async (shown) => {

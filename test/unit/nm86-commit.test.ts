@@ -60,6 +60,18 @@ it('NM92: a checkout that stands behind the newest commit fetched for its branch
   expect(fs.existsSync(path.join(repo, 'added.txt'))).toBe(false);
 }, 40_000);
 
+it.each([['a folder without a clone in it', 'src3'], ['a source without a folder', 'src2']])('NM92: %s is not set to a commit, and the error says that there is no clone', async (_name, id) => {
+  fs.mkdirSync(sourceManager.getSourceRepoPath('src3'), { recursive: true });
+  // No repository holds this commit, so git changes nothing in one that lies above the temp folder.
+  await expect(sourceManager.resetSourceTo(id, 'e'.repeat(40))).rejects.toThrow(/^the source has no clone here$/);
+}, 40_000);
+
+it('NM92: a folder without a clone in it is not put on the newest commit of its branch, and the error says that there is no clone', async () => {
+  fs.mkdirSync(sourceManager.getSourceRepoPath('src3'), { recursive: true });
+  fs.writeFileSync(path.join(h.dir, 'sources.json'), JSON.stringify({ sources: { src3: { id: 'src3', url: 'https://example.invalid/x', branch: 'no-such-branch' } } }));
+  await expect(sourceManager.resetSourceToOrigin('src3')).rejects.toThrow(/^the source has no clone here$/);
+}, 40_000);
+
 it('a lock file a cut git operation left is removed, and the next reset works; a clone without one is left alone', () => {
   const source = (id: string) => ({ id, url: 'https://example.invalid/x', branch: 'main' });
   fs.writeFileSync(path.join(h.dir, 'sources.json'), JSON.stringify({ sources: { src1: source('src1'), src2: source('src2') } }));

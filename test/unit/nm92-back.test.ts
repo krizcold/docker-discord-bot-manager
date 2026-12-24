@@ -48,6 +48,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as botReport from '../../src/instance/botReport';
 import { updateStatus } from '../../src/instance/updateOutcome';
+import * as sourceManager from '../../src/source/sourceManager';
 import { updateCheck } from '../../src/webui/routes/hooks';
 import { fake } from './nm72-fake';
 import { D_REF, DB } from './nm72-bot';
@@ -70,6 +71,7 @@ const wentBack = (reason?: string) => `${notOnline(reason)} ${before()} was buil
 /** What NM86 says of a new version that stays in place. */
 const stays = () => `The new version ${short(commits.to)} was started but did not come online (it crashed 3 times in 5 minutes. Last error: boom). ${RUNS} ${PUSH}`;
 const press = () => containerManager.pullAndRebuild('b1');
+const logged = () => containerManager.getBotLogCollector('b1').getLogs().map(e => e.message);
 const goesBack = () => stored().lane?.step === 'back';
 const failOldBuild = () => { fake.buildFail = (_name, args) => (args.includes(`dbm.commit=${commits.from}`) ? LINE : null); };
 
@@ -188,6 +190,7 @@ describe('NM92 1. what sends the manager back', () => {
     expect(runs()).toBe(commits.to);
     expect(stored().lastUpdate).toMatchObject({ result: 'not-online', text: stays() });
     expect(stored().lane).toBeUndefined();
+    expect(logged()).toContain('[Update] The version from before is not built again, because that step could not be recorded: ENOSPC');
     await expectOwnerTold(stays());
   }, 60_000);
 });
@@ -276,6 +279,28 @@ describe('NM92 3. the old commit cannot be built again', () => {
     expect(cloneHead()).toBe(commits.to);
   }, 60_000);
 
+  it('the source was taken off the list meanwhile: nothing is built, the new version stays, and the text says why', async () => {
+    await onlineBot();
+    const update = press();
+    await checking();
+    const from = fake.calls.length;
+    fs.writeFileSync(path.join(h.dir, 'sources.json'), JSON.stringify({ sources: {} }));
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    await update;
+    expect(builtCommits(from)).toEqual([]);
+    expect(runs()).toBe(commits.to);
+    expect(stored().lastUpdate).toMatchObject({ result: 'not-online', text: `${notOnline()} ${before()} could not be built again (The source of this instance is not in the source list, so there is nothing to update it from), so the new version is still in place. ${RUNS} ${PUSH}` });
+  }, 60_000);
+
+  it('the clone cannot be set to the old commit: the log and the text have the last line git gave, without the spaces before it', async () => {
+    await onlineBot();
+    vi.spyOn(sourceManager, 'resetSourceTo').mockRejectedValue(new Error('error: unable to write file version.txt\n  hint: the disk is full'));
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    await press();
+    expect(logged()).toContain('[Error] Build failed: the source could not be set to that commit: hint: the disk is full');
+    expect(stored().lastUpdate).toMatchObject({ result: 'not-online', text: `${notOnline()} ${before()} could not be built again (the source could not be set to that commit: hint: the disk is full), so the new version is still in place. ${RUNS} ${PUSH}` });
+  }, 60_000);
+
   it('docker does not say which version the compose names: the text says that', async () => {
     await onlineBot();
     fake.buildFail = (_name, args) => {
@@ -322,6 +347,38 @@ describe('NM92 4. the old version was built again', () => {
     expect(stored().pendingApply).toBeUndefined();
     expect(updateStatus('b1')).toMatchObject({ running: null, last: { result: 'went-back', text: wentBack() } });
     await expectOwnerTold(wentBack(), WENT_BACK);
+  }, 60_000);
+
+  it('the log says which version is waited for and for how long, and that the version from before is built again', async () => {
+    await onlineBot();
+    CHECK.boundMs = 600_000;
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    await press();
+    expect(logged().filter(l => l.startsWith('[Update]'))).toEqual([
+      '[Update] Updating B1...',
+      '[Update] The new version was started; the update waits until the bot reports that it is online, 10 minutes at most',
+      `[Update] The new version did not come online; the version from before, ${short(commits.from)}, is built again`,
+      '[Update] The version from before was started; the update waits until the bot reports that it is online, 10 minutes at most',
+    ]);
+  }, 60_000);
+
+  it('the log says that the first build fetches the source and that the second builds the old commit without a fetch', async () => {
+    await onlineBot();
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    await press();
+    expect(logged().filter(l => /^\[Fetch\] (Pulling|Building)/.test(l))).toEqual([
+      '[Fetch] Pulling latest commits from origin...',
+      `[Fetch] Building commit ${short(commits.from)} of the source; nothing is fetched`,
+    ]);
+  }, 60_000);
+
+  it('the clone cannot be put back on its newest commit: the log warns once, for the build of the old commit alone', async () => {
+    await onlineBot();
+    vi.spyOn(sourceManager, 'resetSourceToOrigin').mockRejectedValue(new Error('fatal: Unable to write new index file'));
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    await press();
+    expect(stored().lastUpdate.result).toBe('went-back');
+    expect(logged().filter(l => l.includes('could not be put back') || l === '')).toEqual(['[Fetch] Warning: the source could not be put back on its newest commit (fatal: Unable to write new index file); its next fetch tries again']);
   }, 60_000);
 
   it('the same commit goes back a second time after that message was sent: the owner is not told again', async () => {

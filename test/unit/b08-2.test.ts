@@ -144,6 +144,17 @@ describe('NM92: a fetch that brings nothing new', () => {
     expect(lastChecked).not.toBe(_before);
     expect(fs.existsSync(copied(id))).toBe(false);
   });
+
+  it('does not reset the clone, and the log does not say that the source diverged', async () => {
+    const id = await newSource();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(await sourceManager.fetchSource(id)).toEqual({ hasUpdates: false, behindBy: 0 });
+      expect(log.mock.calls.map(c => String(c[0])).filter(line => line.includes(id))).toEqual([]);
+    } finally {
+      log.mockRestore();
+    }
+  });
 });
 
 describe('the raw copy of a source', () => {

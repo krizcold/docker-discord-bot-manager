@@ -298,6 +298,7 @@ describe('NM92 3. the build of the old commit fails when it is run again', () =>
     expect(text.startsWith(`${cameNotOnline()} could not be built again (`), text).toBe(true);
     expect(text.endsWith('); the version from before is in place. The bot had stopped, so it was started again. Push a fix, then press Update.'), text).toBe(true);
     expect(stored().lane).toBeUndefined();
+    expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message)).toContain('[Update] The build failed and the bot does not run; starting the version from before, which is in place');
   }, 90_000);
 
   it('the same, and that start fails: the text has its error, and the lane stays', async () => {
@@ -311,6 +312,22 @@ describe('NM92 3. the build of the old commit fails when it is run again', () =>
     expect(text).toContain('compose up failed');
     expect(text.endsWith('). Push a fix, then press Update.'), text).toBe(true);
     expect(stored().lane).toMatchObject({ op: 'update', wasRunning: true, ended: true });
+  }, 90_000);
+
+  it('the bot was set to Off meanwhile: it is not started, and the text says that the version from before starts with the next start', async () => {
+    await cutAt('between the compose and the record of its commit');
+    delete fake.containers['b1-app-1'];
+    patchRecord({ maintenance: { state: 'off', message: '', orderedAt: '2026-12-22T00:00:00.000Z', settled: true, hook: 'none', login: 'not-managed', savedByBot: null } });
+    fake.buildFail = () => LINE;
+    const from = fake.calls.length;
+    await boot();
+    await idle();
+    expect(upsOfApp(from)).toEqual([]);
+    const { result, text } = stored().lastUpdate;
+    expect(result).toBe('not-online');
+    expect(text.startsWith(`${cameNotOnline()} could not be built again (`), text).toBe(true);
+    expect(text.endsWith('); the version from before is in place and starts with the next start. The bot does not run. Push a fix, then press Update.'), text).toBe(true);
+    expect(stored().lane).toBeUndefined();
   }, 90_000);
 
   it.each([

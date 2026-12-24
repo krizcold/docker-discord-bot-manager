@@ -256,6 +256,16 @@ describe('NM86 9. request-update answers once the update is admitted or refused'
     expect((await status()).last).toMatchObject({ to: C, text: expect.stringMatching(/^Updated to ccccccc on /) });
   }, 40_000);
 
+  it('NM92: an update whose commit could not be read ends updated, and its text names no commit', async () => {
+    await runningBot(false);
+    h.headUnread = true;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    const { lastUpdate } = stored();
+    expect(lastUpdate.result).toBe('updated');
+    expect(lastUpdate).not.toHaveProperty('to');
+    expect(lastUpdate.text).toMatch(/^Updated on \d{4}-\d\d-\d\d \d\d:\d\d UTC\.$/);
+  }, 40_000);
+
   it('update-status takes the token rule and says nothing runs during another operation or beside an old lane', async () => {
     await onlineBot();
     expect((await call('GET', 'update-status', undefined, null)).status).toBe(401);

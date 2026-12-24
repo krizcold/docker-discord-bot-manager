@@ -126,6 +126,13 @@ describe('NM92 8. while the clone stands at the commit a bot goes back to', () =
     expect(await inList('b2')).toMatchObject({ updateAvailable: true, behindBy: 2 });
   }, 40_000);
 
+  it('the list of bots reads the head of a source once and gives it to both of its bots', async () => {
+    const read = vi.spyOn(sourceManager, 'readSourceHead').mockResolvedValueOnce(commits.to).mockResolvedValueOnce(commits.from);
+    const { bots } = await get('/');
+    expect(bots.map((b: any) => b.sourceHead)).toEqual([commits.to, commits.to]);
+    expect(read.mock.calls).toEqual([['src1', 'origin']]);
+  }, 40_000);
+
   it('the answer for one bot: up to date for the newest commit, an update for the older one', async () => {
     const newest = await get('/:id', { id: 'b1' });
     expect(newest).toMatchObject({ status: 200, updateAvailable: false });
@@ -144,5 +151,15 @@ describe('NM92 8. while the clone stands at the commit a bot goes back to', () =
     expect(await sourceManager.getCommitsBehind('src1', commits.older)).toBe(2);
     expect(await sourceManager.getCommitsBehind('src1', commits.from)).toBe(1);
     expect(await sourceManager.getCommitsBehind('src1', commits.to)).toBe(0);
+  }, 40_000);
+
+  it('without a commit to count from, the count of commits behind is 0', async () => {
+    expect(await sourceManager.getCommitsBehind('src1', '')).toBe(0);
+  }, 40_000);
+
+  it('for a source folder without a clone in it, the count of commits behind is 0, also when the folder above it is a repository with the commits', async () => {
+    fs.renameSync(path.join(h.repo, '.git'), path.join(h.dir, 'sources', 'src1', '.git'));
+    expect(git(h.repo, 'rev-list', '--count', `${commits.older}..refs/remotes/origin/main`)).toBe('2');
+    expect(await sourceManager.getCommitsBehind('src1', commits.older)).toBe(0);
   }, 40_000);
 });

@@ -18,7 +18,7 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...mod, default: mod };
 });
 
-import { listBotContainers, listBotContainersAsync } from '../../src/docker/dockerClient';
+import { containerRestarts, imagesByLabel, listBotContainers, listBotContainersAsync, verifyComposeProjectRunning } from '../../src/docker/dockerClient';
 
 const FORMAT = '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}|{{.Label "bot-id"}}|{{.Label "com.docker.compose.service"}}';
 const ARGV = ['ps', '-a', '--filter', 'label=managed-by=discord-bot-manager', '--format', FORMAT];
@@ -48,5 +48,39 @@ describe.each([
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(await list()).toBeNull();
     expect(err.mock.calls[0][0]).toBe('[Docker] Failed to list containers:');
+  });
+});
+
+describe('NM86: the images of a label', () => {
+  it('are asked for as repository:tag and answered once each, without blank lines and unnamed images', async () => {
+    d.out = 'b1-b1:A\r\n\r\n<none>:<none>\nb1-b1:<none>\n b1-b1-worker:A \nb1-b1:A\n';
+    expect(await imagesByLabel('dbm.bot', 'b1')).toEqual(['b1-b1:A', 'b1-b1-worker:A']);
+    expect(d.argv).toEqual([['images', '--filter', 'label=dbm.bot=b1', '--format', '{{.Repository}}:{{.Tag}}']]);
+  });
+
+  it('an unanswered listing is null and logged with the label and the reason docker gave', async () => {
+    d.fail = 'Cannot connect to the Docker daemon';
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await imagesByLabel('dbm.bot', 'b1')).toBeNull();
+    expect(err.mock.calls).toEqual([['[Docker] Failed to list the images labelled dbm.bot=b1: Cannot connect to the Docker daemon']]);
+  });
+});
+
+describe('NM86: what docker says about the restarts of a container', () => {
+  it.each([
+    ['a count of two digits is read whole', 'false true 12', { ok: true, restarting: false, count: 12 }],
+    ['a container between two restarts is not gone', 'true false 1', { ok: true, restarting: true, count: 1 }],
+    ['an answer with text before it is an error that quotes it', 'note: false true 0', { error: "docker's answer could not be read: note: false true 0" }],
+    ['an answer with text after it is an error that quotes it', 'false true 0 x', { error: "docker's answer could not be read: false true 0 x" }],
+  ])('%s', async (_name, out, answer) => {
+    d.out = out;
+    expect(await containerRestarts('c1')).toEqual(answer);
+  });
+});
+
+describe('NM86: a service that may complete', () => {
+  it('is a problem when its status only mentions an exit with 0', async () => {
+    d.out = 'b1-schema-1|dead|Dead after Exited (0)|schema';
+    expect(await verifyComposeProjectRunning('b1', 0, 0, ['schema'])).toEqual({ allRunning: false, problems: ['b1-schema-1: dead (Dead after Exited (0))'] });
   });
 });

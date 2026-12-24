@@ -341,25 +341,33 @@ describe("NM86 7. docker's one answer after a cut Update whose build fails when 
   }, 60_000);
 });
 
+const cutLane = (over: Record<string, unknown> = {}) => ({ op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-22T00:00:00.000Z', step: 'build', ...over });
+const initLines = (spy: { mock: { calls: any[][] } }) => spy.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[Init]'));
+
 describe('NM86 7. what a cut Update keeps to when it is run again', () => {
   it('a first Update with nothing deployed whose build fails: the text says that no version is in place', async () => {
     writeBot(false);
     patchRecord({ lane: { op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-22T00:00:00.000Z', step: 'build' } });
     fake.buildFail = () => TS_LINE;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     await boot();
     await idle();
     expect(stored().lastUpdate).toMatchObject({
       id: 'u1', result: 'failed', to: A,
       text: `The update to aaaaaaa was cut by a restart of the manager and failed when it was run again. No version is in place. The bot is stopped, as it was before. Docker build failed with exit code 1: ${TS_LINE}`,
     });
+    expect(initLines(error)).toEqual([`[Init] b1: the cut update was run again and failed: ${stored().lastUpdate.text}`]);
   }, 40_000);
 
   it('the log says that a restart of the manager cut the update and that it is run again', async () => {
     writeBot(false);
     patchRecord({ lane: { op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-22T00:00:00.000Z', step: 'build' } });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     await boot();
     await idle();
     expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message).filter(l => l.startsWith('[Resume]'))).toEqual(['[Resume] A restart of the manager cut this update, so it is run again']);
+    expect(stored().lastUpdate).toMatchObject({ id: 'u1', result: 'updated' });
+    expect(initLines(error)).toEqual([]);
   }, 40_000);
 
   it.each([
@@ -534,10 +542,12 @@ describe('NM86 7. what a cut Update keeps to when it is run again', () => {
     await cutAt('while the image is built', update);
     patchRecord({ migrate: { to: 'postgres', phase: 'waiting' } });
     const from = fake.calls.length;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     await boot();
     expect(containerManager.isBotBusy('b1')).toBeNull();
     expect(builds(from)).toEqual([]);
     expect(stored().lane).toMatchObject({ op: 'update', interrupted: true });
+    expect(initLines(warn)).toContain('[Init] b1: its cut update is not run again, because a data migration of this bot is open');
   }, 40_000);
 
   it('a mark that cannot be saved: nothing is run again, since a second cut could not be told from the first', async () => {
@@ -552,6 +562,90 @@ describe('NM86 7. what a cut Update keeps to when it is run again', () => {
     await boot();
     expect(containerManager.isBotBusy('b1')).toBeNull();
     expect(builds(from)).toEqual([]);
+  }, 40_000);
+
+  it('a start without a cut lane writes no registry, and a second pass finds nothing left to run', () => {
+    writeBot(false);
+    const saved = vi.spyOn(atomicFile, 'writeFileAtomic');
+    containerManager.resetTransientStatuses();
+    containerManager.resumeLanes();
+    expect(saved).not.toHaveBeenCalled();
+    patchRecord({ lane: cutLane({ op: 'delete' }) });
+    containerManager.resetTransientStatuses();
+    containerManager.resumeLanes();
+    expect(stored().lane).toMatchObject({ interrupted: true, resumed: true });
+    saved.mockClear();
+    containerManager.resumeLanes();
+    expect(saved).not.toHaveBeenCalled();
+  }, 40_000);
+
+  it('a cut bot whose record is gone does not keep the other cut bot from being run again', async () => {
+    writeBot(false);
+    const reg = JSON.parse(fs.readFileSync(registryFile, 'utf-8'));
+    reg.instances.b2 = { ...reg.instances.b1, id: 'b2', sanitizedName: 'b2', displayName: 'B2', titleName: 'B2', updateToken: 'tok-b2-0123456789' };
+    fs.mkdirSync(path.join(h.dir, 'bots', 'b2', 'env'), { recursive: true });
+    fs.writeFileSync(registryFile, JSON.stringify(reg));
+    envManager.setEnvVars('b2', { DATA_BACKEND: 'file' });
+    for (const bot of ['b1', 'b2']) patchRecord({ lane: cutLane({ op: 'build', id: bot }) }, bot);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    containerManager.resetTransientStatuses();
+    const left = JSON.parse(fs.readFileSync(registryFile, 'utf-8'));
+    delete left.instances.b1;
+    fs.writeFileSync(registryFile, JSON.stringify(left));
+    containerManager.resumeLanes();
+    expect(containerManager.isBotBusy('b1')).toBeNull();
+    expect(containerManager.isBotBusy('b2')).toBe('build');
+    await idle('b2');
+    expect(initLines(error)).toEqual([]);
+  }, 40_000);
+
+  it('when it cannot be saved that the lanes are run again, none is, and the log says why', async () => {
+    writeBot(false);
+    patchRecord({ lane: cutLane() });
+    const write = atomicFile.writeFileAtomic;
+    vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"resumed"/.test(String(data))) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await boot();
+    expect(containerManager.isBotBusy('b1')).toBeNull();
+    expect(initLines(error)).toEqual(['[Init] It could not be recorded that the cut lanes are run again, so none is: ENOSPC']);
+    expect(stored().lane).toMatchObject({ op: 'update', interrupted: true });
+    expect(stored().lane.resumed).toBeUndefined();
+  }, 40_000);
+
+  it('a bot whose cut lane is gone by the time the lanes are run is not built', () => {
+    writeBot(false);
+    patchRecord({ lane: cutLane() });
+    containerManager.resetTransientStatuses();
+    patchRecord({ lane: undefined });
+    containerManager.resumeLanes();
+    expect(containerManager.isBotBusy('b1')).toBeNull();
+  }, 40_000);
+
+  it('a cut Delete is not run again, and its lane stays marked', async () => {
+    writeBot(false);
+    patchRecord({ lane: cutLane({ op: 'delete', id: 'd1', step: undefined }) });
+    await boot();
+    expect(containerManager.isBotBusy('b1')).toBeNull();
+    expect(stored().lane).toMatchObject({ op: 'delete', id: 'd1', interrupted: true });
+  }, 40_000);
+
+  it('a cut Update that cannot begin, since another operation holds the bot, is logged with that reason', async () => {
+    writeBot(false);
+    patchRecord({ lane: cutLane() });
+    containerManager.resetTransientStatuses();
+    let free!: () => void;
+    const held = containerManager.withExternalBotOp('b1', 'stop', () => new Promise<void>(resolve => { free = resolve; }));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      containerManager.resumeLanes();
+      await vi.waitFor(() => expect(initLines(error)).toEqual(["[Init] b1: the cut update could not be run again: Operation 'stop' is already in progress for this bot"]));
+    } finally {
+      free();
+      await held;
+    }
   }, 40_000);
 });
 

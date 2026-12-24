@@ -1226,8 +1226,11 @@ describe('NM86 the lanes that stay', () => {
     await containerManager.syncContainerStates();
     expect(stored().lane).toMatchObject({ ended: true });
     app().state = 'running';
-    await containerManager.syncContainerStates();
+    const sent: any[] = [];
+    containerManager.setContainerBroadcast((type, data) => { if (type === 'bot:updated') sent.push(data); });
+    try { await containerManager.syncContainerStates(); } finally { containerManager.setContainerBroadcast(() => {}); }
     expect(stored().lane).toBeUndefined();
+    expect(sent).toMatchObject([{ id: 'b1', lane: null }]);
   }, 40_000);
 
   it.each([false, true])('a Build carries the owed start in a lane of its own, and starts nothing (it fails: %s)', async (fails) => {

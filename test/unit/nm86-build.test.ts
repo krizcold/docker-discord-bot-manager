@@ -428,3 +428,32 @@ describe('NM86 the names, the labels and the answer of a build', () => {
     expect(composeCalls(from, 'up').length).toBeGreaterThan(0);
   }, 60_000);
 });
+
+describe('NM86 the text of a build error', () => {
+  const FAILED = 'Docker build failed with exit code 1: ';
+  const buildError = (lines: string[]) => {
+    fake.buildFail = () => lines.join('\n');
+    return dockerClient.buildImage(h.repo, 'img:1').then(() => 'built', (e: Error) => e.message);
+  };
+
+  it('holds a command of up to 60 characters whole and cuts a longer one', async () => {
+    const line = (command: string) => `process "${command}" did not complete successfully: exit code: 2`;
+    expect(await buildError([line('/bin/sh -c npx tsc'), line('c'.repeat(60)), line('d'.repeat(61))]))
+      .toBe(FAILED + [line('/bin/sh -c npx tsc'), line('c'.repeat(60)), line(`${'d'.repeat(60)}...`)].join('\n'));
+  });
+
+  it('leaves the Dockerfile excerpt out', async () => {
+    expect(await buildError(['npm error one', '------', 'Dockerfile:9', 'docker/Dockerfile:9', 'Dockerfile.botmgr:12', '--------------------', '10 | CMD ["node"]', 'npm error two']))
+      .toBe(`${FAILED}npm error one\nnpm error two`);
+  });
+
+  it('keeps the lines that only look like the Dockerfile excerpt', async () => {
+    const kept = ['npm notice -----', '-----> Installing dependencies', 'failed to read docker/Dockerfile:9', 'Dockerfile:9: unknown instruction: RUNN', 'src/index.ts 12 | const x'];
+    expect(await buildError(kept)).toBe(FAILED + kept.join('\n'));
+  });
+
+  it('is not cut at exactly 400 characters', async () => {
+    const text = `${'a'.repeat(100)}\n${'b'.repeat(299)}`;
+    expect(await buildError(text.split('\n'))).toBe(FAILED + text);
+  });
+});

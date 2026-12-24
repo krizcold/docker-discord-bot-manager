@@ -83,7 +83,7 @@ import { forgetReport, recordReport } from '../../src/instance/botReport';
 import { fake } from './nm72-fake';
 import { buildBench } from './nm86-bot';
 
-const { stored, reset, runningBot } = buildBench(h);
+const { stored, reset, writeBot, runningBot } = buildBench(h);
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -264,6 +264,46 @@ describe('NM86 9. request-update answers once the update is admitted or refused'
     expect(lastUpdate.result).toBe('updated');
     expect(lastUpdate).not.toHaveProperty('to');
     expect(lastUpdate.text).toMatch(/^Updated on \d{4}-\d\d-\d\d \d\d:\d\d UTC\.$/);
+  }, 40_000);
+
+  it('the commit could not be read and the container does not stay up: the text says so of the new version', async () => {
+    await runningBot(false);
+    h.headUnread = true;
+    h.onVerify = () => { delete fake.containers['b1-app-1']; };
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: false, error: 'The new version was started, but its container did not stay up. The bot does not run. Push a fix, then press Update.' });
+    expect(stored().lastUpdate).not.toHaveProperty('to');
+  }, 40_000);
+
+  it('the commit could not be read and the bot is stopped: the text says that the new version was built', async () => {
+    await runningBot(false);
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    h.headUnread = true;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(stored().lastUpdate.text).toBe('Built the new version. The bot is stopped, as it was before. The new version starts with the next Start.');
+  }, 40_000);
+
+  it('the commit could not be read and the step before the start cannot be saved: the text says that the new version was built and not started', async () => {
+    await runningBot(false);
+    h.headUnread = true;
+    const write = atomicFile.writeFileAtomic;
+    const refusedWrite = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"step":\s*"start"/.test(String(data))) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    try {
+      expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: false, error: 'Built the new version, but it was not started: ENOSPC. The bot still runs the version from before. Restart applies the new version.' });
+    } finally {
+      refusedWrite.mockRestore();
+    }
+  }, 40_000);
+
+  it('the commit could not be read and the build fails: the text has the error of the build', async () => {
+    await runningBot(false);
+    h.headUnread = true;
+    fake.buildFail = () => 'TS2322';
+    const text = 'The update did not start: Docker build failed with exit code 1: TS2322.';
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: false, error: text });
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', text });
   }, 40_000);
 
   it('update-status takes the token rule and says nothing runs during another operation or beside an old lane', async () => {
@@ -503,5 +543,56 @@ describe("NM86 11. the owner's message", () => {
     expect(stored().ownerMessage.sent).toBe(false);
     free();
     await told();
+  }, 40_000);
+
+  const owed = (key: string) => ({ ownerMessage: { key, text: 'An update ended.', sent: false } });
+  const line = (why: string) => `[Update] Can't confirm that the owner was told how the update of B1 ended (${why}); the message is sent again when the bot reports that it is online`;
+
+  /** What the manager's log says while the owner's message is sent once for each answer. */
+  async function warned(answers: Array<Record<string, unknown>>): Promise<string[]> {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const answer of answers) {
+        h.answer = answer;
+        await updateOutcome.tellOwner('b1');
+      }
+      return warn.mock.calls.map(c => String(c[0]));
+    } finally {
+      warn.mockRestore();
+    }
+  }
+
+  it("a send that fails is logged with the bot's reason, and the message stays owed", async () => {
+    writeBot(false, owed('k-reason'));
+    expect(await warned([{ dm: 'failed', dmError: 'no answer' }])).toEqual([line('no answer')]);
+    expect(stored().ownerMessage.sent).toBe(false);
+  }, 40_000);
+
+  it('a send that fails again for the same reason is logged once, and another reason is logged', async () => {
+    writeBot(false, owed('k-once'));
+    const noAnswer = { dm: 'failed', dmError: 'no answer' };
+    expect(await warned([noAnswer, noAnswer, { dm: 'failed', dmError: 'no channel' }])).toEqual([line('no answer'), line('no channel')]);
+    expect(h.sent).toHaveLength(3);
+  }, 40_000);
+
+  it('a send that fails without a reason is logged as one the bot did not take', async () => {
+    writeBot(false, owed('k-silent'));
+    expect(await warned([{ dm: 'unknown' }])).toEqual([line('the bot did not take it')]);
+  }, 40_000);
+
+  it('a send that fails after the same message was sent once is logged again', async () => {
+    writeBot(false, owed('k-again'));
+    const noAnswer = { dm: 'failed', dmError: 'no answer' };
+    expect(await warned([noAnswer, { dm: 'sent' }])).toEqual([line('no answer')]);
+    expect(stored().ownerMessage.sent).toBe(true);
+    patchRecord(owed('k-again'));
+    expect(await warned([noAnswer])).toEqual([line('no answer')]);
+  }, 40_000);
+
+  it('a bot without the hook for messages: nothing is logged, and the message stays owed', async () => {
+    writeBot(false, owed('k-no-hook'));
+    expect(await warned([{ dm: 'unsupported' }])).toEqual([]);
+    expect(h.sent).toHaveLength(1);
+    expect(stored().ownerMessage.sent).toBe(false);
   }, 40_000);
 });

@@ -83,3 +83,78 @@ it('a lock file a cut git operation left is removed, and the next reset works; a
   expect(git('reset', '--hard')).toMatch(/^HEAD is now at /);
   expect(() => sourceManager.removeLeftGitLocks()).not.toThrow();
 }, 40_000);
+
+it.each([
+  ['a tag whose name ends in the 40 characters of a commit', (head: string) => `v${head}`],
+  ['a revision that starts with the 40 characters of a commit', (head: string) => `${head}~0`],
+])('false for %s, though git finds the commit by it', async (_name, named) => {
+  const head = git('rev-parse', 'HEAD');
+  git('tag', '-f', `v${head}`);
+  expect(git('cat-file', '-t', named(head))).toBe('commit');
+  expect(await sourceManager.sourceHoldsCommit('src1', named(head))).toBe(false);
+}, 40_000);
+
+/** The folder of a source without a clone, inside a repository of its own that holds bot.txt; `head` is that repository's commit. */
+function insideAnother(id: string) {
+  const above = sourceManager.getSourceDir(id);
+  const folder = sourceManager.getSourceRepoPath(id);
+  fs.mkdirSync(folder, { recursive: true });
+  const at = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf-8' }).trim();
+  at(above, 'init', '-q');
+  fs.writeFileSync(path.join(above, 'bot.txt'), 'old');
+  at(above, 'add', '.');
+  at(above, 'commit', '-q', '-m', 'one');
+  const head = at(above, 'rev-parse', 'HEAD');
+  expect(at(folder, 'rev-parse', 'HEAD')).toBe(head);
+  return { above, folder, head };
+}
+
+it('false for a folder without a clone, though a repository above it holds the commit', async () => {
+  const { head } = insideAnother('src4');
+  expect(await sourceManager.sourceHoldsCommit('src4', head)).toBe(false);
+}, 40_000);
+
+it('a folder without a clone is left as it is, and so is the repository above it', async () => {
+  const { above, folder } = insideAnother('src5');
+  fs.writeFileSync(path.join(above, 'bot.txt'), 'new');
+  fs.writeFileSync(path.join(folder, 'added.txt'), 'new');
+  await sourceManager.restoreCheckout('src5');
+  expect(fs.readFileSync(path.join(above, 'bot.txt'), 'utf-8')).toBe('new');
+  expect(fs.existsSync(path.join(folder, 'added.txt'))).toBe(true);
+}, 40_000);
+
+/** What the manager's log says while it removes the lock files left in the clone of src1. */
+function saidOfLocks(): string[] {
+  fs.writeFileSync(path.join(h.dir, 'sources.json'), JSON.stringify({ sources: { src1: { id: 'src1', url: 'https://example.invalid/x', branch: 'main' } } }));
+  const said: string[] = [];
+  const spies = (['log', 'warn'] as const).map(name => vi.spyOn(console, name).mockImplementation((text: unknown) => { said.push(String(text)); }));
+  try {
+    sourceManager.removeLeftGitLocks();
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+  return said;
+}
+
+it('a clone without a lock file: nothing is logged', () => {
+  expect(fs.existsSync(path.join(repo, '.git', 'index.lock'))).toBe(false);
+  expect(saidOfLocks()).toEqual([]);
+}, 40_000);
+
+it('a lock file that is removed is logged', () => {
+  fs.writeFileSync(path.join(repo, '.git', 'index.lock'), '');
+  expect(saidOfLocks()).toEqual(['[SourceManager] Source src1: removed the lock file of a git operation that a restart of the manager cut']);
+}, 40_000);
+
+it('a lock file that cannot be removed is logged with the reason', () => {
+  const lock = path.join(repo, '.git', 'index.lock');
+  fs.mkdirSync(lock);
+  try {
+    let why = '';
+    try { fs.rmSync(lock); } catch (err: any) { why = err.message; }
+    expect(why).not.toBe('');
+    expect(saidOfLocks()).toEqual([`[SourceManager] Source src1: the lock file of a cut git operation could not be removed, so its fetches may fail: ${why}`]);
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+  }
+}, 40_000);

@@ -171,6 +171,17 @@ describe('NM92 1. what sends the manager back', () => {
     expect(text.endsWith(` ${before()} was built again and is online.`), text).toBe(true);
   }, 60_000);
 
+  it('silence at a bound of 10 minutes: the text says 10 minutes', async () => {
+    await onlineBot();
+    CHECK.boundMs = 600_000;
+    const wait = botReport.waitForReport;
+    let checks = 0;
+    vi.spyOn(botReport, 'waitForReport').mockImplementation((id, since, bound, waiting) => wait(id, since, ++checks === 1 ? 60 : bound, waiting));
+    botSays({ from: ['online'], to: null });
+    await press();
+    expect(stored().lastUpdate).toMatchObject({ result: 'went-back', text: wentBack('it did not report that it is online within 10 minutes') });
+  }, 60_000);
+
   it('the lane says so before the old commit is built, and one that cannot be saved leaves the new version in place', async () => {
     await onlineBot();
     botSays({ from: ['online'], to: ['held', CRASHED] });

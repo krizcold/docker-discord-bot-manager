@@ -324,9 +324,36 @@ describe("NM86 7. docker's one answer after a cut Update whose build fails when 
     expect(stored().lane).toMatchObject({ ended: true });
     expect(stored().ownerMessage.text).toContain('docker was restarting it');
   }, 60_000);
+
+  it('the container was down and its start fails too: the text says why the start failed, and the lane stays, ended', async () => {
+    await runningBot(false);
+    await cutAt('between the compose and the commit', update);
+    delete fake.containers['b1-app-1'];
+    fake.buildFail = () => TS_LINE;
+    fake.upFail = /./;
+    await boot();
+    await idle();
+    const { result, text } = stored().lastUpdate;
+    expect(result).toBe('failed');
+    expect(text.startsWith(`${CUT}The bot does not run: its start failed (`), text).toBe(true);
+    expect(text).toMatch(/its start failed \(.*compose up failed.*\)\. Docker build failed/s);
+    expect(stored().lane).toMatchObject({ op: 'update', wasRunning: true, ended: true });
+  }, 60_000);
 });
 
 describe('NM86 7. what a cut Update keeps to when it is run again', () => {
+  it('a first Update with nothing deployed whose build fails: the text says that no version is in place', async () => {
+    writeBot(false);
+    patchRecord({ lane: { op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-22T00:00:00.000Z', step: 'build' } });
+    fake.buildFail = () => TS_LINE;
+    await boot();
+    await idle();
+    expect(stored().lastUpdate).toMatchObject({
+      id: 'u1', result: 'failed', to: A,
+      text: `The update to aaaaaaa was cut by a restart of the manager and failed when it was run again. No version is in place. The bot is stopped, as it was before. Docker build failed with exit code 1: ${TS_LINE}`,
+    });
+  }, 40_000);
+
   it('a source that cannot be fetched: the clone is built as it is', async () => {
     await runningBot(false);
     await cutAt('while the image is built', update);

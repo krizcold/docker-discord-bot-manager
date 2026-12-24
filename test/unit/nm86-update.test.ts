@@ -291,6 +291,19 @@ describe('NM86 4. the check of the new version', () => {
     expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
   }, 40_000);
 
+  it.each([
+    ['white space at its ends', ' it crashed 3 times. ', 'it crashed 3 times'],
+    ['the name of an error in its middle', 'it crashed 3 times. TypeError: x is undefined', 'it crashed 3 times. TypeError: x is undefined'],
+    ['several lines', 'it crashed 3 times.\n  Last error: boom\nsee the log', 'it crashed 3 times. Last error: boom see the log'],
+  ])('a detail with %s stands in the sentence as one clean line', async (_name, detail, shown) => {
+    await onlineBot();
+    refuseBack();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    recordReport('b1', 'held', detail);
+    expect((await update).error).toBe(`The new version bbbbbbb was started but did not come online (${shown}). The bot's container runs. Push a fix, then press Update.`);
+  }, 40_000);
+
   it('a waiting report that still stands ends it with its detail', async () => {
     await onlineBot();
     CHECK.waitingMs = 60;
@@ -638,6 +651,16 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     expect(r.error).toContain('The bot had stopped, so it was started again with aaaaaaa, the version in place. Docker build failed');
     expect(app().state).toBe('running');
     expectEnd('failed', r.error!, false, false);
+  }, 40_000);
+
+  it('the build fails, the bot was down and its image names no commit: the text says that the version in place was started', async () => {
+    await onlineBot();
+    delete fake.images[app().image].labels!['dbm.commit'];
+    fake.onBuild = () => { delete fake.containers['b1-app-1']; };
+    fake.buildFail = () => TS_LINE;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.startsWith('The update to bbbbbbb failed while it was built, so nothing was changed. The bot had stopped, so it was started again with the version in place. Docker build failed'), r.error).toBe(true);
+    expect(app().state).toBe('running');
   }, 40_000);
 
   it.each(['running', 'count', 'restarting', 'unsaid', 'silent', 'ended'] as const)('the build fails, the bot was down and is started again (%s after it)', async (shown) => {

@@ -523,6 +523,14 @@ describe('nm31 put back: the other exits', () => {
     expect(stored().maintenance).toMatchObject({ state: 'off', settled: false, login: 'unconfirmed' });
     expect(bot().keptOp).toBeUndefined();
   });
+
+  it('a folder set aside while the database in use is one that could not start is kept as set aside by Put back', async () => {
+    await keptAfterStart('main');
+    expect(containerManager.dropKeptPart('a', fwd().stamp, 'db')).toBeNull();
+    patchRegistry('a', { fleetDb: { ...stored().fleetDb, noStart: true } });
+    expect(await pressBack()).toMatchObject({ success: true });
+    expect(stored().keptSets).toEqual([expect.objectContaining({ id: LATER_STAMP, by: 'put-back', folder: asideDir() })]);
+  });
 });
 
 describe('nm31 put back: the join swap', () => {

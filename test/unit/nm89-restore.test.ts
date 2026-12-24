@@ -7,7 +7,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm89-restore-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, storeRows: '', storeFails: false, storeReads: 0 };
+  return { dir, storeRows: '', storeFails: false, storeReads: 0, execs: [] as Array<{ cmd: string; args: string[]; opts: unknown }> };
 });
 
 vi.mock('child_process', async (importOriginal) => {
@@ -37,7 +37,12 @@ vi.mock('child_process', async (importOriginal) => {
     if (fakes.isMetaTx(args) && !fakes.claimDb.dropSeen) return base.spawn(cmd, args, opts);
     return toc(cmd, args, opts);
   };
-  const wrap = { ...base, execFile: fakes.withRestoreFakes(base.execFile), spawn };
+  const answered = fakes.withRestoreFakes(base.execFile);
+  const execFile = (cmd: string, args: string[], opts: any, cb: any) => {
+    h.execs.push({ cmd, args, opts });
+    return answered(cmd, args, opts, cb);
+  };
+  const wrap = { ...base, execFile, spawn };
   return { ...wrap, default: { ...base.default, execFile: wrap.execFile, spawn } };
 });
 vi.mock('fs', async (importOriginal) => (await import('./nm31-run')).fsMock(await importOriginal()));
@@ -61,7 +66,7 @@ import * as dbLogin from '../../src/instance/dbLogin';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import * as maintenance from '../../src/instance/maintenance';
 import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, putBack } from '../../src/instance/keptData';
-import { damageTiming } from '../../src/instance/setAside';
+import { damageTiming, readDamage } from '../../src/instance/setAside';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, dumpsDir, seedBot, stored } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
@@ -127,6 +132,7 @@ beforeEach(async () => {
   fs.writeFileSync(path.join(dumpsDir(), FILE), 'dump');
   writeDumpMeta(dumpsDir(), FILE);
   docker.calls.length = 0;
+  h.execs.length = 0;
 });
 afterEach(() => { vi.restoreAllMocks(); });
 afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
@@ -146,6 +152,22 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).toBe(before);
     expect(composeVolume()).toBe(oldVolume);
     expect(docker.calls.filter(a => a[0] === 'stop' || (a[0] === 'sh' && / up /.test(a[1])))).toEqual([]);
+  });
+
+  it('reads the restart count and the log with docker, each with a time limit and room for a long answer', async () => {
+    expect(await readDamage({ containerName: CONTAINER, volume: oldVolume })).toEqual({ damaged: true, reason: PANIC });
+    const opts = { timeout: 30_000, maxBuffer: 4_194_304 };
+    expect(h.execs.filter(c => c.args[0] === 'logs' || c.args.join(' ').includes('.RestartCount'))).toEqual([
+      { cmd: 'docker', args: ['inspect', '-f', '{{.RestartCount}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.Error}}', CONTAINER], opts },
+      { cmd: 'docker', args: ['logs', '--tail', '2000', CONTAINER], opts },
+    ]);
+  });
+
+  it('a session refused for a missing role after the error does not hide the damage', async () => {
+    logText = `LOG:  starting PostgreSQL 16.4\n${PANIC}\nFATAL:  role "root" does not exist\n`;
+    const r = await restore();
+    expect(r.confirm?.kind).toBe('set-aside');
+    expect(r.confirm.text).toContain('could not locate a valid checkpoint record');
   });
 
   it('after the yes: keeps the old volume with its record, makes a new database and restores the dump into it', async () => {
@@ -216,6 +238,12 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       expectBack(await putBack('a', stored().keptSets[0].id), made);
     });
 
+    it('goes through while the new, empty database runs', async () => {
+      const made = stored().fleetDb.volume;
+      docker.running[CONTAINER] = true;
+      expectBack(await putBack('a', stored().keptSets[0].id), made);
+    });
+
     it('goes on after it stopped past the swap', async () => {
       const made = stored().fleetDb.volume;
       const set = stored().keptSets[0].id;
@@ -225,6 +253,23 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       run.beforeRename = null;
       expect(stored().fleetDb.volume).toBe(oldVolume);
       expectBack(await putBack('a', set), made);
+    });
+
+    it('goes on past the swap while the database runs, beside another kept set', async () => {
+      const set = stored().keptSets[0].id;
+      let writes = 0;
+      run.beforeRename = (_f, to) => { if (to.endsWith('docker-compose.yml') && ++writes === 2) throw new Error('ENOSPC: no space left on device'); };
+      expect(await putBack('a', set)).toMatchObject({ success: false, open: true });
+      run.beforeRename = null;
+      damaged = false;
+      run.execOverrides.length = 0;
+      docker.running[CONTAINER] = true;
+      patchRegistry('a', { keptSets: [...stored().keptSets, { id: '2026-11-01T00-00-00-000Z', keptAt: '2026-11-01T00:00:00.000Z', by: 'new-start', folder: '/x' }] });
+      const r: any = await putBack('a', set);
+      expect(r.error).toBeUndefined();
+      expect(r.success).toBe(true);
+      expect(stored().fleetDb.volume).toBe(oldVolume);
+      expect(stored().keptOp).toBeUndefined();
     });
 
     it('a reverse after it stopped past the swap returns the set as one whose database cannot start', async () => {
@@ -775,7 +820,52 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       expect(error).toContain("can't confirm");
     });
 
+    it('docker does not answer and the record has no error: the refusal says the order has not finished', async () => {
+      const { lastError: _e, ...m } = stored().maintenance;
+      patchRegistry('a', { maintenance: m });
+      docker.running[CONTAINER] = null;
+      expect(await refusedUnchanged()).toBe(KEPT_TEXT.pDownUnknown('the order has not finished', CONTAINER));
+    });
+
+    it('a bot in Maintenance is asked for Off, also when docker does not answer', async () => {
+      patchRegistry('a', { maintenance: { ...stored().maintenance, state: 'maintenance' } });
+      expect(stored().maintenance.settled).toBe(false);
+      docker.running[CONTAINER] = null;
+      expect(await refusedUnchanged()).toBe(KEPT_TEXT.pOff);
+    });
+
     const dbSet = (id: string, keptAt: string, name: string) => ({ id, keptAt, by: 'put-back', folder: null, db: { ...stored().fleetDb, volume: name } });
+
+    it('stopped past the swap with no empty database set aside: the next press needs the Off confirmed', async () => {
+      const set = goodSet();
+      docker.running[CONTAINER] = false;
+      let writes = 0;
+      run.beforeRename = (_f, to) => { if (to.endsWith('docker-compose.yml') && ++writes === 2) throw new Error('ENOSPC: no space left on device'); };
+      expect(await putBack('a', set)).toMatchObject({ success: false, open: true });
+      run.beforeRename = null;
+      expect(stored().fleetDb.volume).toBe(good);
+      damaged = false;
+      docker.running[CONTAINER] = true;
+      patchRegistry('a', {
+        keptSets: [...stored().keptSets, {
+          ...dbSet('2026-11-01T00-00-00-000Z', '2026-11-01T00:00:00.000Z', 'v-empty'),
+          restoreNotice: { file: FILE, text: 't', at: '2026-11-01T00:00:00.000Z', doubt: true, aside: true },
+        }],
+      });
+      const rec = stored().keptOp;
+      expect(rec).toBeTruthy();
+      expect(await putBack('a', set)).toEqual({ success: false, status: 409, error: KEPT_TEXT.aUnsettled(stored().maintenance.lastError) });
+      expect(stored().keptOp).toEqual(rec);
+    });
+
+    it('a period inside the reason does not drop the one before the way back', async () => {
+      docker.running[CONTAINER] = true;
+      replaying = true;
+      logText = 'LOG:  starting PostgreSQL 16.4\n';
+      const lastError = 'the container exited (3). Read its log';
+      patchRegistry('a', { maintenance: { ...stored().maintenance, lastError } });
+      expect(await refusedUnchanged()).toBe(`${KEPT_TEXT.aUnsettled(lastError)}. ${wayBack(goodSet())}`);
+    });
 
     it('the database runs with no failed start yet: refused, and the text ends with the way back', async () => {
       docker.running[CONTAINER] = true;
@@ -795,8 +885,8 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
 
     it('the answer of the Put back that brought it into use, and the outcome kept on record, end with the way back', () => {
       expect(stored().maintenance.settled).toBe(false);
-      expect(back.text.endsWith(` ${wayBack(goodSet())}`)).toBe(true);
-      expect(back.warning.endsWith(` ${wayBack(goodSet())}`)).toBe(true);
+      expect(back.text.endsWith(`. ${wayBack(goodSet())}`)).toBe(true);
+      expect(back.warning.endsWith(`. ${wayBack(goodSet())}`)).toBe(true);
       expect(stored().keptLast.text).toBe(back.text);
     });
 
@@ -808,11 +898,13 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       const target = goodSet();
       const all = stored().keptSets;
       run.volumes['v-newer'] = 'exists';
-      const newer = dbSet('2027-01-02T03-04-00-000Z', '2027-01-02T03:04:00.000Z', 'v-newer');
-      const own = dbSet('2027-02-02T03-04-00-000Z', '2027-02-02T03:04:00.000Z', volume);
-      const gone = dbSet('2027-03-02T03-04-00-000Z', '2027-03-02T03:04:00.000Z', 'v-gone');
-      const folder = { id: '2027-04-02T03-04-00-000Z', keptAt: '2027-04-02T03:04:00.000Z', by: 'new-start', folder: '/x' };
+      const newer = dbSet('2999-01-02T03-04-00-000Z', '2999-01-02T03:04:00.000Z', 'v-newer');
+      const own = dbSet('2999-02-02T03-04-00-000Z', '2999-02-02T03:04:00.000Z', volume);
+      const gone = dbSet('2999-03-02T03-04-00-000Z', '2999-03-02T03:04:00.000Z', 'v-gone');
+      const folder = { id: '2999-04-02T03-04-00-000Z', keptAt: '2999-04-02T03:04:00.000Z', by: 'new-start', folder: '/x' };
       patchRegistry('a', { keptSets: [newer, ...all, own, gone, folder] });
+      expect((await putBack('a', target) as any).error).toBe(`${plain}. ${wayBack(newer.id)}`);
+      patchRegistry('a', { keptSets: [...all, newer, own, gone, folder] });
       expect((await putBack('a', target) as any).error).toBe(`${plain}. ${wayBack(newer.id)}`);
       patchRegistry('a', { keptSets: [own, gone, folder] });
       expect((await putBack('a', own.id) as any).error).toBe(plain);
@@ -874,6 +966,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     const r = await restore();
     expect(r.confirm).toBeUndefined();
     expect(r.error).toMatch(/choose Off on its State screen/);
+    expect(r.error.endsWith('choose Off on its State screen, then restore again; nothing was changed')).toBe(true);
     patchRegistry('a', { maintenance: { ...stored().maintenance, state: 'off', settled: false, lastError: 'the database did not start' } });
     expect((await restore()).confirm?.kind).toBe('set-aside');
     app.a = true;

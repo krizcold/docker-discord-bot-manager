@@ -224,6 +224,18 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(deleting()).toEqual([]);
   });
 
+  it('the notice of a set-aside is not dismissed, and Put back is offered while a kept folder stands beside the kept database', async () => {
+    upFails();
+    await restore({ setAside: true });
+    patchRegistry('a', { keptSets: [...stored().keptSets, { id: 'x', keptAt: 'x', by: 'new-start', folder: '/x' }] });
+    const { at } = stored().fleetRestoreError;
+    expect(fleetBackup.dismissShownRestoreNotice('a', at)).toEqual({
+      dismissed: false,
+      error: "This notice stays until a dump is restored, because the new database holds none of the bot's data: restore a dump, or put the kept data back",
+    });
+    expect(stored().fleetRestoreError.at).toBe(at);
+  });
+
   describe('Put back after a set-aside whose new database did not start, with the Off not confirmed', () => {
     let reason = '';
     beforeEach(async () => {
@@ -1045,6 +1057,26 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
         await drop(real);
         expect(stored().fleetRestoreError.asWas).toMatchObject({ kept: real, partial: oldVolume });
         expect(fleetBackup.getFleetRestoreError('a')).toMatch(new RegExp(`The volume ${real} is no longer under Kept data$`));
+      });
+
+      it('both volumes: the notice names each once, and says that no kept database is left', async () => {
+        const real = oldVolume;
+        await failAtDrop({ setAside: true });
+        await setAsideNow();
+        await drop(real);
+        await drop(oldVolume);
+        expect(fleetBackup.getFleetRestoreError('a')).toBe(`${stored().fleetRestoreError.text}. The volume ${real} is no longer under Kept data. The volume ${oldVolume} is no longer under Kept data, and no kept database is left to put back: restore a dump`);
+      });
+
+      it('before a restore that then failed: its notice already says the volume is gone and is shown as it is', async () => {
+        await setAsideNow();
+        await drop(oldVolume);
+        claimDb.fail = 'ensure';
+        expect((await next()).success).toBe(false);
+        claimDb.fail = null;
+        const { text } = stored().fleetRestoreError;
+        expect(text).toContain(`the volume ${oldVolume} held the database as it was before the restore of ${NEXT}, which could not start, and is no longer under Kept data`);
+        expect(fleetBackup.getFleetRestoreError('a')).toBe(text);
       });
 
       it('only the empty database of an earlier set-aside is kept: no Put back is offered', async () => {

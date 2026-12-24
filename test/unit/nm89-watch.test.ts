@@ -240,6 +240,148 @@ describe('NM89 M9: a stopped database under a running bot', () => {
     expect(h.starts).toEqual([]);
     expect(reads).toBe(2);
   });
+
+  it.each([
+    ['runs again', 'running'],
+    ['is in a state docker does not say', null],
+  ] as const)('is not started when it %s just before the start', async (_name, later) => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    const cm = await import('../../src/docker/containerManager');
+    let reads = 0;
+    vi.spyOn(cm, 'appContainerRunning').mockImplementation(async () => {
+      if (++reads === 2) h.state = later;
+      return true;
+    });
+    await at(MIN);
+    expect(reads).toBe(2);
+    expect(h.starts).toEqual([]);
+    expect(h.sent).toEqual([]);
+  });
+
+  it('is not started while docker does not say whether its volume exists, and the alert says so', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.volume = 'unknown';
+    await at(0);
+    await at(MIN);
+    expect(h.starts).toEqual([]);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]).toContain('could not start it: docker did not say whether its volume bot-a-pgdata exists. It tries again every 10 minutes');
+  });
+
+  it.each([
+    ['was started', null, 'its database was stopped while the bot ran; the manager started it'],
+    ['could not be started', 'port 5432 is in use', 'its database is stopped while the bot runs, and it could not be started: port 5432 is in use'],
+  ])('the log says that it %s', async (_name, startError, line) => {
+    seedBot({ fleetDb: PRIMARY });
+    h.startError = startError;
+    await at(0);
+    setNow(NOW + MIN);
+    expect(await tickOnce(fb, tick)).toContain(`[Database] Bot a: ${line}`);
+  });
+
+  it('a start that fails without a reason still tells the owner', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const cm = await import('../../src/docker/containerManager');
+    vi.spyOn(cm, 'startFleetDbSidecar').mockResolvedValue({ success: false });
+    await at(0);
+    await at(MIN);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]).toContain('could not start it: no reason given. It tries again every 10 minutes');
+  });
+
+  const shownDown = async () => (fb.fleetBackupStatus((await import('../../src/docker/containerManager')).getBot('a')!) as any).main.down;
+
+  it('choosing Off after a start that failed ends the alert and the line on the Database screen', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.startError = 'port 5432 is in use';
+    await at(0);
+    await at(MIN);
+    expect(stored().fleetBackupAlerts['main:down']).toBeTruthy();
+    expect(await shownDown()).toMatchObject({ error: 'port 5432 is in use' });
+    seedBot({ ...stored(), ...settled('off') });
+    await at(2 * MIN);
+    expect(stored().fleetBackupAlerts ?? {}).not.toHaveProperty('main:down');
+    expect(await shownDown()).toBeNull();
+  });
+
+  it('the minute starts again after an operation that began while it ran', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    const cm = await import('../../src/docker/containerManager');
+    let release = () => {};
+    const op = cm.withExternalBotOp('a', 'restart', () => new Promise<void>(r => { release = r; }));
+    await at(MIN);
+    release();
+    await op;
+    await at(2 * MIN);
+    expect(h.starts).toEqual([]);
+    await at(3 * MIN);
+    expect(h.starts).toEqual(['database-start']);
+  });
+
+  it('is not shown as down, and no minute starts, while docker does not say whether it runs', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.state = null;
+    await at(0);
+    expect(await shownDown()).toBeNull();
+    h.state = 'stopped';
+    await at(MIN);
+    expect(h.starts).toEqual([]);
+    expect(await shownDown()).toMatchObject({ error: null });
+  });
+
+  it.each<[string, boolean | null, string[]]>([
+    ['starts again after the app was stopped', false, []],
+    ['goes on after docker did not say whether the app runs', null, ['database-start']],
+  ])('the minute %s', async (_name, app, starts) => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    h.app = app;
+    await at(MIN);
+    expect(h.starts).toEqual([]);
+    h.app = true;
+    await at(2 * MIN);
+    expect(h.starts).toEqual(starts);
+  });
+
+  it('is not started before the minute is over', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    await at(MIN - 1);
+    expect(h.starts).toEqual([]);
+  });
+
+  it('the next try after a start that failed comes at ten minutes exactly', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    h.startError = 'port 5432 is in use';
+    await at(0);
+    await at(MIN);
+    await at(11 * MIN - 1);
+    expect(h.starts).toHaveLength(1);
+    await at(11 * MIN);
+    expect(h.starts).toHaveLength(2);
+  });
+
+  it('an operation that begins during the check gives no alert, and the database is started after it', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    await at(0);
+    const cm = await import('../../src/docker/containerManager');
+    let release = () => {};
+    let op: Promise<void> | undefined;
+    vi.spyOn(cm, 'appContainerRunning').mockImplementation(async () => {
+      op ??= cm.withExternalBotOp('a', 'restart', () => new Promise<void>(r => { release = r; }));
+      return true;
+    });
+    await at(MIN);
+    expect(op).toBeDefined();
+    expect(h.starts).toEqual([]);
+    expect(h.sent).toEqual([]);
+    release();
+    await op;
+    await at(2 * MIN);
+    expect(h.starts).toEqual(['database-start']);
+  });
 });
 let fleetBackupGuardsNow: typeof fleetBackupGuards;
 

@@ -67,6 +67,8 @@ import * as fleetBackup from '../../src/instance/fleetBackup';
 import * as maintenance from '../../src/instance/maintenance';
 import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, putBack } from '../../src/instance/keptData';
 import { damageTiming, prepareNewDatabase, readDamage } from '../../src/instance/setAside';
+import { StoreIdReader } from '../../src/instance/storeIdentity';
+import { findAppCapabilities } from '../../src/config/appCapabilities';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, dumpsDir, seedBot, stored } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
@@ -1276,6 +1278,11 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
 
 describe('NM89 H8: a dump of another install', () => {
   const FULL = { live: 'postgres', storeId: 'store-mine', flippedAt: 5, migration: 'm1' };
+  const TEXT_CAP = 16 * 1024 * 1024;
+  const metaRowsOfLength = (n: number) => {
+    const base = metaRows('store-mine');
+    return base.replace('schema_version\t12', `schema_version\t${'1'.repeat(n - base.length + '12'.length)}`);
+  };
   beforeEach(() => { fs.writeFileSync(MARKER(), JSON.stringify(FULL)); });
 
   it('asks before anything changes', async () => {
@@ -1372,6 +1379,10 @@ describe('NM89 H8: a dump of another install', () => {
     ['a store a migration made from the recorded one', () => { h.storeRows = metaRows('store-new', ['store-mine']); }],
     ['a data folder that records no store yet', () => { fs.writeFileSync(MARKER(), JSON.stringify({ ...FULL, storeId: null })); h.storeRows = metaRows('store-other'); }],
     ['a data folder with no record', () => { fs.rmSync(MARKER()); h.storeRows = metaRows('store-other'); }],
+    ['a table of exactly 16 MB', () => { h.storeRows = metaRowsOfLength(TEXT_CAP); }],
+    ['a dump whose first line is the COPY line', () => { h.storeRows = metaRows('store-mine').slice(metaRows('store-mine').indexOf('COPY ')); }],
+    ['a table whose first column is value', () => { h.storeRows = '--\nCOPY smdb_data.meta (value, key) FROM stdin;\n"store-mine"\tstore_id\n\\.\n'; }],
+    ['a dump with another table after it that holds another store id', () => { h.storeRows = `${metaRows('store-mine')}COPY smdb_data.other (key, value) FROM stdin;\nstore_id\t"store-other"\n\\.\n`; }],
   ])('no question for %s', async (_name, setup) => {
     setup();
     const was = fs.existsSync(MARKER()) ? marker() : null;
@@ -1436,6 +1447,50 @@ describe('NM89 H8: a dump of another install', () => {
     expect(r.success).toBe(false);
     expect(r.error).toContain('its store id could not be read');
     expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('a table longer than 16 MB refuses the restore', async () => {
+    h.storeRows = metaRowsOfLength(TEXT_CAP + 1);
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('its table smdb_data.meta is longer than 16 MB');
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it.each([
+    ['a dump without the table', () => '--\n-- PostgreSQL database dump\n--\n'],
+    ['a dump that holds a lineage and no store id', () => metaRows(null, ['store-mine'])],
+  ])('%s asks and says that it holds no store id', async (_name, text) => {
+    h.storeRows = text();
+    const r = await restore();
+    expect(r.success).toBe(false);
+    expect(r.confirm?.kind).toBe('other-store');
+    expect(r.error).toContain('it holds no store id');
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it.each([
+    ['is cut short', '(key, value) FROM stdin;\nstore_id\t"store-other"\n'],
+    ['has no key column', '(name, value) FROM stdin;\nstore_id\t"store-other"\n\\.\n'],
+    ['has no value column', '(key, data) FROM stdin;\nstore_id\t"store-other"\n\\.\n'],
+    ['has text after the end of its COPY line', '(key, value) FROM stdin; x\nstore_id\t"store-other"\n\\.\n'],
+  ])('a table that %s refuses the restore', async (_name, rest) => {
+    h.storeRows = `COPY smdb_data.meta ${rest}`;
+    const r = await restore({ otherStore: true });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('its table smdb_data.meta could not be read');
+    expect(claimDb.dropSeen).toBe(false);
+  });
+
+  it('the reader answers only the texts of the lineage, and an empty one when the dump has none', () => {
+    const read = (text: string) => {
+      const reader = new StoreIdReader(findAppCapabilities(SMDB)!.companionDb!.store!);
+      reader.push(Buffer.from(text));
+      return reader.end();
+    };
+    expect(read(metaRows('store-new', ['store-mine', 5, null] as string[]))).toEqual({ ok: true, id: 'store-new', lineage: ['store-mine'] });
+    expect(read(metaRows('store-new'))).toEqual({ ok: true, id: 'store-new', lineage: [] });
+    expect(read('--\n')).toEqual({ ok: true, id: null, lineage: [] });
   });
 });
 

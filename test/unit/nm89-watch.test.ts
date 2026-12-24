@@ -275,13 +275,33 @@ describe('NM89 M11: back up now', () => {
     expect((await now()).file).toMatch(/^copy-daily-/);
   });
 
-  it('has a route', async () => {
-    seedBot({ fleetDb: PRIMARY });
+  const postNow = async (id: string) => {
     const router: any = createBotRoutes({ clients: new Set() } as any);
     const layer = router.stack.find((l: any) => l.route?.path === '/:id/fleet-backups/now' && l.route.methods.post);
     const res: any = { statusCode: 200, status(c: number) { this.statusCode = c; return this; }, json(b: unknown) { this.body = b; return this; } };
-    await layer.route.stack.at(-1).handle({ params: { id: 'a' }, query: {}, body: {} }, res);
+    await layer.route.stack.at(-1).handle({ params: { id }, query: {}, body: {} }, res);
+    return res;
+  };
+
+  it('has a route', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const res = await postNow('a');
     expect(res.body).toMatchObject({ success: true, file: expect.stringMatching(/^daily-/) });
     expect(containerManager.getBot('a')).toBeTruthy();
+  });
+
+  it('the route answers 404 for a bot that does not exist', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    const res = await postNow('gone');
+    expect(res.statusCode).toBe(404);
+    expect(res.body).toEqual({ success: false, error: 'Bot not found' });
+  });
+
+  it('the route answers 500 with the reason when the request fails', async () => {
+    seedBot({ fleetDb: PRIMARY });
+    vi.spyOn(containerManager, 'getBot').mockImplementation(() => { throw new Error('the registry could not be read'); });
+    const res = await postNow('a');
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ success: false, error: 'Error: the registry could not be read' });
   });
 });

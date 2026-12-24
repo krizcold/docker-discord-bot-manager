@@ -316,6 +316,18 @@ describe('NM72 the owed restart', () => {
     expect(composeCalls(from, 'up')).toEqual(['up -d fleet-postgres']);
   }, 30_000);
 
+  it('NM110: a service with no body in the compose does not hide the key of the database service after it', async () => {
+    await runningBot();
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    const { 'fleet-postgres': db, ...rest } = c.services;
+    c.services = { side: null, ...rest, 'fleet-postgres-replica': db };
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+    const from = fake.calls.length;
+    const r = await containerManager.startFleetDbSidecar(ID);
+    expect(composeCalls(from, 'up')).toEqual(['up -d --no-recreate fleet-postgres-replica']);
+    expect(r).toMatchObject({ success: true });
+  }, 30_000);
+
   it('a restart owed while the database container is gone is cleared by the start that creates it, with no second recreate', async () => {
     await runningBot();
     expect((await containerManager.stopBot(ID)).success).toBe(true);

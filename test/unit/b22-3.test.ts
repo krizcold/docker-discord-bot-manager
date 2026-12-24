@@ -67,6 +67,18 @@ describe('the app depends on the standby database so compose down stops the app 
   });
 });
 
+describe('NM110 the image a standby service is written with', () => {
+  const digest = `postgres@sha256:${'d'.repeat(64)}`;
+
+  it.each([
+    ['no recorded image is written with the tag', replica, 'postgres:16-alpine'],
+    ['a recorded digest is written with that digest', { ...replica, image: digest }, digest],
+  ])('a standby with %s', (_name, record, image) => {
+    const out = services(addFleetPostgresReplicaService('services:\n  app:\n    image: example/app:1\n', bot, record));
+    expect(out['fleet-postgres-replica'].image).toBe(image);
+  });
+});
+
 describe('adopting the standby rewrites the deployed compose at once', () => {
   it('a compose deployed without the dependency gains it on adopt', () => {
     const botDir = path.join(h.dir, 'bots', 'b1');

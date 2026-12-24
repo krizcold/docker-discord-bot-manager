@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // NM72: the database image moves only through POST /api/bots/:id/database/image. It pulls the tag, says what it moves
 // from and to, recreates the one database container on a new digest, and puts it back when it does not answer.
@@ -61,8 +61,9 @@ import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { createBotRoutes } from '../../src/webui/routes/bots';
-import { DB_IMAGE_TIMING } from '../../src/instance/dbImage';
+import { DB_IMAGE_TIMING, previewDatabaseImage } from '../../src/instance/dbImage';
 import * as dbPin from '../../src/instance/dbImagePin';
+import { COMPANION_URL } from './migrate-fake';
 import { composeCalls, DIGEST_D, DIGEST_E, fake } from './nm72-fake';
 import { botFiles, DB, D_REF, E_REF } from './nm72-bot';
 
@@ -326,5 +327,246 @@ describe('NM109 what docker says about a database container and its image', () =
     const from = fake.calls.length;
     expect(await dbPin.engineReady('x-redis', 'redis', {}, ONE_TRY)).toBeNull();
     expect(fake.calls.slice(from)).toEqual([]);
+  });
+});
+
+describe('NM110 what the image step refuses, and the bots its question names', () => {
+  const REPLICA = 'b1-fleet-postgres-replica';
+  const COPY = { containerName: REPLICA, volume: 'b1-fleet-postgres-replica-data', user: 'smdb', db: 'smdb', slot: 's1', primaryHost: 'main.invalid', primaryPort: 5432, certHost: REPLICA, image: D_REF, definitionVersion: 1 };
+  const SEED = { purpose: 'provision', phase: 'seeding', startedAt: 1, updatedAt: 1, primaryHost: 'main.invalid', primaryPort: 5432, slot: 's1' };
+  const OURS = { 'managed-by': 'discord-bot-manager', 'service-type': 'database' };
+  const M_D = `mongo@sha256:${DIGEST_D}`;
+  const M_E = `mongo@sha256:${DIGEST_E}`;
+  const editBot = (fn: (b1: any, all: Record<string, any>) => void) => {
+    const reg = JSON.parse(fs.readFileSync(registryPath(), 'utf-8'));
+    fn(reg.instances.b1, reg.instances);
+    fs.writeFileSync(registryPath(), JSON.stringify(reg));
+  };
+  const addService = (key: string, svc: Record<string, unknown>) => {
+    const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+    c.services[key] = svc;
+    fs.writeFileSync(composeFile(), YAML.stringify(c));
+  };
+  /** A second database of b1 with no container and no volume; the image it runs is read from its service. */
+  const addMongo = () => {
+    fake.images['sha256:m1'] = { id: 'sha256:m1', digests: [M_D] };
+    fake.images['mongo:7'] = fake.images['sha256:m1'];
+    fake.versions['sha256:m1'] = '7.0.12';
+    addService('mongo', { image: M_D, container_name: 'b1-mongo', labels: OURS });
+  };
+  const addSharer = () => {
+    editBot((b1, all) => {
+      const { fleetDb: _own, ...rest } = b1;
+      all.b2 = { ...rest, id: 'b2', sanitizedName: 'b2', displayName: 'B2', titleName: 'B2', updateToken: 'tok-b2-0123456789' };
+    });
+    fs.mkdirSync(path.join(h.dir, 'bots', 'b2', 'env'), { recursive: true });
+    envManager.setEnvVars('b2', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: COMPANION_URL });
+  };
+  const refused = (error: string) => ({ status: 409, body: { success: false, error } });
+  const refusedWithNoCall = async (body: unknown, error: string) => {
+    const from = fake.calls.length;
+    expect(await post(body)).toEqual(refused(error));
+    expect(fake.calls.slice(from)).toEqual([]);
+  };
+
+  it("the bot's managed database named by its service key is refused as the managed database", async () => {
+    await refusedWithNoCall({ service: 'fleet-postgres', confirm: true }, "The database service fleet-postgres is this bot's managed database; choose it as such; nothing was changed");
+  }, 30_000);
+
+  it("the bot's copy named by its service key is refused as a copy of a database", async () => {
+    editBot(b => { b.fleetDbReplica = { ...COPY }; });
+    addService('fleet-postgres-replica', { image: D_REF, container_name: REPLICA });
+    await refusedWithNoCall({ service: 'fleet-postgres-replica', confirm: true }, "The database service fleet-postgres-replica is this bot's copy of a database; choose it as such; nothing was changed");
+  }, 30_000);
+
+  it('a labelled service on an image the manager does not write is refused by the name of that image', async () => {
+    addService('cache', { image: 'redis:7', container_name: 'b1-redis', labels: OURS });
+    await refusedWithNoCall({ service: 'cache', confirm: true }, 'The database service cache runs redis:7, which the manager does not write; nothing was changed');
+  }, 30_000);
+
+  it('a database service with no volume is called by its container where the refusal names its data', async () => {
+    addMongo();
+    fake.pullTo = { id: 'sha256:m2', digests: [M_E] };
+    fake.versions['sha256:m2'] = '8.0.1';
+    expect(await post({ service: 'mongo', confirm: true })).toEqual(refused('mongo:7 on this machine is MongoDB 8.0.1, which cannot open the data in the volume of b1-mongo; nothing was changed'));
+  }, 30_000);
+
+  it('a bot that does not exist is answered with that reason', async () => {
+    expect(await previewDatabaseImage('nobody', 'main')).toEqual({ success: false, error: 'Bot not found' });
+  }, 30_000);
+
+  it('a main database whose removal did not finish is refused with the time it began', async () => {
+    setRecord({ retiringAt: '2026-12-01T00:00:00.000Z' });
+    await refusedWithNoCall({ which: 'main', confirm: true }, 'The fleet database of this instance was being removed (since 2026-12-01T00:00:00.000Z) and the removal did not finish, so its volume may already be gone and a start would create an empty database in its place. Run the decommission or the re-seed again to finish it; nothing was changed');
+  }, 30_000);
+
+  it('a main database handed to another machine is refused with the name of that machine', async () => {
+    setRecord({ handover: { mode: 'push', phase: 'done', at: '2026-12-01T00:00:00.000Z', machine: 'm2' } });
+    await refusedWithNoCall({ which: 'main', confirm: true }, 'This machine handed its main database to m2; the database stays stopped until it rejoins as a copy or the hand-over is cancelled; nothing was changed');
+  }, 30_000);
+
+  it('a copy cleared for a re-seed is refused', async () => {
+    editBot(b => { b.fleetDbReplica = { ...COPY, copyCleared: true }; });
+    await refusedWithNoCall({ which: 'standby' }, 'The copy on this machine was cleared for a re-seed that has not finished, so there is no database container to update; nothing was changed');
+  }, 30_000);
+
+  it('a copy that is being seeded is refused', async () => {
+    editBot(b => { b.fleetDbReplica = { ...COPY }; b.fleetDbReplicaSeed = SEED; });
+    await refusedWithNoCall({ which: 'standby' }, 'The copy on this machine is being seeded; nothing was changed');
+  }, 30_000);
+
+  it('a copy whose seed is parked is not refused', async () => {
+    editBot(b => { b.fleetDbReplica = { ...COPY }; b.fleetDbReplicaSeed = { ...SEED, parked: true }; });
+    expect(await post({ which: 'standby' })).toMatchObject({ status: 200, body: { success: true, container: REPLICA, from: { image: D_REF, version: '16.4' }, same: true } });
+  }, 30_000);
+
+  it('another database of the bot is not refused for its cleared copy', async () => {
+    addMongo();
+    editBot(b => { b.fleetDbReplica = { ...COPY, copyCleared: true }; });
+    expect(await post({ service: 'mongo' })).toMatchObject({ status: 200, body: { success: true, container: 'b1-mongo', from: { image: M_D, version: '7.0.12' }, same: true } });
+  }, 30_000);
+
+  it.each([
+    ['whose service names a digest of another repository', `mongo@sha256:${DIGEST_D}`],
+    ['whose service names a tag', 'postgres:16-alpine'],
+  ])('a database with no container and no recorded image, %s, is refused with the missing container as the reason', async (_name, image) => {
+    setRecord({ image: undefined });
+    delete fake.containers[DB];
+    addService('fleet-postgres', { ...services()['fleet-postgres'], image });
+    expect(await post({ which: 'main', confirm: true })).toEqual(refused(`The manager cannot name the image the database container ${DB} runs by a registry digest (its container does not exist; start the bot first), so it could not start it again on that image if the new one failed; nothing was changed`));
+  }, 30_000);
+
+  it('the question about the managed database names every bot that uses it', async () => {
+    addSharer();
+    expect((await post({ which: 'main' })).body.bots).toEqual(['B1', 'B2']);
+  }, 30_000);
+
+  it('the question about another database of the bot leaves out the bots that share its managed database', async () => {
+    addMongo();
+    addSharer();
+    expect((await post({ service: 'mongo' })).body).toMatchObject({ success: true, container: 'b1-mongo', bots: ['B1'] });
+  }, 30_000);
+
+  describe('the copies its question names, and what the step does and logs', () => {
+    const TAG = 'postgres:16-alpine';
+    const D12 = `postgres@sha256:${'d'.repeat(12)}`;
+    const E12 = `postgres@sha256:${'e'.repeat(12)}`;
+    const NO_DIGEST = `${TAG} on this machine has no registry digest, so the manager cannot pin the database to it; nothing was changed`;
+    const COPIES = { replication: { role: 'smdb_join', password: 'j', hostPort: 5433, publicHost: 'db.example.test', certHost: 'db.example.test' } };
+    const step = () => post({ which: 'main', confirm: true });
+    const newer = () => {
+      fake.pullTo = NEW;
+      fake.versions['sha256:new'] = '16.6';
+    };
+    /** Docker's answer to the first recreate; the second one, which puts the previous image back, runs on the fake. */
+    const failFirstUp = (how: () => { code: number; out: string; err: string }) => {
+      let first = true;
+      fake.extra = (_cmd, args) => {
+        if (!first || !args.includes('--force-recreate')) return undefined;
+        first = false;
+        return how();
+      };
+    };
+    const dropService = () => {
+      const c = YAML.parse(fs.readFileSync(composeFile(), 'utf-8'));
+      delete c.services['fleet-postgres'];
+      for (const s of Object.values(c.services) as any[]) if (Array.isArray(s.depends_on)) s.depends_on = s.depends_on.filter((x: string) => x !== 'fleet-postgres');
+      fs.writeFileSync(composeFile(), YAML.stringify(c));
+    };
+    const botLog = () => {
+      const log = vi.spyOn(containerManager.getBotLogCollector('b1'), 'addLog');
+      return () => log.mock.calls.map(c => String(c[0]));
+    };
+    const putBack = (reason: string) => `The database container ${DB} did not start on PostgreSQL 16.6 (${reason}), so it was started again on PostgreSQL 16.4 (${D12}); its data stays on the volume b1-fleet-postgres-data`;
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it("a tag docker does not answer for is refused with docker's own error", async () => {
+      fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'image' && args.includes('{{json .RepoDigests}}') && args[args.length - 1] === TAG
+        ? { code: 1, out: '', err: 'Cannot connect to the Docker daemon' } : undefined);
+      const from = fake.calls.length;
+      expect(await step()).toEqual(refused(`${TAG} on this machine has no registry digest (Cannot connect to the Docker daemon), so the manager cannot pin the database to it; nothing was changed`));
+      expect(composeCalls(from, 'up')).toEqual([]);
+    }, 30_000);
+
+    it('a pulled build with no registry digest is refused with that reason', async () => {
+      fake.pullTo = { id: 'sha256:new', digests: [] };
+      const from = fake.calls.length;
+      expect(await step()).toEqual(refused(NO_DIGEST));
+      expect(composeCalls(from, 'up')).toEqual([]);
+    }, 30_000);
+
+    it('the question about a main database with copies says to update the copies first', async () => {
+      setRecord(COPIES);
+      expect((await post({ which: 'main' })).body).toMatchObject({ success: true, container: DB, copiesFirst: true });
+    }, 30_000);
+
+    it('the question about another database of the bot does not speak of the copies of its main', async () => {
+      setRecord(COPIES);
+      addMongo();
+      expect((await post({ service: 'mongo' })).body).toMatchObject({ success: true, container: 'b1-mongo', copiesFirst: false });
+    }, 30_000);
+
+    it('a build whose version cannot be read is called an unread version', async () => {
+      fake.extra = (_cmd, args) => (args.includes('--version') ? { code: 1, out: '', err: 'x' } : undefined);
+      expect((await step()).body).toEqual({ success: true, restarted: false, message: `The database container ${DB} already runs the newest ${TAG} on this machine (an unread PostgreSQL version); nothing was restarted` });
+    }, 30_000);
+
+    it('the bot log of a main database with copies says to update the copies first', async () => {
+      setRecord(COPIES);
+      newer();
+      const lines = botLog();
+      expect((await step()).body).toMatchObject({ success: true, restarted: true });
+      expect(lines()).toContain(`[Database] Updating the database image of ${DB} from PostgreSQL 16.4 (${D12}) to PostgreSQL 16.6 (${E12}); this restarts the database container ${DB}, and every bot that uses it loses its connection until it answers; update the copies on the other machines first`);
+    }, 30_000);
+
+    it('the recreate of the database container is given five minutes', async () => {
+      newer();
+      expect((await step()).body).toMatchObject({ success: true, restarted: true });
+      expect(fake.limits.filter(l => l.call.includes('--force-recreate')).map(l => l.timeout)).toEqual([300_000]);
+    }, 30_000);
+
+    it.each([
+      ["docker's last line is the reason", () => ({ code: 1, out: '', err: 'Container b1-fleet-postgres Recreate\nError response from daemon: no space left on device\n' }), 'Error response from daemon: no space left on device'],
+      ['a docker that could not be started is the reason', () => { throw new Error('spawn docker ENOMEM'); }, 'docker could not start (spawn docker ENOMEM)'],
+      ['a docker that gave no text is still a failure', () => ({ code: 1, out: '', err: '' }), 'docker compose up failed'],
+    ])('a recreate that fails puts the previous image back: %s', async (_name, how, reason) => {
+      newer();
+      failFirstUp(how);
+      expect(await step()).toEqual({ status: 409, body: { success: false, restarted: true, back: true, error: putBack(reason) } });
+      expect(services()['fleet-postgres'].image).toBe(D_REF);
+      expect(stored().fleetDb.image).toBe(D_REF);
+      expect(fake.containers[DB]).toMatchObject({ imageId: 'sha256:old', state: 'running' });
+    }, 30_000);
+
+    it('a put-back that fails too is answered with both reasons', async () => {
+      newer();
+      fake.upFail = /--force-recreate/;
+      expect((await step()).body).toEqual({ success: false, restarted: true, back: false, error: `The database container ${DB} did not start on PostgreSQL 16.6 (compose up failed), and starting it again on PostgreSQL 16.4 (${D12}) failed (compose up failed); its data stays on the volume b1-fleet-postgres-data` });
+    }, 30_000);
+
+    it("the lines of the step are in the manager's own log too", async () => {
+      const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+      await step();
+      expect(out.mock.calls.map(c => String(c[0]))).toContain(`[Database] The database container ${DB} already runs the newest ${TAG} on this machine (PostgreSQL 16.4); nothing was restarted`);
+    }, 30_000);
+
+    it.each([
+      ['is refused', () => { fake.pullTo = { id: 'sha256:new', digests: [] }; }, NO_DIGEST],
+      ['cannot rewrite the database service', () => { newer(); dropService(); }, `The database service could not be rewritten (the deployed compose has no service for ${DB}); nothing was restarted`],
+      ['puts the previous image back', () => { newer(); failFirstUp(() => ({ code: 1, out: '', err: 'no space left on device' })); }, putBack('no space left on device')],
+    ])('the bot log has the reason when the step %s', async (_name, arrange, text) => {
+      arrange();
+      const lines = botLog();
+      expect(await step()).toMatchObject({ status: 409, body: { success: false, error: text } });
+      expect(lines()).toContain(`[Database] ${text}`);
+    }, 30_000);
+
+    it('the recreated database is asked whether it answers with its own user and database', async () => {
+      newer();
+      const from = fake.calls.length;
+      expect((await step()).body).toMatchObject({ success: true, restarted: true });
+      expect(fake.calls.slice(from).filter(c => c.startsWith('exec '))).toEqual([`exec ${DB} pg_isready -h 127.0.0.1 -U smdb -d smdb`]);
+    }, 30_000);
   });
 });

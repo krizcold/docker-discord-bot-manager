@@ -112,6 +112,11 @@ describe('NM100: U on the Database screen', () => {
     expect(posts(s.calls)).toEqual([]);
   });
 
+  it('NM110: the key bar of a bot with no main database and no copy names the keys that work there and nothing else', async () => {
+    const s = await screen([], hooksBot() as any);
+    expect(s.keys()).toBe('Up/Down Backup  T State  Esc Back  Q Quit');
+  });
+
   it.each([['main', mainBot()], ['standby', copyBot()]])('is offered and asks for the newest image of the %s database', async (which, bot) => {
     const s = await screen([], bot);
     expect(s.keys()).toContain(KEY);

@@ -297,6 +297,20 @@ describe('NM72 the standby and attach lanes write a digest', () => {
     expect(stored().fleetDbReplica.image).toBe(D_REF);
   }, 30_000);
 
+  it('NM110: a standby with no digest to be had is written with the tag, and the manager\'s own log says so with the reason', async () => {
+    await fileBot();
+    editRecord(inst => { inst.fleetDbReplica = { ...replica }; });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await containerManager.applyFleetDbReplicaService('b1')).toEqual({ success: true });
+      expect(warn.mock.calls.map(c => c[0])).toContain(`[Database] The registry digest for ${REPLICA} could not be read (could not pull postgres:16-alpine: Error: pull access denied for postgres:16-alpine), so its database container is written with postgres:16-alpine and is not pinned`);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(services()['fleet-postgres-replica'].image).toBe('postgres:16-alpine');
+    expect(stored().fleetDbReplica.image).toBeUndefined();
+  }, 30_000);
+
   it('an attached database is written with the digest the tag names, and the new record holds it', async () => {
     await fileBot();
     moveTagToE();

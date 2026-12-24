@@ -13,6 +13,8 @@ type Image = { id: string; digests: string[]; named?: string[]; labels?: Record<
 
 export const fake = {
   calls: [] as string[],
+  /** The time limit given to each execFile with a callback, in order. */
+  limits: [] as Array<{ call: string; timeout?: number }>,
   containers: {} as Record<string, Container>,
   images: {} as Record<string, Image>,
   versions: {} as Record<string, string>,
@@ -55,7 +57,7 @@ export const fake = {
 };
 
 export function resetFake(): void {
-  Object.assign(fake, { calls: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false, imageStore: false, buildFail: null, onBuild: null, onUp: null, silent: [], health: {}, oneShot: {}, started: [], early: [] });
+  Object.assign(fake, { calls: [], limits: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false, imageStore: false, buildFail: null, onBuild: null, onUp: null, silent: [], health: {}, oneShot: {}, started: [], early: [] });
 }
 
 const fail = (msg: string) => Object.assign(new Error(msg), { stderr: msg, code: 1 });
@@ -394,6 +396,7 @@ export function childProcessMock(real: typeof import('child_process')): Record<s
   };
   const execFile: any = (file: string, args: string[], opts: any, cb?: any) => {
     const done = typeof opts === 'function' ? opts : cb;
+    fake.limits.push({ call: args.join(' '), timeout: typeof opts === 'function' ? undefined : opts?.timeout });
     const r = run(argvOf(file, args), file, args);
     setImmediate(() => done?.(r.err, r.out, r.err ? (r.err as any).stderr : ''));
     return new EventEmitter();

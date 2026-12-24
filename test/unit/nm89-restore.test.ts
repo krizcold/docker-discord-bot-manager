@@ -66,7 +66,7 @@ import * as dbLogin from '../../src/instance/dbLogin';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import * as maintenance from '../../src/instance/maintenance';
 import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, putBack } from '../../src/instance/keptData';
-import { damageTiming, readDamage } from '../../src/instance/setAside';
+import { damageTiming, prepareNewDatabase, readDamage } from '../../src/instance/setAside';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, dumpsDir, seedBot, stored } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
@@ -140,6 +140,13 @@ afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 describe('NM89 H7: a restore over a database that cannot start', () => {
   beforeEach(() => { damaged = true; });
 
+  const notReady = (why: string) => `The volume ${oldVolume} was set aside and is unchanged under Kept data, but the new database is not ready: ${why}. No backup was changed and nothing was restored. Restore a dump again to go on, or put the kept data back; until then Running is refused`;
+  const upFails = () => { run.execOverrides.push({ match: c => / up -d/.test(c), answer: { ok: false, stderr: 'no space left on device' } }); };
+  const secondComposeWriteFails = () => {
+    let writes = 0;
+    run.beforeRename = (_f, to) => { if (to.endsWith('docker-compose.yml') && ++writes === 2) throw new Error('ENOSPC: no space left on device'); };
+  };
+
   it('asks before it sets the volume aside, and changes nothing until then', async () => {
     const before = fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8');
     const r = await restore();
@@ -198,8 +205,10 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(r.error).toContain('no space left on device');
     expect(r.error).toContain(oldVolume);
     expect(r.error).toContain('Kept data');
+    expect(r.error).toBe(notReady('it did not start (Error: no space left on device)'));
     expect(claimDb.dropSeen).toBe(false);
     const mid = stored();
+    expect(mid.fleetRestoreError.text).toBe(`The database could not start, so its volume ${oldVolume} was set aside under Kept data, and a new database that holds none of the bot's data takes its place until ${FILE} is restored; restore a dump before choosing Running, or put the kept data back`);
     expect(mid.keptSets[0].db.volume).toBe(oldVolume);
     expect(mid.fleetRestoreError).toMatchObject({ file: FILE, doubt: true });
     expect(fleetBackup.dismissShownRestoreNotice('a', mid.fleetRestoreError.at).error).toMatch(/holds none of the bot's data/);
@@ -541,6 +550,134 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(stored().keptSets).toBeUndefined();
   });
 
+  it('the question says what happens to the volume, the new database and the backups, also when a step fails', async () => {
+    expect((await restore()).confirm.text).toBe(`The database cannot start; its log says: ${PANIC}. The restore can go on in a new database. Its volume ${oldVolume} is then set aside unchanged and listed under Kept data; nothing is deleted. `
+      + `A new empty database with the same login is made on a new volume, and ${FILE} is restored into it. What the bot saved after that backup was taken will not be in the new database. `
+      + 'If a step fails, the volume set aside and the backups stay as they are, and this screen says where it stopped.');
+  });
+
+  it('a notice that names no volume: the answer speaks of the volume of the earlier database', async () => {
+    patchRegistry('a', { fleetRestoreError: { file: FILE, text: 't', at: '2026-12-20T05:00:00.000Z', doubt: true, aside: true } });
+    upFails();
+    expect((await restore()).error).toBe('The volume of the earlier database was set aside and is unchanged under Kept data, but the new database is not ready: it did not start (Error: no space left on device). No backup was changed and nothing was restored. Restore a dump again to go on; until then Running is refused');
+  });
+
+  it('a bot with no database record is refused before anything is set aside', async () => {
+    expect(await prepareNewDatabase('none', FILE, true, 'restore')).toBe('No fleet database record; nothing was changed');
+  });
+
+  it('no set-aside after a clean stop, and the refusal adds no reason', async () => {
+    exit = '0|false|';
+    expect((await restore({ setAside: true })).error).toBe(`The manager can't confirm that the volume ${oldVolume} is damaged, so it was not set aside; nothing was changed`);
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+  });
+
+  it.each([
+    ['exists already', 'exists', (v: string) => `The volume ${v} already exists, so that name is taken; nothing was changed; try again`],
+    ['is one docker says nothing about', 'unknown', (v: string) => `Docker did not say whether the volume ${v} exists; nothing was changed; try again`],
+  ] as const)('no set-aside when the volume for the new database %s', async (_name, state, text) => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-20T06:00:00.000Z'));
+    const made = 'bota-fleet-postgres-data-2026-12-20T06-00-00-000Z';
+    run.volumes[made] = state;
+    expect((await restore({ setAside: true })).error).toBe(text(made));
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
+    expect(docker.calls.filter(a => a[0] === 'stop')).toEqual([]);
+  });
+
+  it('a database container that does not stop keeps its volume', async () => {
+    docker.overrides.unshift({ match: a => a[0] === 'stop', answer: { ok: true } });
+    expect((await restore({ setAside: true })).error).toBe(`The database container did not stop (${CONTAINER} still runs), so its volume was not set aside`);
+    expect(stored().fleetDb.volume).toBe(oldVolume);
+    expect(stored().keptSets).toBeUndefined();
+  });
+
+  it('forgets the roles of the stopped database although the new one cannot be written into the compose', async () => {
+    secondComposeWriteFails();
+    const forget = vi.spyOn(dbLogin, 'forgetManagerRole');
+    await restore({ setAside: true });
+    run.beforeRename = null;
+    expect(forget.mock.calls).toEqual([[CONTAINER]]);
+  });
+
+  it('the new database keeps the pinned image of the old one', async () => {
+    const image = `postgres:16-alpine@sha256:${'a'.repeat(64)}`;
+    patchRegistry('a', { fleetDb: { ...stored().fleetDb, image } });
+    secondComposeWriteFails();
+    await restore({ setAside: true });
+    run.beforeRename = null;
+    expect(stored().fleetDb.volume).not.toBe(oldVolume);
+    expect(stored().fleetDb.image).toBe(image);
+  });
+
+  it('the notice of the set-aside takes the place of an earlier one that could not be saved', async () => {
+    damaged = false;
+    claimDb.fail = 'ensure';
+    run.beforeRename = (_f, to) => { if (claimDb.recreateArgs && to.endsWith('instances.json')) throw new Error('ENOSPC: no space left on device'); };
+    expect((await restore()).success).toBe(false);
+    run.beforeRename = null;
+    expect(fleetBackup.getFleetRestoreError('a')).toContain('this notice is not saved');
+    claimDb.fail = null;
+    claimDb.dropSeen = false;
+    damaged = true;
+    docker.running[CONTAINER] = true;
+    upFails();
+    await restore({ setAside: true });
+    expect(stored().fleetRestoreError.aside).toBe(true);
+    expect(fleetBackup.getFleetRestoreError('a')).toBe(stored().fleetRestoreError.text);
+  });
+
+  it('the log names the volume set aside and its set', async () => {
+    upFails();
+    await restore({ setAside: true });
+    expect(vi.mocked(console.log)).toHaveBeenCalledWith(`[KeptData] Bot a: the volume ${oldVolume} of a database that cannot start was set aside (set ${stored().keptSets[0].id})`);
+  });
+
+  it('a database record that is gone after the set-aside stops the restore', async () => {
+    patchRegistry('a', { fleetDb: undefined, fleetRestoreError: { file: FILE, text: 't', at: '2026-12-20T05:00:00.000Z', doubt: true, aside: true, asWas: { dump: null, file: FILE, kept: oldVolume } } });
+    expect(await prepareNewDatabase('a', FILE, false, 'restore')).toContain('the new database is not ready: the bot no longer has a database record. ');
+  });
+
+  it('a compose that cannot be given the new database: says so and starts nothing', async () => {
+    secondComposeWriteFails();
+    const r = await restore({ setAside: true });
+    run.beforeRename = null;
+    expect(r.error).toBe(notReady('its service could not be written into the deployed compose (ENOSPC: no space left on device)'));
+    expect(run.execCalls.filter(c => / up /.test(c))).toEqual([]);
+  });
+
+  it('a restore that goes on after the set-aside forgets the roles again', async () => {
+    upFails();
+    await restore({ setAside: true });
+    const forget = vi.spyOn(dbLogin, 'forgetManagerRole');
+    await restore();
+    expect(forget.mock.calls).toEqual([[CONTAINER]]);
+  });
+
+  it('a new database made on another volume is not started', async () => {
+    run.mounts[CONTAINER] = { out: 'volume other\n' };
+    const r = await restore({ setAside: true });
+    expect(r.error).toBe(notReady(KEPT_TEXT.nUpMount(['volume other'], stored().fleetDb.volume) + KEPT_TEXT.nUpIdle(CONTAINER, true)));
+    expect(run.execCalls.filter(c => / up -d/.test(c))).toEqual([]);
+  });
+
+  it('a new database found on another volume after its start is stopped, and the answer says that this run started it', async () => {
+    run.mounts[CONTAINER] = [null, { out: 'volume other\n' }];
+    run.execOverrides.push({ match: c => / up -d/.test(c), answer: { ok: true } });
+    const r = await restore({ setAside: true });
+    expect(r.error).toBe(notReady(KEPT_TEXT.nUpMount(['volume other'], stored().fleetDb.volume) + KEPT_TEXT.nUpStopped(CONTAINER, true, true)));
+  });
+
+  it('a database that ran already on another volume is stopped, and the answer does not say that this run started it', async () => {
+    upFails();
+    await restore({ setAside: true });
+    run.execOverrides.length = 0;
+    docker.running[CONTAINER] = true;
+    run.mounts[CONTAINER] = { out: 'volume other\n' };
+    const r = await restore();
+    expect(r.error).toBe(notReady(KEPT_TEXT.nUpMount(['volume other'], stored().fleetDb.volume) + KEPT_TEXT.nUpStopped(CONTAINER, false, true)));
+  });
+
   const standsAside = (text: string) => {
     expect(text).not.toMatch(/nothing was changed/i);
     expect(text).toContain(oldVolume);
@@ -667,6 +804,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       expect(stored().keptSets.map((s: any) => s.db.volume)).toEqual([real, oldVolume]);
       const says = [`the volume ${real} under Kept data holds the database as it was before the restore of ${FILE}`, `volume ${oldVolume}`];
       for (const text of [answer, stored().fleetRestoreError.text]) for (const part of says) expect(text).toContain(part);
+      expect(stored().fleetRestoreError.text).toContain(`. The volume ${oldVolume} holds what a restore that did not finish left: ${says[0]}`);
       claimDb.fail = 'toc';
       const refused = (await next()).error;
       standsAside(refused);
@@ -776,6 +914,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
         const refused = (await next()).error;
         claimDb.fail = null;
         saysGone(refused, oldVolume);
+        expect(refused).toContain(`. The volume ${oldVolume} held what a restore that did not finish left: the volume ${real} under Kept data holds the database as it was`);
         expect(refused).toContain('put the kept data back');
         const warning = await finish();
         for (const text of [refused, warning]) expect(text).toContain(`the volume ${real} under Kept data holds the database as it was`);

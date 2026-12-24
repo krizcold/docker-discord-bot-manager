@@ -354,6 +354,31 @@ describe('NM86 7. what a cut Update keeps to when it is run again', () => {
     });
   }, 40_000);
 
+  it('the log says that a restart of the manager cut the update and that it is run again', async () => {
+    writeBot(false);
+    patchRecord({ lane: { op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-22T00:00:00.000Z', step: 'build' } });
+    await boot();
+    await idle();
+    expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message).filter(l => l.startsWith('[Resume]'))).toEqual(['[Resume] A restart of the manager cut this update, so it is run again']);
+  }, 40_000);
+
+  it.each([
+    ['names no image', 'build: .', 'the deployed compose file names no image for the bot'],
+    ['names an image that is gone', 'image: b1-b1:2026-12-01T00-00-00-000Z', 'the image it names is gone'],
+    ['names an image without a commit', 'image: redis:7', 'its image names no commit'],
+  ])('the build fails when run again and the deployed compose %s: the text says why the version in place is not known', async (_name, service, reason) => {
+    writeBot(false);
+    patchRecord({ lane: { op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-22T00:00:00.000Z', step: 'build' } });
+    fs.writeFileSync(path.join(h.dir, 'bots', 'b1', 'docker-compose.yml'), `services:\n  app:\n    ${service}\n`);
+    fake.buildFail = () => TS_LINE;
+    await boot();
+    await idle();
+    expect(stored().lastUpdate).toMatchObject({
+      id: 'u1', result: 'failed', to: A,
+      text: `The update to aaaaaaa was cut by a restart of the manager and failed when it was run again. Can't confirm which version is in place: ${reason}. The bot is stopped, as it was before. Docker build failed with exit code 1: ${TS_LINE}`,
+    });
+  }, 40_000);
+
   it('a source that cannot be fetched: the clone is built as it is', async () => {
     await runningBot(false);
     await cutAt('while the image is built', update);

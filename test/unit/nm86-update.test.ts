@@ -177,12 +177,37 @@ describe('NM86 an Update refuses before it changes anything', () => {
     const from = fake.calls.length;
     const admitted = vi.fn();
     try {
-      expect(await containerManager.pullAndRebuild('b1', { onAdmitted: admitted })).toMatchObject({ success: false, error: expect.stringMatching(/could not record it before changing anything \(ENOSPC\)/) });
+      expect(await containerManager.pullAndRebuild('b1', { onAdmitted: admitted })).toEqual({ success: false, error: 'The update did not start: the manager could not record it before changing anything (ENOSPC)' });
     } finally {
       refused.mockRestore();
     }
     expect(admitted).not.toHaveBeenCalled();
     expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+  }, 40_000);
+
+  it('a Restart whose lane cannot be written: the answer names the Restart, and the bot is not touched', async () => {
+    await runningBot(false);
+    const old = app();
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"op":\s*"restart"/.test(String(data)) && String(file).endsWith('instances.json')) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    const from = fake.calls.length;
+    try {
+      expect(await containerManager.restartBot('b1')).toEqual({ success: false, error: 'The restart did not start: the manager could not record it before changing anything (ENOSPC)' });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(touched(from)).toEqual([]);
+    expect(app()).toBe(old);
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
+  it('a resume of a bot without a cut Update is refused with the reason', async () => {
+    writeBot(false);
+    expect(await containerManager.pullAndRebuild('b1', { resume: true })).toEqual({ success: false, error: 'No cut update stands on this instance' });
+    expect(stored().lastUpdate).toBeUndefined();
   }, 40_000);
 
   it('an admitted Update has its lane while another build holds the source', async () => {
@@ -355,6 +380,22 @@ describe('NM86 4. the check of the new version', () => {
     expect(r.error!.endsWith(`). The bot does not run. ${RESTART}`), r.error).toBe(true);
     expect(stored().status).toBe('error');
     expect(stored().pendingApply).toBeUndefined();
+  }, 40_000);
+
+  it('a start that throws ends the Update as failed, with the error', async () => {
+    await runningBot(false);
+    const log = containerManager.getBotLogCollector('b1');
+    const add = log.addLog.bind(log);
+    const closed = vi.spyOn(log, 'addLog').mockImplementation((message, type, key) => {
+      if (message.startsWith('[Start] Applying the last build')) throw new Error('the log is closed');
+      add(message, type, key);
+    });
+    try {
+      expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: `The new version bbbbbbb was built, but its start failed (the log is closed). ${RUNS_BEFORE} ${APPLY}` });
+    } finally {
+      closed.mockRestore();
+    }
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', to: B });
   }, 40_000);
 
   it('docker does not answer the question before the start: failed, the bot runs on', async () => {
@@ -1019,6 +1060,29 @@ describe('NM86 6. an Update of a bot that is down', () => {
     expect(stored().lane).toBeUndefined();
     expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
     expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+
+  it('a start owed by an earlier operation: the log says why the bot is started after the build', async () => {
+    await runningBot(false);
+    await containerManager.stopBot('b1');
+    patchRecord({ lane: owed() });
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(logged()).toContain('[Update] An earlier operation left this bot without the start it was owed; it is started again after this build');
+    expect(app().state).toBe('running');
+  }, 40_000);
+
+  it("the manager's own log has the lines of an Update with the bot's id", async () => {
+    writeBot(false);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await containerManager.pullAndRebuild('b1');
+      expect(log.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[Update b1]'))).toEqual([
+        '[Update b1] [Update] Updating B1...',
+        '[Update b1] [Update] Built aaaaaaa. The bot is stopped, as it was before. The new version starts with the next Start.',
+      ]);
+    } finally {
+      log.mockRestore();
+    }
   }, 40_000);
 
   it('docker does not say whether it runs: the text says so', async () => {

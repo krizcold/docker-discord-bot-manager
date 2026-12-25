@@ -2,7 +2,7 @@ import path from 'path';
 import { describe, expect, it } from 'vitest';
 import type { BackupFamilyStatus, Bot, Outcome } from '../../src/cli/tui/api';
 import {
-  backupAlertLines, backupStatusLines, connectionLineText, dbImageLines, dbImageOutcome, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText,
+  backUpNowOutcome, backupAlertLines, backupStatusLines, connectionLineText, dbImageLines, dbImageOutcome, emptyBackupsText, fleetBackupBadges, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText,
   replicaLines, replicationLines, seedBannerLines, seedPurposeText, stateLineText, switchLines, timeIn,
 } from '../../src/cli/tui/dbtext';
 import { family, HOUR, T0 } from './m4-fake';
@@ -100,6 +100,38 @@ describe('m4 dbtext: backup lines', () => {
     expect(a({ dm: 'unknown' })).toBe("The bot did not answer within 30 s, so the manager can't confirm the owner got the message.");
     expect(a({ dm: 'unknown', dmError: 'timeout' })).toBe("The manager can't confirm the owner got the message: timeout.");
     expect(a({ dm: 'unsupported' })).toBe('This app has no notify-owner hook, so this failure shows only here.');
+  });
+
+  it('NM132: a database that is down has one badge in red, with the text of every alert on a line of its own', () => {
+    const down = (text: string) => ({ alerts: { dumps: null, test: null, down: { text, since: T0, dm: 'sent' } } });
+    expect(fleetBackupBadges({ main: fam(down('The main is down.')), copy: fam({ family: 'copy', ...down('The copy is down.') }) }))
+      .toEqual([{ text: 'Database down', title: 'The main is down.\nThe copy is down.', danger: true }]);
+  });
+
+  it('NM132: a database that is down and was not tried yet says when the manager starts it, and not as an error', () => {
+    expect(backupStatusLines(fam({ paused: true, down: { since: T0, error: null } }), when)[0])
+      .toEqual({ text: 'The database has not run since 2026-11-14 10:00 UTC while the bot runs; the manager starts it within two minutes.' });
+  });
+
+  it('NM132: a database that is down takes no backup, and the line names the newest one or none', () => {
+    const lines = (over: Record<string, unknown>) => texts(backupStatusLines(fam({ paused: true, test: null, down: { since: T0, error: null }, ...over }), when)).slice(1);
+    const test = 'No test restore yet; the first runs after the daily backup at 04:00.';
+    expect(lines({})).toEqual(['No backup is taken while the database is down. Newest backup: hourly-2026-11-14T09-00-00-000Z.dump.', test]);
+    expect(lines({ lastFile: null, lastAt: null })).toEqual(['No backup is taken while the database is down. Newest backup: none.', test]);
+  });
+
+  it('NM132: a database container that is not running and has no backup says that the newest is none', () => {
+    expect(texts(backupStatusLines(fam({ paused: true, lastFile: null, lastAt: null, test: null }), when))).toEqual([
+      'The database container is not running, so no backup is taken; nothing can change in it while it is stopped. Newest backup: none.',
+      'No test restore yet; the first runs after the daily backup at 04:00.',
+    ]);
+  });
+
+  it.each([
+    ['aside', "No backups. Backups wait until a dump is restored into the new database, which does not hold the bot's data yet."],
+    ['notice', 'No backups. Backups wait while the notice of the last restore stands: restore a dump again, or dismiss the notice to keep the database as it is now.'],
+  ])('NM132: an empty list of backups says why the schedule waits (%s)', (skip, text) => {
+    expect(emptyBackupsText({ enabled: true, scoped: true, main: fam({ skip, lastFile: null, lastAt: null, test: null }) })).toBe(text);
   });
 });
 
@@ -228,5 +260,29 @@ describe('NM113 dbtext: the outcome of the database image step', () => {
 
   it('a success with no message says that the step finished', () => {
     expect(dbImageOutcome(good({ success: true }))).toEqual({ ok: true, text: 'The database image step finished.' });
+  });
+});
+
+describe('NM132 dbtext: the outcome of a backup asked for at once', () => {
+  it('no answer from the manager is told as can\'t be confirmed', () => {
+    expect(backUpNowOutcome({ ok: null, text: 'timeout' })).toEqual({
+      ok: null, text: "No answer from the manager, so the backup can't be confirmed; it may still be running. Check the list of backups before trying again.",
+    });
+  });
+
+  it('a refused call is a failure with its reason, and says that the backup failed when it has none', () => {
+    expect(backUpNowOutcome({ ok: false, text: 'boom' })).toEqual({ ok: false, text: 'boom' });
+    expect(backUpNowOutcome({ ok: false, text: '' })).toEqual({ ok: false, text: 'The backup failed' });
+  });
+
+  it('a backup that was made is a success and names its file', () => {
+    expect(backUpNowOutcome(good({ success: true, file: 'hourly-x.dump' }))).toEqual({ ok: true, text: 'Backup made: hourly-x.dump.' });
+  });
+
+  it('a failure, or a success that names no file, is never told as a backup', () => {
+    expect(backUpNowOutcome(good({ success: false, error: 'The disk is full' }))).toEqual({ ok: false, text: 'The disk is full' });
+    expect(backUpNowOutcome(good({ success: false }))).toEqual({ ok: false, text: 'The backup failed' });
+    expect(backUpNowOutcome(good({ success: true }))).toEqual({ ok: false, text: 'The backup failed' });
+    expect(backUpNowOutcome(good({ success: false, file: 'hourly-x.dump', error: 'The disk is full' }))).toEqual({ ok: false, text: 'The disk is full' });
   });
 });

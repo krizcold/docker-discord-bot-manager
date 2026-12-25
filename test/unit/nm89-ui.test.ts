@@ -31,6 +31,7 @@ async function screen(replies: Array<Record<string, unknown>>, bot = mainBot()) 
   return { db, sent, asked, text, until, reports, on: f.on, calls: f.calls, keys: () => db.view(100, PAGE).keys };
 }
 const press = (db: DatabaseScreen, input: string, key: Record<string, boolean> = {}) => { db.view(100, PAGE); (db as any).keyIn(input, key, false); };
+const idle = (s: { db: DatabaseScreen }) => vi.waitFor(() => expect((s.db as any).busy).toBeNull(), { timeout: TEST_WAIT_MS, interval: 5 });
 
 describe('NM89: the restore asks on the Database screen', () => {
   it('each question opens a dialog, and its Y sends the restore again with every yes so far', async () => {
@@ -68,6 +69,53 @@ describe('NM89: the restore asks on the Database screen', () => {
     await s.until('Cancelled: nothing was restored.');
     expect(s.sent).toHaveLength(1);
   });
+
+  const askRestore = async (s: Awaited<ReturnType<typeof screen>>) => {
+    press(s.db, '', { return: true });
+    await s.until(`Restore "${FILE}"?`);
+    press(s.db, 'y');
+  };
+  const OTHER = { success: false, error: 'stopped', confirm: { kind: 'other-store', text: 'It comes from another install.' } };
+
+  it('NM132: says which dump it restores while it waits', async () => {
+    const s = await screen([{ success: false, error: 'the end' }]);
+    await askRestore(s);
+    expect(s.db.view(100, PAGE).notice).toBe(`Restoring ${FILE}; this takes minutes. Esc leaves this screen; the outcome then shows on the bot screen.`);
+    await s.until('the end');
+  });
+
+  it('NM132: a success that also carries a question (a manager of another build) is reported, never asked', async () => {
+    const s = await screen([{ ...OTHER, success: true, error: undefined, steps: {} }]);
+    await askRestore(s);
+    await idle(s);
+    expect(s.db.confirm).toBeNull();
+    expect(s.reports).toEqual([{ ok: true, text: 'Restore complete: no safety dump (the database was missing), no claim number raised (none was used before), the bot stays in maintenance, stopped 0, restarted 0' }]);
+    expect(s.sent).toHaveLength(1);
+  });
+
+  it('NM132: a question of a kind this screen does not know is shown as the refusal, and nothing is asked', async () => {
+    const s = await screen([{ success: false, error: 'stopped', confirm: { kind: 'something-new', text: 'Go on?' } }]);
+    await askRestore(s);
+    await idle(s);
+    expect(s.db.confirm).toBeNull();
+    expect(s.reports).toEqual([{ ok: false, text: 'stopped' }]);
+  });
+
+  it('NM132: the question about a dump of another install names its own key', async () => {
+    const s = await screen([OTHER]);
+    await askRestore(s);
+    await s.until('It comes from another install.');
+    expect(s.keys()).toBe('Y Restore it  any other key Cancel');
+  });
+
+  it('NM132: a screen closed before the question says that the restore needs an answer', async () => {
+    const s = await screen([OTHER]);
+    await askRestore(s);
+    s.db.close();
+    await idle(s);
+    expect(s.reports).toEqual([{ ok: false, text: `stopped. The restore needs an answer: open the Database screen and restore ${FILE} again.` }]);
+    expect(s.sent).toHaveLength(1);
+  });
 });
 
 describe('NM89: B makes a backup now', () => {
@@ -97,6 +145,59 @@ describe('NM89: B makes a backup now', () => {
     expect(await run({ success: true, file: 'hourly-x.dump' })).toBe('exit 0');
     expect(await run({ success: false, error: 'no' })).toBe('exit 1');
     expect(calls).toEqual([`POST ${B}/fleet-backups/now`, `POST ${B}/fleet-backups/now`]);
+  });
+
+  it('NM132: B does nothing for a bot with no main database and no copy', async () => {
+    const s = await screen([], hooksBot() as any);
+    press(s.db, 'b');
+    expect((s.db as any).busy).toBeNull();
+    expect(s.asked).toEqual([]);
+  });
+
+  it('NM132: says that it makes a backup while it waits, and Esc leaves', async () => {
+    const s = await screen([{ success: true, file: 'hourly-x.dump' }]);
+    press(s.db, 'b');
+    const v = s.db.view(100, PAGE);
+    expect(v.notice).toBe('Making a backup; this can take minutes. Esc leaves this screen; the outcome then shows on the bot screen.');
+    expect(v.keys).toBe('Waiting for the manager  Esc Back');
+    expect(s.db.key('', { escape: true })).toEqual({ leave: true });
+    await s.until('Backup made: hourly-x.dump.');
+  });
+
+  const dbm = async (args: string[], body: unknown) => {
+    const calls: string[] = [];
+    let out = '';
+    let err = '';
+    const client = { request: async (m: string, p: string) => { calls.push(`${m} ${p}`); return { status: 200, ok: true, body }; } } as unknown as Client;
+    const tty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    const spies = [
+      vi.spyOn(process.stdout, 'write').mockImplementation(((t: string) => { out += t; return true; }) as never),
+      vi.spyOn(process.stderr, 'write').mockImplementation(((t: string) => { err += t; return true; }) as never),
+      vi.spyOn(process, 'exit').mockImplementation(((c: number) => { throw new Error(`exit ${c}`); }) as never),
+    ];
+    try {
+      const end = await dispatch(client, args, {}).then(() => 'none', (e: Error) => e.message);
+      return { end, out, err, calls };
+    } finally {
+      for (const s of spies) s.mockRestore();
+      if (tty) Object.defineProperty(process.stdout, 'isTTY', tty); else delete (process.stdout as any).isTTY;
+    }
+  };
+
+  it('NM132: dbm bots backup without a bot names the missing argument and sends nothing', async () => {
+    expect(await dbm(['bots', 'backup'], {})).toEqual({ end: 'exit 2', out: '', err: 'dbm: missing argument: id\n', calls: [] });
+  });
+
+  it('NM132: dbm bots backup prints the file of the backup it made', async () => {
+    expect(await dbm(['bots', 'backup', 'b1'], { success: true, file: 'hourly-x.dump' }))
+      .toEqual({ end: 'exit 0', out: 'backup made: hourly-x.dump\n', err: '', calls: [`POST ${B}/fleet-backups/now`] });
+  });
+
+  it('NM132: dbm bots backup prints a refusal as it came and never that a backup was made', async () => {
+    const body = { success: false, error: 'The disk is full' };
+    expect(await dbm(['bots', 'backup', 'b1'], body))
+      .toEqual({ end: 'exit 1', out: `${JSON.stringify(body, null, 2)}\n`, err: 'dbm: request failed: The disk is full\n', calls: [`POST ${B}/fleet-backups/now`] });
   });
 });
 
@@ -221,4 +322,48 @@ it('NM89: an answer whose text already holds its warning shows it once', () => {
   expect(held.text).toBe(`The kept data is in use again. ${off}`);
   const apart = keptOutcome('Put back', doing, { ok: true, value: { success: true, text: 'The kept data is in use again.', warning: off } } as any);
   expect(apart.text).toBe(`The kept data is in use again. ${off}`);
+});
+
+it('NM132: a kept set without a volume and a folder says that only its join record is left', () => {
+  expect(keptSetLine({ id: '2026-11-14T10-00-00-000Z', by: 'new-start', folder: null }))
+    .toBe('2026-11-14 10:00 UTC, set aside by Start on a new database: no volume or folder, only its join record');
+});
+
+it('NM132: the question of Put back warns of a database that could not start only when it is told so', () => {
+  const plain = 'What is in use now is kept the same way, and the kept database and folder are used again. The bot stays Off.';
+  expect(keptPutBackQuestion('d')).toEqual(['Put back the kept data of d?', plain]);
+  expect(keptPutBackQuestion('d', false)).toEqual(['Put back the kept data of d?', plain]);
+  expect(keptPutBackQuestion('d', true)).toEqual(['Put back the kept data of d?',
+    `${plain} This database could not start when a restore set it aside. If it still does not start, the bot cannot run on it; Put back of the set that then holds what is in use now returns to that.`]);
+});
+
+it('NM132: a finished Put back is a success', () => {
+  expect(keptOutcome('Put back', 'Put back of the kept data of d', { ok: true, value: { success: true, text: 'The kept data is in use again.' } }))
+    .toEqual({ ok: true, text: 'The kept data is in use again.' });
+});
+
+const KEPT_ID = '2026-11-14T10-00-00-000Z';
+const PUT_BACK: Array<[string, string, object, boolean]> = [
+  ['a kept set', 'kept-putback', { keptSets: [{ id: KEPT_ID, by: 'new-start', folder: null, db: { volume: 'v1' } }] }, false],
+  ['the reverse of an open Start on a new database', 'kept-reverse', { keptSets: [], keptOp: { op: 'new-start', set: KEPT_ID, step: 'swapped', parts: ['folder'] } }, true],
+];
+const askPutBack = async (kind: string, over: object) => {
+  const bot = { ...mainBot(), ...over } as any;
+  const s = await screen([], bot);
+  expect((s.db as any).takeKept(actionRows('main', {}, bot).find(r => r.kind === kind))).toBe(true);
+  return s;
+};
+
+it.each(PUT_BACK)('NM132: the Put back question of %s names its key', async (_n, kind, over) => {
+  expect((await askPutBack(kind, over)).keys()).toBe('Y Put back  any other key Cancel');
+});
+
+it.each(PUT_BACK)('NM132: a Put back of %s refused with no reason says that Put back was refused', async (_n, kind, over, reverse) => {
+  const s = await askPutBack(kind, over);
+  const path = `${B}/fleet-db/kept/${KEPT_ID}/put-back`;
+  s.on('POST', path, ok({ success: false }));
+  press(s.db, 'y');
+  await idle(s);
+  expect(s.reports).toEqual([{ ok: false, text: 'Put back was refused' }]);
+  expect(s.calls.filter(c => c.method === 'POST').map(c => [c.path, c.body])).toEqual([[path, { reverse }]]);
 });

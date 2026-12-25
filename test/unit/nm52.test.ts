@@ -129,6 +129,7 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...real, execFile: fencedExecFile, exec, spawn: countSpawn, default: { ...real, execFile: fencedExecFile, exec, spawn: countSpawn } };
 });
 
+import { constants } from 'buffer';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as fleetBackup from '../../src/instance/fleetBackup';
@@ -339,6 +340,24 @@ describe('NM95 the count at the edges of the script', () => {
 
   it('T19 a script that starts with its head line, with nothing before it, is whole', () => {
     expect(read(`-- PostgreSQL database dump\n--\n\n${table('public.a')}${TAIL}`)).toEqual({ ok: true, counts: { 'public.a': 0 } });
+  });
+
+  it('T20 a script cut right after a first line of 16 MB with an open quote ended inside a statement', () => {
+    const start = 'CREATE TABLE public."';
+    expect(read(`${HEAD}${start}${'x'.repeat(LIMIT - start.length)}\n`)).toEqual(failed('the script ended inside a statement'));
+  });
+
+  it('T21 a row longer than the longest string of the engine is one row', () => {
+    const r = new ArchiveCountReader();
+    r.push(`${HEAD}${table('public.a', '    t text')}${header('a', 'TABLE DATA', 'public')}COPY public.a (t) FROM stdin;\n`);
+    const piece = 'x'.repeat(LIMIT);
+    for (let sent = 0; sent <= constants.MAX_STRING_LENGTH; sent += LIMIT) r.push(piece);
+    r.push(`\n\\.\n\n\n${TAIL}`);
+    expect(r.end()).toEqual({ ok: true, counts: { 'public.a': 1 } });
+  });
+
+  it('T22 a table name of 16 MB fails the count with the error of the line that is too long', () => {
+    expect(read(`${HEAD}CREATE TABLE public."${'x'.repeat(LIMIT)}" (\n`)).toEqual(failed('a line of the script is longer than 16 MB'));
   });
 });
 

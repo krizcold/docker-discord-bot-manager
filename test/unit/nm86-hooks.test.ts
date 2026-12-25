@@ -83,7 +83,7 @@ import { forgetReport, recordReport } from '../../src/instance/botReport';
 import { fake } from './nm72-fake';
 import { buildBench } from './nm86-bot';
 
-const { stored, reset, writeBot, runningBot } = buildBench(h);
+const { stored, services, reset, writeBot, runningBot } = buildBench(h);
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -264,6 +264,7 @@ describe('NM86 9. request-update answers once the update is admitted or refused'
     expect(lastUpdate.result).toBe('updated');
     expect(lastUpdate).not.toHaveProperty('to');
     expect(lastUpdate.text).toMatch(/^Updated on \d{4}-\d\d-\d\d \d\d:\d\d UTC\.$/);
+    expect(fake.images[services().app.image].labels).toEqual({ 'dbm.bot': 'b1', 'dbm.commit': '' });
   }, 40_000);
 
   it('the commit could not be read and the container does not stay up: the text says so of the new version', async () => {

@@ -63,7 +63,7 @@ import * as atomicFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
-import { composeCalls, fake } from './nm72-fake';
+import { answer, composeCalls, fake } from './nm72-fake';
 import { DB } from './nm72-bot';
 import { buildBench, STAMP, tagOf } from './nm86-bot';
 
@@ -77,6 +77,7 @@ const failure = (line: string) => [
 ].join('\n');
 const compose = (extra = '') => `services:\n  app:\n    image: ghcr.io/x/app:1\n    build: .\n${extra}x-casaos:\n  main: app\n  build: app\n`;
 const builds = (from: number) => fake.calls.slice(from).filter(c => c.startsWith('build '));
+const logged = () => containerManager.getBotLogCollector('b1').getLogs().map(e => e.message);
 
 beforeEach(reset);
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
@@ -205,6 +206,25 @@ describe('NM86 the deployed compose is the last step that can fail', () => {
     }
     expect(fs.existsSync(mountsFile())).toBe(false);
   }, 40_000);
+
+  it('the log says that the compose file was written', async () => {
+    writeBot(false);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    expect(logged()).toContain('[Done] Compose file written');
+  }, 40_000);
+
+  it('casaos: the log names the compose and the .env file that were written for the platform', async () => {
+    h.mode = 'casaos';
+    writeBot(false);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    const envFile = path.join(path.dirname(deployedCompose()), '.env');
+    const count = fs.readFileSync(envFile, 'utf-8').trimEnd().split('\n').length;
+    expect(logged()).toEqual(expect.arrayContaining([
+      '[PCS] Saving CasaOS metadata...',
+      `[PCS] Saved CasaOS metadata compose to ${deployedCompose()}`,
+      `[PCS] Wrote ${count} env var(s) to ${envFile}`,
+    ]));
+  }, 40_000);
 });
 
 describe.each(['docker', 'casaos'] as const)('NM86 a failed build that would have added the managed database (%s mode)', (mode) => {
@@ -287,6 +307,14 @@ describe('NM86 the generated Dockerfile', () => {
     expect(builds(from)).toHaveLength(1);
     expect(state()).toEqual(before);
   }, 40_000);
+
+  it('is not tried for a repository whose language is not known: the error is the one of its own Dockerfile', async () => {
+    app();
+    repoFile('package.json', null);
+    fake.buildFail = ownFails;
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('npm test: 1 failing') });
+    expect(builds(0)).toHaveLength(1);
+  }, 40_000);
 });
 
 describe('NM86 the names, the labels and the answer of a build', () => {
@@ -318,6 +346,28 @@ describe('NM86 the names, the labels and the answer of a build', () => {
     expect(await dockerClient.containerLabel('b1-app-1', 'dbm.commit')).toEqual({ ok: true, value: 'a'.repeat(40) });
     expect(await dockerClient.containerLabel(DB, 'dbm.commit')).toEqual({ ok: true, value: null });
     expect(await dockerClient.containerLabel('no-such', 'dbm.commit')).toEqual({ gone: true });
+  }, 40_000);
+
+  it.each(['docker', 'casaos'] as const)('the web port of a bot is published on a host port in docker mode alone (%s mode)', async (mode) => {
+    h.mode = mode;
+    repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n    expose:\n      - "3000"\n');
+    writeBot(false);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    const { hostPort, webContainerPort } = stored();
+    const { ports } = services().app;
+    if (mode === 'docker') {
+      expect(hostPort).toEqual(expect.any(Number));
+      expect({ webContainerPort, ports }).toEqual({ webContainerPort: 3000, ports: [`127.0.0.1:${hostPort}:3000`] });
+    } else {
+      expect({ hostPort, webContainerPort, ports }).toEqual({ hostPort: undefined, webContainerPort: undefined, ports: undefined });
+    }
+  }, 40_000);
+
+  it('what docker prints while a service of the compose is built reaches the log', async () => {
+    writeBot(false);
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'build' ? (answer(args), { code: 0, out: '#5 [2/3] RUN npm ci\n', err: '' }) : undefined);
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    expect(containerManager.getBotLogCollector('b1').getLogs()).toContainEqual(expect.objectContaining({ message: '[Docker] #5 [2/3] RUN npm ci', type: 'progress', key: 'bk:5:step' }));
   }, 40_000);
 
   it('the error is at most 400 characters of output and holds no stored secret', async () => {
@@ -427,6 +477,135 @@ describe('NM86 the names, the labels and the answer of a build', () => {
     expect(fs.readFileSync(deployedCompose(), 'utf-8')).toContain(services().app.image);
     expect(composeCalls(from, 'up').length).toBeGreaterThan(0);
   }, 60_000);
+});
+
+describe('NM131 the volumes and config files a build delivers', () => {
+  const appData = () => `${process.env.DATA_ROOT}/AppData/b1`;
+  const built = async () => expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+  const VOLUMES = '    volumes:\n      - ./app.yml:/app/app.yml\n      - ./cache:/cache\n';
+  const PRE_INSTALL = `${compose()}  pre-install-cmd: echo hello\n`;
+  const overDeclaredBind = (over: { readOnly?: boolean } = {}) => {
+    h.mode = 'casaos';
+    repoFile('app.yml', 'template');
+    repoFile('docker-compose.yml', compose(VOLUMES));
+    writeBot(false);
+    configFileManager.setConfigFiles('b1', [{ path: '/app/app.yml', body: 'mine', ...over }]);
+  };
+  const withNewFile = (mode: 'docker' | 'casaos') => {
+    h.mode = mode;
+    writeBot(false);
+    configFileManager.setConfigFiles('b1', [{ path: '/app/new.json', body: '{}' }]);
+  };
+
+  it('a config file that is switched off is neither written nor mounted', async () => {
+    writeBot(false);
+    configFileManager.setConfigFiles('b1', [{ path: '/app/on.json', body: '{}' }, { path: '/app/off.json', body: '{}', enabled: false }]);
+    await built();
+    expect(services().app.volumes.map((v: any) => v.target)).toEqual(['/app/on.json']);
+    expect(fs.existsSync(configHostFile('/app/on.json'))).toBe(true);
+    expect(fs.existsSync(configHostFile('/app/off.json'))).toBe(false);
+  }, 40_000);
+
+  it('casaos: a config file the bind of the repository takes gets no second mount and no second copy', async () => {
+    overDeclaredBind();
+    await built();
+    expect(services().app.volumes).toEqual([`${appData()}/app.yml:/app/app.yml`, `${appData()}/cache:/cache`]);
+    expect(fs.readFileSync(`${appData()}/app.yml`, 'utf-8')).toBe('mine');
+    expect(fs.existsSync(configHostFile('/app/app.yml'))).toBe(false);
+  }, 40_000);
+
+  it('casaos: the read-only choice of a config file is on the bind the repository declares', async () => {
+    overDeclaredBind({ readOnly: true });
+    await built();
+    expect(services().app.volumes).toEqual([`${appData()}/app.yml:/app/app.yml:ro`, `${appData()}/cache:/cache`]);
+  }, 40_000);
+
+  it('casaos: a bind of the repository from outside the folder of the app keeps its mode', async () => {
+    h.mode = 'casaos';
+    repoFile('docker-compose.yml', compose('    volumes:\n      - type: bind\n        source: /etc/shared/app.yml\n        target: /app/app.yml\n'));
+    writeBot(false);
+    configFileManager.setConfigFiles('b1', [{ path: '/app/app.yml', body: 'mine', readOnly: true }]);
+    await built();
+    expect(services().app.volumes).toEqual([{ type: 'bind', source: '/etc/shared/app.yml', target: '/app/app.yml' }]);
+  }, 40_000);
+
+  it('casaos: a config file no bind takes is mounted on the bot', async () => {
+    withNewFile('casaos');
+    await built();
+    expect(services().app.volumes).toEqual([{ type: 'bind', source: `${appData()}/.smdb-config/app/new.json`, target: '/app/new.json', read_only: true }]);
+    expect(fs.readFileSync(configHostFile('/app/new.json'), 'utf-8')).toBe('{}');
+  }, 40_000);
+
+  it('casaos: the log counts the config files that get a mount of their own and names each', async () => {
+    withNewFile('casaos');
+    await built();
+    expect(logged().filter(l => /^\[Config\] Delivering|^\[PCS\] Bound/.test(l))).toEqual(['[Config] Delivering 1 config file(s)', '[PCS] Bound config /app/new.json on service app']);
+  }, 40_000);
+
+  it('casaos: a build without config files logs no delivery of any', async () => {
+    h.mode = 'casaos';
+    writeBot(false);
+    await built();
+    expect(logged()).toContain('[Done] Compose file written');
+    expect(logged().filter(l => l.startsWith('[Config] Delivering'))).toEqual([]);
+  }, 40_000);
+
+  it('casaos: the log names the volume folder made and the config file delivered over a bind', async () => {
+    overDeclaredBind();
+    await built();
+    expect(logged()).toEqual(expect.arrayContaining([
+      '[PCS] Creating volume directories...',
+      `[PCS] Created volume directory: ${appData()}/cache`,
+      `[PCS] Delivered user config to ${appData()}/app.yml (bind /app/app.yml)`,
+    ]));
+  }, 40_000);
+
+  it('docker: a repository file the compose binds is delivered for a bot without config files', async () => {
+    repoFile('app.yml', 'template');
+    repoFile('docker-compose.yml', compose(VOLUMES));
+    writeBot(false);
+    await built();
+    expect(fs.readFileSync(path.join(h.dir, 'bots', 'b1', 'app.yml'), 'utf-8')).toBe('template');
+    expect(fs.statSync(path.join(h.dir, 'bots', 'b1', 'cache')).isDirectory()).toBe(true);
+  }, 40_000);
+
+  it('docker: the log says that volumes and config files are prepared and names the file it bound', async () => {
+    withNewFile('docker');
+    await built();
+    expect(logged()).toEqual(expect.arrayContaining(['[Docker] Preparing volumes and config files...', '[Docker] Bound config /app/new.json on service app']));
+  }, 40_000);
+
+  it('docker: a damaged record of the delivered files is reported once', async () => {
+    writeBot(false);
+    fs.writeFileSync(path.join(h.dir, 'bots', 'b1', 'env', 'deliveredConfig.json'), '{broken');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await built();
+      expect(error.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[ConfigFiles] Could not read the delivered-file record'))).toHaveLength(1);
+    } finally {
+      error.mockRestore();
+    }
+  }, 40_000);
+
+  it('docker: a compose with a pre-install command builds on a host without the casaos container', async () => {
+    repoFile('docker-compose.yml', PRE_INSTALL);
+    writeBot(false);
+    await built();
+  }, 40_000);
+
+  it('casaos: the log holds what the pre-install command printed', async () => {
+    h.mode = 'casaos';
+    repoFile('docker-compose.yml', PRE_INSTALL);
+    writeBot(false);
+    fake.extra = (cmd, args) => {
+      if (cmd !== 'docker') return undefined;
+      if (args[0] === 'ps' && args.includes('name=^casaos$')) return { code: 0, out: 'casaos\n', err: '' };
+      if (args[0] === 'exec' && args[3] === 'casaos') return { code: 0, out: 'hello\n', err: '' };
+      return undefined;
+    };
+    await built();
+    expect(logged().filter(l => l.includes('pre-install'))).toEqual(['[PCS] Executing pre-install command...', '[PCS] pre-install stdout: hello', '[PCS] pre-install command completed']);
+  }, 40_000);
 });
 
 describe('NM86 the text of a build error', () => {

@@ -380,6 +380,7 @@ describe('NM86 7. what a cut Update keeps to when it is run again', () => {
   }, 40_000);
 
   it('the log says that a restart of the manager cut the update and that it is run again', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     writeBot(false);
     patchRecord({ lane: { op: 'update', id: 'u1', wasRunning: false, startedAt: '2026-12-22T00:00:00.000Z', step: 'build' } });
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -388,6 +389,7 @@ describe('NM86 7. what a cut Update keeps to when it is run again', () => {
     expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message).filter(l => l.startsWith('[Resume]'))).toEqual(['[Resume] A restart of the manager cut this update, so it is run again']);
     expect(stored().lastUpdate).toMatchObject({ id: 'u1', result: 'updated' });
     expect(initLines(error)).toEqual([]);
+    expect(log.mock.calls.map(c => String(c[0])).filter(l => l.includes('so it is run again'))).toEqual(['[ContainerManager] b1: A restart of the manager cut this update, so it is run again']);
   }, 40_000);
 
   it.each([
@@ -435,6 +437,7 @@ describe('NM86 7. what a cut Update keeps to when it is run again', () => {
     const from = fake.calls.length;
     const r = await containerManager.buildBot('b1');
     expect(r).toMatchObject({ success: false, error: expect.stringContaining('bad object HEAD') });
+    expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message)).toContain('[Error] Build failed: the source could not be fetched, and its files here could not be put on the newest commit fetched before (fatal: bad object HEAD)');
     expect(builds(from)).toEqual([]);
   }, 40_000);
 
@@ -578,10 +581,12 @@ describe('NM86 7. what a cut Update keeps to when it is run again', () => {
       if (/"interrupted"/.test(String(data))) throw new Error('ENOSPC');
       return write(file, data, ...rest);
     });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const from = fake.calls.length;
     await boot();
     expect(containerManager.isBotBusy('b1')).toBeNull();
     expect(builds(from)).toEqual([]);
+    expect(initLines(error)).toEqual(['[Init] The interrupted lanes could not be marked, so none is run again: ENOSPC']);
   }, 40_000);
 
   it('a start without a cut lane writes no registry, and a second pass finds nothing left to run', () => {
@@ -828,5 +833,15 @@ describe('NM86 8. what the start leaves alone, and side by side', () => {
     expect(app()?.state).toBe('running');
     expect(runs()).toBe(B);
     expect(stored().maintenance).toMatchObject({ state: 'running', settled: true });
+  }, 40_000);
+});
+
+// Stands last: after resetModules the modules a build imports while it runs would be second copies.
+describe('NM86 7. the pass over the cut lanes in a manager that marked none', () => {
+  it('a pass over the cut lanes before any lane was marked writes no registry', async () => {
+    vi.resetModules();
+    const fresh = await import('../../src/docker/containerManager');
+    fresh.resumeLanes();
+    expect(fs.existsSync(registryFile)).toBe(false);
   }, 40_000);
 });

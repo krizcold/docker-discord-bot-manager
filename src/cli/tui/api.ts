@@ -1075,57 +1075,125 @@ export interface InstallResult {
   botId: string | null;
 }
 
+/** What the tries of one install did so far; installBot keeps it up to date. */
+export interface InstallProgress {
+  botId: string | null;
+  /** The name the manager gave the bot at the create; no later try renames it. */
+  name: string;
+  /** The env values the manager stored itself when it created the bot. */
+  managerVars: Record<string, string>;
+  /** The env keys the bot may hold from this install: an unanswered save counts, a refused one only when it stored values. */
+  envKeys: Set<string>;
+  /** The paths of the config files the bot may hold from this install: an unanswered save counts, a refused one does not. */
+  configPaths: Set<string>;
+}
+
+export const newInstall = (): InstallProgress => ({ botId: null, name: '', managerVars: {}, envKeys: new Set(), configPaths: new Set() });
+
 /**
  * doInstall's calls in its order: POST /api/bots (as `dbm bots create --source`), PUT env (as `dbm env set`) when a
  * value is set, PUT config (as `dbm config set`) when there are files, PUT first-repos when there are module
- * repositories. A retry passes the bot an earlier run created, and sends an empty repository list too: the earlier
- * run's list may have been saved without an answer.
+ * repositories. A retry goes on with the bot an earlier try created and takes away what the earlier tries sent and the
+ * plan no longer has: the env route merges, so it gets the keys to remove (a key the manager set itself gets that value
+ * back); the config route replaces, so a retry reads the stored files first and sends back those this install did not
+ * store; the repository route replaces too and gets the list even when it is empty.
  */
 export async function installBot(
   client: Client,
   plan: InstallPlan,
-  createdId: string | null,
+  progress: InstallProgress,
   onStep: (step: InstallStep, state: 'running' | 'done' | 'skipped') => void,
 ): Promise<InstallResult> {
-  let botId = createdId;
+  let botId = progress.botId;
+  const retry = botId !== null;
   if (!botId) {
     onStep('create', 'running');
     const r = await call(client, 'POST', '/api/bots', { sourceId: plan.sourceId, displayName: plan.name });
     if (r.ok === null) return { ok: null, botId: null, text: `can't confirm the bot was created: the manager did not answer (${r.text}). Check the bot list before trying again.` };
     if (r.ok === false) return { ok: false, botId: null, text: `Could not create the bot: ${bare(r.text)}. Nothing was created.` };
     if (failed(r.value)) return { ok: false, botId: null, text: `Could not create the bot: ${bare(bodyError(r.value, 'Failed to create instance'))}. Nothing was created.` };
-    const made = r.value.bot as { id?: unknown } | undefined;
+    const made = r.value.bot as { id?: unknown; displayName?: string; envVars?: Record<string, string> } | undefined;
     if (!made || typeof made.id !== 'string') return { ok: null, botId: null, text: "can't confirm the bot was created: the answer named no bot. Check the bot list before trying again." };
     botId = made.id;
+    progress.botId = botId;
+    progress.name = made.displayName || plan.name;
+    progress.managerVars = { ...made.envVars };
     onStep('create', 'done');
   } else {
     onStep('create', 'skipped');
   }
-  const label = `${plan.name} (${botId})`;
+  const label = `${progress.name} (${botId})`;
   const warnings: string[] = [];
-  const save = async (step: 'env' | 'config' | 'repos', what: string, path: string, body: unknown): Promise<InstallResult | null> => {
+  // maybeStored runs when the save did not end well and the bot may hold what it sent.
+  const save = async (
+    step: 'env' | 'config' | 'repos', what: string, path: string, body: unknown, done: 'saved' | 'removed' = 'saved', maybeStored: () => void = () => {},
+  ): Promise<InstallResult | null> => {
     onStep(step, 'running');
     const r = await call(client, 'PUT', path, body);
-    if (r.ok === null) return { ok: null, botId, text: `The bot ${label} was created, but can't confirm its ${what} were saved: the manager did not answer (${r.text}).` };
+    if (r.ok === null) {
+      maybeStored();
+      return { ok: null, botId, text: `The bot ${label} was created, but can't confirm its ${what} were ${done}: the manager did not answer (${r.text}).` };
+    }
     const error = r.ok === false ? r.text : failed(r.value) ? bodyError(r.value, 'unknown error') : null;
-    if (error !== null) return { ok: false, botId, text: `The bot ${label} was created; its ${what} were not saved: ${bare(error)}.` };
+    if (error !== null) {
+      // The env route answers stillStored when it saved the values and a removal failed.
+      const partly = r.ok && Array.isArray(r.value.stillStored);
+      if (partly || error.includes('The env save is incomplete')) maybeStored();
+      const state = partly ? 'are not all as the form shows' : `were not ${done}`;
+      return { ok: false, botId, text: `The bot ${label} was created; its ${what} ${state}: ${bare(error)}.` };
+    }
     if (r.ok && typeof r.value.warning === 'string' && r.value.warning) warnings.push(r.value.warning);
     onStep(step, 'done');
     return null;
   };
-  if (Object.values(plan.vars).some((v) => v)) {
-    const stop = await save('env', 'environment variables', `/api/bots/${botId}/env`, { vars: plan.vars });
+  const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+  const wanted = Object.values(plan.vars).some((v) => v) ? plan.vars : {};
+  const gone = [...progress.envKeys].filter((k) => !has(wanted, k));
+  const removed = gone.filter((k) => !has(progress.managerVars, k));
+  const vars = { ...wanted };
+  for (const k of gone) if (has(progress.managerVars, k)) vars[k] = progress.managerVars[k];
+  const setsVars = Object.keys(vars).length > 0;
+  if (setsVars || removed.length > 0) {
+    const body = { vars, ...(removed.length > 0 ? { removed } : {}) };
+    const stop = await save('env', 'environment variables', `/api/bots/${botId}/env`, body, setsVars ? 'saved' : 'removed', () => {
+      for (const k of Object.keys(wanted)) progress.envKeys.add(k);
+    });
     if (stop) return stop;
+    progress.envKeys = new Set(Object.keys(wanted));
   } else {
     onStep('env', 'skipped');
   }
-  if (plan.configFiles.length > 0) {
-    const stop = await save('config', 'config files', `/api/bots/${botId}/config`, { files: plan.configFiles });
+  const hasFiles = plan.configFiles.length > 0;
+  const paths = new Set(plan.configFiles.map((f) => f.path));
+  let files = plan.configFiles;
+  let sendsFiles = hasFiles;
+  if (retry && (hasFiles || progress.configPaths.size > 0)) {
+    onStep('config', 'running');
+    const held = await readBotConfig(client, botId);
+    const problem = held.ok === null ? `the manager did not answer (${held.text})`
+      : held.ok === false ? held.text
+        : held.value.success !== true || !Array.isArray(held.value.files) ? held.value.error || 'the answer held no file list'
+          : held.value.storeBroken ? 'configFiles.json cannot be read' : null;
+    if (held.ok !== true || problem !== null) {
+      return { ok: false, botId, text: `The bot ${label} was created; its config files were not ${hasFiles ? 'saved' : 'removed'}: can't read the files it holds: ${bare(problem ?? '')}.` };
+    }
+    const stored = held.value.files!.filter((f) => !f.fromTemplate);
+    const others = stored.filter((f) => !paths.has(f.path) && !progress.configPaths.has(f.path));
+    files = [...plan.configFiles, ...others.map((f) => ({
+      path: f.path, body: f.body ?? '', ...(typeof f.readOnly === 'boolean' ? { readOnly: f.readOnly } : {}), enabled: f.enabled !== false,
+    }))];
+    sendsFiles = hasFiles || stored.length > others.length;
+  }
+  if (sendsFiles) {
+    const stop = await save('config', 'config files', `/api/bots/${botId}/config`, { files }, hasFiles ? 'saved' : 'removed', () => {
+      for (const p of paths) progress.configPaths.add(p);
+    });
     if (stop) return stop;
   } else {
     onStep('config', 'skipped');
   }
-  if (plan.repos && (plan.repos.length > 0 || createdId)) {
+  progress.configPaths = paths;
+  if (plan.repos && (plan.repos.length > 0 || retry)) {
     const stop = await save('repos', 'module repositories', `/api/bots/${botId}/first-repos`, { repositories: plan.repos });
     if (stop) return stop;
   } else if (plan.repos) {

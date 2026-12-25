@@ -137,6 +137,9 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { createSourceRoutes } from '../../src/webui/routes/sources';
+import { getConfigFiles } from '../../src/config/configFileManager';
+import type { Client } from '../../src/cli/client';
+import { installBot, newInstall } from '../../src/cli/tui/api';
 import { FIRST_REPOS_TIMING, runFirstReposTick, startFirstRepos, stopFirstRepos } from '../../src/instance/firstRepos';
 
 const MARKED = 'https://example.invalid/fake/super-modular-discord-bot';
@@ -535,5 +538,92 @@ describe('the install step the form sends', () => {
     const r = await call('put', '/:id/first-repos', { params: { id: made.body.bot.id }, body: { repositories: [PUBLIC] } });
     expect(r.status).toBe(409);
     expect(waiting(made.body.bot.id)).toEqual([]);
+  });
+});
+
+describe('NM93: a second try of the install form against the routes', () => {
+  it('the bot holds what the second try sends, and the backend the manager set at the create', async () => {
+    let configFails = true;
+    const client = {
+      async request(method: string, p: string, opts: { body?: any } = {}) {
+        const m = /^\/api\/bots(?:\/([^/]+)\/(.+))?$/.exec(p)!;
+        if (m[2] === 'config' && configFails) return { status: 500, ok: false, body: { success: false, error: 'Error: EROFS' } };
+        const r = await call(method.toLowerCase(), m[2] ? `/:id/${m[2]}` : '/', { params: m[1] ? { id: m[1] } : {}, body: opts.body });
+        return { status: r.status, ok: r.status < 400, body: r.body };
+      },
+    } as unknown as Client;
+    const progress = newInstall();
+    const plan = { sourceId: 's1', name: 'My Bot', configFiles: [{ path: '/app/a.json', body: '{}', enabled: true }] };
+    const first = await installBot(client, { ...plan, vars: { DISCORD_TOKEN: 'tok', PREFIX: '!', OWNER: '1', DATA_BACKEND: 'file' } }, progress, () => {});
+    expect(first).toMatchObject({ ok: false });
+    const id = first.botId!;
+    expect(envManager.getEnvVars(id)).toEqual({ DISCORD_TOKEN: 'tok', PREFIX: '!', OWNER: '1', DATA_BACKEND: 'file' });
+
+    configFails = false;
+    const repos = [{ ...PUBLIC, url: '' }];
+    expect(await installBot(client, { ...plan, vars: { PREFIX: '?' }, repos }, progress, () => {})).toMatchObject({ ok: false, botId: id });
+    expect(envManager.getEnvVars(id)).toEqual({ PREFIX: '?', DATA_BACKEND: 'postgres' });
+    expect(containerManager.getBot(id)!.envVars).toEqual({ PREFIX: '?', DATA_BACKEND: 'postgres' });
+    expect(getConfigFiles(id).map(f => f.path)).toEqual(['/app/a.json']);
+
+    expect(await installBot(client, { ...plan, configFiles: [], vars: {} }, progress, () => {})).toMatchObject({ ok: true, botId: id });
+    expect(envManager.getEnvVars(id)).toEqual({ DATA_BACKEND: 'postgres' });
+    expect(getConfigFiles(id)).toEqual([]);
+  });
+
+  const direct = {
+    async request(method: string, p: string, opts: { body?: any } = {}) {
+      const m = /^\/api\/bots(?:\/([^/]+)\/(.+))?$/.exec(p)!;
+      const r = await call(method.toLowerCase(), m[2] ? `/:id/${m[2]}` : '/', { params: m[1] ? { id: m[1] } : {}, body: opts.body });
+      return { status: r.status, ok: r.status < 400, body: r.body };
+    },
+  } as unknown as Client;
+  const file = (p: string, body = '{}') => ({ path: p, body, enabled: true });
+  // A folder where the atomic write puts its .tmp file makes that write fail.
+  const failWrites = (target: string) => {
+    fs.mkdirSync(path.join(`${target}.tmp`, 'x'), { recursive: true });
+    return () => fs.rmSync(`${target}.tmp`, { recursive: true, force: true });
+  };
+  const configStore = (id: string) => path.join(h.dir, 'bots', id, 'env', 'configFiles.json');
+
+  it('a config file stored by hand between the tries stays, also at the path of a refused save', async () => {
+    const plan = { sourceId: 's1', name: 'My Bot', vars: {} };
+    const repos = [{ ...PUBLIC, url: '' }];
+    const progress = newInstall();
+    const first = await installBot(direct, { ...plan, configFiles: [file('/app/a.json')], repos }, progress, () => {});
+    const id = first.botId!;
+    await call('put', '/:id/config', { params: { id }, body: { files: [file('/app/a.json'), file('/app/hand.json', '{"h":1}')] } });
+    expect(await installBot(direct, { ...plan, configFiles: [] }, progress, () => {})).toMatchObject({ ok: true });
+    expect(getConfigFiles(id).map(f => [f.path, f.body])).toEqual([['/app/hand.json', '{"h":1}']]);
+
+    const other = newInstall();
+    other.botId = id;
+    const heal = failWrites(configStore(id));
+    expect(await installBot(direct, { ...plan, configFiles: [file('/app/b.json')] }, other, () => {})).toMatchObject({ ok: false });
+    heal();
+    await call('put', '/:id/config', { params: { id }, body: { files: [file('/app/b.json', '{"h":2}')] } });
+    expect(await installBot(direct, { ...plan, configFiles: [] }, other, () => {})).toMatchObject({ ok: true });
+    expect(getConfigFiles(id).map(f => [f.path, f.body])).toEqual([['/app/b.json', '{"h":2}']]);
+  });
+
+  it('a key counts as stored after a refusal only when the env store kept it', async () => {
+    const plan = { sourceId: 's1', name: 'My Bot', configFiles: [] };
+    const progress = newInstall();
+    const id = (await installBot(direct, { ...plan, vars: {}, repos: [{ ...PUBLIC, url: '' }] }, progress, () => {})).botId!;
+    let heal = failWrites(path.join(h.dir, 'instances.json'));
+    expect((await installBot(direct, { ...plan, vars: { PREFIX: '!' } }, progress, () => {})).text).toContain('so nothing was saved; the env store was put back as it was');
+    heal();
+    await call('put', '/:id/env', { params: { id }, body: { vars: { PREFIX: 'hand' } } });
+    expect(await installBot(direct, { ...plan, vars: {} }, progress, () => {})).toMatchObject({ ok: true });
+    expect(envManager.getEnvVars(id)).toMatchObject({ PREFIX: 'hand' });
+
+    heal = failWrites(path.join(h.dir, 'instances.json'));
+    const restore = vi.spyOn(envManager, 'restoreStoredKeys').mockImplementation(() => { throw new Error('EROFS'); });
+    expect((await installBot(direct, { ...plan, vars: { OWNER: '1' } }, progress, () => {})).text).toContain('The env save is incomplete');
+    expect(envManager.getEnvVars(id)).toMatchObject({ OWNER: '1' });
+    restore.mockRestore();
+    heal();
+    expect(await installBot(direct, { ...plan, vars: {} }, progress, () => {})).toMatchObject({ ok: true });
+    expect(envManager.getEnvVars(id)).not.toHaveProperty('OWNER');
   });
 });

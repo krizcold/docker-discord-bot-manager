@@ -71,7 +71,7 @@ function base(): Fake {
       if (id === '222222222222222222') return ok({ success: true, status: 'invalid' });
       return ok({ success: true, status: 'ok', name: 'Acme HQ', resolvedKind: 'guild' });
     })
-    .on('POST', '/api/bots', created())
+    .on('POST', '/api/bots', (b) => created('b9', (b as { displayName: string }).displayName))
     .on('PUT', '/api/bots/b9/env', envSaved())
     .on('PUT', '/api/bots/b9/config', configSaved());
 }

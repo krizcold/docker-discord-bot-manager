@@ -6,7 +6,7 @@ import { render } from 'ink-testing-library';
 import { createApp } from '../../src/cli/tui/app';
 import { Session } from '../../src/cli/tui/session';
 import {
-  botList, configSaved, created, envSaved, envVar, fake, Fake, freshSource, gitSource, imageSource, NAME_PATH, nameOk, noAnswer,
+  botList, configHeld, configSaved, created, envSaved, envVar, fake, Fake, freshSource, gitSource, imageSource, NAME_PATH, nameOk, noAnswer,
   notClonedEnvs, ok, RECOVER_PATH, refused, repoEnvs, sourceList,
 } from './m2-fake';
 
@@ -403,7 +403,8 @@ describe('m2 env rows', () => {
 
 describe('m2 install', () => {
   function installRoutes(f: Fake) {
-    return f.on('POST', '/api/bots', created()).on('PUT', '/api/bots/b9/env', envSaved()).on('PUT', '/api/bots/b9/config', configSaved());
+    return f.on('POST', '/api/bots', created()).on('PUT', '/api/bots/b9/env', envSaved()).on('PUT', '/api/bots/b9/config', configSaved())
+      .on('GET', '/api/bots/b9/config', configHeld());
   }
 
   it("makes doInstall's calls in its order with its bodies, and only then says the bot was created", async () => {
@@ -495,6 +496,265 @@ describe('m2 install', () => {
     expect(flat(v.frame())).toContain('The bot coolbot (b9) was created; its config files were not saved: Error: EROFS.');
     await v.press(ESC);
     await v.until('I Install');
+    v.unmount();
+  });
+});
+
+describe('NM93 an install tried again after something was taken out of the form', () => {
+  const ENV = '/api/bots/b9/env';
+  const CONFIG = '/api/bots/b9/config';
+  const EROFS = refused(500, { success: false, error: 'Error: EROFS' });
+  const BUSY = refused(409, { success: false, error: 'Bot operation in progress (build); nothing was saved, retry when it completes' });
+  const ups = (n: number) => Array(n).fill(UP) as string[];
+  const END = Array(14).fill(TAB) as string[];
+  // Rows up from Install: Add config file, the config file's four parts, then the client id's value and key, the token's.
+  const TO_CLIENT_ID = ups(6);
+  const TO_TOKEN = ups(8);
+  const bodies = (f: Fake, path: string) => f.calls.filter((c) => c.method === 'PUT' && c.path === path).map((c) => c.body);
+  const CREATED = 'Bot instance coolbot (b9) created.';
+
+  function routes(over: Record<string, unknown> = {}) {
+    return base().on('GET', '/api/sources/s1/envs', repoEnvs(over))
+      .on('POST', '/api/bots', created()).on('PUT', ENV, envSaved()).on('PUT', CONFIG, EROFS).on('GET', CONFIG, configHeld());
+  }
+
+  // The first try saves both env values and stops at the config files.
+  async function firstTry(f: Fake, until = 'its config files were not saved: Error: EROFS') {
+    const v = await openForm(f);
+    await v.press(TAB, TAB, 'tok', TAB, TAB, '12', ...END, ENTER);
+    await v.until(until);
+    return v;
+  }
+
+  it('removes a value whose row was taken out, once', async () => {
+    const f = routes();
+    const v = await firstTry(f);
+    await v.press(...TO_CLIENT_ID, CTRL('d'), ...END, ENTER);
+    await pollUntil(() => bodies(f, CONFIG).length === 2, 20);
+    await v.until('its config files were not saved: Error: EROFS');
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, ENV)).toEqual([
+      { vars: { DISCORD_TOKEN: 'tok', CLIENT_ID: '12' } },
+      { vars: { DISCORD_TOKEN: 'tok' }, removed: ['CLIENT_ID'] },
+      { vars: { DISCORD_TOKEN: 'tok' } },
+    ]);
+    expect(f.paths().filter((p) => p === 'POST /api/bots').length).toBe(1);
+    v.unmount();
+  });
+
+  it('removes a stored secret whose row was emptied', async () => {
+    const f = routes();
+    const v = await firstTry(f);
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(...TO_TOKEN, BACKSPACE, BACKSPACE, BACKSPACE, ...END, ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, ENV)[1]).toEqual({ vars: { CLIENT_ID: '12' }, removed: ['DISCORD_TOKEN'] });
+    v.unmount();
+  });
+
+  it('removes every value when none is left, and says so when the manager refuses that or does not answer', async () => {
+    const f = routes();
+    const v = await firstTry(f);
+    f.on('PUT', CONFIG, configSaved()).on('PUT', ENV, BUSY);
+    await v.press(...TO_CLIENT_ID, BACKSPACE, BACKSPACE, UP, UP, BACKSPACE, BACKSPACE, BACKSPACE, ...END, ENTER);
+    await v.until('The bot coolbot (b9) was created; its environment variables were not removed: Bot operation in progress (build); nothing was saved, retry when it completes. Move to Install and press Enter to retry.');
+    f.on('PUT', ENV, noAnswer());
+    await v.press(ENTER);
+    await v.until("The bot coolbot (b9) was created, but can't confirm its environment variables were removed: the manager did not answer");
+    f.on('PUT', ENV, envSaved());
+    await v.press(ENTER);
+    await v.until(CREATED);
+    const removal = { vars: {}, removed: ['DISCORD_TOKEN', 'CLIENT_ID'] };
+    expect(bodies(f, ENV).slice(1)).toEqual([removal, removal, removal]);
+    v.unmount();
+  });
+
+  it('counts a first env save that got no answer as stored', async () => {
+    const f = routes().on('PUT', ENV, noAnswer()).on('PUT', CONFIG, configSaved());
+    const v = await firstTry(f, "can't confirm its environment variables were saved");
+    f.on('PUT', ENV, envSaved());
+    await v.press(...TO_CLIENT_ID, CTRL('d'), ...END, ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, ENV)[1]).toEqual({ vars: { DISCORD_TOKEN: 'tok' }, removed: ['CLIENT_ID'] });
+    v.unmount();
+  });
+
+  it('gives a key the manager set at the create its own value back, and does not remove it', async () => {
+    const backend = envVar({ key: 'DATA_BACKEND', defaultValue: 'postgres', options: [{ value: 'postgres' }, { value: 'file' }] });
+    const f = routes({ vars: [envVar({ key: 'PREFIX' }), backend] })
+      .on('POST', '/api/bots', ok({ success: true, bot: { id: 'b9', displayName: 'coolbot', envVars: { DATA_BACKEND: 'postgres' } } }));
+    const v = await openForm(f);
+    await v.press(TAB, TAB, '!', TAB, TAB, RIGHT, ...END, ENTER);
+    await v.until('its config files were not saved');
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(...TO_CLIENT_ID, CTRL('d'), ...ups(14), TAB, CTRL('d'), ...END, ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, ENV)).toEqual([
+      { vars: { PREFIX: '!', DATA_BACKEND: 'file' } },
+      { vars: { DATA_BACKEND: 'postgres' }, removed: ['PREFIX'] },
+    ]);
+    v.unmount();
+  });
+
+  it('says which removal failed when the values were saved, and sends it again', async () => {
+    const f = routes();
+    const v = await firstTry(f);
+    f.on('PUT', CONFIG, configSaved()).on('PUT', ENV, refused(500, {
+      success: false, removed: [], stillStored: ['CLIENT_ID'],
+      error: 'Saved, but could not edit docker-compose.yml, so CLIENT_ID is still stored; save again to retry the removal',
+    }));
+    await v.press(...TO_CLIENT_ID, CTRL('d'), ...END, ENTER);
+    await v.until('its environment variables are not all as the form shows: Saved, but could not edit docker-compose.yml, so CLIENT_ID is still stored; save again to retry the removal. Move to Install');
+    f.on('PUT', ENV, envSaved());
+    await v.press(ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, ENV)[2]).toEqual({ vars: { DISCORD_TOKEN: 'tok' }, removed: ['CLIENT_ID'] });
+    v.unmount();
+  });
+
+  it('sends the same bodies again when nothing was taken out, and no env call when no value was ever set', async () => {
+    const f = routes();
+    const v = await firstTry(f);
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, ENV)).toEqual(Array(2).fill({ vars: { DISCORD_TOKEN: 'tok', CLIENT_ID: '12' } }));
+    expect(bodies(f, CONFIG)[1]).toEqual(bodies(f, CONFIG)[0]);
+    v.unmount();
+
+    const g = routes();
+    const w = await openForm(g);
+    await w.press(...END, ENTER);
+    await w.until('its config files were not saved');
+    g.on('PUT', CONFIG, configSaved());
+    await w.press(ENTER);
+    await w.until(CREATED);
+    expect(bodies(g, ENV)).toEqual([]);
+    w.unmount();
+  });
+
+  it('sends an empty list once when the only config file was taken out, and says when that fails', async () => {
+    const f = routes().on('PUT', CONFIG, noAnswer()).on('GET', CONFIG, configHeld([{ path: '/app/config.json' }]));
+    const v = await openForm(f);
+    await v.press(...END, ENTER);
+    await v.until("can't confirm its config files were saved");
+    f.on('PUT', CONFIG, EROFS);
+    await v.press(UP, UP, CTRL('d'), ...END, ENTER);
+    await v.until('The bot coolbot (b9) was created; its config files were not removed: Error: EROFS.');
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, CONFIG).slice(1)).toEqual([{ files: [] }, { files: [] }]);
+    v.unmount();
+  });
+
+  const OTHER = { path: '/app/other.json', body: '{"a":1}', readOnly: true, enabled: false };
+  const TEMPLATE = { path: '/app/seed.json', fromTemplate: true };
+
+  it('takes away only its own config file when another one was stored on the bot between the tries', async () => {
+    const f = routes().on('PUT', CONFIG, noAnswer()).on('GET', CONFIG, configHeld([{ path: '/app/config.json' }, OTHER, TEMPLATE]));
+    const v = await openForm(f);
+    await v.press(...END, ENTER);
+    await v.until("can't confirm its config files were saved");
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(UP, UP, CTRL('d'), ...END, ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, CONFIG)[1]).toEqual({ files: [OTHER] });
+    v.unmount();
+  });
+
+  it('keeps a config file another one stored when the form still has a file', async () => {
+    const f = routes().on('GET', CONFIG, configHeld([OTHER, TEMPLATE]));
+    const v = await firstTry(f);
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(ENTER);
+    await v.until(CREATED);
+    const [first, second] = bodies(f, CONFIG) as Array<{ files: unknown[] }>;
+    expect(first.files).toHaveLength(1);
+    expect(second).toEqual({ files: [...first.files, OTHER] });
+    v.unmount();
+  });
+
+  it('leaves a config file stored by hand at the same path after its own save was refused', async () => {
+    const f = routes();
+    const v = await firstTry(f);
+    f.on('PUT', CONFIG, configSaved()).on('GET', CONFIG, configHeld([{ path: '/app/config.json', body: '{"mine":1}' }]));
+    await v.press(UP, UP, CTRL('d'), ...END, ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, CONFIG)).toHaveLength(1);
+    v.unmount();
+  });
+
+  it('sends no list when it cannot read the config files the bot holds, and says why', async () => {
+    const f = routes().on('GET', CONFIG, noAnswer());
+    const v = await firstTry(f);
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(ENTER);
+    await v.until("its config files were not saved: can't read the files it holds: the manager did not answer (connect ECONNREFUSED 127.0.0.1:8080). Move to Install");
+    f.on('GET', CONFIG, refused(500, { success: false, error: 'Error: EIO' }));
+    await v.press(ENTER);
+    await v.until("can't read the files it holds: Error: EIO. Move to Install");
+    f.on('GET', CONFIG, configHeld([], { storeBroken: true }));
+    await v.press(ENTER);
+    await v.until("can't read the files it holds: configFiles.json cannot be read. Move to Install");
+    expect(bodies(f, CONFIG)).toHaveLength(1);
+    v.unmount();
+  });
+
+  it('does not remove a key when the only save that held it was refused with nothing saved', async () => {
+    const f = routes().on('PUT', CONFIG, configSaved())
+      .on('PUT', ENV, refused(500, { success: false, error: 'Error: The instance record could not be written (EROFS), so nothing was saved; the env store was put back as it was' }));
+    const v = await firstTry(f, 'its environment variables were not saved: Error: The instance record could not be written');
+    f.on('PUT', ENV, envSaved());
+    await v.press(...TO_CLIENT_ID, CTRL('d'), ...END, ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, ENV)[1]).toEqual({ vars: { DISCORD_TOKEN: 'tok' } });
+    v.unmount();
+  });
+
+  it('keeps the name the bot was created with, and says so in the form', async () => {
+    const f = routes().on('POST', '/api/bots', created('b9', 'coolbotx 2')).on('GET', NAME_PATH('coolbotx'), noAnswer());
+    const v = await openForm(f);
+    await v.press('x', ...END, ENTER);
+    await v.until('The bot coolbotx 2 (b9) was created; its config files were not saved');
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(...ups(14));
+    await v.until("The bot was created as coolbotx 2. Its name can't be changed in this form.");
+    expect(keyBar(v.frame())).not.toContain('Ctrl+R');
+    await v.press('x', BACKSPACE, BACKSPACE, CTRL('r'));
+    expect(v.frame()).toMatch(/Name {9}\[?coolbotx[^x]/);
+    await v.press(...END, ENTER);
+    await v.until('Bot instance coolbotx 2 (b9) created.');
+    expect(f.paths().filter((p) => p.startsWith('GET /api/validate-name'))).toHaveLength(2);
+    v.unmount();
+  });
+
+  it('a form opened again is a new install: it removes nothing an earlier one stored', async () => {
+    const f = routes();
+    const v = await firstTry(f);
+    await v.press(ESC);
+    await v.until('Sources');
+    await v.press(ENTER);
+    await v.until('Compose name: coolbot');
+    await v.press(TAB, TAB, 'new', ...END, ENTER);
+    await v.until('its config files were not saved: Error: EROFS');
+    expect(f.paths().filter((p) => p === 'POST /api/bots').length).toBe(2);
+    expect(bodies(f, ENV)[1]).toEqual({ vars: { DISCORD_TOKEN: 'new', CLIENT_ID: '' } });
+    v.unmount();
+  });
+
+  it('sends only the config file that is left when one of two was taken out', async () => {
+    const file = (name: string) => ({ inContainerPath: `/app/${name}`, targetName: name, format: 'json', rawBody: '{}', keys: [], manifest: null, parsed: null });
+    const f = routes({ configFiles: [file('a.json'), file('b.json')] });
+    const v = await openForm(f);
+    await v.press(...END, ENTER);
+    await v.until('its config files were not saved');
+    f.on('PUT', CONFIG, configSaved());
+    await v.press(UP, UP, CTRL('d'), ...END, ENTER);
+    await v.until(CREATED);
+    expect(bodies(f, CONFIG)[1]).toEqual({ files: [{ path: '/app/a.json', body: '{}', enabled: true }] });
     v.unmount();
   });
 });

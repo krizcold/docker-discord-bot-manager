@@ -5,7 +5,7 @@ import { render } from 'ink-testing-library';
 import { createApp } from '../../src/cli/tui/app';
 import { Session } from '../../src/cli/tui/session';
 import { pollUntil } from './wait';
-import { botList, configSaved, created, envSaved, fake, Fake, gitSource, NAME_PATH, nameOk, noAnswer, ok, refused, repoEnvs, sourceList } from './m2-fake';
+import { botList, configHeld, configSaved, created, envSaved, fake, Fake, gitSource, NAME_PATH, nameOk, noAnswer, ok, refused, repoEnvs, sourceList } from './m2-fake';
 import { botRow } from './m3-fake';
 
 const App = createApp(ink);
@@ -54,6 +54,7 @@ const installFake = (over: Record<string, unknown> = { moduleRepos: true }) => f
   .on('POST', '/api/bots', created())
   .on('PUT', '/api/bots/b9/env', envSaved())
   .on('PUT', '/api/bots/b9/config', configSaved())
+  .on('GET', '/api/bots/b9/config', configHeld([{ path: '/app/config.json' }]))
   .on('PUT', PUT, ok({ success: true }));
 
 async function openForm(f: Fake) {
@@ -160,6 +161,22 @@ describe('test 26: the install form asks for the module repositories', () => {
       { repositories: [{ name: 'Community', url: 'https://github.com/acme/modules', branch: 'main' }] },
       { repositories: [] },
     ]);
+    v.unmount();
+  });
+
+  it('a retry with no file left empties the config files once, and not again after that save', async () => {
+    const f = installFake().on('PUT', PUT, noAnswer());
+    const v = await openForm(f);
+    const configs = () => f.calls.filter((c) => c.method === 'PUT' && c.path === '/api/bots/b9/config').map((c) => c.body as { files: unknown[] });
+    await v.press(...TO_ADD_REPO, ENTER, 'Community', TAB, 'https://github.com/acme/modules', TAB, TAB, TAB, TAB, ENTER);
+    await v.until("but can't confirm its module repositories were saved");
+    await v.press(...Array(7).fill(UP), CTRL_D, ...Array(12).fill(TAB), ENTER);
+    await pollUntil(() => f.calls.filter((c) => c.path === PUT).length === 2, 20);
+    await v.until("but can't confirm its module repositories were saved");
+    f.on('PUT', PUT, ok({ success: true }));
+    await v.press(ENTER);
+    await v.until('Bot instance coolbot (b9) created.');
+    expect(configs().map((c) => c.files.length)).toEqual([1, 0]);
     v.unmount();
   });
 });

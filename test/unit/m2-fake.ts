@@ -100,3 +100,8 @@ export const created = (id = 'b9', name = 'coolbot') => ok({ success: true, bot:
 // PUT /api/bots/:id/env (bots.ts:1158) and PUT /api/bots/:id/config (bots.ts:1430).
 export const envSaved = () => ok({ success: true, removed: [], valid: true, missing: [] });
 export const configSaved = () => ok({ success: true, needsUpdate: true, mountsUnknown: false });
+// GET /api/bots/:id/config (bots.ts:1391): buildBotConfigList rows; a template the bot does not store carries fromTemplate.
+export const configHeld = (files: Array<Record<string, unknown>> = [], over: Record<string, unknown> = {}) => ok({
+  success: true, files: files.map((f) => ({ body: '{}', enabled: true, format: 'json', manifest: null, parsed: null, ...f })),
+  storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...over,
+});

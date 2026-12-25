@@ -2,7 +2,7 @@ import { randomBytes } from 'crypto';
 import { Client } from '../client';
 import {
   addSource, ConfigFileBody, defaultBotName, EnvHint, fetchSource, installBot, InstallStep, isImageSource, listSources, NameCheck,
-  readSourceEnvs, recoverEnvs, Source, SourceEnvs, sourceName, validateName,
+  newInstall, readSourceEnvs, recoverEnvs, Source, SourceEnvs, sourceName, validateName,
 } from './api';
 import { ConfigFileList } from './configfiles';
 import { EditRequest } from './editbody';
@@ -141,7 +141,7 @@ export class InstallWizard {
   repos: RepoRow[] = [];
   focus = 'name';
   scanning = false;
-  createdBotId: string | null = null;
+  private progress = newInstall();
   lastFailure: string | null = null;
   steps: Record<InstallStep, StepState> = { create: 'waiting', env: 'waiting', config: 'waiting', repos: 'waiting' };
   private seq = 0;
@@ -264,7 +264,7 @@ export class InstallWizard {
     this.screen = 'details';
     this.detectError = null;
     this.interactive = null;
-    this.createdBotId = null;
+    this.progress = newInstall();
     this.lastFailure = null;
     this.envsLoaded = false;
     this.reuseText = null;
@@ -391,6 +391,7 @@ export class InstallWizard {
 
   // onNameInput: the live check, run when the cursor leaves the name field.
   async checkName(): Promise<void> {
+    if (this.progress.botId) return;
     const name = this.name.text.trim();
     if ((this.nameState.kind === 'checking' || this.nameState.kind === 'answer') && this.nameState.name === name) return;
     this.envsLoaded = false;
@@ -640,11 +641,10 @@ export class InstallWizard {
     this.screen = 'installing';
     this.steps = { create: 'waiting', env: 'waiting', config: 'waiting', repos: 'waiting' };
     this.say(null);
-    const result = await installBot(this.client, { sourceId: source.id, name, vars, configFiles, ...(this.takesRepos ? { repos: this.repoEntries() } : {}) }, this.createdBotId, (step, state) => {
+    const result = await installBot(this.client, { sourceId: source.id, name, vars, configFiles, ...(this.takesRepos ? { repos: this.repoEntries() } : {}) }, this.progress, (step, state) => {
       this.steps[step] = state;
       this.changed();
     });
-    if (result.botId) this.createdBotId = result.botId;
     if (result.ok === true) return { leave: true, notice: result.text, installed: true };
     this.lastFailure = result.text;
     this.screen = 'form';
@@ -742,7 +742,7 @@ export class InstallWizard {
     if (key.escape) {
       this.seq++;
       this.screen = 'sources';
-      const left = this.createdBotId && this.lastFailure ? this.lastFailure : null;
+      const left = this.progress.botId && this.lastFailure ? this.lastFailure : null;
       this.say(left);
       return undefined;
     }
@@ -851,7 +851,7 @@ export class InstallWizard {
       this.changed();
       return undefined;
     }
-    if (this.focus === 'name' && c === 'r') {
+    if (this.focus === 'name' && c === 'r' && !this.progress.botId) {
       this.name = field(this.defaultName);
       void this.checkName();
       this.changed();
@@ -871,7 +871,7 @@ export class InstallWizard {
     }
     if (this.focus === 'name') {
       const next = editField(this.name, input, key, forwardDelete);
-      if (next) this.name = next;
+      if (next && (!this.progress.botId || next.text === this.name.text)) this.name = next;
       this.changed();
       return undefined;
     }
@@ -937,7 +937,7 @@ export class InstallWizard {
       case 'installing':
         return {
           body: [
-            `Installing ${this.name.text.trim()} from ${this.source ? sourceName(this.source) : ''}`,
+            `Installing ${this.progress.name || this.name.text.trim()} from ${this.source ? sourceName(this.source) : ''}`,
             '',
             ...(['create', 'env', 'config', ...(this.takesRepos ? ['repos'] : [])] as InstallStep[]).map((s) => `${STEP_TEXT[s].padEnd(34)}${this.stepText(s)}`),
           ],
@@ -1081,6 +1081,7 @@ export class InstallWizard {
     const nameField = showField(this.name, Math.max(inner - 13, 12));
     push(`Name         ${nameField.text}`, { focus: 'name', col: 13 + nameField.col });
     for (const t of this.nameLines(inner)) push(t);
+    if (this.progress.botId) for (const t of wrap(`The bot was created as ${this.progress.name}. Its name can't be changed in this form.`, inner, ' '.repeat(13))) push(t);
     push('');
     push('Environment variables');
     if (this.imageNote) for (const t of wrap('Prebuilt image: add the environment variables it needs (see its docs), or press Ctrl+F to inspect the image for them.', inner, '  ')) push(t);
@@ -1127,7 +1128,7 @@ export class InstallWizard {
   private formKeys(): string {
     const row = this.focusedRow();
     const scan = isImageSource(this.source) ? 'Ctrl+F Inspect' : 'Ctrl+F Scan';
-    if (this.focus === 'name') return ['Tab Next', 'Ctrl+R Default name', ...(this.envsOffered() ? ['Ctrl+L Load envs'] : []), 'Esc Back'].join('  ');
+    if (this.focus === 'name') return ['Tab Next', ...(this.progress.botId ? [] : ['Ctrl+R Default name']), ...(this.envsOffered() ? ['Ctrl+L Load envs'] : []), 'Esc Back'].join('  ');
     if (this.focus === 'install') return 'Enter Install  Up Previous  Esc Back';
     if (this.focus === 'addcf') return 'Enter Add config file  Tab Next  Esc Back';
     if (this.focus === 'addrepo') return 'Enter Add a module repository  Tab Next  Esc Back';

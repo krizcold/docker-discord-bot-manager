@@ -85,6 +85,15 @@ describe('NM86: the Last update field', () => {
     expect(asks({ status: 'stopped' })[2]).toBe(down);
     expect(asks({ status: 'error', lane: owed })[2]).toBe('The new version is built, then the bot is started.');
     expect(asks({ status: 'stopped', lane: owed, maintenance: { state: 'off', settled: true } })[2]).toBe(down);
+    expect(asks({ status: 'stopped', lane: { op: 'delete', wasRunning: true, startedAt: ENDED } })[2]).toBe(down);
+  });
+
+  it('the Apply question has an empty line between the question and what happens', () => {
+    expect(tui.confirmText('apply', bot() as unknown as Parameters<typeof tui.confirmText>[1])).toEqual([
+      'Apply the pending change to mybot?',
+      '',
+      'The containers of the services the manager built are recreated, and any other container of the app whose definition changed. The bot goes offline while its own container is replaced.',
+    ]);
   });
 
   it('a long text is cut to the free lines, beside a long report, and the rest of the screen stays', async () => {
@@ -94,5 +103,42 @@ describe('NM86: the Last update field', () => {
     const { frame, flat } = await open({ ...base, ...update('not-online', 'word '.repeat(200).trim()), report: { state: 'held', detail: 'crash '.repeat(80).trim(), at: AT } });
     for (const text of ['Bot says held off: crash', 'Fix the cause, then press R Restart. State', 'Last update 2026-12-22 10:05 UTC: word', 'word... Version', 'Web page', 'last checked', 'Update unfinished', 'ended before the manager could confirm that the bot runs']) expect(flat).toContain(text);
     expect(frame.split('\n').length).toBe(plain.frame.split('\n').length);
+  });
+
+  const rows = (frame: string) => frame.split('\n').map((l) => l.slice(2, -2).trimEnd());
+  const full = { maintenance: { state: 'maintenance', settled: true, message: 'm '.repeat(400) } };
+
+  it("a terminal too narrow for a held bot's own sentence: the detail is left out whole, and the screen is drawn", async () => {
+    columns(40);
+    let reads = 0;
+    const report = {
+      state: 'held', at: AT,
+      get detail() {
+        if (++reads > 5000) throw new Error('the text is cut without end');
+        return 'crash loop';
+      },
+    };
+    const { frame } = await open({ ...full, report });
+    expect(rows(frame).slice(1, 7)).toEqual([
+      'Name         mybot',
+      'Status       running',
+      'Bot says     held off. Fix the',
+      '             cause, then press R',
+      '             Restart.',
+      'State        Maintenance',
+    ]);
+  });
+
+  it('a last update a few characters too long loses only those', async () => {
+    columns(80);
+    const { frame } = await open({ ...full, ...update('failed', 'x'.repeat(70)) });
+    const lines = rows(frame);
+    const at = lines.findIndex((l) => l.startsWith('Last update'));
+    expect(lines.slice(at - 1, at + 3)).toEqual([
+      'Update       none',
+      'Last update  2026-12-22 10:05 UTC:',
+      `${' '.repeat(13)}${'x'.repeat(59)}...`,
+      'Version      Not built yet; its source is not in the source list',
+    ]);
   });
 });

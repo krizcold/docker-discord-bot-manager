@@ -402,6 +402,17 @@ describe('NM86 9. request-update answers once the update is admitted or refused'
       read.mockRestore();
     }
   }, 40_000);
+
+  it("a build error keeps a word that is also the platform's default password when no build arg carries it", async () => {
+    writeBot(false);
+    vi.stubEnv('APP_DEFAULT_PASSWORD', 'casaos');
+    fake.buildFail = () => 'cp: cannot stat casaos/app.json';
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: 'Error: Docker build failed with exit code 1: cp: cannot stat casaos/app.json' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 40_000);
 });
 
 describe('NM86 10. updates carries checked', () => {
@@ -706,4 +717,30 @@ describe("NM86 11. the owner's message", () => {
     expect(h.sent).toHaveLength(1);
     expect(stored().ownerMessage.sent).toBe(false);
   }, 40_000);
+
+  it('a bot deleted while its message is being sent: nothing is logged', async () => {
+    writeBot(false, owed('k-gone'));
+    let free!: () => void;
+    h.sendGate = new Promise<void>(resolve => { free = resolve; });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const sending = updateOutcome.tellOwner('b1');
+      await vi.waitFor(() => expect(h.sent).toHaveLength(1), { timeout: 5000, interval: 5 });
+      fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: {} }));
+      free();
+      await sending;
+      expect(warn.mock.calls.map(c => String(c[0]))).toEqual([]);
+      expect(containerManager.getBot('b1')).toBeNull();
+    } finally {
+      free();
+      warn.mockRestore();
+    }
+  }, 40_000);
+
+  it("a text about a bot hides that bot's token and nothing else, and for a bot that is gone it stays as it is", () => {
+    writeBot(false);
+    const text = `Stryker was here with ${TOKEN}`;
+    expect(containerManager.scrubbedRecordText('b1', text)).toBe('Stryker was here with ***');
+    expect(containerManager.scrubbedRecordText('gone', text)).toBe(text);
+  });
 });

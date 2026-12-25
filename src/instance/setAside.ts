@@ -7,7 +7,7 @@
 import * as containerManager from '../docker/containerManager';
 import * as dockerClient from '../docker/dockerClient';
 import { execFileGuarded } from '../docker/processStart';
-import { FleetDbRecord, FleetRestoreNotice, InstanceConfig } from '../types';
+import { BotRunState, FleetDbRecord, FleetRestoreNotice, InstanceConfig } from '../types';
 import { containerServiceKey, keptRecord } from './dbImagePin';
 import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
@@ -92,11 +92,11 @@ export async function endsAtEveryStart(db: Pick<FleetDbRecord, 'containerName' |
   return !!read && keepsEnding(read);
 }
 
-/** The container's state and its ends, read again while it runs with nothing failed yet; `enough` ends the wait early. */
-async function settledEnds(db: Pick<FleetDbRecord, 'containerName' | 'volume'>, enough: (read: Ends) => boolean): Promise<{ state: Awaited<ReturnType<typeof dbLogin.sidecarState>>; read: Ends | null }> {
+/** The container's state and its ends, read again while it runs with nothing failed yet; `enough` ends the wait early, and without `wait` they are read once. */
+async function settledEnds(db: Pick<FleetDbRecord, 'containerName' | 'volume'>, enough: (read: Ends) => boolean, wait = true): Promise<{ state: Awaited<ReturnType<typeof dbLogin.sidecarState>>; read: Ends | null }> {
   let state = await dbLogin.sidecarState(db.containerName);
   let read = await readEnds(db);
-  for (let i = 1; state === 'running' && !(read && enough(read)) && i < damageTiming.tries; i++) {
+  for (let i = 1; wait && state === 'running' && !(read && enough(read)) && i < damageTiming.tries; i++) {
     await new Promise(resolve => setTimeout(resolve, damageTiming.gapMs));
     state = await dbLogin.sidecarState(db.containerName);
     read = await readEnds(db);
@@ -107,12 +107,13 @@ async function settledEnds(db: Pick<FleetDbRecord, 'containerName' | 'volume'>, 
 const reasonOf = (error: string): string => error.replace(/^.*?(?=\b(?:PANIC|FATAL):)/, '').slice(0, 300);
 
 /**
- * Why the database does not answer and what to do, for an Off order that could not reach it: 'runs' while its container
+ * Why the database does not answer and what to do, for the state `to` (Off or Maintenance): 'runs' while its container
  * runs without failed starts, however late it answers; a start under way after failed ones is told as that; null when
  * docker and its log do not show that it ends by itself.
  */
-export async function noStartCause(db: Pick<FleetDbRecord, 'containerName' | 'volume'>): Promise<'runs' | string | null> {
-  const { state, read } = await settledEnds(db, r => r.restarts === 0 || keepsEnding(r) && !r.underWay);
+export async function noStartCause(db: Pick<FleetDbRecord, 'containerName' | 'volume'>, to: BotRunState, wait = true): Promise<'runs' | string | null> {
+  const { state, read } = await settledEnds(db, r => r.restarts === 0 || keepsEnding(r) && !r.underWay, wait);
+  const again = `choose ${maintenance.NAME[to]} again`;
   if (state === null || !read) return null;
   if (!keepsEnding(read)) {
     if (state === 'running') return 'runs';
@@ -121,13 +122,13 @@ export async function noStartCause(db: Pick<FleetDbRecord, 'containerName' | 'vo
   }
   const last = read.ends[read.ends.length - 1];
   // Shown also after the stop removed the container, so it says only what was read.
-  if (state === 'running' && read.underWay) return `the database did not answer. An earlier start ended with: ${reasonOf(last.error)}. When the manager last read its log, a new start was under way, which can take minutes. ${maintenance.UNDER_WAY_NEXT}`;
+  if (state === 'running' && read.underWay) return `the database did not answer. An earlier start ended with: ${reasonOf(last.error)}. When the manager last read its log, a new start was under way, which can take minutes. ${maintenance.underWayNext(to)}`;
   const lead = 'the database does not start. ';
-  if (read.dockerError) return `${lead}Docker could not start its container (${read.dockerError}). Correct that, then choose Off again`;
-  if (read.oom) return `${lead}The server ran out of memory for it; free memory, then choose Off again`;
-  if (!last) return state === 'stopped' ? null : `${lead}Its container ends at every start, and its log names no error of the database. Choose Off again to start it, then look in the log of the container ${db.containerName} for what ends it`;
-  if (last.stop) return `${lead}${last.stop.replace(/try again$/, 'choose Off again')}`;
-  return `${lead}Its log says: ${reasonOf(last.error)}. ${DATA.test(last.error) ? 'Restore a backup on the Database screen' : 'Correct that, then choose Off again'}`;
+  if (read.dockerError) return `${lead}Docker could not start its container (${read.dockerError}). Correct that, then ${again}`;
+  if (read.oom) return `${lead}The server ran out of memory for it; free memory, then ${again}`;
+  if (!last) return state === 'stopped' ? null : `${lead}Its container ends at every start, and its log names no error of the database. Choose ${maintenance.NAME[to]} again to start it, then look in the log of the container ${db.containerName} for what ends it`;
+  if (last.stop) return `${lead}${last.stop.replace(/try again$/, again)}`;
+  return `${lead}Its log says: ${reasonOf(last.error)}. ${DATA.test(last.error) ? 'Restore a backup on the Database screen' : `Correct that, then ${again}`}`;
 }
 
 export type Damage = { damaged: true; reason: string } | { damaged: false; why?: string };

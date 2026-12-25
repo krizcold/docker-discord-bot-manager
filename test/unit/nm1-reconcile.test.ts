@@ -62,6 +62,8 @@ vi.mock('../../src/instance/dbLogin', async (importOriginal) => ({
   endBotSessions: async () => { h.events.push('end-sessions'); h.db.sessions = 0; return { ok: true }; },
   openBotLogin: async () => { h.events.push('open'); h.db.canLogin = true; return { ok: true }; },
 }));
+// NM148: a Maintenance that cannot reach the database asks docker why; nm103-off covers the answers.
+vi.mock('../../src/instance/setAside', () => ({ noStartCause: async () => null }));
 vi.mock('../../src/instance/appHookClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/appHookClient')>()),
   callAppHook: async (_i: any, _a: string, _m: string, body: any) => { h.events.push(`hook:${body.state}`); if (h.hookGate) await h.hookGate; return h.hook; },

@@ -1,4 +1,5 @@
 // NM103: State Off of a bot whose own database cannot start: what is recorded and shown, and what the retries do.
+// NM148: the same for Maintenance, and for a confirmed Off or Maintenance whose database breaks later.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { pollUntil } from './wait';
 
@@ -173,14 +174,6 @@ describe('Off while the container of the database loops', () => {
     expect(rec().lastError).toBe(reason);
   });
 
-  it('Maintenance keeps its own text', async () => {
-    put(LOOP);
-    const r = await runMaintenanceOrder('b1', 'maintenance', '');
-    expect(r.settled).toBe(false);
-    expect(r.text).toContain(`dbm_admin could not be confirmed (${RESTARTING})`);
-    expect(rec().noStart).toBeUndefined();
-  });
-
   it('an Off that waits only for the missing dbm_admin keeps that reason', async () => {
     put(LOOP);
     h.ensure = { ok: false, cls: 'missing-role', error: (await import('../../src/instance/dbLogin')).NO_ADMIN_ERROR };
@@ -332,5 +325,121 @@ describe('after an Off whose database could not start', () => {
     expect(h.events).toEqual(expect.arrayContaining(['open', 'start:maintenance']));
     expect(h.app).toBe(true);
     expect(rec()).toMatchObject({ state: 'running', settled: true, login: 'open' });
+  });
+});
+
+describe('Maintenance on a database that does not start (NM148)', () => {
+  const maint = () => runMaintenanceOrder('b1', 'maintenance', 'Back soon');
+  const maintText = (reason: string, hook = ' The bot took the message.') => `Maintenance is not confirmed: ${reason}.${hook}`;
+
+  it('names the error of the log once in the answer, the record and the State screen, and the bot keeps running', async () => {
+    put(LOOP);
+    const r = await maint();
+    expect(r).toEqual({ settled: false, text: maintText(DAMAGED) });
+    expect(r.text.split(PG_CONTROL)).toHaveLength(2);
+    expect(h.app).toBe(true);
+    expect(rec()).toMatchObject({ state: 'maintenance', settled: false, login: 'unconfirmed', lastError: DAMAGED });
+    expect(await shown()).toEqual({ state: 'maintenance', settled: false, lastError: DAMAGED, summary: `State: Maintenance, not confirmed: ${DAMAGED}` });
+    h.events = [];
+    expect(await retry()).toEqual({ settled: false, text: maintText(DAMAGED, '') });
+    expect(starts()).toEqual([]);
+    put(UP, true);
+    expect((await retry()).settled).toBe(true);
+    expect(rec()).toMatchObject({ state: 'maintenance', settled: true, login: 'blocked' });
+    expect(rec().noStart).toBeUndefined();
+  });
+
+  it('with the role confirmed earlier, the first try ends at the save order and names the cause, and so does the retry', async () => {
+    s.roleCached = true;
+    put(LOOP);
+    expect((await maint()).text).toBe(`Maintenance is not confirmed: the manager could not ask the bots to save (it could not read the bot's database login: ${RESTARTING}); it tries again in 30 seconds. The database does not start. Its log says: ${PG_CONTROL}. Restore a backup on the Database screen.`);
+    expect(await retry()).toEqual({ settled: false, text: maintText(DAMAGED) });
+  });
+
+  it('says to choose Maintenance again when the start fails on something to correct', async () => {
+    const box: Box = { state: 'stopped', exit: 1, log: 'LOG:  starting PostgreSQL 16.4\nFATAL:  configuration file "/etc/postgresql.conf" contains errors\n' };
+    put(box);
+    s.onUp = () => put(box);
+    const reason = reasonFor('Its log says: FATAL:  configuration file "/etc/postgresql.conf" contains errors. Correct that, then choose Maintenance again');
+    expect(await maint()).toEqual({ settled: false, text: maintText(reason) });
+    expect(rec().lastError).toBe(reason);
+  });
+
+  it('a start under way is told as that, and as not running once its container is gone', async () => {
+    const box: Box = { ...LATE, restarts: 2, log: `LOG:  starting PostgreSQL 16.4\n${PG_CONTROL}\nLOG:  starting PostgreSQL 16.4\n${PG_CONTROL}\n${LATE.log}` };
+    put(box);
+    expect((await maint()).text).toContain('which can take minutes. If the database does not come up, choose Maintenance again. The manager');
+    put(null);
+    const { text } = await retry();
+    expect(text).toContain('which can take minutes. The database is not running now, and a retry does not start it. Choose Maintenance again to start it. The manager');
+    expect(text).not.toContain('Off');
+  });
+
+  it('a database that starts, is late, or has no cause to read keeps the text it had', async () => {
+    put(LATE);
+    const late = `the manager's database role dbm_admin could not be confirmed (${RESTARTING})`;
+    expect(await maint()).toEqual({ settled: false, text: `Maintenance is not confirmed: ${late}. The bot took the message. Choose Maintenance again to retry.` });
+    expect(rec().lastError).toBe(late);
+    put(null);
+    s.onUp = () => put(null);
+    expect((await maint()).text).toBe(`Maintenance is not confirmed: the database did not start (${NOT_READY}). The bot took the message. Choose Maintenance again to retry.`);
+    put(UP, true);
+    expect((await maint()).text).toContain('Maintenance is on: the bot took the message, and its database login is blocked with no session open.');
+  });
+
+  it.each([[0, 1], [3, damageTiming.tries]])('a running database with %i old restarts that fails for another reason keeps that reason, after %i reads of its log', async (restarts, logReads) => {
+    put({ ...UP, restarts }, true);
+    h.block = { ok: false, cls: 'other', error: 'permission denied' };
+    const why = 'the database login could not be blocked (permission denied)';
+    expect(await maint()).toEqual({ settled: false, text: `Maintenance is not confirmed: ${why}. The bot took the message. Choose Maintenance again to retry.` });
+    expect(rec().lastError).toBe(why);
+    expect(rec().noStart).toBeUndefined();
+    expect(k.scripts.filter(x => x.args[0] === 'logs')).toHaveLength(logReads);
+  });
+
+  it('one that waits only for the missing dbm_admin keeps that reason', async () => {
+    put(LOOP);
+    h.ensure = { ok: false, cls: 'missing-role', error: (await import('../../src/instance/dbLogin')).NO_ADMIN_ERROR };
+    await maint();
+    expect(rec().lastError).toBe(NO_ADMIN_OFF_REASON);
+    expect(rec().noStart).toBeUndefined();
+  });
+});
+
+describe.each([['Off', 'off'], ['Maintenance', 'maintenance']] as const)('a confirmed %s whose database breaks later (NM148)', (name, state) => {
+  const summary = async () => (await shown()).summary;
+  const cant = (why: string) => `State: ${name}. The manager can't confirm the database login is blocked: ${why}.`;
+  const healthy = state === 'off'
+    ? 'State: Off. The bot is stopped, and its database login is blocked with none of its sessions open.'
+    : "State: Maintenance. The bot's database login is blocked and none of its sessions is open.";
+  beforeEach(() => {
+    setupBot(settledRec(state));
+    h.db = { inRecovery: false, canLogin: false, sessions: 0 };
+    put(UP, true);
+  });
+
+  it('names the error of the log once, and reads as before once the database answers', async () => {
+    expect(await summary()).toBe(healthy);
+    expect(k.scripts).toEqual([]);
+    put(LOOP);
+    expect(await summary()).toBe(cant(`the database does not start. Its log says: ${PG_CONTROL}. Restore a backup on the Database screen`));
+    put({ ...LOOP, log: 'PANIC:  could not write to file "pg_wal/xlogtemp.29": No space left on device\n' });
+    expect(await summary()).toBe(cant(`the database does not start. The disk is full; free space on it, then choose ${name} again`));
+    put(UP, true);
+    expect(await summary()).toBe(healthy);
+  });
+
+  it('reads the log once for each answer, also while a start is under way', async () => {
+    put({ ...LATE, restarts: 2, log: `LOG:  starting PostgreSQL 16.4\n${PG_CONTROL}\nLOG:  starting PostgreSQL 16.4\n${PG_CONTROL}\n${LATE.log}` });
+    expect(await summary()).toContain(`An earlier start ended with: ${PG_CONTROL}. When the manager last read its log, a new start was under way`);
+    expect(k.scripts.filter(x => x.args[0] === 'logs')).toHaveLength(1);
+  });
+
+  it('a database that runs without failed starts, or that docker says nothing of, keeps the error of the read', async () => {
+    put(LATE);
+    expect(await summary()).toBe(cant(RESTARTING));
+    put(LOOP);
+    s.dockerSilent = true;
+    expect(await summary()).toBe(cant(RESTARTING));
   });
 });

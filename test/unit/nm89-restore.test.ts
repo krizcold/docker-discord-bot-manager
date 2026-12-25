@@ -588,7 +588,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
   });
 
   describe('the cause an Off order names (NM103)', () => {
-    const cause = () => noStartCause({ containerName: CONTAINER, volume: oldVolume });
+    const cause = (to: 'off' | 'maintenance' = 'off', wait = true) => noStartCause({ containerName: CONTAINER, volume: oldVolume }, to, wait);
     const START = 'LOG:  starting PostgreSQL 16.4\n';
     const lead = 'the database does not start. ';
 
@@ -603,6 +603,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       logText = log;
       exit = ended;
       expect(await cause()).toBe(lead + text);
+      expect(await cause('maintenance')).toBe(lead + text.replace(/([Cc])hoose Off again/, '$1hoose Maintenance again'));
     });
 
     it('names nothing after one end', async () => {
@@ -648,6 +649,14 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       logText = `${cycle}${error}\n${cycle}2026-12-20 04:00:05.123 UTC [1] ${error}\n${cycle}`;
       expect(await cause()).toBe(underWay(error));
       expect(readsOfDocker()).toBe(10);
+      expect(await cause('maintenance')).toBe(underWay(error).replace('choose Off again', 'choose Maintenance again'));
+    });
+
+    it('without the wait a start under way is read once (NM148)', async () => {
+      replaying = true;
+      logText = `${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}`;
+      expect(await cause('off', false)).toBe(underWay(PANIC));
+      expect(readsOfDocker()).toBe(1);
     });
 
     it('a start under way that ends with the error during the wait is named as one that does not start', async () => {

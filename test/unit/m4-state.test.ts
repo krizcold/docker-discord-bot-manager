@@ -288,6 +288,209 @@ describe('m4 the State screen: changing the state', () => {
   });
 });
 
+describe('the open State screen follows the manager (NM148)', () => {
+  const REASON = 'the database does not start. Its log says: PANIC';
+  const waiting = { state: 'off', message: 'Gone', settled: false, orderedAt: '2026-11-14T08:00:00.000Z', lastError: REASON };
+  const pending = stateInfo({ ...waiting, summary: `State: Off, not confirmed: ${REASON}` });
+  const done = stateInfo({ ...waiting, settled: true, lastError: null, summary: 'State: Off. The bot is stopped, and its database login is blocked with none of its sessions open.' });
+  const DONE = 'State: Off. The bot is stopped, and its database login is blocked';
+  const reads = (f: WsFake) => f.calls.filter((c) => c.method === 'GET' && c.path === `${B}/maintenance`).length;
+  /** A bot whose Off waits; confirm() is what a retry of the manager changes. */
+  async function openWaiting(opts: { held?: unknown; limitMs?: number } = {}) {
+    const at: { info: () => Reply | Promise<Reply>; bot: Record<string, unknown> } = { info: () => pending, bot: mainBot({ maintenance: { ...waiting, held: opts.held } }) };
+    const f = routes(wsFake()).on('GET', '/api/bots', () => botList([at.bot])).on('GET', `${B}/maintenance`, () => at.info());
+    const v = await openState(f, { state: { limitMs: opts.limitMs ?? 2000 } });
+    await v.until(`State: Off, not confirmed: ${REASON}`);
+    await v.until('M Migrate to Postgres');
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && f.open() === 0;) await tick(10);
+    const confirm = () => {
+      at.info = () => done;
+      at.bot = mainBot({ maintenance: { ...waiting, settled: true, lastError: null, held: opts.held } });
+    };
+    return { f, v, at, confirm };
+  }
+
+  it('a list read that carries another state reads the state again; one that carries the same does not', async () => {
+    const { f, v, confirm } = await openWaiting();
+    await v.session.refresh();
+    await tick(100);
+    expect(reads(f)).toBe(1);
+    confirm();
+    await v.session.refresh();
+    await v.until(DONE);
+    expect(flat(v.frame())).not.toContain(REASON);
+    await v.until('M Migrate to Postgres');
+    await tick(100);
+    await v.session.refresh();
+    await tick(100);
+    expect(reads(f)).toBe(2);
+  });
+
+  it('what is typed in the message and the choice stay when the state changes', async () => {
+    const { v, confirm } = await openWaiting();
+    await v.press(DOWN, TAB);
+    for (const ch of ' now') await v.press(ch);
+    confirm();
+    await v.session.refresh();
+    await v.until(DONE);
+    await v.until('[Gone now');
+    await v.until('(*) Running');
+    await v.press('!');
+    await v.until('[Gone now!');
+  });
+
+  it('an open question stays, by the list and by the event, and its answer is still sent', async () => {
+    const { f, v, confirm } = await openWaiting({ held: { state: 'unknown' } });
+    f.on('PUT', `${B}/maintenance`, stateAccepted('op-20'));
+    await v.press(ENTER);
+    await v.until('Choose Off anyway?');
+    confirm();
+    f.emit('bot:maintenance', { ...maintenanceEvent(null, true, 'The bot is off: it is stopped.'), notify: true });
+    await v.session.refresh();
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && reads(f) < 3;) await tick(10);
+    await tick(60);
+    expect(flat(v.frame())).toContain('Choose Off anyway?');
+    expect(bars(v.frame())).toContain('Y Off  any other key Cancel');
+    expect(flat(v.frame())).not.toContain('The bot is off: it is stopped.');
+    await v.press('n');
+    await v.until(DONE);
+    await v.press(ENTER);
+    await v.until('Choose Off anyway?');
+    await v.press('y');
+    await v.until('Changing the state of mybot');
+    expect(puts(f)).toEqual([{ state: 'off', message: 'Gone' }]);
+  });
+
+  it('the event of a retry shows the new state and its text at once; one without news shows no text, and another bot\'s nothing', async () => {
+    const { f, v, confirm } = await openWaiting();
+    f.emit('bot:maintenance', { ...maintenanceEvent(null, false, 'Other bot text.'), id: 'b2', notify: true });
+    await tick(100);
+    expect(reads(f)).toBe(1);
+    expect(flat(v.frame())).not.toContain('Other bot text.');
+    f.emit('bot:maintenance', { ...maintenanceEvent(null, false, 'The same try again.'), notify: false });
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && reads(f) < 2;) await tick(10);
+    await tick(60);
+    expect(reads(f)).toBe(2);
+    expect(flat(v.frame())).not.toContain('The same try again.');
+    confirm();
+    f.emit('bot:maintenance', { ...maintenanceEvent(null, true, 'The bot is off: it is stopped, and its database keeps running.'), notify: true });
+    await v.until(DONE);
+    await v.until('The bot is off: it is stopped, and its database keeps running.');
+  });
+
+  it('a read that fails after a change leaves the form as it is, and the next list read tries again', async () => {
+    const { f, v, at, confirm } = await openWaiting();
+    confirm();
+    at.info = () => noAnswer();
+    await v.session.refresh();
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && reads(f) < 2;) await tick(10);
+    await tick(60);
+    expect(flat(v.frame())).toContain(`State: Off, not confirmed: ${REASON}`);
+    expect(flat(v.frame())).toContain('Maintenance message');
+    at.info = () => done;
+    await v.session.refresh();
+    await v.until(DONE);
+  });
+
+  it('a read still running is not started over by the next list reads', async () => {
+    const { f, v, at, confirm } = await openWaiting();
+    confirm();
+    let answer: (r: Reply) => void = () => undefined;
+    at.info = () => new Promise<Reply>((r) => { answer = r; });
+    await v.session.refresh();
+    await v.session.refresh();
+    await v.session.refresh();
+    expect(reads(f)).toBe(2);
+    answer(done);
+    await v.until(DONE);
+  });
+
+  it('a list read while the read after the screen\'s own order is on its way: the newer answer stays, and the order\'s result too', async () => {
+    const { f, v, at, confirm } = await openWaiting();
+    f.on('PUT', `${B}/maintenance`, () => {
+      setTimeout(() => f.emit('bot:maintenance', maintenanceEvent('op-30', false, 'Off is not confirmed yet.')), 30);
+      return stateAccepted('op-30');
+    });
+    let answer: (r: Reply) => void = () => undefined;
+    at.info = () => new Promise<Reply>((r) => { answer = r; });
+    await v.press(ENTER);
+    await v.until('Off is not confirmed yet.');
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && reads(f) < 2;) await tick(10);
+    const late = answer;
+    confirm();
+    await v.session.refresh();
+    await v.until(DONE);
+    late(pending);
+    await tick(100);
+    expect(flat(v.frame())).toContain(DONE);
+    expect(flat(v.frame())).not.toContain(REASON);
+    expect(flat(v.frame())).toContain('Off is not confirmed yet.');
+    await v.session.refresh();
+    await tick(60);
+    expect(reads(f)).toBe(3);
+  });
+
+  const GONE = 'This bot is no longer in the bot list.';
+
+  it('a bot deleted elsewhere: the screen says so, reads its state no more and sends nothing; Esc leaves', async () => {
+    const { f, v } = await openWaiting();
+    f.on('GET', '/api/bots', botList([]));
+    await v.session.refresh();
+    await v.until(GONE);
+    expect(flat(v.frame())).not.toContain(REASON);
+    expect(bars(v.frame())).toContain('Esc Back  Q Quit');
+    expect(bars(v.frame())).not.toContain('Enter Apply');
+    await v.session.refresh();
+    f.emit('bot:maintenance', { ...maintenanceEvent(null, false, 'A late event.'), notify: false });
+    await v.session.refresh();
+    await v.press(ENTER, DOWN, 'm');
+    await tick(100);
+    expect(reads(f)).toBe(1);
+    expect(puts(f)).toEqual([]);
+    expect(flat(v.frame())).toContain(GONE);
+    await v.press(ESC);
+    await tick(60);
+    expect(f.closed).toBe(1);
+  });
+
+  it('a bot deleted elsewhere under an open question: the question goes, Y sends nothing, and it does not come back with the bot', async () => {
+    const { f, v, at } = await openWaiting({ held: { state: 'unknown' } });
+    await v.press(ENTER);
+    await v.until('Choose Off anyway?');
+    f.on('GET', '/api/bots', botList([]));
+    await v.session.refresh();
+    await v.until(GONE);
+    expect(flat(v.frame())).not.toContain('Choose Off anyway?');
+    await v.press('y');
+    expect(puts(f)).toEqual([]);
+    f.on('GET', '/api/bots', () => botList([at.bot]));
+    await v.session.refresh();
+    await v.until(`State: Off, not confirmed: ${REASON}`);
+    expect(flat(v.frame())).not.toContain('Choose Off anyway?');
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && reads(f) < 2;) await tick(10);
+    expect(reads(f)).toBe(2);
+  });
+
+  it('a list that cannot be read changes nothing on the screen or under an open question', async () => {
+    const { f, v } = await openWaiting({ held: { state: 'unknown' } });
+    const broken = refused(503, { success: false, broken: true, error: 'The instance registry (instances.json) cannot be read' });
+    for (const answer of [noAnswer(), broken, ok({ success: true })]) {
+      f.on('GET', '/api/bots', answer);
+      await v.session.refresh();
+      await tick(60);
+      expect(v.session.list.error).toBeTruthy();
+      expect(flat(v.frame())).toContain(`State: Off, not confirmed: ${REASON}`);
+    }
+    await v.press(ENTER);
+    await v.until('Choose Off anyway?');
+    await v.session.refresh();
+    await tick(60);
+    expect(flat(v.frame())).toContain('Choose Off anyway?');
+    expect(flat(v.frame())).not.toContain(GONE);
+    expect(reads(f)).toBe(1);
+  });
+});
+
 describe('m4 Migrate', () => {
   it('a refusal shows instead of the action and nothing is sent', async () => {
     const refusal = 'Migrate runs with the bot in Maintenance; choose Maintenance in State first; nothing was changed';

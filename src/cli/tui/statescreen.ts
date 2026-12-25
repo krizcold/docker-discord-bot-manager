@@ -54,6 +54,9 @@ export class StateScreen {
   wsError: string | null = null;
   private loaded = false;
   private loads = 0;
+  /** The bot's state as the bot list gave it when the state shown here was read. */
+  private shownRecord = '';
+  private following = false;
   private closed = false;
   private ws: { close: () => void } | null = null;
   private readonly limitMs: number;
@@ -79,12 +82,18 @@ export class StateScreen {
     return this.source.bot(this.botId) ?? { id: this.botId };
   }
 
+  // The list keeps its last whole read when a read fails, so only a list that was read can say this.
+  private gone(): boolean {
+    return !this.source.bot(this.botId);
+  }
+
   private say(text: string | null): void {
     this.notice = text;
     this.changed();
   }
 
   open(): void {
+    this.shownRecord = this.record();
     void this.load();
     this.listen();
   }
@@ -95,11 +104,42 @@ export class StateScreen {
     this.ws = null;
   }
 
+  private record(): string {
+    const bot = this.bot();
+    return JSON.stringify([bot.maintenance, bot.maintenanceDrift]);
+  }
+
+  /** Called after each read of the bot list: a state that changed there, as after a retry of the manager, is read again here. */
+  listRead(): void {
+    if (this.gone()) {
+      this.confirm = null;
+      this.shownRecord = '';
+      return;
+    }
+    const record = this.record();
+    if (this.closed || this.following || record === this.shownRecord) return;
+    this.following = true;
+    void this.load(true).then((shown) => {
+      if (shown) this.shownRecord = record;
+      this.following = false;
+    });
+  }
+
+  // The result of a retry, or of an order given elsewhere; this screen's own order brings its result itself.
+  private stateEvent(data: unknown): void {
+    const d = data as { id?: unknown; text?: unknown; notify?: unknown } | null;
+    if (!d || d.id !== this.botId || this.pending) return;
+    if (!this.confirm && d.notify !== false && typeof d.text === 'string' && d.text) this.say(d.text);
+    void this.load(true);
+  }
+
   // The route's opId is in no bot:migrate event, so every event for this bot is shown while the screen is open.
   private listen(): void {
     this.ws = this.client.openWs(
       (msg) => {
-        if (this.closed || msg.type !== 'bot:migrate') return;
+        if (this.closed) return;
+        if (msg.type === 'bot:maintenance') this.stateEvent(msg.data);
+        if (msg.type !== 'bot:migrate') return;
         const d = msg.data as { id?: unknown; text?: unknown; final?: unknown; migrate?: unknown; migrateLast?: { outcome?: unknown } | null } | null;
         if (!d || d.id !== this.botId) return;
         const text = typeof d.text === 'string' ? d.text : '';
@@ -124,11 +164,12 @@ export class StateScreen {
     );
   }
 
-  // A failed migrate read shows no Migrate control.
-  async load(): Promise<void> {
+  // A failed migrate read shows no Migrate control. With `keep`, a failed state read leaves the form as it is.
+  async load(keep = false): Promise<boolean> {
+    if (this.gone()) return false;
     const n = ++this.loads;
     const r = await readMaintenance(this.client, this.botId, this.limitMs);
-    if (this.closed || n !== this.loads) return;
+    if (this.closed || n !== this.loads || (keep && r.ok !== true && this.info?.ok === true)) return false;
     this.info = r;
     if (r.ok === true && !this.loaded) {
       this.loaded = true;
@@ -136,9 +177,9 @@ export class StateScreen {
       this.message = field((r.value.message ?? '').slice(0, MESSAGE_MAX));
     }
     this.changed();
-    if (r.ok !== true) return;
+    if (r.ok !== true) return false;
     const m = await readMigrate(this.client, this.botId, this.limitMs);
-    if (this.closed || n !== this.loads) return;
+    if (this.closed || n !== this.loads) return true;
     if (m.ok === true) {
       this.mview = m.value;
       this.migrateError = null;
@@ -147,6 +188,7 @@ export class StateScreen {
       this.migrateError = m.ok === null ? `can't read the migration state: the manager did not answer (${m.text}).` : `can't read the migration state: ${m.text || 'the manager gave no reason'}.`;
     }
     this.changed();
+    return true;
   }
 
   private disabled(s: State): boolean {
@@ -162,6 +204,7 @@ export class StateScreen {
   }
 
   key(input: string, key: FieldKey & DialogKey & { escape?: boolean }, forwardDelete = false): StateExit {
+    if (this.gone()) return key.escape ? { leave: true } : input.toLowerCase() === 'q' ? { quit: true } : undefined;
     if (this.confirm) {
       const c = this.confirm;
       const out = c.key(input, key);
@@ -355,6 +398,7 @@ export class StateScreen {
   }
 
   private screen(inner: number, room: number, notice: string | undefined): StateView {
+    if (this.gone()) return { body: ['This bot is no longer in the bot list.'], keys: 'Esc Back  Q Quit', notice };
     if (this.confirm) return { ...this.confirm.view(inner, room), notice };
     const all = this.lines(inner);
     const at = Math.max(all.findIndex((l) => l.focus), 0);

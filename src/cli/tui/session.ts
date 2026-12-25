@@ -204,6 +204,7 @@ export class Session {
     try {
       const { bots, deploymentMode, portBind, timeZone } = await readBotList(this.client);
       this.list = { bots, readAt: this.now(), error: null };
+      this.held.state?.listRead();
       if (deploymentMode) this.deploymentMode = deploymentMode;
       if (timeZone) this.managerTimeZone = timeZone;
       this.portBind = portBind;

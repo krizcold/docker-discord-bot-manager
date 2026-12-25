@@ -42,7 +42,7 @@ export const MAINTENANCE_TIMING = {
 
 const OP = 'maintenance';
 const STATES: BotRunState[] = ['running', 'maintenance', 'off'];
-const NAME: Record<BotRunState, string> = { running: 'Running', maintenance: 'Maintenance', off: 'Off' };
+export const NAME: Record<BotRunState, string> = { running: 'Running', maintenance: 'Maintenance', off: 'Off' };
 
 const R1 = 'State must be running, maintenance or off';
 const R2 = `The maintenance message is longer than ${MESSAGE_MAX} characters`;
@@ -101,8 +101,8 @@ export function noAdminOff(rec: MaintenanceRecord): boolean {
 const RETRY_DB_DOWN = 'the database is not running, and a retry does not start it';
 const RETRY_DB_UNKNOWN = 'docker did not say whether the database runs, and a retry does not start it';
 /** How setAside's noStartCause ends for a start under way, and what replaces it once the container does not run. */
-export const UNDER_WAY_NEXT = 'If the database does not come up, choose Off again';
-const UNDER_WAY_DOWN = 'The database is not running now, and a retry does not start it. Choose Off again to start it';
+export const underWayNext = (state: BotRunState): string => `If the database does not come up, choose ${NAME[state]} again`;
+const underWayDown = (state: BotRunState): string => `The database is not running now, and a retry does not start it. Choose ${NAME[state]} again to start it`;
 const RETRY_NO_START = 'the bot is stopped, and a retry does not start it';
 
 const H_TRUE = ' It restarts itself once it has saved what it holds (a change the database refuses for its content is dropped at that restart), then loads its data again.';
@@ -521,12 +521,16 @@ function orderText(o: Outcome): { text: string; reason?: string } {
   return { text: `${base.text} ${o.verdict.text}`, reason: base.reason ?? (o.verdict.kind === 'confirmed' ? undefined : o.verdict.text) };
 }
 
+const blockLater = (o: Outcome): string => (o.noAdmin ? '' : ', and tries to block it once the database runs');
+const noStartReason = (o: Outcome): string => `${o.noStart}. The manager can't confirm that the bot's login in it is blocked${blockLater(o)}`;
+
 function baseOrderText(o: Outcome): { text: string; reason?: string } {
   const db = o.kind === 'database';
   const h = o.hook;
   const hookReason = h?.hook === 'unconfirmed' ? h.reason : h?.hook === 'missing' ? "its build has no maintenance hook" : undefined;
   if (o.to === 'maintenance') {
     if (db) {
+      if (o.noStart) return { text: `Maintenance is not confirmed: ${noStartReason(o)}. ${hookClause(h)}`.trimEnd(), reason: noStartReason(o) };
       if (o.dbFail) return { text: `Maintenance is not confirmed: ${o.dbFail}. ${hookClause(h)}Choose Maintenance again to retry.`, reason: o.dbFail };
       if (o.startOwed) {
         return { text: `Maintenance is not confirmed: ${RETRY_NO_START}.${o.blockLanded ? ' Its database login is blocked, so it cannot write.' : ''} Choose Maintenance again to start it.`, reason: RETRY_NO_START };
@@ -573,13 +577,9 @@ function baseOrderText(o: Outcome): { text: string; reason?: string } {
       return { text: `Off is not confirmed: the stop failed (${e}).${blocked} Choose Off again to retry.`, reason: `the stop failed (${e})` };
     }
     if (db) {
-      const blockLater = o.noAdmin ? '' : ', and tries to block it once the database runs';
-      if (o.noStart) {
-        const reason = `${o.noStart}. The manager can't confirm that the bot's login in it is blocked${blockLater}`;
-        return { text: `The bot is stopped, but Off is not confirmed: ${reason}.`, reason };
-      }
+      if (o.noStart) return { text: `The bot is stopped, but Off is not confirmed: ${noStartReason(o)}.`, reason: noStartReason(o) };
       if (o.dbFail && o.dbNotUp) {
-        return { text: `The bot is stopped, but Off is not confirmed: ${o.dbFail}, so the manager can't confirm that the bot's login in it is blocked${blockLater}. Choose Off again to ${o.dbFail === RETRY_DB_DOWN ? 'start it' : 'retry'}.`, reason: o.dbFail };
+        return { text: `The bot is stopped, but Off is not confirmed: ${o.dbFail}, so the manager can't confirm that the bot's login in it is blocked${blockLater(o)}. Choose Off again to ${o.dbFail === RETRY_DB_DOWN ? 'start it' : 'retry'}.`, reason: o.dbFail };
       }
       if (o.dbFail) return { text: `The bot is stopped, but Off is not confirmed: ${o.dbFail}, so any other process of this bot can still log in to the database. Choose Off again to retry.`, reason: o.dbFail };
       if (o.dbDownAfterStop) {
@@ -800,10 +800,10 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   };
   // The stop removes the database's container with its log, so an Off reads the cause before it too, and later retries keep it.
   const readNoStart = async (): Promise<void> => {
-    if (to !== 'off' || !target) return;
+    if (to === 'running' || !target) return;
     // Imported here: setAside imports this module.
     const reached = !o.dbFail && o.orderStop === undefined || o.dbFail === NO_ADMIN_OFF_REASON;
-    const found = reached ? 'runs' : await (await import('./setAside')).noStartCause(inst.fleetDb!);
+    const found = reached ? 'runs' : await (await import('./setAside')).noStartCause(inst.fleetDb!, to);
     if (found === 'runs') delete rec.noStart;
     else if (found) rec.noStart = found;
     o.noStart = o.dbFail === RETRY_DB_UNKNOWN ? undefined : rec.noStart;
@@ -995,7 +995,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
       }
     }
     await readNoStart();
-    if (o.noStart?.endsWith(UNDER_WAY_NEXT) && await dbLogin.sidecarRunning(target!.container) === false) o.noStart = o.noStart.replace(UNDER_WAY_NEXT, UNDER_WAY_DOWN);
+    if (o.noStart?.endsWith(underWayNext(to)) && await dbLogin.sidecarRunning(target!.container) === false) o.noStart = o.noStart.replace(underWayNext(to), underWayDown(to));
     o.noAdmin = rec.noAdmin;
     o.app = await containerManager.appContainerRunning(botId);
     o.baseSettled = settledVerdict({ kind, to, hook: rec.hook, login: rec.login, app: o.app, startOwed, hooks });
@@ -1185,7 +1185,12 @@ export async function maintenanceStatus(inst: InstanceConfig, driftText: string 
   if (kind === 'database' && rec.settled && rec.state !== 'running' && !driftText && !inst.migrate) {
     const target = { container: inst.fleetDb!.containerName, user: inst.fleetDb!.user };
     const up = await dbLogin.sidecarRunning(target.container);
-    if (up === true) live = await dbLogin.readBotLogin(target);
+    if (up === true) {
+      live = await dbLogin.readBotLogin(target);
+      // One read without the wait an order takes, so the screens get their answer in time.
+      const cause = live.ok ? 'runs' : await (await import('./setAside')).noStartCause(inst.fleetDb!, rec.state, false);
+      if (cause && cause !== 'runs') live = { ok: false, error: cause };
+    }
     else if (up === false) live = { down: true };
     else live = { ok: false, error: 'docker did not say whether the database runs' };
   }

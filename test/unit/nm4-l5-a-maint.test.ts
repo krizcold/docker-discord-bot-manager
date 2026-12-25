@@ -112,6 +112,8 @@ vi.mock('../../src/instance/dbLogin', async (importOriginal) => ({
   },
 }));
 
+// NM148: a Maintenance that cannot reach the database asks docker why; nm103-off covers the answers.
+vi.mock('../../src/instance/setAside', () => ({ noStartCause: async () => null }));
 vi.mock('../../src/instance/appHookClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/appHookClient')>()),
   callAppHook: async (_inst: any, action: string, method: string, body: any, timeout: number) => {

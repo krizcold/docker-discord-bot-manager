@@ -531,6 +531,90 @@ describe('NM86 the image pass', () => {
     expect(log.mock.calls.filter(c => String(c[0]).startsWith('[Images] The images of earlier builds were not checked ('))).toHaveLength(1);
     log.mockRestore();
   }, 40_000);
+
+  const STAMPED = '2026-01-01T00-00-00-000Z';
+  const OLD = `b1-b1-app:${STAMPED}`;
+  /** A restart that succeeds: where its docker calls begin, and what it wrote about images in the bot's log. */
+  const restartLogged = async () => {
+    const log = vi.spyOn(containerManager.getBotLogCollector('b1'), 'addLog');
+    const from = fake.calls.length;
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    const lines = log.mock.calls.filter(c => String(c[0]).startsWith('[Images]')).map(c => [c[0], c[1]]);
+    log.mockRestore();
+    return { from, lines };
+  };
+
+  it.each([`keep/b1-b1-app:${STAMPED}`, `registry.local:5000/b1-b1-app:${STAMPED}`, `b1-b1-app:${STAMPED}-good`, `mybot-custom:${STAMPED}`])('an image with a build\'s stamp in a name the manager did not give stays: %s', async (name) => {
+    await runningBot(false);
+    extra(name);
+    const { from, lines } = await restartLogged();
+    expect(fake.images[name]).toBeDefined();
+    expect(removed(from)).toEqual([]);
+    expect(lines).toEqual([]);
+  }, 40_000);
+
+  it('a removed image is named in the console and in the bot\'s log', async () => {
+    await runningBot(false);
+    extra(OLD);
+    const out = vi.spyOn(console, 'log');
+    const { lines } = await restartLogged();
+    const printed = out.mock.calls.map(c => c[0]);
+    out.mockRestore();
+    expect(lines).toEqual([[`[Images] Removed the image ${OLD} of an earlier build`, 'info']]);
+    expect(printed).toContain(`[ContainerManager] b1: Removed the image ${OLD} of an earlier build`);
+  }, 40_000);
+
+  it.each([
+    ['the list of the images', () => { fake.silent = ['images']; }],
+    ['the image without a stamp', () => { fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'image' && args[args.length - 1] === 'b1-b1:latest' ? { code: 1, out: '', err: 'Cannot connect to the Docker daemon' } : undefined); }],
+  ])('removes nothing and says docker did not list them when docker gives no answer about %s', async (_what, arrange) => {
+    await runningBot(false);
+    extra(OLD);
+    arrange();
+    const { from, lines } = await restartLogged();
+    expect(removed(from)).toEqual([]);
+    expect(lines).toEqual([['[Images] The images of earlier builds were not checked (docker did not list them); the next start tries again', 'warning']]);
+  }, 40_000);
+
+  it.each([['is empty', ''], ['has services without a value', 'services:\n'], ['has a text as its services', 'services: none\n']])('removes nothing and names the compose file that %s', async (_what, body) => {
+    h.mode = 'casaos';
+    await runningBot(false);
+    extra(OLD);
+    fs.writeFileSync(botCompose(), body);
+    const { from, lines } = await restartLogged();
+    expect(removed(from)).toEqual([]);
+    expect(lines).toEqual([[`[Images] The images of earlier builds were not checked (${botCompose()} names no services); the next start tries again`, 'warning']]);
+  }, 40_000);
+
+  it('removes nothing and says nothing when no compose file is left at the end of the start', async () => {
+    await runningBot(false);
+    extra(OLD);
+    fake.onUp = () => fs.rmSync(botCompose(), { force: true });
+    const { from, lines } = await restartLogged();
+    expect(fs.existsSync(botCompose())).toBe(false);
+    expect(removed(from)).toEqual([]);
+    expect(fake.images[OLD]).toBeDefined();
+    expect(lines).toEqual([]);
+  }, 40_000);
+
+  it('a compose service without a body does not keep the image of an earlier build', async () => {
+    h.mode = 'casaos';
+    await runningBot(false);
+    extra(OLD);
+    fs.writeFileSync(botCompose(), 'services:\n  side:\n');
+    const { from, lines } = await restartLogged();
+    expect(removed(from)).toEqual([`rmi ${OLD}`]);
+    expect(lines).toEqual([[`[Images] Removed the image ${OLD} of an earlier build`, 'info']]);
+    expect(builtImages()).toEqual([services().app.image]);
+  }, 40_000);
+
+  it('an image docker refuses to remove without a text is logged with no reason given', async () => {
+    await runningBot(false);
+    extra(OLD);
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'rmi' ? { code: 1, out: '', err: '\n' } : undefined);
+    const { lines } = await restartLogged();
+    expect(lines).toEqual([[`[Images] Docker did not remove the image ${OLD} of an earlier build (no reason given); the next start tries again`, 'warning']]);
+  }, 40_000);
 });
 
 describe('NM86 Delete', () => {
@@ -565,5 +649,46 @@ describe('NM86 Delete', () => {
     fake.silent = ['images'];
     await expect(containerManager.deleteBot('b1', true, true)).rejects.toThrow('unverifiable, docker did not answer');
     expect(stored()).toBeDefined();
+  }, 40_000);
+
+  /** Docker's answer for the seed helpers Delete looks for by name: none is there. */
+  const noHelpers = (args: string[]) => (args[0] === 'inspect' && args.length === 2 ? { code: 1, out: '', err: `Error: No such object: ${args[1]}` } : undefined);
+  const refusal = () => containerManager.deleteBot('b1', true, true).then(() => null, (e: Error) => e.message);
+
+  it('the console names each image Delete removes', async () => {
+    await runningBot();
+    await containerManager.buildBot('b1');
+    const names = builtImages();
+    expect(names).toHaveLength(2);
+    const out = vi.spyOn(console, 'log');
+    expect(await containerManager.deleteBot('b1', true, true)).toBe(true);
+    const lines = out.mock.calls.map(c => String(c[0]));
+    out.mockRestore();
+    expect(lines.filter(l => l.startsWith('[ContainerManager] Removing image ')).sort()).toEqual(names.map(n => `[ContainerManager] Removing image ${n}...`).sort());
+  }, 40_000);
+
+  it('an image docker refused to remove is named as still present, with docker\'s reason as the step error', async () => {
+    await runningBot();
+    await containerManager.buildBot('b1');
+    const image = services().app.image;
+    fake.containers.stray = { ...fake.containers['b1-app-1'], project: 'elsewhere', image, imageId: fake.images[image].id };
+    fake.extra = (_cmd, args) => noHelpers(args);
+    expect(await refusal()).toBe(`Bot b1 uninstall incomplete - still present: image ${image}\nStep errors:\n  - image ${image}: Error response from daemon: conflict: unable to remove repository reference "${image}" (must force) - container stray is using its referenced image`);
+  }, 40_000);
+
+  it('an image docker refused to remove without a text has "docker rmi reported failure" as its step error', async () => {
+    await runningBot();
+    const image = services().app.image;
+    fake.extra = (_cmd, args) => (args[0] === 'rmi' ? { code: 1, out: '', err: '\n' } : noHelpers(args));
+    expect(await refusal()).toBe(`Bot b1 uninstall incomplete - still present: image ${image}\nStep errors:\n  - image ${image}: docker rmi reported failure`);
+  }, 40_000);
+
+  it('says docker did not list the images, and asks it to remove none, while docker cannot list them', async () => {
+    await runningBot();
+    fake.silent = ['images'];
+    fake.extra = (_cmd, args) => noHelpers(args);
+    const from = fake.calls.length;
+    expect(await refusal()).toBe('Bot b1 uninstall incomplete - still present: the images built for this bot (unverifiable, docker did not answer)\nStep errors:\n  - images: docker did not list the images built for this bot');
+    expect(removed(from)).toEqual([]);
   }, 40_000);
 });

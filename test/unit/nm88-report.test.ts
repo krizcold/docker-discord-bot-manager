@@ -259,6 +259,19 @@ describe('NM88: what the manager keeps', () => {
     expect(containerManager.getBot('re')!.status).toBe('error');
     expect(current('re')).toBeNull();
   });
+
+  it('2. a Stop drops the report, and the answer for the bot carries none', async () => {
+    const file = path.join(h.dir, 'instances.json');
+    const registry = JSON.parse(fs.readFileSync(file, 'utf8'));
+    registry.instances.re.status = 'running';
+    fs.writeFileSync(file, JSON.stringify(registry, null, 2));
+    recordReport('re', 'online');
+    expect(current('re')).toMatchObject({ state: 'online' });
+    expect(await containerManager.stopBot('re')).toMatchObject({ success: true });
+    expect(containerManager.getBot('re')!.status).toBe('stopped');
+    expect(current('re')).toBeNull();
+    expect((await call(local, 'GET', '/api/bots/re')).body.bot).not.toHaveProperty('report');
+  });
 });
 
 describe('NM88: waitForReport', () => {

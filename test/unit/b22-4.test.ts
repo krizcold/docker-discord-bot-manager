@@ -65,6 +65,7 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
+import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 
 const botDir = path.join(h.dir, 'bots', 'b1');
@@ -175,6 +176,23 @@ describe('B22-4 an update or restart cut short keeps its restart obligation', ()
     expect(res.success).toBe(true);
     expect(stored().lane).toMatchObject({ op: 'build', wasRunning: true, ended: true });
     expect(stored().lane.interrupted).toBeUndefined();
+  });
+  it('a Build whose end cannot be recorded says so in its answer and in the log', async () => {
+    seed({ status: 'error', lane: { op: 'restart', wasRunning: true, startedAt: '2026-10-24T00:00:00.000Z', interrupted: true } });
+    const write = storeFile.writeFileAtomic;
+    const refused = vi.spyOn(storeFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && JSON.parse(String(data)).instances.b1.lane?.ended) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await containerManager.buildBot('b1');
+    const lines = error.mock.calls.map(c => c[0]);
+    refused.mockRestore();
+    error.mockRestore();
+    expect(res).toEqual({ success: true, warning: 'the end of the build could not be recorded: ENOSPC' });
+    expect(lines).toContain('[ContainerManager] b1: the end of the build could not be recorded: ENOSPC');
+    expect(stored().lane).toMatchObject({ op: 'build', wasRunning: true });
+    expect(stored().lane.ended).toBeUndefined();
   });
 });
 

@@ -501,6 +501,61 @@ describe('m4 the layout at 80 and 100 columns', () => {
     });
   }
 
+  // The frame without its border: the body up to the empty notice line, and the key bar's lines.
+  const parts = (frame: string) => {
+    const lines = frame.split('\n').slice(1, -1).map((l) => l.replace(/^\| /, '').replace(/\s*\|$/, ''));
+    const bar = lines.findIndex((l) => /^(Up\/Down|B Back up now)/.test(l));
+    return { body: lines.slice(0, bar - 1), keys: lines.slice(bar) };
+  };
+  const resize = async (v: Awaited<ReturnType<typeof start>>, columns: number, rows: number) => {
+    (v.stdout as unknown as { rows: number }).rows = rows;
+    Object.defineProperty(v.stdout, 'columns', { value: columns, configurable: true });
+    v.stdout.emit('resize');
+    await tick(50);
+  };
+  const whole = async (v: Awaited<ReturnType<typeof start>>, columns: number) => {
+    await resize(v, columns, 200);
+    const { body, keys } = parts(v.frame());
+    while (body[body.length - 1] === '') body.pop();
+    return { all: body, keys };
+  };
+
+  for (const [name, down, up] of [['Down and Up', DOWN, '\u001B[A'], ['PgDn and PgUp', '\u001B[6~', '\u001B[5~']]) {
+    it(`${name} reach the last and the first line under a key bar of more than one line, and count no further`, async () => {
+      const v = await openDb(mainRoutes(fake()).on('GET', `${B}/fleet-backups`, backupsBody([])), { columns: 80 });
+      await v.until('Move This database is the main');
+      const { all } = await whole(v, 80);
+      await resize(v, 80, 20);
+      const room = parts(v.frame()).body.length;
+      expect(parts(v.frame()).keys.length).toBeGreaterThan(1);
+      expect(all.length).toBeGreaterThan(room + 2);
+      await v.press(...Array(all.length).fill(down));
+      expect(parts(v.frame()).body).toEqual(all.slice(-room));
+      await v.press(up);
+      expect(parts(v.frame()).body).not.toEqual(all.slice(-room));
+      await v.press(...Array(all.length).fill(up));
+      expect(parts(v.frame()).body).toEqual(all.slice(0, room));
+      await v.press(down);
+      expect(parts(v.frame()).body).not.toEqual(all.slice(0, room));
+    });
+  }
+
+  it('reaches the last line when the scroll keys themselves add a line to the key bar', async () => {
+    const v = await openDb(mainRoutes(fake()).on('GET', `${B}/fleet-backups`, backupsBody([])), { columns: 80 });
+    await v.until('Move This database is the main');
+    let grew = 0;
+    for (let columns = 60; columns <= 120; columns += 4) {
+      const { all, keys } = await whole(v, columns);
+      // One line less than the list needs under the key bar without its scroll keys.
+      await resize(v, columns, all.length - 1 + (keys.length - 1) + 5);
+      await v.press(...Array(4).fill(DOWN));
+      const shown = parts(v.frame());
+      if (shown.keys.length > keys.length) grew++;
+      expect(shown.body[shown.body.length - 1], `${columns} columns`).toBe(all[all.length - 1]);
+    }
+    expect(grew).toBeGreaterThan(0);
+  });
+
   it('wraps the copy layout inside 80 columns', async () => {
     const f = fake()
       .on('GET', '/api/bots', botList([copyBot()]))

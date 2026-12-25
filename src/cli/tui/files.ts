@@ -40,7 +40,7 @@ export type FilesExit = { quit: true } | { leave: true } | undefined;
 type FilesKey = FieldKey & DialogKey & { escape?: boolean; return?: boolean };
 
 const READ_LIMIT_MS = 15_000;
-// The route waits up to 10 s for docker ps (dockerClient.ts:782) before its 503.
+// The route waits up to 10 s for docker ps before its 503.
 const CONTAINERS_LIMIT_MS = 20_000;
 
 export const HOST = 'host';
@@ -69,8 +69,8 @@ export function parentPath(p: string): string {
 const inside = (path: string, base: string): boolean => path === base || path.startsWith(`${base.replace(/\/+$/, '')}/`);
 
 /**
- * Where the host place's folder is on the host, by hostBotDirFor's rule (containerManager.ts:118) for docker mode, and
- * the AppData folder itself in CasaOS mode (terminal.ts:103). Null when the base is not known yet.
+ * Where the host place's folder is on the host, by hostBotDirFor's rule for docker mode, and
+ * the AppData folder itself in CasaOS mode. Null when the base is not known yet.
  */
 export function hostFolderLine(root: string | null, botId: string, base: string | null, path: string): string | null {
   if (base === null || !inside(path, base)) return null;
@@ -589,7 +589,7 @@ export class FilesScreen {
     const r = await this.guarded(`Creating the ${what} ${full} in ${place}.`, true, () =>
       (folder ? fsMkdir : fsCreate)(this.client, this.botId, where.scope, full));
     if (!r) return;
-    // mkdir answers success whether it made the folder or found it there (terminal.ts:600, :1233); create is O_EXCL (:1089).
+    // mkdir answers success whether it made the folder or found it there (fsMkdir); create is O_EXCL (fsCreate).
     if (r.ok === true) this.outcome(folder ? `The folder ${full} is there now` : `Created ${full}`);
     else if (r.ok === false) this.outcome(r.text);
     else this.outcome(r.ok === 'unsure'

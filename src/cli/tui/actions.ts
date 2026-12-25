@@ -446,7 +446,7 @@ export function joinOutcome(r: Outcome<CopyAnswer>): Said {
   return { ok: true, text: r.value.message || 'Joined the main' };
 }
 
-/** An answer after a join with a code carries the join's message (bots.ts:1987 to :1998); the join happened, so it is said first. */
+/** An answer after a join with a code carries the join's message; the join happened, so it is said first. */
 export function joinedFirst(joinMessage: string | undefined, text: string): string {
   return joinMessage ? `${joinMessage} The copy was not started: ${text}` : text;
 }
@@ -493,12 +493,12 @@ export function retireOutcome(r: Outcome<CopyAnswer>): Said {
 /** The lanes of part 4 by op name. */
 export type LaneOp = 'hand-over' | 'cancel' | 'take-over' | 'keep' | 'receive' | 'stop' | 'push' | 'move' | 'run-again';
 
-// SWITCH_TIMING (fleetSwitch.ts:31 to :44) plus a Running order's hook wait of 120 s: how long an accepted hand-over or
+// SWITCH_TIMING plus a Running order's hook wait of 120 s: how long an accepted hand-over or
 // take-over is waited for.
 export const LANE_LIMIT_MS = 20 * 60_000;
 
-// How long an accepted push is waited for: NM20's timed steps after the push is accepted (fleetMove.ts NM20:670 to :748,
-// MOVE_TIMING NM20:33: two pushMs of 30 min, three verifyMs of 10 min, five clientMs of 1 min, about 95 min) plus the
+// How long an accepted push is waited for: NM20's timed steps after the push is accepted (pushMain,
+// MOVE_TIMING: two pushMs of 30 min, three verifyMs of 10 min, five clientMs of 1 min, about 95 min) plus the
 // bot's stop, rounded up.
 export const PUSH_LIMIT_MS = 110 * 60_000;
 
@@ -534,8 +534,7 @@ export function laneOutcome(op: LaneOp, r: LaneResult): Said {
 /** What another key on a lane's route question says: the question was not confirmed, so nothing was sent again. */
 export const LANE_NOT_CONFIRMED: Record<LaneOp, string> = {
   'hand-over': 'Cancelled: the main was not handed over.',
-  // The last cancel question comes after the route started this database and deleted the hand-over row (fleetSwitch.ts
-  // NM20:774 to :786).
+  // The last cancel question comes after the route started this database and deleted the hand-over row (cancelMove).
   cancel: 'Not confirmed: the cancel did not finish; the Move lines show what stands.',
   'take-over': 'Cancelled: this copy was not made the main.',
   keep: 'Cancelled: nothing was changed.',
@@ -580,7 +579,7 @@ export const receiveQuestion = (safetyDump: string | null, takeBack?: string, un
   ]
   : ["Replace this machine's database with one pushed from another machine?", 'The bot must be Off; a dump of this database is kept first.'];
 
-// cancelMove (fleetSwitch.ts NM20:740 to :800): what the cancel does for each kind of move, before the route's own question.
+// cancelMove: what the cancel does for each kind of move, before the route's own question.
 export function cancelQuestion(mode: string, machine: string, file: string, phase = '', noAddress = false): { lines: string[]; yes: string } {
   const after = 'Afterwards choose Running on the State screen, then press Start if the bot is still stopped.';
   if (mode === 'stream' && noAddress) {
@@ -601,7 +600,7 @@ export function cancelQuestion(mode: string, machine: string, file: string, phas
       yes: 'Y Cancel the hand-over',
     };
   }
-  // pushMain records phase done once the push finished (fleetMove.ts NM20:621 to :622); cancelMove then refuses (fleetSwitch.ts NM20:750).
+  // pushMain records phase done once the push finished; cancelMove then refuses.
   if (mode === 'push' && phase === 'done') {
     return {
       lines: [
@@ -629,13 +628,13 @@ export function cancelQuestion(mode: string, machine: string, file: string, phas
   };
 }
 
-// stopReceiving (fleetMove.ts NM20:377 to :404).
+// stopReceiving.
 export const stopReceiveQuestion = (name: string, safetyDump: string) => [
   `Stop receiving a main for ${name}?`,
   `The receive login is removed, so the move code no longer works. If a push into this database already finished, this database is the main from then on. If a push replaced it without finishing, the bot cannot run on it until you restore the dump${safetyDump ? ` ${safetyDump}` : ''} taken before receiving, or press Receive again.`,
 ];
 
-// Plan section 9.5: Receive again while receiving makes a new login without a new dump (fleetMove.ts:201 to :215).
+// Plan section 9.5: Receive again while receiving makes a new login without a new dump (receiveMain).
 export const newCodeQuestion = (name: string) => [
   `Make a new move code for ${name}?`,
   "The code shown before stops working: its login's password changes. No new dump is taken.",

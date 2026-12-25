@@ -177,7 +177,7 @@ export function joinUpdate(session: Session, v: ManagerVersion | null): ManagerF
 }
 
 /**
- * One manager update followed from the terminal: the /ws frames of its opId (manager.ts:60 to :78) and, every
+ * One manager update followed from the terminal: the /ws frames of its opId and, every
  * pollMs, GET /version, read by `judge`. It lives in the
  * Session, so Esc and a reopened screen keep it.
  */
@@ -215,7 +215,7 @@ export class ManagerFollow {
     return failed;
   }
 
-  /** U's Y: /ws first, then one POST (commands.ts:111 to :131); nothing is sent when /ws does not open. */
+  /** U's Y: /ws first, then one POST; nothing is sent when /ws does not open. */
   async update(): Promise<void> {
     this.sending = true;
     this.add('Starting update...');
@@ -256,7 +256,7 @@ export class ManagerFollow {
     this.finish(false, UPDATE_NOT_CHANGED, 'Update not started', 'Manager update not started');
   }
 
-  /** Follows an update that is already running; its opId is the record's while it runs (selfUpdate.ts:509). */
+  /** Follows an update that is already running; its opId is the record's while it runs. */
   async join(v: ManagerVersion | null): Promise<void> {
     const lu = v?.lastUpdate;
     if (lu && FOLLOWED.includes(str(lu.state)) && str(lu.opId)) this.opId = str(lu.opId);
@@ -310,7 +310,7 @@ export class ManagerFollow {
     } else if (type === 'manager:update-complete') {
       const state = str(d.state);
       const message = str(d.message);
-      // The route sends a failed outcome on this event too (selfUpdate.ts:535, manager.ts:72).
+      // The route sends a failed outcome on this event too (POST /api/manager/update).
       if (state === 'applied') this.finish(true, message || 'Update applied.', 'Bot Manager updated', 'Bot Manager updated');
       else if (state === 'failed') this.finish(false, message || 'The update did not finish.', 'Update did not apply', 'Manager update did not apply');
       else this.finish(true, message || 'Nothing to apply.', 'Nothing to apply', 'Bot Manager: nothing to apply');
@@ -457,6 +457,8 @@ export class ManagerScreen {
   stage: Stage = 'main';
   pick = 0;
   scroll = 0;
+  /** The top of the update view as last drawn. */
+  private scrollTop = 0;
   private dialog: Dialog | null = null;
   private closed = false;
   private settingMode: DeploymentModeName | null = null;
@@ -560,7 +562,7 @@ export class ManagerScreen {
 
   private canMode(): boolean {
     const d = this.session.manager.deployment;
-    // A failed read shows no mode as current; a forced mode still answers 409 (detector.ts:170).
+    // A failed read shows no mode as current; a forced mode still answers 409.
     return !d.reading && (d.value ? d.value.forcedByEnv !== true : d.error !== null) && !this.session.deploymentBusy;
   }
 
@@ -636,8 +638,8 @@ export class ManagerScreen {
     }
     if (k === 'q') return { quit: true };
     if (this.stage === 'update') {
-      if (key.upArrow) this.scroll++;
-      else if (key.downArrow) this.scroll = Math.max(0, this.scroll - 1);
+      if (key.upArrow) this.scroll = Math.min(this.scroll + 1, this.scrollTop);
+      else if (key.downArrow) this.scroll = Math.max(0, Math.min(this.scroll, this.scrollTop) - 1);
       else if (key.end) this.scroll = 0;
       else if (key.escape) {
         this.stage = 'main';
@@ -706,7 +708,9 @@ export class ManagerScreen {
       const head = [...wrap(f.title, width), ''];
       const lines = f.lines.flatMap((l) => (l ? wrap(l, width) : ['']));
       const foot = f.end ? [] : ['', ...wrap(f.sending ? 'Waiting for the manager to answer the update request.' : 'The update runs on if you leave this view.', width)];
-      const win = scrollWindow(lines, Math.max(room - head.length - foot.length - tail.length, 1), this.scroll);
+      const space = Math.max(room - head.length - foot.length - tail.length, 1);
+      this.scrollTop = Math.max(lines.length - space, 0);
+      const win = scrollWindow(lines, space, this.scroll);
       return { body: [...head, ...win, ...foot, ...tail], keys: 'Up/Down Scroll  End Follow  Esc Back  Q Quit', notice: shown };
     }
     if (this.stage === 'setting-mode') {

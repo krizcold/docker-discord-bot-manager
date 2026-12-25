@@ -342,6 +342,20 @@ describe('m6 manager: the update view', () => {
     expect(text).not.toContain('not ours');
   });
 
+  it('NM146 Up stops counting at the top, so the first Down moves the view', async () => {
+    const f = routes();
+    const v = await accepted1(f, { rows: 24 });
+    for (let i = 1; i <= 25; i++) f.emit('manager:log', { opId: 'op-1', line: `row ${i}.`, level: 'info' });
+    await v.until('row 25.');
+    for (let i = 0; i < 40; i++) await v.press('\u001B[A');
+    expect(flat(v.frame())).toContain('row 2.');
+    const top = v.frame();
+    await v.press(DOWN);
+    expect(v.frame()).not.toBe(top);
+    await v.press('\u001B[A');
+    expect(v.frame()).toBe(top);
+  });
+
   it('update-complete applied, update-complete failed and update-failed end it with their toast and line', async () => {
     const cases: Array<[string, Record<string, unknown>, string, string]> = [
       ['manager:update-complete', { state: 'applied', message: 'Update applied without a manager restart.' }, 'Bot Manager updated', 'Update applied without a manager restart.'],

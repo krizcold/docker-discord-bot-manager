@@ -100,13 +100,22 @@ describe('NM86: the Last update field', () => {
   };
   const held = { state: 'unknown' };
 
-  it('U asks on a running bot with changes it may still hold, and says whether the new version is started', async () => {
-    for (const [state, note] of [
-      ['maintenance', 'The bot stays online while the new version is built, then goes offline while it starts.'],
-      ['off', 'The new version is built; the bot is not started.'],
-    ]) {
-      const { flat, posts } = await pressU({ maintenance: { state, settled: false, held } });
-      expect(flat).toContain(`Update mybot? ${note} The manager can't confirm the bot saved the changes it holds.`);
+  it('U asks on a running bot with changes it may still hold, and says whether the new version is started and what is dropped', async () => {
+    const unknown = "The manager can't confirm the bot saved the changes it holds.";
+    const off = 'The new version is built but not started, because the bot is Off.';
+    const kept = 'The update does not stop or replace the bot that still runs, so the update itself drops nothing.';
+    const retry = 'Off is not confirmed, so the manager keeps trying to stop the bot, and that stop drops';
+    for (const [maintenance, text] of [
+      [{ state: 'maintenance', settled: false, held }, `The bot stays online while the new version is built, then goes offline while it starts. ${unknown} An update recreates the bot and drops any it still holds. Update anyway?`],
+      [{ state: 'off', settled: false, held }, `${off} ${unknown} ${kept} ${retry} any it still holds.`],
+      [{ state: 'off', settled: false, held: { state: 'no', guilds: 2, files: 1 } }, `${off} The bot reports changes it could not save: 2 guild(s), 1 file(s). ${kept} ${retry} those changes.`],
+      [{ state: 'off', settled: true, held }, `${off} ${unknown} ${kept}`],
+    ] as const) {
+      const { flat, posts } = await pressU({ maintenance });
+      expect(flat).toContain(`Update mybot? ${text}`);
+      expect(flat.includes('An update recreates the bot')).toBe(maintenance.state === 'maintenance');
+      expect(flat.includes('Off is not confirmed')).toBe(maintenance.state === 'off' && !maintenance.settled);
+      expect(flat).not.toContain('keeps running');
       expect(posts).toEqual([]);
     }
   });

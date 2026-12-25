@@ -527,6 +527,35 @@ describe('NM142 the action screen at 80 columns', () => {
     s.close();
   });
 
+  it('NM146 Up while the log has no line yet does not count, so the log opens at its newest lines', async () => {
+    const s = await screen({ result: { ok: false, text: 'Could not start mybot: x' }, progress: { lines: [], end: null } });
+    for (let i = 0; i < 5; i++) await s.press(UP);
+    await s.update({ progress: { lines: Array.from({ length: 40 }, (_, i) => `line ${i + 1}`), end: null } });
+    expect(s.body()).toContain('line 40');
+    s.close();
+  });
+
+  it('NM146 a long result scrolled up without a log goes back to the end when the log begins', async () => {
+    const s = await screen({ result: { ok: false, text: `Could not start mybot: ${words(200, 'reason')}` }, progress: null });
+    for (let i = 0; i < 3; i++) await s.press(UP);
+    expect(s.flat()).not.toContain('reason200');
+    await s.update({ progress: { lines: ['line 1'], end: null } });
+    expect(s.flat()).toContain('reason200');
+    await s.press(UP);
+    await s.update({ progress: { lines: ['line 1', 'line 2'], end: null } });
+    expect(s.flat()).not.toContain('reason200');
+    s.close();
+  });
+
+  it('NM146 Up stops counting at the top, so the first Down moves the view', async () => {
+    const s = await screen({ result: { ok: true, text: 'Started mybot.' }, progress: { lines: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`), end: null } });
+    for (let i = 0; i < 30; i++) await s.press(UP);
+    expect(s.body()[2]).toBe('line 1');
+    await s.press('\u001B[B');
+    expect(s.body()[2]).toBe('line 2');
+    s.close();
+  });
+
   it('offers no scroll keys for a short result with no log', async () => {
     const s = await screen({ result: { ok: false, text: 'Could not start mybot: x' }, progress: null });
     expect(s.flat()).toContain('Esc Back Q Quit');

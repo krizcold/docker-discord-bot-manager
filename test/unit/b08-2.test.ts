@@ -35,7 +35,6 @@ vi.mock('simple-git', async () => {
       },
       status: async () => ({ behind: h.head === h.remote ? 0 : 1, ahead: 0, files: [] }),
       revparse: async (args: string[]) => (args[0] === 'HEAD' ? h.head : args[0].includes('origin/') ? h.remote : 'main'),
-      log: async () => ({ latest: { hash: h.head, message: 'm', date: 'd' } }),
       raw: async (args: string[]) => { if (args[0] === 'reset') h.head = h.remote; return ''; },
     };
     return client;
@@ -129,7 +128,7 @@ describe('NM92: a fetch that brings nothing new', () => {
     expect(await sourceManager.readSourceHead(id)).toBe('d'.repeat(40));
     expect(sourceManager.getSource(id)!.lastCommitHash).toBe(recorded);
     expect(await sourceManager.fetchSource(id)).toEqual({ hasUpdates: false, behindBy: 0 });
-    expect(sourceManager.getSource(id)).toMatchObject({ lastCommitHash: 'd'.repeat(40), lastCommitMessage: 'm', lastCommitDate: 'd', composeName: 'moved' });
+    expect(sourceManager.getSource(id)).toMatchObject({ lastCommitHash: 'd'.repeat(40), composeName: 'moved' });
     expect(fs.readFileSync(copied(id), 'utf-8')).toContain('name: moved');
   });
 

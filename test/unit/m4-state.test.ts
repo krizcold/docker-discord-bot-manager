@@ -138,7 +138,7 @@ describe('m4 the State screen: reading', () => {
     await v.until("The bot reports changes it could not save: 2 guild(s), 1 file(s). Its log names them. The bot's note: guild 7 failed");
     await v.until('( ) Running The bot runs normally.');
     await v.until('> (*) Maintenance The bot stays online and answers every command with the message below');
-    await v.until("( ) Off The bot is stopped. Its database keeps running for backups and copies, with the bot's login blocked.");
+    await v.until("( ) Off The bot is stopped. The manager also tries to block the bot's login in its database, and to keep the database running for backups and copies.");
     await v.until("The manager blocks the bot's database login and closes its open connections");
     await v.until('Maintenance message [Back at noon');
     await v.until('12 / 1500');

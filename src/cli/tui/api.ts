@@ -136,7 +136,7 @@ export type CutOpView = { op?: string; startedAt?: string; unknown?: undefined }
 
 export type WebAuthMode = 'auto' | 'managed' | 'public';
 
-/** The bot's last answer about the changes it holds (src/types/index.ts:399). */
+/** The bot's last answer about the changes it holds (src/types/index.ts MaintenanceHeld). */
 export interface Held {
   state?: string;
   guilds?: number;
@@ -144,7 +144,7 @@ export interface Held {
   note?: string;
 }
 
-/** An open migration record (src/types/index.ts:419), as the list route and GET migrate carry it. */
+/** An open migration record (src/types/index.ts MigrateRecord), as the list route and GET migrate carry it. */
 export interface MigrateRecordView {
   to?: string;
   phase?: string;
@@ -152,7 +152,7 @@ export interface MigrateRecordView {
   openedAt?: string | number;
 }
 
-/** The last migration's outcome (src/types/index.ts:447). */
+/** The last migration's outcome (src/types/index.ts MigrateLast). */
 export interface MigrateLastView {
   to?: string;
   outcome?: string;
@@ -181,7 +181,7 @@ export interface BackupTest {
   rows?: number;
 }
 
-/** One family of fleetBackupStatus (src/instance/fleetBackup.ts:1535). */
+/** One family of fleetBackupStatus. */
 export interface BackupFamilyStatus {
   family?: 'main' | 'copy';
   enabled?: boolean;
@@ -200,7 +200,7 @@ export interface BackupFamilyStatus {
   down?: { since: number; error: string | null } | null;
 }
 
-/** fleetBackupStatus (src/instance/fleetBackup.ts:1549), carried by every bot of the list. */
+/** fleetBackupStatus, carried by every bot of the list. */
 export interface FleetBackupStatus {
   enabled?: boolean;
   hour?: number;
@@ -211,7 +211,7 @@ export interface FleetBackupStatus {
   copy?: BackupFamilyStatus | null;
 }
 
-/** The switch records of a bot's fleetDb as the list route sends them (src/types/index.ts:61 to 66). */
+/** The switch records of a bot's fleetDb as the list route sends them (src/types/index.ts FleetDbRecord). */
 export interface FleetDbView {
   replication?: { publicHost?: string; hostPort?: number } | null;
   handover?: { mode?: string; phase?: string; machine?: string; host?: string; hasCode?: boolean; at?: string; lastCheck?: string; file?: string } | null;
@@ -275,10 +275,10 @@ export async function listBots(client: Client): Promise<Bot[]> {
   return (await readBotList(client)).bots;
 }
 
-/** The manager's BOT_PORT_BIND now, as GET /api/bots reports it (bots.ts:258). */
+/** The manager's BOT_PORT_BIND now, as GET /api/bots reports it. */
 export interface PortBind { bind: string; loopback: boolean }
 
-/** GET /api/bots (bots.ts:153): the bots, the deployment mode when the manager could decide it (bots.ts:242), and BOT_PORT_BIND. */
+/** GET /api/bots: the bots, the deployment mode when the manager could decide it, and BOT_PORT_BIND. */
 export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploymentMode: string | null; portBind: PortBind | null; timeZone: string | null }> {
   let res: CliResponse;
   try {
@@ -578,7 +578,7 @@ const bare = (text: string): string => text.replace(/[.\s]+$/, '');
 const failed = (b: Body): boolean => b.success !== true;
 const bodyError = (b: Body, fallback: string): string => (typeof b.error === 'string' && b.error ? b.error : fallback);
 
-// The same route as `dbm bots containers` (bots.ts:928).
+// The same route as `dbm bots containers`.
 export async function readContainers(client: Client, botId: string, limitMs: number): Promise<Outcome<Container[]>> {
   const r = await call(client, 'GET', `/api/bots/${botId}/containers`, undefined, limitMs);
   if (r.ok !== true) return r;
@@ -604,8 +604,8 @@ export interface FsFile {
 }
 
 /**
- * A files route's answer. `unsure` is a write the route could not confirm: `unconfirmed` (terminal.ts:390), or a
- * container operation stopped at its bound (terminal.ts:1251, :1276), which carries no flag of its own.
+ * A files route's answer. `unsure` is a write the route could not confirm: `unconfirmed`, or a
+ * container operation stopped at its bound (fsDelete, fsRename), which carries no flag of its own.
  */
 export type FsAnswer<T> =
   | { ok: true; value: T }
@@ -626,7 +626,7 @@ function fsAnswer(r: Outcome<Body>, fallback: string): FsAnswer<Body> {
   return { ok: false, text: text || fallback, ...(b.exists === true ? { exists: true } : {}) };
 }
 
-/** GET /api/bots/:id/fs/list (bots.ts:1464, terminal.ts:1145). */
+/** GET /api/bots/:id/fs/list. */
 export async function fsList(client: Client, botId: string, target: string, path: string, limitMs: number): Promise<FsAnswer<FsListing>> {
   const r = fsAnswer(await call(client, 'GET', `/api/bots/${botId}/fs/list?${fsQuery(target, path)}`, undefined, limitMs), 'Failed to list');
   if (r.ok !== true) return r;
@@ -638,7 +638,7 @@ export async function fsList(client: Client, botId: string, target: string, path
   return { ok: true, value: { path: at, entries: rows } };
 }
 
-/** GET /api/bots/:id/fs/read (bots.ts:1473, terminal.ts:1164). */
+/** GET /api/bots/:id/fs/read. */
 export async function fsRead(client: Client, botId: string, target: string, path: string, limitMs: number): Promise<FsAnswer<FsFile>> {
   const r = fsAnswer(await call(client, 'GET', `/api/bots/${botId}/fs/read?${fsQuery(target, path)}`, undefined, limitMs), 'Cannot open file');
   if (r.ok !== true) return r;
@@ -647,36 +647,36 @@ export async function fsRead(client: Client, botId: string, target: string, path
   return { ok: true, value: { path: typeof at === 'string' ? at : path, body, eol: eol === 'crlf' ? 'crlf' : 'lf' } };
 }
 
-/** PUT /api/bots/:id/fs/write (bots.ts:1482, terminal.ts:1183). Writes have no time limit. */
+/** PUT /api/bots/:id/fs/write. Writes have no time limit. */
 export async function fsWrite(client: Client, botId: string, body: { target: string; path: string; body: string; eol: 'lf' | 'crlf' }): Promise<FsAnswer<Body>> {
   return fsAnswer(await call(client, 'PUT', `/api/bots/${botId}/fs/write`, body), 'Not saved');
 }
 
-/** POST /api/bots/:id/fs/create (bots.ts:1496, terminal.ts:1212). */
+/** POST /api/bots/:id/fs/create. */
 export async function fsCreate(client: Client, botId: string, target: string, path: string): Promise<FsAnswer<Body>> {
   return fsAnswer(await call(client, 'POST', `/api/bots/${botId}/fs/create`, { target, path }), 'Failed to create file');
 }
 
-/** POST /api/bots/:id/fs/mkdir (bots.ts:1507, terminal.ts:1226). */
+/** POST /api/bots/:id/fs/mkdir. */
 export async function fsMkdir(client: Client, botId: string, target: string, path: string): Promise<FsAnswer<Body>> {
   return fsAnswer(await call(client, 'POST', `/api/bots/${botId}/fs/mkdir`, { target, path }), 'Failed to create folder');
 }
 
-/** POST /api/bots/:id/fs/delete (bots.ts:1518, terminal.ts:1239): `removed` says whether anything was there. */
+/** POST /api/bots/:id/fs/delete: `removed` says whether anything was there. */
 export async function fsDelete(client: Client, botId: string, target: string, path: string): Promise<FsAnswer<{ removed: boolean }>> {
   const r = fsAnswer(await call(client, 'POST', `/api/bots/${botId}/fs/delete`, { target, path }), 'Failed to delete');
   if (r.ok !== true) return r;
   return { ok: true, value: { removed: r.value.removed === true } };
 }
 
-/** POST /api/bots/:id/fs/rename (bots.ts:1529, terminal.ts:1258): `overwrite` is sent only after the operator's own Y. */
+/** POST /api/bots/:id/fs/rename: `overwrite` is sent only after the operator's own Y. */
 export async function fsRename(client: Client, botId: string, body: { target: string; from: string; to: string; overwrite?: true }): Promise<FsAnswer<Body>> {
   return fsAnswer(await call(client, 'POST', `/api/bots/${botId}/fs/rename`, body), 'Failed to rename');
 }
 
 export type DeleteFlag = 'confirmPromoted' | 'confirmFleetData';
 
-/** The success body of DELETE /api/bots/:id (bots.ts:516 to :521). */
+/** The success body of DELETE /api/bots/:id. */
 export interface DeleteDone {
   vaulted: boolean;
   envDeleted: boolean;
@@ -694,8 +694,8 @@ export type DeleteAnswer =
   | { ok: null; text: string };
 
 /**
- * DELETE /api/bots/:id (bots.ts:390), as `dbm bots delete` sends it;
- * no time limit. A question (instanceRemovalRefusal, fleetReplica.ts:1283) names the one flag that answers it.
+ * DELETE /api/bots/:id, as `dbm bots delete` sends it;
+ * no time limit. A question (instanceRemovalRefusal) names the one flag that answers it.
  */
 export async function deleteBot(client: Client, botId: string, keepData: boolean, keepEnv: boolean, flags: DeleteFlag[]): Promise<DeleteAnswer> {
   const query = `keepData=${keepData}&keepEnv=${keepEnv}${flags.map((f) => `&${f}=true`).join('')}`;
@@ -722,7 +722,7 @@ export async function deleteBot(client: Client, botId: string, keepData: boolean
   };
 }
 
-/** PUT /api/bots/:id/web-auth (bots.ts:2298); no time limit. */
+/** PUT /api/bots/:id/web-auth; no time limit. */
 export async function setWebAuth(client: Client, botId: string, mode: WebAuthMode): Promise<Outcome<Body>> {
   const r = await call(client, 'PUT', `/api/bots/${encodeURIComponent(botId)}/web-auth`, { mode });
   if (r.ok !== true) return r;
@@ -730,7 +730,7 @@ export async function setWebAuth(client: Client, botId: string, mode: WebAuthMod
   return r;
 }
 
-/** The record of the last manager update (LastUpdate, selfUpdate.ts:42). */
+/** The record of the last manager update (LastUpdate). */
 export interface ManagerLastUpdate {
   opId?: string;
   state?: string;
@@ -739,7 +739,7 @@ export interface ManagerLastUpdate {
   at?: string;
 }
 
-/** GET /api/manager/version (manager.ts:17): ManagerVersion (selfUpdate.ts:55 to :73) with `success`. */
+/** GET /api/manager/version: ManagerVersion with `success`. */
 export interface ManagerVersion {
   supported?: boolean;
   bootId?: string;
@@ -757,7 +757,7 @@ export interface ManagerVersion {
   lastUpdate?: ManagerLastUpdate | null;
 }
 
-/** The route runs git fetch for up to 30 s (selfUpdate.ts:394); the read waits longer than that. */
+/** The route runs git fetch for up to 30 s; the read waits longer than that. */
 export const VERSION_READ_MS = 45_000;
 
 export function readManagerVersion(client: Client, limitMs: number): Read<ManagerVersion> {
@@ -793,12 +793,12 @@ export async function saveDbImages(client: Client, change: { enabled?: boolean; 
   return { kind: 'unsure', text: error || `HTTP ${status}` };
 }
 
-/** POST /api/manager/update (manager.ts:33): `{success, opId, message}` (:58), or a refusal, `inProgress` on a running update (:39, :54). No time limit. */
+/** POST /api/manager/update: `{success, opId, message}`, or a refusal, `inProgress` on a running update. No time limit. */
 export function postManagerUpdate(client: Client): Promise<Outcome<Body>> {
   return call(client, 'POST', '/api/manager/update');
 }
 
-/** /ws for the manager's update frames (manager.ts:60 to :78); `opened` settles with null once it is open, or the reason it did not open. */
+/** /ws for the manager's update frames; `opened` settles with null once it is open, or the reason it did not open. */
 export function openManagerStream(
   client: Client, onFrame: (type: string, data: Record<string, unknown>) => void, onLost: (reason: string) => void,
 ): { opened: Promise<string | null>; close: () => void } {
@@ -845,7 +845,7 @@ export function openManagerStream(
   };
 }
 
-/** GET /api/system/deployment (bots.ts:2469): getDeploymentInfo (detector.ts:198). */
+/** GET /api/system/deployment: getDeploymentInfo. */
 export interface DeploymentInfo {
   mode?: string;
   casaosAvailable?: boolean;
@@ -866,9 +866,9 @@ export type DeploymentAnswer =
 const NOT_SAVED = 'The deployment mode could not be saved';
 
 /**
- * PUT /api/system/deployment (bots.ts:2511); no time limit. Only the 409 of a forced mode (detector.ts:170) and the 500
- * that names an unsaved mode (bots.ts:2525) say nothing changed; every other refusal leaves the mode unknown. A saved
- * mode whose details could not be read answers success with a `warning` and no details (bots.ts:2530).
+ * PUT /api/system/deployment; no time limit. Only the 409 of a forced mode (DeploymentModeForcedError) and the 500
+ * that names an unsaved mode say nothing changed; every other refusal leaves the mode unknown. A saved
+ * mode whose details could not be read answers success with a `warning` and no details.
  */
 export async function setDeployment(client: Client, mode: 'casaos' | 'docker'): Promise<DeploymentAnswer> {
   const { status, outcome } = await send(client, 'PUT', '/api/system/deployment', { mode });
@@ -914,7 +914,7 @@ export async function fetchSource(client: Client, id: string): Promise<Outcome<F
   return { ok: true, value: r.value as FetchAnswer };
 }
 
-/** PUT /api/sources/:id (sources.ts:96): url and branch, or autoUpdate. */
+/** PUT /api/sources/:id: url and branch, or autoUpdate. */
 export async function updateSource(client: Client, id: string, body: { url?: string; branch?: string; autoUpdate?: boolean }, fallback: string): Promise<Outcome<Source>> {
   const r = await call(client, 'PUT', `/api/sources/${id}`, body);
   if (r.ok !== true) return r;
@@ -922,7 +922,7 @@ export async function updateSource(client: Client, id: string, body: { url?: str
   return { ok: true, value: r.value.source as Source };
 }
 
-/** DELETE /api/sources/:id (sources.ts:126). */
+/** DELETE /api/sources/:id. */
 export async function removeSource(client: Client, id: string): Promise<Outcome<true>> {
   const r = await call(client, 'DELETE', `/api/sources/${id}`);
   if (r.ok !== true) return r;
@@ -930,7 +930,7 @@ export async function removeSource(client: Client, id: string): Promise<Outcome<
   return { ok: true, value: true };
 }
 
-/** PUT /api/bots/:id/source (bots.ts:382). */
+/** PUT /api/bots/:id/source. */
 export async function setBotSource(client: Client, botId: string, sourceId: string): Promise<Outcome<true>> {
   const r = await call(client, 'PUT', `/api/bots/${botId}/source`, { sourceId });
   if (r.ok !== true) return r;
@@ -946,7 +946,7 @@ export interface AutoUpdateAnswer {
   message?: string;
 }
 
-/** PUT /api/bots/:id/auto-update (bots.ts:1646): enabled always, with the interval or the hour when one changes. */
+/** PUT /api/bots/:id/auto-update: enabled always, with the interval or the hour when one changes. */
 export async function setAutoUpdate(client: Client, botId: string, body: { enabled: boolean; interval?: number; hour?: number }, fallback: string): Promise<Outcome<AutoUpdateAnswer>> {
   const r = await call(client, 'PUT', `/api/bots/${botId}/auto-update`, body);
   if (r.ok !== true) return r;
@@ -1450,12 +1450,12 @@ export interface BackupEntry {
   rows?: number | null;
 }
 
-/** GET /api/bots/:id/fleet-backups (bots.ts:1722): the dumps newest first; removed is set for a removed bot's folder. */
+/** GET /api/bots/:id/fleet-backups: the dumps newest first; removed is set for a removed bot's folder. */
 export function readFleetBackups(client: Client, botId: string, limitMs: number): Read<{ backups?: BackupEntry[]; removed?: boolean }> {
   return read(client, `/api/bots/${botId}/fleet-backups`, limitMs);
 }
 
-/** GET /api/bots/fleet/orphan-backups (bots.ts:1704): dump folders whose bot was removed. */
+/** GET /api/bots/fleet/orphan-backups: dump folders whose bot was removed. */
 export function readOrphanBackups(client: Client, limitMs: number): Read<{ folders?: Array<{ id: string; dumps: number | null; folder: string }> }> {
   return read(client, '/api/bots/fleet/orphan-backups', limitMs);
 }
@@ -1471,7 +1471,7 @@ export interface MaintenanceInfo {
   held?: Held | null;
 }
 
-/** GET /api/bots/:id/maintenance (bots.ts:528), src/instance/maintenance.ts:734. */
+/** GET /api/bots/:id/maintenance. */
 export function readMaintenance(client: Client, botId: string, limitMs: number): Read<MaintenanceInfo> {
   return read(client, `/api/bots/${botId}/maintenance`, limitMs);
 }
@@ -1481,7 +1481,7 @@ export interface MemoryAnswer {
   sent?: { kind?: string; unknown?: boolean; error?: string };
 }
 
-/** GET /api/bots/:id/memory (bots.ts:1009), src/instance/memoryRoom.ts:23. */
+/** GET /api/bots/:id/memory. */
 export function readMemory(client: Client, botId: string, limitMs: number): Read<MemoryAnswer> {
   return read(client, `/api/bots/${botId}/memory`, limitMs);
 }
@@ -1490,7 +1490,7 @@ export interface ConnectionsAnswer {
   connections?: { state?: string; error?: string; machines?: number; count?: number; overlap?: boolean; max?: number; reserved?: number; allowed?: number };
 }
 
-/** GET /api/bots/:id/fleet-connections (bots.ts:1847), src/instance/fleetReplication.ts:1013. */
+/** GET /api/bots/:id/fleet-connections. */
 export function readConnections(client: Client, botId: string, limitMs: number): Read<ConnectionsAnswer> {
   return read(client, `/api/bots/${botId}/fleet-connections`, limitMs);
 }
@@ -1535,7 +1535,7 @@ export interface ReplicationStatus {
   probeError?: string;
 }
 
-/** GET /api/bots/:id/fleet-replication (bots.ts:1832), src/instance/fleetReplication.ts:751. */
+/** GET /api/bots/:id/fleet-replication. */
 export function readReplication(client: Client, botId: string, limitMs: number): Read<{ replication?: ReplicationStatus }> {
   return read(client, `/api/bots/${botId}/fleet-replication`, limitMs);
 }
@@ -1575,7 +1575,7 @@ export interface ReplicaAnswer {
   rebuild?: { kind?: string | null; text?: string | null; alerts?: Record<string, { outcome?: string | null }>; rebuilt?: string | null } | null;
 }
 
-/** GET /api/bots/:id/fleet-replica (bots.ts:1954), src/instance/fleetReplica.ts:417 and fleetCopyWatch.ts:381 and :406. */
+/** GET /api/bots/:id/fleet-replica. */
 export function readReplica(client: Client, botId: string, limitMs: number): Read<ReplicaAnswer> {
   return read(client, `/api/bots/${botId}/fleet-replica`, limitMs);
 }
@@ -1592,16 +1592,16 @@ export interface SwitchAnswer {
   /** Present while the peer check could not read its copies list or reach a peer (fleetSwitch.ts peerCheckView). */
   peerCheck?: { state?: 'unread' | 'failed'; text?: string };
   generation?: { machine?: string; generation?: number; since?: string | null; error?: string } | null;
-  /** streamingCopies (fleetSwitch.ts:1774): this main's copies and whether each streams now. */
+  /** streamingCopies: this main's copies and whether each streams now. */
   copies?: Array<{ slot?: string; machine?: string; streaming?: boolean }>;
 }
 
-/** GET /api/bots/:id/fleet-switch (bots.ts:2067), src/instance/fleetSwitch.ts:1652 and :1762. */
+/** GET /api/bots/:id/fleet-switch. */
 export function readSwitch(client: Client, botId: string, limitMs: number): Read<SwitchAnswer> {
   return read(client, `/api/bots/${botId}/fleet-switch`, limitMs);
 }
 
-/** How a lane route ended for the screen (laneRoute, bots.ts:2046 to :2064; startLane, fleetSwitch.ts:393). */
+/** How a lane route ended for the screen (laneRoute, startLane). */
 export type LaneResult =
   | { kind: 'no-stream'; text: string }
   | { kind: 'lost'; text: string }
@@ -1621,7 +1621,7 @@ export const lanePath = (botId: string, route: string): string => `/api/bots/${b
 
 /**
  * One lane route: /ws opens first, the request goes out, and an accepted lane is judged by the bot:switch frame that
- * carries the answer's opId (bots.ts:2040 to :2043). Frames that come before the answer are kept until it names the
+ * carries the answer's opId. Frames that come before the answer are kept until it names the
  * opId. The request has no time limit; the wait for the frame has `limitMs`.
  */
 export async function laneCall(
@@ -1722,68 +1722,68 @@ export async function laneCall(
   }
 }
 
-/** POST /api/bots/:id/fleet-reseed (bots.ts:2010): `{replaced: true}` answers rejoinComposed (fleetSwitch.ts:1498); a code goes to reseedStalePrimary (fleetReplica.ts:1426). No time limit. */
+/** POST /api/bots/:id/fleet-reseed: `{replaced: true}` answers rejoinComposed; a code goes to reseedStalePrimary. No time limit. */
 export function rejoinCopy(client: Client, botId: string, body: { replaced: true } | ProvisionBody): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-reseed`, body);
 }
 
-/** POST /api/bots/:id/fleet-replication (bots.ts:1919): enable or update with a host, or disable; no time limit. */
+/** POST /api/bots/:id/fleet-replication: enable or update with a host, or disable; no time limit. */
 export function setReplication(
   client: Client, botId: string, body: { enabled: true; publicHost: string; hostPort?: number; slotWalKeepMb?: number } | { enabled: false },
 ): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-replication`, body);
 }
 
-/** DELETE /api/bots/:id/fleet-replication/slots/:slot (bots.ts:1900), dropFleetSlot (fleetReplication.ts:915). */
+/** DELETE /api/bots/:id/fleet-replication/slots/:slot, dropFleetSlot. */
 export function dropReplicationSlot(client: Client, botId: string, slot: string): Promise<Outcome<Body>> {
   return call(client, 'DELETE', `/api/bots/${botId}/fleet-replication/slots/${encodeURIComponent(slot)}`);
 }
 
-/** DELETE /api/bots/:id/fleet-replication/logins/:login (bots.ts:1895), removeCopyLogin: confirm is sent true only after the server's question. */
+/** DELETE /api/bots/:id/fleet-replication/logins/:login, removeCopyLogin: confirm is sent true only after the server's question. */
 export function removeMachineLogin(client: Client, botId: string, login: string, confirm: boolean): Promise<Outcome<Body>> {
   return call(client, 'DELETE', `/api/bots/${botId}/fleet-replication/logins/${encodeURIComponent(login)}`, { confirm });
 }
 
-/** POST /api/bots/:id/fleet-replication/join-code/renew (bots.ts:1880), renewJoinCode; no time limit. */
+/** POST /api/bots/:id/fleet-replication/join-code/renew, renewJoinCode; no time limit. */
 export function renewJoinCode(client: Client, botId: string): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-replication/join-code/renew`, {});
 }
 
-/** DELETE /api/bots/:id/fleet-replica/seed (bots.ts:2226), cancelReplicaSeed (fleetReplica.ts:2086). */
+/** DELETE /api/bots/:id/fleet-replica/seed, cancelReplicaSeed. */
 export function cancelSeed(
   client: Client, botId: string, body: { startedAt: number; parked: boolean; committed?: boolean; confirm?: boolean },
 ): Promise<Outcome<Body>> {
   return call(client, 'DELETE', `/api/bots/${botId}/fleet-replica/seed`, body);
 }
 
-/** POST /api/bots/:id/fleet-join (bots.ts:1878), joinFleet (src/instance/fleetJoin.ts:722); no time limit. */
+/** POST /api/bots/:id/fleet-join, joinFleet; no time limit. */
 export function joinFleet(client: Client, botId: string, joinCode: string): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-join`, { joinCode });
 }
 
 export type ProvisionBody = { joinCode?: string; publicHost?: string; hostPort?: number; confirm?: boolean; confirmVolume?: string };
 
-/** POST /api/bots/:id/fleet-replica (bots.ts:1978), provisionFleetReplica (src/instance/fleetReplica.ts:825); no time limit. */
+/** POST /api/bots/:id/fleet-replica, provisionFleetReplica; no time limit. */
 export function provisionReplica(client: Client, botId: string, body: ProvisionBody): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-replica`, body);
 }
 
-/** DELETE /api/bots/:id/fleet-replica (bots.ts:2198), removeFleetReplica (src/instance/fleetReplica.ts:1215); no time limit. */
+/** DELETE /api/bots/:id/fleet-replica, removeFleetReplica; no time limit. */
 export function removeReplica(client: Client, botId: string, body?: { confirmPromoted: true }): Promise<Outcome<Body>> {
   return call(client, 'DELETE', `/api/bots/${botId}/fleet-replica`, body);
 }
 
-/** POST /api/bots/:id/fleet-replica/reseed (bots.ts:2270), reseedStandby (src/instance/fleetReplica.ts:2314); no time limit. */
+/** POST /api/bots/:id/fleet-replica/reseed, reseedStandby; no time limit. */
 export function reseedCopy(client: Client, botId: string, body: { confirm?: true }): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-replica/reseed`, body);
 }
 
-/** POST /api/bots/:id/fleet-replica/finish-retire (bots.ts:2249), finishPinsRetire (src/instance/fleetReplica.ts:1358); no time limit. */
+/** POST /api/bots/:id/fleet-replica/finish-retire, finishPinsRetire; no time limit. */
 export function finishRetire(client: Client, botId: string): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-replica/finish-retire`);
 }
 
-/** GET /api/bots/:id/fleet-replication/join-code (bots.ts:1864), getJoinCode (src/instance/fleetReplication.ts:962). */
+/** GET /api/bots/:id/fleet-replication/join-code, getJoinCode. */
 export function readJoinCode(client: Client, botId: string, limitMs: number): Read<{ joinCode?: string; note?: string }> {
   return read(client, `/api/bots/${botId}/fleet-replication/join-code`, limitMs);
 }
@@ -1800,12 +1800,12 @@ export interface MigrateView {
   fenced?: boolean;
 }
 
-/** GET /api/bots/:id/migrate (bots.ts:542), src/instance/migrate.ts:764. */
+/** GET /api/bots/:id/migrate. */
 export function readMigrate(client: Client, botId: string, limitMs: number): Read<MigrateView> {
   return read(client, `/api/bots/${botId}/migrate`, limitMs);
 }
 
-/** POST /api/bots/:id/migrate {to} (bots.ts:556): accepted with an opId no event carries; progress comes as bot:migrate. */
+/** POST /api/bots/:id/migrate {to}: accepted with an opId no event carries; progress comes as bot:migrate. */
 export async function startMigration(client: Client, botId: string, to: string): Promise<Outcome<Body>> {
   const r = await call(client, 'POST', `/api/bots/${botId}/migrate`, { to });
   if (r.ok !== true) return r;
@@ -1816,8 +1816,8 @@ export async function startMigration(client: Client, botId: string, to: string):
 export const STATE_WAIT_MS = 5 * 60_000;
 
 /**
- * PUT /api/bots/:id/maintenance {state, message} (bots.ts:571), judged by the bot:maintenance event that carries the
- * request's opId (bots.ts:582): settled is done, not settled is a failure. onAccepted runs once the route accepted.
+ * PUT /api/bots/:id/maintenance {state, message}, judged by the bot:maintenance event that carries the
+ * request's opId: settled is done, not settled is a failure. onAccepted runs once the route accepted.
  */
 export async function orderState(
   client: Client,
@@ -1867,7 +1867,7 @@ export interface BackupConfigAnswer {
   fleetBackup?: { enabled?: unknown; hour?: unknown } | null;
 }
 
-/** PUT /api/bots/:id/fleet-backup-config {enabled?, hour?, expected} (bots.ts:1654): 409 carries the stored settings. */
+/** PUT /api/bots/:id/fleet-backup-config {enabled?, hour?, expected}: 409 carries the stored settings. */
 export async function saveBackupConfig(client: Client, botId: string, body: Record<string, unknown>): Promise<Outcome<BackupConfigAnswer>> {
   const r = await call(client, 'PUT', `/api/bots/${botId}/fleet-backup-config`, body);
   if (r.ok !== true) return r;
@@ -1880,7 +1880,7 @@ export interface RestorePreview {
   instances?: Array<{ id: string; displayName: string; running: boolean | null }>;
 }
 
-/** GET /api/bots/:id/fleet-backups/restore-preview (bots.ts:1760), previewFleetRestore (fleetBackup.ts:1703). */
+/** GET /api/bots/:id/fleet-backups/restore-preview, previewFleetRestore. */
 export async function readRestorePreview(client: Client, botId: string, limitMs: number): Promise<Outcome<RestorePreview>> {
   const r = await call(client, 'GET', `/api/bots/${botId}/fleet-backups/restore-preview`, undefined, limitMs);
   if (r.ok !== true) return r;
@@ -1928,7 +1928,7 @@ export async function backUpNow(client: Client, botId: string): Promise<Outcome<
   return { ok: true, value: r.value as { success?: boolean; file?: string; error?: string } };
 }
 
-/** DELETE /api/bots/:id/fleet-backups/restore-error?at= (bots.ts:1746), dismissShownRestoreNotice (fleetBackup.ts:128). */
+/** DELETE /api/bots/:id/fleet-backups/restore-error?at=, dismissShownRestoreNotice. */
 export async function dismissRestoreNotice(client: Client, botId: string, at: string): Promise<Outcome<{ success?: boolean; error?: string; dismissed?: boolean }>> {
   const r = await call(client, 'DELETE', `/api/bots/${botId}/fleet-backups/restore-error?at=${encodeURIComponent(at)}`);
   if (r.ok !== true) return r;
@@ -1937,14 +1937,14 @@ export async function dismissRestoreNotice(client: Client, botId: string, at: st
 
 export type CutDismissAnswer = { success?: boolean; error?: string; dismissed?: boolean; warning?: string };
 
-/** DELETE /api/bots/:id/cut-op (bots.ts:919), dismissCutOp (containerManager.ts:2622). */
+/** DELETE /api/bots/:id/cut-op, dismissCutOp. */
 export async function dismissCutOp(client: Client, botId: string): Promise<Outcome<CutDismissAnswer>> {
   const r = await call(client, 'DELETE', `/api/bots/${botId}/cut-op`);
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as CutDismissAnswer };
 }
 
-/** sendKept (bots.ts:1857): 200 with text and maybe warning, or the status with error (open while the record stays open). */
+/** sendKept: 200 with text and maybe warning, or the status with error (open while the record stays open). */
 export type KeptAnswer = { success?: boolean; text?: string; warning?: string; error?: string; open?: boolean };
 
 // The kept routes answer when the operation ends (a Delete copies, dumps and checks first), so no time limit.
@@ -1954,27 +1954,27 @@ async function keptCall(client: Client, path: string, body: Record<string, unkno
   return { ok: true, value: r.value as KeptAnswer };
 }
 
-/** POST /api/bots/:id/fleet-db/new-start (bots.ts:1866), startOnNewDatabase; with a record open it goes on with it. */
+/** POST /api/bots/:id/fleet-db/new-start, startOnNewDatabase; with a record open it goes on with it. */
 export function keptNewStart(client: Client, botId: string): Promise<Outcome<KeptAnswer>> {
   return keptCall(client, `/api/bots/${botId}/fleet-db/new-start`, {});
 }
 
-/** POST /api/bots/:id/fleet-db/kept/:set/put-back (bots.ts:1875); `reverse` reverses the open record of that set. */
+/** POST /api/bots/:id/fleet-db/kept/:set/put-back; `reverse` reverses the open record of that set. */
 export function keptPutBack(client: Client, botId: string, setId: string, reverse: boolean): Promise<Outcome<KeptAnswer>> {
   return keptCall(client, `/api/bots/${botId}/fleet-db/kept/${encodeURIComponent(setId)}/put-back`, { reverse });
 }
 
-/** POST /api/bots/:id/fleet-db/kept/:set/delete (bots.ts:1885); `again` runs an open Delete again. */
+/** POST /api/bots/:id/fleet-db/kept/:set/delete; `again` runs an open Delete again. */
 export function keptDelete(client: Client, botId: string, setId: string, again: boolean): Promise<Outcome<KeptAnswer>> {
   return keptCall(client, `/api/bots/${botId}/fleet-db/kept/${encodeURIComponent(setId)}/delete`, { again });
 }
 
-/** POST /api/bots/:id/fleet-db/kept/abandon (bots.ts:1895), Keep it on an open Delete. */
+/** POST /api/bots/:id/fleet-db/kept/abandon, Keep it on an open Delete. */
 export function keptKeep(client: Client, botId: string): Promise<Outcome<KeptAnswer>> {
   return keptCall(client, `/api/bots/${botId}/fleet-db/kept/abandon`, {});
 }
 
-/** POST /api/bots/:id/fleet-db/decommission (bots.ts:1817), decommissionFleetDb (fleetReplica.ts:1664). */
+/** POST /api/bots/:id/fleet-db/decommission, decommissionFleetDb. */
 export async function decommissionDb(client: Client, botId: string): Promise<Outcome<{ success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string }>> {
   const r = await call(client, 'POST', `/api/bots/${botId}/fleet-db/decommission`, {});
   if (r.ok !== true) return r;

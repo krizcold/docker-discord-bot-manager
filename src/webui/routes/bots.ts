@@ -831,7 +831,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       containerManager.buildBot(botId, { opId }).then((result) => {
         const updatedBot = withHealth(withActiveOp(publicBot(containerManager.getBot(botId))));
         if (result.success) {
-          broadcastToClients(wss, 'bot:built', { ...updatedBot, opId });
+          broadcastToClients(wss, 'bot:built', { ...updatedBot, opId, ...(result.warning ? { warning: result.warning } : {}) });
         } else {
           broadcastToClients(wss, 'bot:build-failed', { id: botId, opId, error: result.error });
         }

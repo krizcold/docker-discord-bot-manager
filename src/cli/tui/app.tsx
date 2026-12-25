@@ -161,6 +161,12 @@ function textLines(text: string, width: number): string[] {
   return text.split(/\r?\n/).flatMap((l) => wrap(l, width));
 }
 
+/** The lines of a notice that the one notice line cannot hold; none for a notice that fits it. */
+function longNoticeLines(notice: string | undefined, width: number): string[] {
+  const lines = notice ? textLines(notice, width) : [];
+  return lines.length > 1 ? lines : [];
+}
+
 // The log lines that stay in sight above a long result; a longer one scrolls with the log.
 const ACTION_LOG_ROWS = 3;
 
@@ -168,7 +174,7 @@ const SCROLL_KEYS = 'Up/Down Scroll  End Follow  Esc Back  Q Quit';
 // Offered only when DBM_TUI_CHECK_HANDOFF names a command (the terminal check).
 const HANDOFF_KEY = 'H Hand-off';
 
-// The route waits up to 10 s for docker ps (dockerClient.ts:782) before its 503.
+// The route waits up to 10 s for docker ps before its 503.
 const SHELL_READ_MS = 20_000;
 const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
 
@@ -176,7 +182,7 @@ const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', r
 
 // Only a bot whose status is running is asked about (heldWarningText); it can be Off all the same, when Off could not stop it.
 function updateNote(bot: Bot): string {
-  if (bot.maintenance?.state === 'off') return 'The new version is built; the bot is not started.';
+  if (bot.maintenance?.state === 'off') return 'The new version is built but not started, because the bot is Off.';
   return 'The bot stays online while the new version is built, then goes offline while it starts.';
 }
 
@@ -317,6 +323,8 @@ export function createApp(ink: InkApi) {
     stateRef.current = state;
     const [size, setSize] = useState({ columns: stdout.columns || 80, rows: stdout.rows || 24 });
     const [scroll, setScroll] = useState(0);
+    // The top of the scrolling view as last drawn; 0 on a screen that does not scroll.
+    const scrollTop = useRef(0);
     const [quitting, setQuitting] = useState(false);
     useEffect(() => {
       if (quitting) exit();
@@ -480,6 +488,10 @@ export function createApp(ink: InkApi) {
 
     const fullRoom = bodyRows(size.rows);
     const run = state.botId ? session.runs.get(state.botId) : undefined;
+    const logBegun = state.screen === 'action' && !!run?.progress && (run.progress.lines.length > 0 || run.progress.end !== null);
+    useLayoutEffect(() => {
+      if (logBegun) setScroll(0);
+    }, [logBegun]);
     // Install is offered once the manager has answered the list read.
     const canInstall = !session.list.error && session.list.readAt !== null;
 
@@ -892,8 +904,9 @@ export function createApp(ink: InkApi) {
       }
       const scrolling = state.screen === 'logs' || state.screen === 'buildlogs' || (state.screen === 'action' && (!!run?.progress || !!run?.result));
       if (scrolling) {
-        if (key.upArrow) setScroll(scroll + 1);
-        else if (key.downArrow) setScroll(Math.max(0, scroll - 1));
+        const top = scrollTop.current;
+        if (key.upArrow) setScroll(Math.min(scroll + 1, top));
+        else if (key.downArrow) setScroll(Math.max(0, Math.min(scroll, top) - 1));
         else if (key.end) setScroll(0);
       }
       if (key.escape) {
@@ -1030,7 +1043,13 @@ export function createApp(ink: InkApi) {
     const listKeys = (rows: boolean) =>
       [...(rows ? ['Enter Open'] : []), ...(canInstall ? ['I Install', 'V Vault', 'M Manager', 'N Sources'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Q Quit'].join('  ');
 
+    const scrolled = (lines: string[], room: number): string[] => {
+      scrollTop.current = Math.max(lines.length - room, 0);
+      return scrollWindow(lines, room, scroll);
+    };
+
     const buildView = (room: number): View => {
+      scrollTop.current = 0;
       let notice = state.notice ?? session.notice ?? undefined;
       if (state.screen === 'install') {
         if (wizard.current) return wizard.current.view(innerWidth(size.columns), room);
@@ -1092,9 +1111,11 @@ export function createApp(ink: InkApi) {
         if (session.list.readAt === null) return { body: ['Reading the bot list.'], keys: listKeys(false), notice };
         const orphans = orphanLines(session.orphans, hostDataRoot(databaseOptions?.env ?? process.env)).flatMap((l) => wrap(l, innerWidth(size.columns)));
         // A notice longer than the notice line (a delete's outcome) goes under the rows, whole.
-        const longNotice = !!notice && notice.length > innerWidth(size.columns);
-        if (longNotice) orphans.unshift(...wrap(notice!, innerWidth(size.columns)), ...(orphans.length ? [''] : []));
-        if (longNotice) notice = undefined;
+        const longNotice = longNoticeLines(notice, innerWidth(size.columns));
+        if (longNotice.length) {
+          orphans.unshift(...longNotice, ...(orphans.length ? [''] : []));
+          notice = undefined;
+        }
         const below = orphans.length ? ['', ...orphans] : [];
         if (bots.length === 0) return { body: ['No bots on this manager.', ...below], keys: listKeys(false), notice };
         const rowRoom = Math.max(room - below.length, 2);
@@ -1131,8 +1152,8 @@ export function createApp(ink: InkApi) {
         body.push(...wrap(statusCheckedText(bot, t), innerWidth(size.columns), '  '));
         if (readFailed) body.push('', readFailed, `The values above were read at ${clock(session.list.readAt ?? t)}.`);
         // A route's text can be longer than the notice line; it goes under the values, whole, before the badge lines.
-        const longNotice = !!notice && notice.length > innerWidth(size.columns);
-        if (longNotice) body.push('', ...wrap(notice!, innerWidth(size.columns)));
+        const longNotice = longNoticeLines(notice, innerWidth(size.columns));
+        if (longNotice.length) body.push('', ...longNotice);
         const when = timeIn(databaseOptions?.timeZone);
         const badges = [...botNoteBadges(bot, when), ...databaseBadges(bot, when)];
         if (badges.length) body.push('');
@@ -1146,16 +1167,16 @@ export function createApp(ink: InkApi) {
         body.splice(lastUpdateAt, 0, ...updated);
         body.unshift(...head, ...says(free - updated.length));
         const keys = botKeys(bot, session.busy(bot.id), !!run, canHandOff, session.deleting.has(bot.id));
-        if (longNotice) return { body, keys };
+        if (longNotice.length) return { body, keys };
         return { body, keys, notice };
       }
       if (state.screen === 'shell') {
         const w = innerWidth(size.columns);
         const list = shellPick.current?.botId === bot.id ? shellPick.current.list : [];
         const head = [...wrap(`Open a shell in a container of ${name}`, w), ''];
-        const longNotice = !!notice && notice.length > w;
-        const tail = longNotice ? ['', ...wrap(notice!, w)] : [];
-        const shownNotice = longNotice ? undefined : notice;
+        const longNotice = longNoticeLines(notice, w);
+        const tail = longNotice.length ? ['', ...longNotice] : [];
+        const shownNotice = longNotice.length ? undefined : notice;
         if (list.length === 0) return { body: [...head, `${name} has no running containers.`, ...tail], keys: 'R Read again  Esc Back  Q Quit', notice: shownNotice };
         const pick = Math.min(state.pick ?? 0, list.length - 1);
         const picked = state.container !== undefined && list[pick]?.name === state.container;
@@ -1189,7 +1210,7 @@ export function createApp(ink: InkApi) {
         const tail = [...(run.progress ? [''] : []), ...textLines(run.result ? run.result.text : waitingText(run.kind, run.name), inner)];
         const space = room - head.length;
         const pinned = space - tail.length >= Math.min(log.length, ACTION_LOG_ROWS);
-        const shown = pinned ? [...scrollWindow(log, space - tail.length, scroll), ...tail] : scrollWindow([...log, ...tail], space, scroll);
+        const shown = pinned ? [...scrolled(log, space - tail.length), ...tail] : scrolled([...log, ...tail], space);
         return { body: [...head, ...shown], keys: run.progress || !pinned ? SCROLL_KEYS : 'Esc Back  Q Quit' };
       }
       if (state.screen === 'containers') {
@@ -1208,12 +1229,12 @@ export function createApp(ink: InkApi) {
       const lines = [...s.lines, ...(s.end ? ['', s.end.text] : [])];
       if (state.screen === 'buildlogs') {
         const note = canDismissCut(bot) && bot.cutOp ? wrap(cutOpText(bot.cutOp, timeIn(databaseOptions?.timeZone)), innerWidth(size.columns)) : [];
-        const longNotice = !!notice && notice.length > innerWidth(size.columns);
-        const tail = [...(note.length ? ['', ...note] : []), ...(longNotice ? ['', ...wrap(notice!, innerWidth(size.columns))] : [])];
+        const longNotice = longNoticeLines(notice, innerWidth(size.columns));
+        const tail = [...(note.length ? ['', ...note] : []), ...(longNotice.length ? ['', ...longNotice] : [])];
         const keys = canDismissCut(bot) ? `X Dismiss note  ${SCROLL_KEYS}` : SCROLL_KEYS;
-        return { body: [head, '', ...scrollWindow(lines, Math.max(room - 2 - tail.length, 1), scroll), ...tail], keys, notice: longNotice ? undefined : notice };
+        return { body: [head, '', ...scrolled(lines, Math.max(room - 2 - tail.length, 1)), ...tail], keys, notice: longNotice.length ? undefined : notice };
       }
-      return { body: [head, '', ...scrollWindow(lines, room - 2, scroll)], keys: SCROLL_KEYS };
+      return { body: [head, '', ...scrolled(lines, room - 2)], keys: SCROLL_KEYS };
     };
     const codeView = state.screen === 'code' && codeShown.current ? codeScreen(codeShown.current, size.columns, size.rows) : null;
     // A held move code leaves the Session only once a frame has drawn it whole.
@@ -1233,8 +1254,13 @@ export function createApp(ink: InkApi) {
       );
     }
     let view = buildView(fullRoom);
-    const extraKeys = keyLines(view.keys, innerWidth(size.columns)).length - 1;
-    if (extraKeys > 0) view = buildView(fullRoom - extraKeys);
+    let extraKeys = 0;
+    const extraOf = (v: View) => keyLines(v.keys, innerWidth(size.columns)).length - 1;
+    // A view made shorter can start to scroll, and its scroll keys can take one more line.
+    while (extraOf(view) > extraKeys) {
+      extraKeys = extraOf(view);
+      view = buildView(fullRoom - extraKeys);
+    }
 
     const lines = frameLines(machine, view, size.columns, size.rows);
     const marked = view.highlight === undefined ? -1 : view.highlight + 1;

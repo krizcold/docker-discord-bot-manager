@@ -764,7 +764,7 @@ export function switchLines(bot: Bot, r: Outcome<SwitchAnswer> | null): DbLine[]
 }
 
 /**
- * The host folder of a bot's dumps by hostBotDirFor's rule (src/docker/containerManager.ts:118): HOST_DATA_DIR, else DATA_DIR
+ * The host folder of a bot's dumps by hostBotDirFor's rule: HOST_DATA_DIR, else DATA_DIR
  * resolved; null when the dbm process has neither.
  */
 export function hostDataRoot(env: NodeJS.ProcessEnv): string | null {
@@ -789,11 +789,11 @@ const MOVE_OUT_HEAD = (file: string) => `The backup ${file} is ready in this bot
 const MOVE_OUT_HEAD_END = 'with the bot in Maintenance or Off.';
 
 /**
- * moveOut's text (fleetMove.ts:912) with where the backup is on this host (plan section 5, owner question M4 Q1
+ * moveOut's text with where the backup is on this host (plan section 5, owner question M4 Q1
  * option (a)): its sentence up to "with the bot in Maintenance or Off." becomes the
  * file and the moved- name; the rest of the route's text is kept. A text that starts otherwise is kept whole after the
- * host path lines. The counts file is not copied: it names its own dump (fleetBackup.ts:1231), readRestoreMeta reads only
- * <dump>.json (:2075), refuses one that names another dump (:2089) and restores a moved- dump without one (:2078).
+ * host path lines. The counts file is not copied: it names its own dump, readRestoreMeta reads only
+ * <dump>.json, refuses one that names another dump and restores a moved- dump without one.
  */
 export function moveOutText(root: string | null, botId: string, file: string, text: string): string {
   const paths = hostPathLines(root, botId, file, true).slice(0, 2).join('; ');
@@ -819,7 +819,7 @@ export function orphanLines(r: Outcome<{ folders?: Array<{ id: string; dumps: nu
   ];
 }
 
-// OFF_START_REFUSAL (src/docker/containerManager.ts:3837), the start route's answer for an Off bot (:3846).
+// OFF_START_REFUSAL, the start route's answer for an Off bot.
 export const OFF_START_REFUSAL = 'This bot is Off. Choose Running on its State screen to start it';
 
 export function startOffRefusal(bot: Bot): string {
@@ -847,9 +847,14 @@ export function heldWarningText(bot: Bot | undefined, action: HeldAction): strin
     ? `The bot reports changes it could not save: ${Number(held.guilds) || 0} guild(s), ${Number(held.files) || 0} file(s).`
     : "The manager can't confirm the bot saved the changes it holds.";
   const note = held.note ? ` The bot's note: ${held.note}` : '';
+  const what = held.state === 'no' ? 'those changes' : 'any it still holds';
+  if (action === 'update' && m?.state === 'off') {
+    const retry = m.settled ? '' : ` Off is not confirmed, so the manager keeps trying to stop the bot, and that stop drops ${what}.`;
+    return `${lead}${note} The update does not stop or replace the bot that still runs, so the update itself drops nothing.${retry}`;
+  }
   const does = { restart: 'A restart stops the bot and drops', update: 'An update recreates the bot and drops', apply: 'Apply recreates the bot and drops', off: 'Off stops the bot and drops', stop: 'Stopping the bot drops' }[action];
   const ask = { restart: 'Restart anyway?', update: 'Update anyway?', apply: 'Apply anyway?', off: 'Choose Off anyway?', stop: 'Stop anyway?' }[action];
-  return `${lead}${note} ${does} ${held.state === 'no' ? 'those changes' : 'any it still holds'}. ${ask}`;
+  return `${lead}${note} ${does} ${what}. ${ask}`;
 }
 
 export const KIND_NOTES: Record<string, string> = {
@@ -863,7 +868,7 @@ export const KIND_NOTES: Record<string, string> = {
 export function stateLineFor(state: string, kind: string | null | undefined): string {
   if (state === 'running') return 'The bot runs normally.';
   if (state === 'maintenance') return 'The bot stays online and answers every command with the message below; no module code runs. Members who join get no welcome or auto-role, messages earn no XP, and reminders that fall due fire when maintenance ends.';
-  return `The bot is stopped.${kind === 'database' ? " Its database keeps running for backups and copies, with the bot's login blocked." : ''}`;
+  return `The bot is stopped.${kind === 'database' ? " The manager also tries to block the bot's login in its database, and to keep the database running for backups and copies." : ''}`;
 }
 
 // The record and last lines; the Migrate action is the screen's M key.

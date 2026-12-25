@@ -145,6 +145,7 @@ export class DatabaseScreen {
   pick = 0;
   top = 0;
   private follow = true;
+  private lastTop = 0;
   private room = 10;
   private seq: Record<Kind, number> = { state: 0, memory: 0, connections: 0, replica: 0, replication: 0, switch: 0, backups: 0 };
   private inFlight: Partial<Record<Kind, number>> = {};
@@ -571,7 +572,7 @@ export class DatabaseScreen {
       const v = r.ok === true ? (r.value as CopyAnswer) : null;
       if (v && v.success !== true && v.needsConfirm === true && round < PROVISION_ROUNDS) {
         const q = provisionQuestion(v.error || '', v.confirmVolume, body);
-        // The join of a pasted code ran before the question (bots.ts:1987 to :1998), so every text after it says so first.
+        // The join of a pasted code ran before the question, so every text after it says so first.
         const joined = v.joinMessage;
         const late = `the manager asked to confirm after the Database screen was closed (${v.error || ''}).`;
         return {
@@ -708,7 +709,7 @@ export class DatabaseScreen {
   }
 
   // rejoinFleet: one POST, recorded or with a pasted code. A lost answer is checked as a lost re-seed is: the
-  // route starts the same seed run (rejoinComposed, fleetSwitch.ts:1507).
+  // route starts the same seed run (rejoinComposed).
   private rejoin(body: { replaced: true } | { joinCode: string }, form: JoinForm | null): void {
     void this.act('Starting the rejoin.', true, async () => {
       const r = await rejoinCopy(this.client, this.botId, body);
@@ -1072,16 +1073,20 @@ export class DatabaseScreen {
       return undefined;
     }
     const rows = this.backups().length;
+    const scrollBy = (step: number) => {
+      this.top = Math.max(0, Math.min(Math.min(this.top, this.lastTop) + step, this.lastTop));
+    };
     if (key.pageUp || key.pageDown) {
       this.follow = false;
-      this.top = Math.max(0, this.top + (key.pageUp ? -1 : 1) * Math.max(this.room - 1, 1));
+      scrollBy((key.pageUp ? -1 : 1) * Math.max(this.room - 1, 1));
     } else if (key.upArrow || key.downArrow) {
       const step = key.upArrow ? -1 : 1;
       if (rows > 0) {
         this.follow = true;
         this.pick = Math.min(Math.max(this.pick + step, 0), rows - 1);
+        scrollBy(0);
       } else {
-        this.top = Math.max(0, this.top + step);
+        scrollBy(step);
       }
     } else {
       return undefined;
@@ -1262,8 +1267,10 @@ export class DatabaseScreen {
       if (end >= this.top + room) this.top = end - room + 1;
       if (at < this.top) this.top = at;
     }
-    this.top = Math.max(0, Math.min(this.top, all.length - room));
-    const shown = all.slice(this.top, this.top + room);
+    // The frame may draw twice, the first time taller: the cap is kept beside the scroll, so the newest draw's counts.
+    this.lastTop = Math.max(all.length - room, 0);
+    const top = Math.min(this.top, this.lastTop);
+    const shown = all.slice(top, top + room);
     const longer = all.length > room;
     const main = layoutOf(bot) === 'main';
     const keys = this.busy
@@ -1283,7 +1290,7 @@ export class DatabaseScreen {
         'Esc Back',
         'Q Quit',
       ].join('  ');
-    const mark = at - this.top;
+    const mark = at - top;
     return {
       body: shown.map((l) => l.text), ...(at >= 0 && mark >= 0 && mark < room ? { highlight: mark } : {}), keys, notice: notice ?? this.busy?.text,
     };

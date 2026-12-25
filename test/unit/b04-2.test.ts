@@ -74,8 +74,8 @@ const callGet = async (router: any, routePath: string, params: Record<string, st
 const writeSources = (sources: Record<string, any>) =>
   fs.writeFileSync(path.join(dataDir, 'sources.json'), JSON.stringify({ sources }));
 const gitSource = (id: string, extra: Record<string, any> = {}) => ({
-  id, sourceType: 'git', url: path.join(dataDir, 'no-such-repo'), branch: '', lastCommitHash: null, lastCommitMessage: null,
-  lastCommitDate: null, lastChecked: null, autoUpdate: true, composeName: null, createdAt: 'x', updatedAt: 'x', ...extra,
+  id, sourceType: 'git', url: path.join(dataDir, 'no-such-repo'), branch: '', lastCommitHash: null,
+  lastChecked: null, autoUpdate: true, composeName: null, createdAt: 'x', updatedAt: 'x', ...extra,
 });
 
 describe('instances.json', () => {

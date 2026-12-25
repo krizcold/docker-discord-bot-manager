@@ -30,8 +30,6 @@ export interface SourceMeta {
   url: string;                         // Git clone URL (includes token if private)
   branch: string;                      // e.g. "main"
   lastCommitHash: string | null;       // SHA of HEAD after last fetch/clone
-  lastCommitMessage: string | null;
-  lastCommitDate: string | null;
   lastChecked: string | null;          // ISO timestamp of last fetch
   autoUpdate: boolean;                 // default true
   composeName: string | null;          // original "name:" from repo compose, or null

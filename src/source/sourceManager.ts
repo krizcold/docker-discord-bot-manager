@@ -171,22 +171,6 @@ function createSourceRawBackup(sourceId: string): void {
   copyDirSync(repoPath, rawPath);
 }
 
-async function readHeadCommit(repoPath: string): Promise<{ hash: string; message: string; date: string } | null> {
-  if (!fs.existsSync(path.join(repoPath, '.git'))) return null;
-  const git: SimpleGit = simpleGit(repoPath);
-  try {
-    const log = await git.log({ maxCount: 1 });
-    if (!log.latest) return null;
-    return {
-      hash: log.latest.hash,
-      message: log.latest.message,
-      date: log.latest.date,
-    };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Clone a repo, returning the actual branch cloned. When no branch is given
  * (or the requested branch does not exist), clone the remote's default branch
@@ -298,16 +282,14 @@ async function createSourceCloned(request: CreateSourceRequest): Promise<SourceM
       throw new Error(`The source was not added: the compose copy of the clone failed (${err?.message || err})`);
     }
 
-    const headCommit = await readHeadCommit(repoPath);
+    const headHash = await readSourceHead(sourceId);
     const composeName = extractComposeName(repoPath);
 
     source = {
       id: sourceId,
       url: request.url,
       branch,
-      lastCommitHash: headCommit?.hash || null,
-      lastCommitMessage: headCommit?.message || null,
-      lastCommitDate: headCommit?.date || null,
+      lastCommitHash: headHash,
       lastChecked: now,
       autoUpdate: true,
       composeName,
@@ -377,8 +359,6 @@ export function updateSource(sourceId: string, update: UpdateSourceRequest): Sou
     // so wipe it; the next fetch re-clones with the new settings and refreshes commit info.
     fs.rmSync(getSourceDir(sourceId), { recursive: true, force: true });
     source.lastCommitHash = null;
-    source.lastCommitMessage = null;
-    source.lastCommitDate = null;
     source.cloneError = null;
     source.cloneFailedAt = null;
     console.log(`[SourceManager] Source ${sourceId} url/branch changed, clone wiped for re-clone`);
@@ -542,14 +522,12 @@ export async function fetchSourceHeld(sourceId: string): Promise<FetchResult> {
       throw err;
     }
 
-    const headCommit = await readHeadCommit(repoPath);
+    const headHash = await readSourceHead(sourceId);
     const registry = loadSourceRegistry();
     const s = registry.sources[sourceId];
     if (s) {
       s.branch = actualBranch;
-      s.lastCommitHash = headCommit?.hash || null;
-      s.lastCommitMessage = headCommit?.message || null;
-      s.lastCommitDate = headCommit?.date || null;
+      s.lastCommitHash = headHash;
       s.lastChecked = new Date().toISOString();
       s.composeName = extractComposeName(repoPath);
       s.cloneError = null;
@@ -558,7 +536,7 @@ export async function fetchSourceHeld(sourceId: string): Promise<FetchResult> {
       saveSourceRegistry(registry);
     }
 
-    const copyError = refreshSourceCopies(sourceId, repoPath, headCommit?.hash || null);
+    const copyError = refreshSourceCopies(sourceId, repoPath, headHash);
     return copyError ? { hasUpdates: false, behindBy: 0, copyError } : { hasUpdates: false, behindBy: 0 };
   }
 
@@ -582,24 +560,22 @@ export async function fetchSourceHeld(sourceId: string): Promise<FetchResult> {
   }
 
   // After a cut fetch, restoreCheckout moves the clone without the record.
-  const headCommit = await readHeadCommit(repoPath);
-  const unrecorded = !!headCommit && headCommit.hash !== getSource(sourceId)?.lastCommitHash;
+  const headHash = await readSourceHead(sourceId);
+  const unrecorded = !!headHash && headHash !== getSource(sourceId)?.lastCommitHash;
   if (diverged || unrecorded) {
     // Recorded before the copies, which can throw, so the registry never names a commit the checkout left.
     const registry = loadSourceRegistry();
     const s = registry.sources[sourceId];
     if (s) {
-      s.lastCommitHash = headCommit?.hash || null;
-      s.lastCommitMessage = headCommit?.message || null;
-      s.lastCommitDate = headCommit?.date || null;
+      s.lastCommitHash = headHash;
       s.lastChecked = new Date().toISOString();
       s.composeName = extractComposeName(repoPath);
       s.updatedAt = new Date().toISOString();
       saveSourceRegistry(registry);
     }
 
-    console.log(`[SourceManager] Source ${sourceId} updated to ${headCommit?.hash?.substring(0, 7) || 'unknown'}`);
-    const copyError = refreshSourceCopies(sourceId, repoPath, headCommit?.hash || null);
+    console.log(`[SourceManager] Source ${sourceId} updated to ${headHash?.substring(0, 7) || 'unknown'}`);
+    const copyError = refreshSourceCopies(sourceId, repoPath, headHash);
     if (copyError) return { hasUpdates: behindBy > 0, behindBy, copyError };
   } else {
     // Just update lastChecked
@@ -722,8 +698,6 @@ export function seedDefaultSources(): void {
         url: '',
         branch: '',
         lastCommitHash: null,
-        lastCommitMessage: null,
-        lastCommitDate: null,
         lastChecked: now,
         autoUpdate: false,
         composeName: entry.displayName || null,
@@ -739,8 +713,6 @@ export function seedDefaultSources(): void {
       url: entry.url || '',
       branch: entry.branch || '',
       lastCommitHash: null,
-      lastCommitMessage: null,
-      lastCommitDate: null,
       lastChecked: null,
       autoUpdate: true,   // Enabled: locked in UI until cloned, active once cloned
       composeName: null,

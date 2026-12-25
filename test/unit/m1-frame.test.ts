@@ -10,6 +10,7 @@ import { bot, FakeScript, fakeClient, listBody, nextOpId, ok, refused, script } 
 
 const App = createApp(ink);
 const DOWN = '\u001B[B';
+const UP = '\u001B[A';
 const ESC = '\u001B';
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
@@ -271,6 +272,69 @@ describe('m1 progress and logs', () => {
     const v = await start(twoBots());
     await v.press('\r', 'g');
     await v.until('The stream failed: SSE /api/bots/b1/build-logs returned 404');
+    v.unmount();
+  });
+});
+
+describe('NM146 the top of a scrolling log', () => {
+  const LOGS = '/api/bots/b1/containers/mybot-app-1/logs/stream?lines=200';
+  const BUILD = '/api/bots/b1/build-logs';
+  const lines = Array.from({ length: 25 }, (_, i) => `row ${i + 1}.`);
+  for (const [name, keys] of [['Logs', ['\r', 'l', '\r']], ['Build logs', ['\r', 'g']]] as const) {
+    it(`${name}: Up stops counting there, so the first Down moves the view`, async () => {
+      const sc = withRoute(twoBots({
+        streams: {
+          [LOGS]: { frames: lines.map((log) => ({ event: 'log', data: { log } })), then: 'hang' },
+          [BUILD]: { frames: lines.map((message) => ({ event: 'message', data: { message, type: 'info', timestamp: 1 } })), then: 'hang' },
+        },
+      }), 'GET', '/api/bots/b1/containers', () => ok({ success: true, containers: [{ name: 'mybot-app-1', state: 'running', status: 'Up 2 hours' }], appName: 'mybot' }));
+      const v = await start(sc);
+      await v.press(...keys);
+      await v.until('row 25.');
+      for (let i = 0; i < 40; i++) await v.press(UP);
+      expect(v.frame()).toContain('row 1.');
+      await v.press(DOWN);
+      expect(v.frame()).not.toContain('row 1.');
+      expect(v.frame()).toContain('row 2.');
+      v.unmount();
+    });
+  }
+});
+
+describe('NM146 a notice with line breaks of its own', () => {
+  const NOTICE = 'mybot: Could not stop mybot: one\r\ntwo\nthree';
+  const rows = (frame: string) => frame.split('\n').map((l) => l.slice(2, -2).trimEnd());
+
+  for (const [name, keys] of [['under the list', []], ["on the bot's screen", ['\r']], ['under the build log', ['\r', 'g']]] as const) {
+    it(`${name} is split at them and the frame keeps its size`, async () => {
+      const v = await start(twoBots());
+      await v.press(...keys);
+      const height = v.frame().split('\n').length;
+      v.session.notice = NOTICE;
+      v.session.changed();
+      await tick();
+      const at = rows(v.frame()).indexOf('mybot: Could not stop mybot: one');
+      expect(rows(v.frame()).slice(at, at + 3)).toEqual(['mybot: Could not stop mybot: one', 'two', 'three']);
+      expect(v.frame().split('\n')).toHaveLength(height);
+      for (const l of v.frame().split('\n')) expect(l).toHaveLength(99);
+      v.unmount();
+    });
+  }
+
+  it('from docker, about the containers of a shell, is split on the picker', async () => {
+    let broken = false;
+    const two = ['mybot-app-1', 'mybot-db-1'].map((name) => ({ name, state: 'running', status: 'Up 2 hours' }));
+    const sc = withRoute(twoBots(), 'GET', '/api/bots/b1/containers',
+      () => (broken ? refused(503, { success: false, error: 'one\ntwo' }) : ok({ success: true, containers: two, appName: 'mybot' })));
+    const v = await start(sc);
+    await v.press('\r', 'o');
+    await v.until('mybot-db-1');
+    broken = true;
+    await v.press('r');
+    await v.until('Could not list the containers of mybot: one');
+    const at = rows(v.frame()).indexOf('Could not list the containers of mybot: one');
+    expect(rows(v.frame())[at + 1]).toBe('two.');
+    for (const l of v.frame().split('\n')) expect(l).toHaveLength(99);
     v.unmount();
   });
 });

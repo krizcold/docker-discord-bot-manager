@@ -15,7 +15,6 @@ interface Ctx {
   flags: Record<string, string | boolean>;
 }
 
-const DEFAULT_WAIT_MS = 120_000;
 const DEFAULT_BUILD_WAIT_MS = 30 * 60_000;
 
 function need(ctx: Ctx, idx: number, label: string): string {
@@ -64,7 +63,6 @@ async function lifecycle(
   path: string,
   successTypes: string[],
   failTypes: string[],
-  defaultWaitMs = DEFAULT_WAIT_MS,
 ): Promise<void> {
   if (!ctx.flags.wait) {
     const res = await ctx.client.request('POST', path);
@@ -76,7 +74,7 @@ async function lifecycle(
     }
     return emit(res, ctx.flags);
   }
-  const waitMs = timeoutMs(ctx, defaultWaitMs);
+  const waitMs = timeoutMs(ctx, DEFAULT_BUILD_WAIT_MS);
   let outcome: Awaited<ReturnType<typeof waitForEvent>>;
   try {
     outcome = await waitForEvent(
@@ -281,11 +279,11 @@ const HANDLERS: Record<string, Handler> = {
   },
   'bots build': (c) => {
     const id = need(c, 0, 'id');
-    return lifecycle(c, id, `/api/bots/${id}/build`, ['bot:built'], ['bot:build-failed'], DEFAULT_BUILD_WAIT_MS);
+    return lifecycle(c, id, `/api/bots/${id}/build`, ['bot:built'], ['bot:build-failed']);
   },
   'bots update': (c) => {
     const id = need(c, 0, 'id');
-    return lifecycle(c, id, `/api/bots/${id}/update`, ['bot:rebuilt'], ['bot:pull-failed'], DEFAULT_BUILD_WAIT_MS);
+    return lifecycle(c, id, `/api/bots/${id}/update`, ['bot:rebuilt'], ['bot:pull-failed']);
   },
   'bots backup': (c) => simple(c, 'POST', `/api/bots/${need(c, 0, 'id')}/fleet-backups/now`, undefined, (b) => {
     const file = (b as { file?: unknown } | null)?.file;

@@ -120,6 +120,80 @@ describe('B03-4 dbm lifecycle answers', () => {
   });
 });
 
+describe('NM96 --wait on an operation that builds the image first', () => {
+  const MINUTE = 60_000;
+
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** Runs the verb against a manager whose end event the test sends, minutes later on a fake clock. */
+  async function begin(verb: string, flags: Record<string, string> = {}) {
+    const m = { posts: [] as string[], code: null as number | null, event: (_type: string): void => { throw new Error('no event channel is open'); } };
+    const held = {
+      async request(method: string, path: string) {
+        m.posts.push(`${method} ${path}`);
+        return { status: 200, ok: true, body: { success: true, opId: 'op-held' } };
+      },
+      openWs(onMessage: (msg: { type: string; data: unknown }) => void, onOpen: () => void) {
+        m.event = (type) => onMessage({ type, data: { id: 'b1', opId: 'op-held' } });
+        setTimeout(onOpen, 1);
+        return { close: () => undefined, send: () => true };
+      },
+    } as unknown as Client;
+    void dispatch(held, ['bots', verb, 'b1'], { json: true, wait: true, ...flags }).catch((e) => {
+      if (!(e instanceof Exit)) throw e;
+      m.code = e.code;
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(m.posts).toEqual([`POST /api/bots/b1/${verb}`]);
+    return m;
+  }
+
+  for (const [verb, success] of [
+    ['start', 'bot:started'],
+    ['restart', 'bot:restarted'],
+    ['build', 'bot:built'],
+    ['update', 'bot:rebuilt'],
+  ] as const) {
+    it(`${verb} whose end comes after 29 minutes exits 0`, async () => {
+      const m = await begin(verb);
+      await vi.advanceTimersByTimeAsync(29 * MINUTE);
+      expect(m.code).toBeNull();
+      m.event(success);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(m.code).toBe(0);
+      expect(JSON.parse(out)).toMatchObject({ success: true, event: { type: success } });
+    });
+
+    it(`${verb} with no end gives up at 30 minutes`, async () => {
+      const m = await begin(verb);
+      await vi.advanceTimersByTimeAsync(30 * MINUTE - 100);
+      expect(m.code).toBeNull();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(m.code).toBe(3);
+      expect(err).toContain('no completion event within 1800 s; the operation may still be running (dbm bots info b1)');
+    });
+
+    it(`${verb} with --timeout gives up at that many seconds`, async () => {
+      const m = await begin(verb, { timeout: '45' });
+      await vi.advanceTimersByTimeAsync(44_000);
+      expect(m.code).toBeNull();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(m.code).toBe(3);
+      expect(err).toContain('no completion event within 45 s');
+    });
+  }
+
+  it('a --timeout above 30 minutes is kept', async () => {
+    const m = await begin('start', { timeout: '3600' });
+    await vi.advanceTimersByTimeAsync(59 * MINUTE);
+    expect(m.code).toBeNull();
+    m.event('bot:started');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(m.code).toBe(0);
+  });
+});
+
 describe('B03-4 dbm streams, lookups and polls', () => {
   const sse = (frames: object[], end: boolean): Handler => (_q, res) => {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });

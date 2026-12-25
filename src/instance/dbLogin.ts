@@ -7,6 +7,7 @@
  */
 import { execFileGuarded, startProcess } from '../docker/processStart';
 import { feedStdin } from '../docker/childStdin';
+import { keepOutput } from '../docker/childOutput';
 import * as containerManager from '../docker/containerManager';
 import { QUIET_ROLE_SESSION_SQL, childFailureText, redactSecrets, scramSha256Verifier, verifierAccepts } from '../config/secretText';
 import { FENCE_OWNER_FILE_SQL, parseFenceOwner } from './fleetBackupGuards';
@@ -194,8 +195,7 @@ export function runCall(container: string, call: PsqlCall, timeoutMs = PSQL_TIME
     const started = startProcess('docker', call.args);
     if (!started.child) return done(false, '', '', false, started.error);
     const child = started.child;
-    let stdout = '';
-    let stderr = '';
+    const out = keepOutput(child);
     let timedOut = false;
     let settled = false;
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
@@ -203,10 +203,8 @@ export function runCall(container: string, call: PsqlCall, timeoutMs = PSQL_TIME
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      done(code === 0 && !timedOut, stdout, stderr, timedOut, startError);
+      done(code === 0 && !timedOut, out.stdout, out.stderr, timedOut, startError);
     };
-    child.stdout?.on('data', d => { stdout += d; });
-    child.stderr?.on('data', d => { stderr += d; });
     child.on('error', err => finish(null, err.message));
     child.on('close', code => finish(code));
     feedStdin(child.stdin, call.input);

@@ -147,6 +147,19 @@ describe('client argv and image pull', () => {
     expect(await p).toEqual({ ok: false, stdout: '', stderr: 'boom' });
   });
 
+  it('keeps stdout up to the chunk that reaches 1,000,000 characters, and stderr up to 8000', async () => {
+    h.autoClose = false;
+    const p = runPrimaryClient('n6', { password: PW }, [], 'psql', [], 5000);
+    for (const d of ['a'.repeat(999_999), 'bc', 'd']) h.children[0].stdout.write(d);
+    for (const d of ['e'.repeat(7999), 'fg', 'h']) h.children[0].stderr.write(d);
+    await wait(10);
+    h.children[0].emit('close', 0);
+    const r = await p;
+    expect(r.ok).toBe(true);
+    expect([r.stdout.length, r.stdout.slice(-3)]).toEqual([1_000_001, 'abc']);
+    expect([r.stderr.length, r.stderr.slice(-3)]).toEqual([8001, 'efg']);
+  });
+
   it('close redacts the password from stderr and stops the timer', async () => {
     h.autoClose = false;
     const p = runPrimaryClient('n5', { password: PW }, [], 'psql', [], 30);

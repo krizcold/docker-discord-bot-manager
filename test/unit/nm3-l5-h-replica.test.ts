@@ -378,6 +378,14 @@ describe('the seed run', () => {
     expect(docker.events).not.toContain('basebackup');
   });
 
+  it('of a wipe that prints without end, stderr is kept up to the piece that reaches 8000 characters (volExec)', async () => {
+    docker.wipeFail = 'x'.repeat(5 * 65536);
+    fleetReplica.startAutoRebuild(bot(), 'absent', async () => true);
+    const after = await settled();
+    await idle();
+    expect(after.fleetDbReplicaSeed?.lastError).toBe(`could not clear the replica volume: ${'x'.repeat(65536)}`);
+  });
+
   it('a wipe that fails parks with its error and the copy marked cleared', async () => {
     docker.wipeFail = 'rm: cannot remove: Device or resource busy\n';
     fleetReplica.startAutoRebuild(bot(), 'absent', async () => true);

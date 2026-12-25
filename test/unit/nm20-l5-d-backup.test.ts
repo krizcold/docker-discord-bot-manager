@@ -383,8 +383,8 @@ describe('readArchiveScript: an exception of the reader is the error of that rea
     c.stdout.write(`CREATE TABLE public."${'x'.repeat(12 * 1024 * 1024)}" (${tail}`);
     await tick();
     c.emit('close', 0);
-    expect(await p).toEqual({ ok: false, error: 'Failed to read the output of pg_restore: Maximum call stack size exceeded' });
-    expect(c.kill.mock.calls).toEqual([['SIGKILL']]);
+    expect(await p).toEqual({ ok: false, error: 'a COPY or CREATE TABLE statement of the script is longer than 1 MB' });
+    expect(c.kill).not.toHaveBeenCalled();
   });
 });
 

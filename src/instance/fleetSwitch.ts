@@ -5,6 +5,7 @@
  * notice and finds a main that another database replaced. Every switch raises the generation row (contract 4).
  */
 import { startProcess } from '../docker/processStart';
+import { keepOutput } from '../docker/childOutput';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
@@ -72,8 +73,7 @@ export function runGuarded(cmd: string, args: string[], opts: { input?: string; 
       return;
     }
     const child = started.child;
-    let stdout = '';
-    let stderr = '';
+    const out = keepOutput(child);
     let done = false;
     let timer: NodeJS.Timeout | null = null;
     const finish = (r: Guarded) => {
@@ -85,19 +85,17 @@ export function runGuarded(cmd: string, args: string[], opts: { input?: string; 
     if (opts.timeoutMs) {
       timer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch { /* gone */ }
-        finish({ ok: false, code: null, stdout, stderr, error: `no answer within ${Math.round(opts.timeoutMs! / 1000)} seconds`, timedOut: true });
+        finish({ ok: false, code: null, ...out, error: `no answer within ${Math.round(opts.timeoutMs! / 1000)} seconds`, timedOut: true });
       }, opts.timeoutMs);
     }
-    child.stdout?.on('data', d => { if (stdout.length < 1_000_000) stdout += d; });
-    child.stderr?.on('data', d => { if (stderr.length < 8000) stderr += d; });
-    child.on('error', err => finish({ ok: false, code: null, stdout, stderr, error: `${cmd} failed (${errText(err)})` }));
-    child.on('close', code => finish({ ok: code === 0, code, stdout, stderr, ...(code === 0 ? {} : { error: errorOf(stderr) }) }));
+    child.on('error', err => finish({ ok: false, code: null, ...out, error: `${cmd} failed (${errText(err)})` }));
+    child.on('close', code => finish({ ok: code === 0, code, ...out, ...(code === 0 ? {} : { error: errorOf(out.stderr) }) }));
     child.stdin?.on('error', () => { /* EPIPE when the child ends first; close answers */ });
     if (opts.inputPath && child.stdin) {
       const input = fs.createReadStream(opts.inputPath);
       input.on('error', err => {
         try { child.kill('SIGKILL'); } catch { /* gone */ }
-        finish({ ok: false, code: null, stdout, stderr, error: `the file could not be read (${errText(err)})` });
+        finish({ ok: false, code: null, ...out, error: `the file could not be read (${errText(err)})` });
       });
       input.pipe(child.stdin);
     } else {

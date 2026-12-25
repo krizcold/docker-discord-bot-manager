@@ -40,6 +40,7 @@ import {
 } from './fleetJoin';
 import { notifyOwner, withOutcome, type OwnerMessageOutcome } from './backupCheck';
 import { feedStdin } from '../docker/childStdin';
+import { keepOutput } from '../docker/childOutput';
 
 /** A standby's slot is the one its machine's login owns on the main, named from the instance id. */
 function slotNameFor(instance: InstanceConfig): string {
@@ -378,13 +379,10 @@ async function volExec(volume: string, script: string, stdin?: string, extraMoun
     const started = startProcess('docker', args);
     if (!started.child) return resolve({ ok: false, stdout: '', stderr: 'docker run failed' });
     const child = started.child;
-    let stdout = '';
-    let stderr = '';
+    const out = keepOutput(child);
     const timer = setTimeout(() => { void dockerRmForce(helper).then(() => child.kill('SIGKILL')); }, EXEC_TIMEOUT_MS);
-    child.stdout?.on('data', d => { stdout += d; });
-    child.stderr?.on('data', d => { stderr += d; });
-    child.on('error', () => { clearTimeout(timer); resolve({ ok: false, stdout, stderr: stderr || 'docker run failed' }); });
-    child.on('close', code => { clearTimeout(timer); resolve({ ok: code === 0, stdout, stderr }); });
+    child.on('error', () => { clearTimeout(timer); resolve({ ok: false, stdout: out.stdout, stderr: out.stderr || 'docker run failed' }); });
+    child.on('close', code => { clearTimeout(timer); resolve({ ok: code === 0, ...out }); });
     if (stdin !== undefined) feedStdin(child.stdin, stdin);
   });
 }

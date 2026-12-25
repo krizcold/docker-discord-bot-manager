@@ -5,6 +5,7 @@
  */
 import { execFile } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
+import { keepOutput } from '../docker/childOutput';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
@@ -82,8 +83,7 @@ export function runPrimaryClient(name: string, dsn: Pick<PrimaryLogin, 'password
       return;
     }
     const child = started.child;
-    let stdout = '';
-    let stderr = '';
+    const out = keepOutput(child);
     let done = false;
     let timedOut = false;
     const finish = (r: ClientResult) => {
@@ -98,10 +98,8 @@ export function runPrimaryClient(name: string, dsn: Pick<PrimaryLogin, 'password
         execFile('docker', ['rm', '-f', name], () => { try { child.kill('SIGKILL'); } catch { /* gone */ } });
       } catch { /* the rm could not start; the close or error ends the wait */ }
     }, timeoutMs);
-    child.stdout?.on('data', d => { stdout += d; });
-    child.stderr?.on('data', d => { stderr += d; });
-    child.on('error', () => finish({ ok: false, stdout, stderr: stderr || 'docker run failed' }));
-    child.on('close', code => finish({ ok: code === 0, stdout, stderr: redactSecrets(stderr, [dsn.password, ...Object.values(extra)]) }));
+    child.on('error', () => finish({ ok: false, stdout: out.stdout, stderr: out.stderr || 'docker run failed' }));
+    child.on('close', code => finish({ ok: code === 0, stdout: out.stdout, stderr: redactSecrets(out.stderr, [dsn.password, ...Object.values(extra)]) }));
     if (opts.stdin !== undefined) {
       child.stdin?.on('error', () => undefined);
       child.stdin?.end(opts.stdin);

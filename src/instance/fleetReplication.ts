@@ -28,6 +28,7 @@ import * as crypto from 'crypto';
 import { InstanceConfig, FleetDbReplication, MachineLoginStatus } from '../types';
 import { QUIET_ROLE_SESSION_SQL, childFailureText, probeErrorTail, redactSecrets, scramSha256Verifier, urlPassword, verifierAccepts } from '../config/secretText';
 import { feedStdin } from '../docker/childStdin';
+import { keepOutput } from '../docker/childOutput';
 import * as fleetBackupGuards from './fleetBackupGuards';
 import * as dbLogin from './dbLogin';
 import { utcText } from './backupFiles';
@@ -122,16 +123,13 @@ function dbExec(containerName: string, args: string[], stdin?: string): Promise<
     const started = startProcess('docker', ['exec', ...(stdin !== undefined ? ['-i'] : []), containerName, ...args]);
     if (!started.child) return resolve({ ok: false, stdout: '', stderr: 'docker exec failed' });
     const child = started.child;
-    let stdout = '';
-    let stderr = '';
+    const out = keepOutput(child);
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, EXEC_TIMEOUT_MS);
-    child.stdout?.on('data', d => { stdout += d; });
-    child.stderr?.on('data', d => { stderr += d; });
-    child.on('error', () => { clearTimeout(timer); resolve({ ok: false, stdout, stderr: stderr || 'docker exec failed' }); });
+    child.on('error', () => { clearTimeout(timer); resolve({ ok: false, stdout: out.stdout, stderr: out.stderr || 'docker exec failed' }); });
     child.on('close', code => {
       clearTimeout(timer);
-      resolve({ ok: code === 0 && !timedOut, stdout, stderr, code, ...(timedOut ? { timedOut: true as const } : {}) });
+      resolve({ ok: code === 0 && !timedOut, ...out, code, ...(timedOut ? { timedOut: true as const } : {}) });
     });
     if (stdin !== undefined) feedStdin(child.stdin, stdin);
   });

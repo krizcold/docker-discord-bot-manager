@@ -1226,9 +1226,26 @@ export const SAVE_ORDER_TABLES = ['save_order', 'save_acks'] as const;
 export const LIST_READ_TABLES = ['list_reads', 'list_reads_since'] as const;
 const PASSED_TABLES: readonly string[] = [...SAVE_ORDER_TABLES, ...LIST_READ_TABLES];
 const COPY_RE = /^COPY smdb_manager\.(generation|handover|received|copies|addresses|save_order|save_acks|list_reads|list_reads_since) \(([a-z_, ]+)\) FROM stdin;$/;
-const ENTRY_RE = /^-- (?:Data for )?Name: (.+?); Type: (.+?); Schema: ([^;]+)(?:;|$)/;
 const TIME_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?[+-](\d{2})(?::(\d{2})(?::(\d{2}))?)?$/;
 const COPY_ESCAPES: Record<string, number> = { b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
+
+const ENTRY_TYPE = '; Type: ';
+const ENTRY_SCHEMA = '; Schema: ';
+
+/** The name, type and schema of an entry's comment line ("-- Name: x; Type: TABLE; Schema: s; Owner: o"), read in one pass; null for any other line. */
+export function entryHeader(line: string): { name: string; type: string; schema: string } | null {
+  const lead = ['-- Name: ', '-- Data for Name: '].find(l => line.startsWith(l));
+  if (!lead) return null;
+  const typeAt = line.indexOf(ENTRY_TYPE, lead.length + 1);
+  if (typeAt < 0) return null;
+  const typeStart = typeAt + ENTRY_TYPE.length;
+  let schemaAt = line.indexOf(ENTRY_SCHEMA, typeStart + 1);
+  while (schemaAt >= 0 && line[schemaAt + ENTRY_SCHEMA.length] === ';') schemaAt = line.indexOf(ENTRY_SCHEMA, schemaAt + 1);
+  const schemaStart = schemaAt + ENTRY_SCHEMA.length;
+  if (schemaAt < 0 || schemaStart === line.length || /[\r\u2028\u2029]/.test(line.slice(0, schemaAt))) return null;
+  const end = line.indexOf(';', schemaStart);
+  return { name: line.slice(lead.length, typeAt), type: line.slice(typeStart, schemaAt), schema: line.slice(schemaStart, end < 0 ? line.length : end) };
+}
 
 /** Why a timestamp is refused; null for pg_dump's ISO form of a real calendar time with an offset within 15 hours. */
 function timeProblem(text: string): string | null {
@@ -1460,12 +1477,12 @@ export class MetaRowsReader {
 
   private otherLine(text: string, size: number): void {
     const n = this.lineNo;
-    const header = ENTRY_RE.exec(text);
+    const header = entryHeader(text);
     if (header) {
       if (this.entry !== null) return this.notFollowed();
-      if (header[3] !== 'smdb_manager') return;
-      if (header[2] !== 'TABLE DATA') return this.fail(`line ${n}: the entry ${header[1].slice(0, 64)} in smdb_manager is ${header[2].slice(0, 32)}, not table data`);
-      this.entry = header[1];
+      if (header.schema !== 'smdb_manager') return;
+      if (header.type !== 'TABLE DATA') return this.fail(`line ${n}: the entry ${header.name.slice(0, 64)} in smdb_manager is ${header.type.slice(0, 32)}, not table data`);
+      this.entry = header.name;
       return;
     }
     if (text === '' || text.startsWith('--')) return;

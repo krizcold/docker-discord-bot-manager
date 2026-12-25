@@ -237,6 +237,8 @@ describe('NM52 the count read from pg_restore -f -', () => {
 });
 
 const LIMIT = 16 * 1024 * 1024;
+const STATEMENT_LIMIT = 1024 * 1024;
+const STATEMENT_LONG = 'a COPY or CREATE TABLE statement of the script is longer than 1 MB';
 const failed = (error: string) => ({ ok: false, error });
 
 describe('NM95 the count at the edges of the script', () => {
@@ -315,11 +317,11 @@ describe('NM95 the count at the edges of the script', () => {
     expect(read(script(table('public.a'), line(LIMIT + 1)))).toEqual(failed('a line of the script is longer than 16 MB'));
   });
 
-  it('T15 a statement of 16 MB over two lines is read, and one character more fails the count', () => {
+  it('T15 a statement of 1 MB over two lines is read, and one character more fails the count', () => {
     const start = 'CREATE TABLE public."a\nb" (';
     const statement = (length: number) => `${start}${'x'.repeat(length - start.length)}\n    id integer\n);\n\n`;
-    expect(read(script(statement(LIMIT)))).toEqual({ ok: true, counts: { 'public."a\nb"': 0 } });
-    expect(read(script(statement(LIMIT + 1)))).toEqual(failed('a statement of the script is longer than 16 MB'));
+    expect(read(script(statement(STATEMENT_LIMIT)))).toEqual({ ok: true, counts: { 'public."a\nb"': 0 } });
+    expect(read(script(statement(STATEMENT_LIMIT + 1)))).toEqual(failed(STATEMENT_LONG));
   });
 
   it('T16 a column default with a semicolon at a line\'s end does not end the CREATE TABLE of a partitioned parent', () => {
@@ -342,9 +344,9 @@ describe('NM95 the count at the edges of the script', () => {
     expect(read(`-- PostgreSQL database dump\n--\n\n${table('public.a')}${TAIL}`)).toEqual({ ok: true, counts: { 'public.a': 0 } });
   });
 
-  it('T20 a script cut right after a first line of 16 MB with an open quote ended inside a statement', () => {
+  it('T20 a script cut right after a first line of 1 MB with an open quote ended inside a statement', () => {
     const start = 'CREATE TABLE public."';
-    expect(read(`${HEAD}${start}${'x'.repeat(LIMIT - start.length)}\n`)).toEqual(failed('the script ended inside a statement'));
+    expect(read(`${HEAD}${start}${'x'.repeat(STATEMENT_LIMIT - start.length)}\n`)).toEqual(failed('the script ended inside a statement'));
   });
 
   it('T21 a row longer than the longest string of the engine is one row', () => {
@@ -358,6 +360,123 @@ describe('NM95 the count at the edges of the script', () => {
 
   it('T22 a table name of 16 MB fails the count with the error of the line that is too long', () => {
     expect(read(`${HEAD}CREATE TABLE public."${'x'.repeat(LIMIT)}" (\n`)).toEqual(failed('a line of the script is longer than 16 MB'));
+  });
+});
+
+describe('NM97 quoted text in a statement, and a statement of any length', () => {
+  /** A column whose default holds these lines, as pg_dump prints it: the text as it is, its single quotes doubled. */
+  const column = (...lines: string[]) => `    g text DEFAULT '${lines.join('\n').replace(/'/g, "''")}'::text NOT NULL`;
+  const parent = (q: string, cols: string, by = 'HASH (g)') => `CREATE TABLE ${q} (\n${cols}\n)\nPARTITION BY ${by};\n\n`;
+  const DEFAULTS: Array<[string, string]> = [
+    ['a line that ends with a semicolon', column('one', 'two;', 'three')],
+    ['a line that begins with PARTITION BY', column('one', 'PARTITION BY RANGE (x)', 'three')],
+    ['a line that is a whole PARTITION BY', column('one', 'PARTITION BY RANGE (x);', 'three')],
+    ['a doubled quote before such a line', column("it's", 'two;', 'PARTITION BY x')],
+    ['a line of one quote', column('one', "'", 'two;', 'PARTITION BY x')],
+    ['a double quote before such a line', column('3" of', 'two;', 'PARTITION BY x')],
+    ['a line that looks like the end of the statement, and one like the next table', column(');', 'CREATE TABLE public.no (', ');', 'COPY public.no (id) FROM stdin;')],
+  ];
+
+  it.each(DEFAULTS)('Q1 a default that holds %s: the parent is not counted, the plain table is', (_what, col) => {
+    const text = script(parent('public.p', col), table('public.a', col), data('public.a', ['1', '2'], '(g)'));
+    expect(read(text)).toEqual({ ok: true, counts: { 'public.a': 2 } });
+  });
+
+  it('Q2 the same answer one character at a time, and cut in two at every place', () => {
+    const col = column("it's 3\"", 'two;', 'PARTITION BY RANGE (x);', '"', ');');
+    const text = script(parent('public.p', col), table('public.a', col), data('public.a', ['1'], '(g)'));
+    const want = { ok: true, counts: { 'public.a': 1 } };
+    const one = new ArchiveCountReader();
+    for (const ch of text) one.push(ch);
+    expect(one.end()).toEqual(want);
+    for (let cut = 0; cut <= text.length; cut++) {
+      const r = new ArchiveCountReader();
+      r.push(text.slice(0, cut));
+      r.push(text.slice(cut));
+      expect(r.end(), `cut at ${cut}`).toEqual(want);
+    }
+  });
+
+  it('Q3 a name with a quote, a semicolon or PARTITION BY in it, of a table and of a column', () => {
+    const q1 = `public."o'clock"`;
+    const q2 = 'public."say ""it\'s;\nPARTITION BY x;\n"""';
+    const col = '    "it\'s ""\none;\nPARTITION BY x;\n" integer';
+    const text = script(parent('public."p\'"', col, 'HASH ("it\'s")'), table(q1, col), table(q2, col), data(q1, ['1']), data(q2, ['1', '2']));
+    expect(read(text)).toEqual({ ok: true, counts: { [q1]: 1, [q2]: 2 } });
+  });
+
+  it('Q4 a partition key whose text holds a line break ends its statement on a line that begins with a space', () => {
+    const text = script(parent('public.p', '    g text', "LIST (((g || 'a\n b;\n c'::text)))"), table('public.a'));
+    expect(read(text)).toEqual({ ok: true, counts: { 'public.a': 0 } });
+  });
+
+  it('Q5 a script cut inside a default ended inside a statement', () => {
+    expect(read(`${HEAD}CREATE TABLE public.a (\n    g text DEFAULT 'one\n);\n${TAIL}`)).toEqual(failed('the script ended inside a statement'));
+  });
+
+  it('Q6 a COPY or CREATE TABLE line of 1 MB is read, and one character more fails the count', () => {
+    const fill = (before: string, after: string, length: number) => `${before}${'x'.repeat(length - before.length - after.length)}${after}`;
+    const copy = (length: number) => script(table('public.a'), `${fill('COPY public.a ("', '") FROM stdin;', length)}\n1\n\\.\n\n`);
+    expect(read(copy(STATEMENT_LIMIT))).toEqual({ ok: true, counts: { 'public.a': 1 } });
+    expect(read(copy(STATEMENT_LIMIT + 1))).toEqual(failed(STATEMENT_LONG));
+    const create = (length: number) => script(`${fill('CREATE TABLE public."', '" (', length)}\n    id integer\n);\n\n`);
+    const r = read(create(STATEMENT_LIMIT));
+    expect(r.ok && Object.values(r.counts)).toEqual([0]);
+    expect(read(create(STATEMENT_LIMIT + 1))).toEqual(failed(STATEMENT_LONG));
+  });
+
+  it('Q7 a quoted name that never ends is refused at 1 MB, however short its lines', () => {
+    expect(read(`${HEAD}CREATE TABLE public."${'\n'.repeat(LIMIT)}`)).toEqual(failed(STATEMENT_LONG));
+  });
+
+  it('Q8 a default longer than 1 MB, in one line and in many, is read', () => {
+    for (const col of [column('x'.repeat(STATEMENT_LIMIT), 'two;'), column('two;\n'.repeat(STATEMENT_LIMIT / 4))]) {
+      expect(read(script(parent('public.p', col), table('public.a', col)))).toEqual({ ok: true, counts: { 'public.a': 0 } });
+    }
+  });
+
+  /** A function as pg_dump prints it: its body as it is, between dollar quotes. */
+  const fn = (body: string, tag = '$$') => `${header('rebuild()', 'FUNCTION', 'public')}CREATE FUNCTION public.rebuild() RETURNS void\n    LANGUAGE sql\n    AS ${tag}\n${body}\n${tag};\n\n\nALTER FUNCTION public.rebuild() OWNER TO app;\n\n`;
+  const REBUILD = (rest: string) => `DROP TABLE IF EXISTS public.cache;\nCREATE TABLE public.cache (\n    id integer${rest}\n    v text\n);`;
+  const tables = [table('public.cache'), table('public.a'), data('public.a', ["it's", '2']), data('public.cache', ['1'])];
+  const COUNTS = { ok: true, counts: { 'public.a': 2, 'public.cache': 1 } };
+
+  it.each([
+    ['an apostrophe in a comment of a CREATE TABLE', fn(REBUILD(", -- the user's id"))],
+    ['an apostrophe in a block comment of a CREATE TABLE', fn(REBUILD(", /* the user's id */"))],
+    ['an apostrophe in a comment outside a CREATE TABLE', fn("-- the user's cache\nSELECT 1;")],
+    ['a CREATE TABLE and a COPY of tables the dump does not hold', fn("CREATE TABLE public.no (\n    id integer\n);\nCOPY public.no (id) FROM '/tmp/x';")],
+    ['a table data header', fn('-- Data for Name: a; Type: TABLE DATA; Schema: public; Owner: app\nSELECT 1;')],
+    ['two dollar signs, between tagged quotes', fn("EXECUTE $$it's$$;\nCREATE TABLE public.no (\n    id integer -- it's\n);", '$_$')],
+  ])('Q9 a function body with %s: every table after it is counted', (_what, body) => {
+    expect(read(script(body, ...tables))).toEqual(COUNTS);
+    expect(read(script(body, ...tables), 1)).toEqual(COUNTS);
+  });
+
+  it('Q10 a comment on a table and a view whose quoted text holds a line that begins with CREATE TABLE', () => {
+    const comment = "COMMENT ON TABLE public.a IS 'it''s made by\nCREATE TABLE public.no (\n    id integer\n);';\n\n";
+    const view = "CREATE VIEW public.w AS\n SELECT $1 AS \"it's\", 'one\nCOPY public.no (id) FROM stdin;\n'::text AS t;\n\n";
+    expect(read(script(comment, view, ...tables))).toEqual(COUNTS);
+  });
+
+  it('Q11 an apostrophe in an entry\'s comment line opens no quote', () => {
+    expect(read(script(header("o'clock", 'TABLE', 'public'), ...tables))).toEqual(COUNTS);
+  });
+
+  it('Q12 a script cut inside a function body ended inside a statement', () => {
+    expect(read(`${HEAD}${table('public.a')}CREATE FUNCTION public.f() RETURNS void\n    LANGUAGE sql\n    AS $$\nSELECT 1;\n${TAIL}`)).toEqual(failed('the script ended inside a statement'));
+  });
+
+  it.each(["'", '$', '$a', '- '])('Q13 a line of 16 MB of "%s" is read within two seconds, in a function body and outside one', (piece) => {
+    const long = piece.repeat(Math.floor((LIMIT - 10) / piece.length));
+    const timed = (text: string) => {
+      const at = performance.now();
+      const got = read(text);
+      expect(performance.now() - at).toBeLessThan(2000);
+      return got;
+    };
+    expect(timed(script(fn(long, '$_$'), ...tables))).toEqual(COUNTS);
+    timed(script(`${long}\n`, ...tables));
   });
 });
 

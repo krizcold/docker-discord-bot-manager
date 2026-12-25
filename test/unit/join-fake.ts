@@ -203,8 +203,11 @@ function child(answerOf: (stdin: string) => Answer): any {
   setTimeout(() => {
     const answer = answerOf(stdin);
     if (answer.event && docker.hang.includes(answer.event)) return;
-    c.stdout.end(answer.stdout);
-    c.stderr.end(answer.stderr);
+    // In pieces of 64 KiB, as a pipe gives them.
+    for (const [stream, text] of [[c.stdout, answer.stdout], [c.stderr, answer.stderr]]) {
+      for (let at = 0; at < text.length; at += 65536) stream.write(text.slice(at, at + 65536));
+      stream.end();
+    }
     setTimeout(() => close(answer.code), 2);
   }, 2);
   return c;

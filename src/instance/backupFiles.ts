@@ -338,16 +338,45 @@ function identPairAt(s: string, at: number): { name: string; end: number } | nul
   return { name: s.slice(at, end), end };
 }
 
-const quotesOpen = (s: string) => s.split('"').length % 2 === 0;
+// Of a bounded length, so a line of dollar signs and letters is read in one pass; pg_dump's own tags are a few characters.
+const DOLLAR_TAG = /\$(?:[A-Za-z_]\w{0,62})?\$/y;
+
+/**
+ * The quote still open at the end of a line when `open` was at its start: `'`, `"` or a function body's `$tag$`; null for
+ * none. A doubled quote closes and opens again. Outside quotes `--` begins a comment, and the rest of the line is not read.
+ */
+function quoteAfter(line: string, open: string | null): string | null {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (open !== null) {
+      if (ch !== open[0] || !line.startsWith(open, i)) continue;
+      i += open.length - 1;
+      open = null;
+    } else if (ch === '"' || ch === "'") {
+      open = ch;
+    } else if (ch === '-' && line[i + 1] === '-') {
+      return null;
+    } else if (ch === '$') {
+      DOLLAR_TAG.lastIndex = i;
+      open = DOLLAR_TAG.exec(line)?.[0] ?? null;
+      if (open !== null) i += open.length - 1;
+    }
+  }
+  return open;
+}
+
 const COPY_TAIL = /^ (?:\(.*\))? FROM stdin;$/s;
 const SQL_LINE_MAX = 16 * 1024 * 1024;
+// 1600 columns with names of 63 bytes are under 250 KB.
+const STATEMENT_MAX = 1024 * 1024;
 
 /**
  * Counts the rows of a dump from `pg_restore -f -` (the whole script, read as text and never run): each table its
  * `CREATE TABLE` creates, so the tables COUNTS_SQL counts (no unlogged, foreign or extension table, and no partitioned
  * parent, which has `PARTITION BY` and no rows of its own), with the rows of its `COPY ... FROM stdin;` block, one per
  * line up to `\.` (COPY's text form escapes a line break in a value), or 0 without one. Table data that is not a COPY
- * block, a script without its first and last lines, or a line it cannot read fails the count.
+ * block, a script without its first and last lines, or a line it cannot read fails the count. Quoted text, such as
+ * a name, a column default or a function's body, may hold line breaks: its lines are never taken for the script's own.
  */
 export class ArchiveCountReader {
   private decoder = new StringDecoder('utf8');
@@ -355,6 +384,7 @@ export class ArchiveCountReader {
   private longLine = false;
   private copying: { name: string; rows: number } | null = null;
   private joined: string | null = null;
+  private quote: string | null = null;
   private creating: { name: string; partitioned: boolean } | null = null;
   private dataNext = false;
   private head = false;
@@ -373,7 +403,7 @@ export class ArchiveCountReader {
     if (!this.error && !this.copying && this.partial !== '') this.sqlLine(this.partial);
     if (this.error) return { ok: false, error: this.error };
     if (this.copying) return { ok: false, error: `the script ended inside the rows of ${this.copying.name}` };
-    if (this.joined !== null || this.creating) return { ok: false, error: 'the script ended inside a statement' };
+    if (this.quote !== null || this.creating) return { ok: false, error: 'the script ended inside a statement' };
     if (!this.head || !this.tail) return { ok: false, error: 'pg_restore did not print a whole dump script' };
     const counts: Record<string, number> = {};
     for (const name of [...this.created.keys()].sort()) if (!this.created.get(name)) counts[name] = this.copied.get(name) ?? 0;
@@ -416,34 +446,35 @@ export class ArchiveCountReader {
   }
 
   private sqlLine(line: string): void {
-    if (this.joined !== null) {
-      this.joined += `\n${line}`;
-      if (this.joined.length > SQL_LINE_MAX) return this.fail('a statement of the script is longer than 16 MB');
-      if (!quotesOpen(this.joined)) {
-        const stmt = this.joined;
-        this.joined = null;
-        this.statement(stmt);
-      }
-      return;
-    }
+    if (this.joined !== null) return this.join(`${this.joined}\n`, line);
     if (this.creating) {
-      if (line.startsWith(' ')) return;
-      if (line.startsWith('PARTITION BY ')) this.creating.partitioned = true;
-      if (line.endsWith(';')) {
+      if (this.quote === null && line.startsWith('PARTITION BY ')) this.creating.partitioned = true;
+      this.quote = quoteAfter(line, this.quote);
+      if (this.quote === null && line.endsWith(';')) {
         this.created.set(this.creating.name, this.creating.partitioned);
         this.creating = null;
       }
       return;
     }
-    if (line === '-- PostgreSQL database dump') this.head = true;
-    else if (line === '-- PostgreSQL database dump complete') this.tail = true;
-    else if (line.startsWith('-- Data for Name: ') && line.includes('; Type: TABLE DATA; ')) this.dataNext = true;
-    else if (line.startsWith('COPY ') || line.startsWith('CREATE TABLE ')) {
-      if (quotesOpen(line)) this.joined = line;
-      else this.statement(line);
-    } else if (this.dataNext && line !== '' && !line.startsWith('--')) {
-      this.fail(`the dump holds table data that is not a COPY block: ${line.slice(0, 200)}`);
+    if (this.quote === null) {
+      if (line === '-- PostgreSQL database dump') this.head = true;
+      else if (line === '-- PostgreSQL database dump complete') this.tail = true;
+      else if (line.startsWith('-- Data for Name: ') && line.includes('; Type: TABLE DATA; ')) this.dataNext = true;
+      else if (line.startsWith('COPY ') || line.startsWith('CREATE TABLE ')) return this.join('', line);
+      else if (this.dataNext && line !== '' && !line.startsWith('--')) {
+        return this.fail(`the dump holds table data that is not a COPY block: ${line.slice(0, 200)}`);
+      }
     }
+    this.quote = quoteAfter(line, this.quote);
+  }
+
+  /** Adds a line to the statement's first part, which is read once no quote is open. */
+  private join(before: string, line: string): void {
+    const text = before + line;
+    if (text.length > STATEMENT_MAX) return this.fail('a COPY or CREATE TABLE statement of the script is longer than 1 MB');
+    this.quote = quoteAfter(line, this.quote);
+    this.joined = this.quote === null ? null : text;
+    if (this.joined === null) this.statement(text);
   }
 
   private statement(stmt: string): void {

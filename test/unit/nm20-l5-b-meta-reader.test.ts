@@ -11,7 +11,7 @@ vi.hoisted(() => {
 });
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
-import { MetaRowsReader, parseMetaRows } from '../../src/instance/switchSql';
+import { entryHeader, MetaRowsReader, parseMetaRows } from '../../src/instance/switchSql';
 import { parseAddressRows } from '../../src/instance/fleetJoin';
 import { FIXTURE_PEM } from './join-fake';
 
@@ -71,6 +71,63 @@ describe('an entry header not followed by its COPY line', () => {
 
   it('an entry that is not table data names its entry and type, cut to 64 and 32', () => {
     expect(problemOf(lines(head('n'.repeat(100), 'T'.repeat(50))))).toBe(`line 1: the entry ${'n'.repeat(64)} in smdb_manager is ${'T'.repeat(32)}, not table data`);
+  });
+});
+
+describe('NM97 an entry header is read in one pass', () => {
+  // The pattern the manager read these lines with before: entryHeader gives its answer for every line.
+  const ENTRY_RE = /^-- (?:Data for )?Name: (.+?); Type: (.+?); Schema: ([^;]+)(?:;|$)/;
+  const byPattern = (line: string) => {
+    const m = ENTRY_RE.exec(line);
+    return m && { name: m[1], type: m[2], schema: m[3] };
+  };
+
+  it.each([
+    ['-- Name: smdb_manager; Type: SCHEMA; Schema: -; Owner: dbm_meta', { name: 'smdb_manager', type: 'SCHEMA', schema: '-' }],
+    ['-- Name: SCHEMA smdb_data; Type: ACL; Schema: -; Owner: -', { name: 'SCHEMA smdb_data', type: 'ACL', schema: '-' }],
+    ['-- Name: note_list_read(text, text); Type: FUNCTION; Schema: smdb_manager; Owner: dbm_meta', { name: 'note_list_read(text, text)', type: 'FUNCTION', schema: 'smdb_manager' }],
+    ['-- Name: guild_ownership; Type: TABLE; Schema: smdb_data; Owner: app; Tablespace: fast', { name: 'guild_ownership', type: 'TABLE', schema: 'smdb_data' }],
+    ['-- Name: meta id; Type: DEFAULT; Schema: smdb_data; Owner: app', { name: 'meta id', type: 'DEFAULT', schema: 'smdb_data' }],
+    ['-- Data for Name: generation; Type: TABLE DATA; Schema: smdb_manager; Owner: dbm_meta', { name: 'generation', type: 'TABLE DATA', schema: 'smdb_manager' }],
+    ['-- Data for Name: BLOBS; Type: BLOBS; Schema: -; Owner: -', { name: 'BLOBS', type: 'BLOBS', schema: '-' }],
+    ['-- Name: claim_seq; Type: SEQUENCE SET; Schema: smdb_data; Owner: app', { name: 'claim_seq', type: 'SEQUENCE SET', schema: 'smdb_data' }],
+    ['-- Name: a; Type: b; Type: TABLE; Schema: public; Owner: app', { name: 'a', type: 'b; Type: TABLE', schema: 'public' }],
+    ['-- Dumped from database version 16.11', null],
+    ['-- PostgreSQL database dump', null],
+    ['--', null],
+  ])('%s', (line, want) => {
+    expect(entryHeader(line)).toEqual(want);
+    expect(byPattern(line)).toEqual(want);
+  });
+
+  it('gives the pattern\'s answer for every line made of up to five of these pieces', () => {
+    const pieces = ['; Type: ', '; Schema: ', ';', 'a', ' ', '\r', '\u2028', '\u2029'];
+    let tails = [''];
+    let read = 0;
+    const wrong: string[] = [];
+    for (let n = 0; n <= 5; n++) {
+      for (const tail of tails) {
+        for (const lead of ['-- Name: ', '-- Data for Name: ', 'x -- Name: ']) {
+          const got = entryHeader(lead + tail);
+          if (got) read++;
+          if (JSON.stringify(got) !== JSON.stringify(byPattern(lead + tail))) wrong.push(lead + tail);
+        }
+      }
+      tails = tails.flatMap(t => pieces.map(p => t + p));
+    }
+    expect(wrong.slice(0, 5)).toEqual([]);
+    expect(read).toBeGreaterThan(100);
+  });
+
+  it.each([
+    ['; Type: ', null],
+    ['; Type: a; Schema: ;', null],
+  ])('a comment line of 16 MB of "%s" is read within a second', (piece, want) => {
+    const line = `-- Name: a${piece.repeat(Math.floor((CAP - 20) / piece.length))}`;
+    const at = performance.now();
+    expect(entryHeader(line)).toBe(want);
+    expect(performance.now() - at).toBeLessThan(1000);
+    expect(parse(lines(line, head('generation'), COPY.generation, GEN_ROW, '\\.'))).toMatchObject({ ok: true, counts: { generation: 1 } });
   });
 });
 

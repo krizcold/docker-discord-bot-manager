@@ -11,7 +11,7 @@ const h = vi.hoisted(() => {
   return {
     dir,
     running: 'true' as string,
-    cert: '' as string,
+    cert: '' as string | string[],
     authid: '' as string,
     prov: [] as any[],
     provCalls: [] as Array<{ t: any; opts: any }>,
@@ -27,7 +27,7 @@ vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
   const { EventEmitter } = await import('events');
   const { PassThrough } = await import('stream');
-  const answer = (text: string): { code: number; out: string; err: string } => {
+  const answer = (text: string): { code: number; out: string | string[]; err: string } => {
     if (text.includes('cat /var/lib/postgresql/data/server.crt')) return h.cert ? { code: 0, out: h.cert, err: '' } : { code: 1, out: '', err: 'cat: no such file' };
     if (text.includes("WHERE line LIKE '%")) return { code: 0, out: '0\n', err: '' };
     if (text.includes('FROM pg_roles WHERE rolname')) return { code: 0, out: '1\n', err: '' };
@@ -56,7 +56,8 @@ vi.mock('child_process', async (importOriginal) => {
     child.stdin.on('data', (d: Buffer) => { stdin += d; });
     setTimeout(() => {
       const a = answer(`${args.join(' ')} ${stdin}`);
-      child.stdout.end(a.out);
+      for (const piece of [a.out].flat()) child.stdout.write(piece);
+      child.stdout.end();
       child.stderr.end(a.err);
       setTimeout(() => child.emit('close', a.code), 1);
     }, 3);
@@ -270,6 +271,17 @@ describe('getJoinCode: the roles confirmed after the fill (confirmedAfterFill) a
       rolesRead({ ok: true, stdout: `${recovery}\n`, stderr: '' });
       expect(await getJoinCode(bot(), { forReceive: true })).toEqual({ success: false, error: "This database is a live copy, so it makes no join code; copy the code from the main's manager" });
     });
+  });
+});
+
+describe('dbExec: what a docker exec prints', () => {
+  it('stdout is kept up to the chunk that reaches 1,000,000 characters: a certificate printed after it is not read', async () => {
+    writeRegistry({ fleetDb: { ...fleetDb, password: REC_PW, replication: replication() } });
+    h.cert = ['\n'.repeat(999_999), FIXTURE_PEM];
+    expect((await getJoinCode(bot())).success).toBe(true);
+    h.cert = ['\n'.repeat(1_000_000), FIXTURE_PEM];
+    const r = await getJoinCode(bot());
+    expect((r as { error?: string }).error).toMatch(/^The database's certificate could not be read, so no join code was made: /);
   });
 });
 

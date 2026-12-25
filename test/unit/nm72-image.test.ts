@@ -663,6 +663,17 @@ describe('NM110 what the image step refuses, and the bots its question names', (
           reads >= 0 && file === registryPath() && broken(++reads) ? { kind: 'broken', error: 'EIO' } : state(file)));
         return () => { if (reads < 0) reads = 0; };
       };
+      /** instances.json cannot be read while the step puts the record back on the old image; every other read goes through. */
+      const failPutBack = () => {
+        let within = false;
+        const state = storeFile.storeFileState;
+        vi.spyOn(storeFile, 'storeFileState').mockImplementation(file => (within && file === registryPath() ? { kind: 'broken', error: 'EIO' } : state(file)));
+        const update = containerManager.updateCompanionRecord;
+        vi.spyOn(containerManager, 'updateCompanionRecord').mockImplementation((botId, key, patch) => {
+          within = (patch as { image?: string }).image === D_REF;
+          try { return update(botId, key, patch); } finally { within = false; }
+        });
+      };
       /** Runs at the pull that names the new build, the last docker call before the record is written. */
       const atNaming = (fn: () => void) => {
         fake.extra = (_cmd, args) => { if (args[0] === 'pull' && args[args.length - 1] === E_REF) fn(); return undefined; };
@@ -684,12 +695,11 @@ describe('NM110 what the image step refuses, and the bots its question names', (
 
       it('only the read of the put-back fails: the same answer, and the next Build writes the new image again without recreating the database', async () => {
         fake.unready = ['sha256:new'];
-        fake.onUp = failReads(read => read === 1);
+        failPutBack();
         expect((await step()).body).toEqual({ success: false, restarted: true, back: true, error: expect.stringMatching(new RegExp(`^${quoted(`${BACK_UP}; ${NOT_BACK}`)}: ${UNREAD}$`)) });
         expect(services()['fleet-postgres'].image).toBe(D_REF);
         expect(fake.containers[DB]).toMatchObject({ imageId: 'sha256:old', state: 'running' });
         expect(stored().fleetDb).toMatchObject({ image: E_REF, previousImage: D_REF });
-        fake.onUp = null;
         expect((await containerManager.restartBot('b1')).success).toBe(true);
         expect(services()['fleet-postgres'].image).toBe(D_REF);
         expect((await containerManager.buildBot('b1')).success).toBe(true);

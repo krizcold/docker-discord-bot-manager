@@ -57,15 +57,17 @@ vi.mock('../../src/instance/fleetReplication', async (o) => ({ ...(await o<typeo
 vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof import('../../src/instance/fleetBackup')>()), fenceStartWarning: async () => null }));
 
 import * as fs from 'fs';
+import * as path from 'path';
 import YAML from 'yaml';
 import * as casaosApi from '../../src/casaos/api';
+import * as configFileManager from '../../src/config/configFileManager';
 import * as containerManager from '../../src/docker/containerManager';
 import * as dockerClient from '../../src/docker/dockerClient';
 import { composeCalls, fake } from './nm72-fake';
 import { DB } from './nm72-bot';
 import { buildBench } from './nm86-bot';
 
-const { stored, services, botCompose, deployedCompose, repoFile, reset, runningBot, builtImages } = buildBench(h);
+const { stored, services, botCompose, deployedCompose, repoFile, reset, writeBot, runningBot, touched, builtImages } = buildBench(h);
 const removed = (from: number) => fake.calls.slice(from).filter(c => c.startsWith('rmi '));
 const upsOf = (from: number, service: string) => composeCalls(from, 'up').filter(c => c.split(' ').includes(service));
 const other = { id: 'sha256:other', digests: [], labels: { 'dbm.bot': 'b2', 'dbm.commit': 'a'.repeat(40) } };
@@ -141,6 +143,104 @@ describe('NM86 the up of a start', () => {
     const from = fake.calls.length;
     expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
     expect(composeCalls(from, 'up')).toEqual(['up -d --remove-orphans']);
+  }, 40_000);
+
+  const SIBLING = `${THREE}  other:\n    image: redis:7\n`;
+  const stopAll = () => { for (const c of Object.values(fake.containers)) c.state = 'exited'; };
+  const edit = (change: (services: Record<string, any>) => void) => {
+    const doc = YAML.parse(fs.readFileSync(deployedCompose(), 'utf-8'));
+    change(doc.services);
+    fs.writeFileSync(deployedCompose(), YAML.stringify(doc));
+  };
+
+  it('NM137: a service with no body that the app needs is asked of compose, whose answer is the error of the start', async () => {
+    await runningBot(false);
+    stopAll();
+    edit((s) => { s.app.depends_on = ['ghost']; s.ghost = null; });
+    const from = fake.calls.length;
+    const r = await containerManager.startBot('b1');
+    expect(composeCalls(from, 'up')).toEqual(['up -d --no-deps --remove-orphans ghost']);
+    expect(r).toMatchObject({ success: false, error: expect.stringContaining('Docker compose up failed') });
+  }, 40_000);
+
+  it('NM137: a depends_on entry with no body still brings that service up before the app', async () => {
+    repoFile('docker-compose.yml', THREE);
+    await runningBot(false);
+    stopAll();
+    edit((s) => { s.app.depends_on = { cache: null }; });
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual(['up -d --no-deps --remove-orphans cache', 'up -d --no-deps --renew-anon-volumes --remove-orphans app']);
+  }, 40_000);
+
+  it('NM137: an empty deployed compose is left to compose to answer for', async () => {
+    await runningBot(false);
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    fs.writeFileSync(deployedCompose(), '');
+    const from = fake.calls.length;
+    await containerManager.startBot('b1');
+    expect(composeCalls(from, 'up')).toEqual(['up -d --remove-orphans']);
+  }, 40_000);
+
+  it('NM137: the start of a bot with no built service does not list the containers of the project', async () => {
+    const listings = (from: number) => fake.calls.slice(from).filter(c => c.startsWith('ps -a ') && c.includes('{{.Names}}\t{{.State}}'));
+    await runningBot(false);
+    stopAll();
+    const control = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(listings(control)).toHaveLength(1);
+    reset();
+    writeBot(false);
+    fs.writeFileSync(botCompose(), 'services:\n  app:\n    image: redis:7\n');
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual(['up -d --remove-orphans']);
+    expect(listings(from)).toEqual([]);
+  }, 40_000);
+
+  it('NM137: a first start that brings the app up in one call leaves every pull to that call', async () => {
+    repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n  other:\n    image: redis:7\n    pull_policy: always\n');
+    await runningBot();
+    expect(composeCalls(0, 'pull')).toEqual([]);
+    expect(composeCalls(0, 'up')).toEqual(['up -d --no-deps --no-recreate fleet-postgres', 'up -d --no-deps --remove-orphans app other']);
+  }, 40_000);
+
+  it('NM137: when docker answers for no image, the image the manager built is not asked of a registry', async () => {
+    repoFile('docker-compose.yml', SIBLING);
+    await runningBot(false);
+    stopAll();
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'image' && args[1] === 'inspect' ? { code: 1, out: '', err: 'no answer' } : undefined);
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'pull')).toEqual(['pull --policy missing cache other']);
+  }, 40_000);
+
+  it('NM137: compose is asked for the resolved image names only when an image has a variable', async () => {
+    repoFile('docker-compose.yml', THREE);
+    await runningBot(false);
+    stopAll();
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'config')).toEqual([]);
+    stopAll();
+    edit((s) => { s.cache.image = 'redis:${TAG:-7}'; });
+    const again = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(composeCalls(again, 'config')).toHaveLength(1);
+  }, 40_000);
+
+  it('NM137: on CasaOS only the last of several calls checks the project', async () => {
+    h.mode = 'casaos';
+    repoFile('docker-compose.yml', SIBLING);
+    await runningBot(false);
+    stopAll();
+    const deploy = vi.spyOn(casaosApi, 'deployApp');
+    try {
+      expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+      expect(deploy.mock.calls.map(c => [c[4]?.services, c[4]?.verify])).toEqual([[['cache'], false], [['app'], false], [['other', 'status-page'], true]]);
+    } finally {
+      deploy.mockRestore();
+    }
   }, 40_000);
 });
 
@@ -411,6 +511,18 @@ ${policy ? `    pull_policy: ${policy}\n` : ''}`;
     expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
     expect(composeCalls(from, 'pull')).toEqual(['pull --policy missing other']);
   }, 40_000);
+
+  it('NM137: a service with a pull policy of its own whose image is not here is pulled by that policy alone', async () => {
+    h.mode = mode;
+    fake.registry['redis:7'] = served;
+    repoFile('docker-compose.yml', compose('service_started', 'redis:7', 'always'));
+    await runningBot(false);
+    repoFile('docker-compose.yml', compose('service_started', 'redis:8', 'always'));
+    fake.registry['redis:8'] = served;
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'pull')).toEqual(['pull other']);
+  }, 40_000);
 });
 
 describe('NM86 a service that has done its work', () => {
@@ -437,6 +549,27 @@ describe('NM86 a service that has done its work', () => {
     expect(await check([])).toMatchObject({ allRunning: false, problems: ['b1-schema-1: exited (Exited (0) 2 seconds ago)'] });
     fake.containers['b1-schema-1'].exitCode = 3;
     expect(await check(['schema'])).toMatchObject({ allRunning: false, problems: ['b1-schema-1: exited (Exited (3) 2 seconds ago)'] });
+  }, 40_000);
+
+  it.each(['docker', 'casaos'] as const)('NM137: the check after a start names a container that ended with 0 unless another service awaits its completion (%s mode)', async (mode) => {
+    h.mode = mode;
+    fake.oneShot.schema = 0;
+    fake.health.cache = 'late';
+    const waits = '    depends_on:\n      schema:\n        condition: service_completed_successfully\n      cache:\n        condition: service_healthy\n';
+    repoFile('docker-compose.yml', `services:\n  app:\n    build: .\n${waits}  schema:\n    image: redis:7\n  cache:\n    image: redis:7\n  other:\n    image: redis:7\n`);
+    await runningBot(false);
+    h.realCheck = true;
+    fake.extra = (cmd, args) => {
+      if (cmd === 'docker' && args[0] === 'ps' && args.some(a => a.startsWith('{{.Names}}|{{.State}}|{{.Status}}'))) {
+        for (const n of ['b1-cache-1', 'b1-other-1']) Object.assign(fake.containers[n], { state: 'exited', exitCode: 0 });
+      }
+      return undefined;
+    };
+    const r = await containerManager.restartBot('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('b1-cache-1: exited (Exited (0) 2 seconds ago)');
+    expect(r.error).toContain('b1-other-1: exited (Exited (0) 2 seconds ago)');
+    expect(r.error).not.toContain('b1-schema-1');
   }, 40_000);
 });
 
@@ -690,5 +823,82 @@ describe('NM86 Delete', () => {
     const from = fake.calls.length;
     expect(await refusal()).toBe('Bot b1 uninstall incomplete - still present: the images built for this bot (unverifiable, docker did not answer)\nStep errors:\n  - images: docker did not list the images built for this bot');
     expect(removed(from)).toEqual([]);
+  }, 40_000);
+});
+
+describe('NM86 what a start, a build, a Stop and a Restart leave behind', () => {
+  const logged = () => containerManager.getBotLogCollector('b1').getLogs().map(e => e.message);
+  const owedRestart = { op: 'restart', id: 'r1', wasRunning: true, startedAt: '2026-12-22T00:00:00.000Z' };
+  const patchRecord = (patch: Record<string, unknown>) => {
+    const file = path.join(h.dir, 'instances.json');
+    const reg = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    Object.assign(reg.instances.b1, patch);
+    fs.writeFileSync(file, JSON.stringify(reg));
+  };
+
+  it('NM137: a docker mode start does not look at a CasaOS compose left from before', async () => {
+    await runningBot(false);
+    expect(await containerManager.stopBot('b1')).toEqual({ success: true });
+    const image = services().app.image;
+    const left = path.join(h.dir, 'DATA', 'AppData', 'casaos', 'apps', 'b1', 'docker-compose.yml');
+    fs.mkdirSync(path.dirname(left), { recursive: true });
+    fs.writeFileSync(left, fs.readFileSync(botCompose(), 'utf-8').split(image).join('b1-b1:2026-01-01T00-00-00-000Z'));
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+    expect(fake.containers['b1-app-1']).toMatchObject({ image, state: 'running' });
+  }, 40_000);
+
+  it('NM137: a build whose config file mounts cannot be recorded says so in the bot\'s log', async () => {
+    writeBot(false);
+    const record = vi.spyOn(configFileManager, 'setBuiltMounts').mockImplementation(() => { throw new Error('ENOSPC'); });
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+      expect(logged().filter(l => l === '' || l.startsWith('[Config] Warning'))).toEqual(["[Config] Warning: could not record the config file mounts of this build (Error: ENOSPC); the next start can't confirm they are current"]);
+    } finally {
+      record.mockRestore();
+    }
+  }, 40_000);
+
+  it('NM137: a build that cannot remove the mounts record of the build before says so in the bot\'s log', async () => {
+    writeBot(false);
+    const record = vi.spyOn(configFileManager, 'setBuiltMounts').mockImplementation(() => { throw new Error('ENOSPC'); });
+    const clear = vi.spyOn(configFileManager, 'clearBuiltMounts').mockImplementation(() => { throw new Error('EACCES'); });
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+      expect(logged()).toContain('[Config] Warning: the record of the build before could not be removed (Error: EACCES); the next start may compare the config file mounts with it');
+    } finally {
+      clear.mockRestore();
+      record.mockRestore();
+    }
+  }, 40_000);
+
+  it('NM137: a Stop that worked ends a start still owed, so the next Update does not start the bot', async () => {
+    await runningBot(false);
+    patchRecord({ lane: { ...owedRestart, ended: true } });
+    expect(await containerManager.stopBot('b1')).toEqual({ success: true });
+    expect(stored().lane).toBeUndefined();
+    const from = fake.calls.length;
+    expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual([]);
+  }, 40_000);
+
+  it('NM137: the log says that a Restart the manager\'s own restart cut is run again', async () => {
+    await runningBot(false);
+    patchRecord({ lane: { ...owedRestart, interrupted: true, resumed: true } });
+    expect(await containerManager.restartBot('b1', { resume: true })).toMatchObject({ success: true });
+    expect(logged().filter(l => l.startsWith('[Resume]'))).toEqual(['[Resume] A restart of the manager cut this restart, so it is run again']);
+  }, 40_000);
+
+  it('NM137: a cut Restart that is refused when it is run again leaves the bot running', async () => {
+    await runningBot(false);
+    patchRecord({
+      lane: { ...owedRestart, interrupted: true, resumed: true },
+      maintenance: { state: 'off', message: '', orderedAt: '2026-12-22T00:00:00.000Z', settled: true, hook: 'none', login: 'not-managed', savedByBot: null },
+    });
+    const from = fake.calls.length;
+    expect(await containerManager.restartBot('b1', { resume: true })).toEqual({ success: false, error: containerManager.OFF_START_REFUSAL });
+    expect(touched(from)).toEqual([]);
+    expect(fake.containers['b1-app-1'].state).toBe('running');
   }, 40_000);
 });

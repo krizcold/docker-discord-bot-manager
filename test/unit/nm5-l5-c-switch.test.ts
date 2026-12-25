@@ -313,6 +313,7 @@ describe('L5 c: Take over', () => {
     h.app = false;
     const r = await takeOverMain('c');
     expect(h.events).toContain('start-bot');
+    expect(h.startOpts).toEqual({ step: true });
     expect(r.text).not.toContain('did not start');
   });
 
@@ -320,6 +321,12 @@ describe('L5 c: Take over', () => {
     h.app = false;
     h.start = { success: false };
     expect((await takeOverMain('c')).text).toContain(' The bot did not start (no reason given); press Start.');
+  });
+
+  it('NM147 a start whose error ends its own sentence: no full stop inside the parentheses', async () => {
+    h.app = false;
+    h.start = { success: false, error: 'The file cannot be read.' };
+    expect((await takeOverMain('c')).text).toContain(' The bot did not start (The file cannot be read); press Start.');
   });
 
   it('a start that throws', async () => {

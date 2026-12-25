@@ -577,6 +577,8 @@ export async function startLane(botId: string, op: string, fn: (admit: () => voi
   if (containerManager.isShuttingDown()) return refusal(containerManager.SHUTDOWN_REFUSAL, 503);
   const busy = containerManager.isBotBusy(botId);
   if (busy) return refusal(busyText(busy));
+  const fault = containerManager.operationFault();
+  if (fault) return refusal(fault, 503);
   const migrating = containerManager.migrateRefusal(botId, 'db') ?? containerManager.keptOpRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId);
   if (migrating) return refusal(migrating.error);
   let admitted = false;
@@ -597,6 +599,8 @@ export async function runLane(botId: string, op: string, fn: (admit: () => void)
   if (containerManager.isShuttingDown()) return refusal(containerManager.SHUTDOWN_REFUSAL, 503);
   const busy = containerManager.isBotBusy(botId);
   if (busy) return refusal(busyText(busy));
+  const fault = containerManager.operationFault();
+  if (fault) return refusal(fault, 503);
   const migrating = containerManager.migrateRefusal(botId, 'db') ?? containerManager.keptOpRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId);
   if (migrating) return refusal(migrating.error);
   try {
@@ -655,7 +659,7 @@ export type WaitingFinish = { state: 'none' | 'finished' } | { state: 'open'; db
 
 export const sentence = (text: string) => (/[.?!]$/.test(text) ? text : `${text}.`);
 /** A refusal's text without its claim that nothing was changed, for a reply that goes on to say what was. */
-export const withoutNothing = (text: string) => text.replace(/(;|, so|,? and|,) nothing (else )?was changed\.?/g, '');
+export const withoutNothing = (text: string) => text.replace(/(;|, so|,? and|,) nothing (else )?was changed\.?|(?<=[.?!]) Nothing (else )?was changed\./g, '');
 
 /**
  * A waiting stream record with no address is saved as stopped when docker shows the database and the bot stopped.
@@ -1968,8 +1972,8 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
     const order = await maintenance.runMaintenanceOrder(botId, 'running', maintenance.maintenanceOf(inst).message);
     text += ` ${order.text}`;
     if (order.settled && await containerManager.appContainerRunning(botId) === false) {
-      const started = await containerManager.startBot(botId).catch(err => ({ success: false, error: errText(err) }));
-      if (!started.success) text += ` The bot did not start (${started.error || 'no reason given'}); press Start.`;
+      const started = await containerManager.startBot(botId, { step: true }).catch(err => ({ success: false, error: errText(err) }));
+      if (!started.success) text += ` The bot did not start (${(started.error || 'no reason given').replace(/\.$/, '')}); press Start.`;
     }
   }
   const notice = await stepNotice(botId);

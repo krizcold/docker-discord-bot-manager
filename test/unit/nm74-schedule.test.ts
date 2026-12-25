@@ -216,6 +216,74 @@ describe('NM74 when the run fires', () => {
   }, 30_000);
 });
 
+describe('NM147 the run and an instances.json that cannot be read', () => {
+  const FAULT = 'The instance registry (instances.json) cannot be read, so the bot list is unknown and every change is refused.';
+  const breakRegistry = () => fs.writeFileSync(registryPath(), '{ not json');
+
+  it('a tick that begins then changes nothing, and the run of that day starts once the file reads', async () => {
+    setup([{ id: 'a', main: {} }]);
+    newBuild('postgres', PG_NEW, '16.11');
+    const good = fs.readFileSync(registryPath(), 'utf-8');
+    breakRegistry();
+    await dbImageScheduleTick(at(19, 5, 0));
+    expect(fake.calls).toEqual([]);
+    expect(fs.existsSync(settingFile())).toBe(false);
+    expect(lines.filter(l => l.startsWith('[DatabaseImages]'))).toEqual([expect.stringContaining(`Tick skipped: ${FAULT}`)]);
+    fs.writeFileSync(registryPath(), good);
+    await dbImageScheduleTick(at(19, 5, 1));
+    expect(forced()).toEqual(['a/fleet-postgres']);
+  }, 30_000);
+
+  it('a file that stops reading before the first database stops the run: no tag is pulled, and no line says that this machine has no database', async () => {
+    setup([{ id: 'a', main: {} }]);
+    newBuild('postgres', PG_NEW, '16.11');
+    fake.extra = (_cmd, args) => { if (args[0] === 'pull') breakRegistry(); return undefined; };
+    await dbImageScheduleTick(at(19, 5, 0));
+    expect(pulls()).toEqual([`pull -q ${PG_OLD}`]);
+    expect(forced()).toEqual([]);
+    expect(lines.some(l => l.includes('0 databases') || l.includes('The run finished'))).toBe(false);
+    expect(lines).toContainEqual(expect.stringContaining(`[DatabaseImages] The run stopped before its first database: ${FAULT}`));
+    expect(file().lastRun).toMatchObject({ day: '2026-12-19', state: 'stopped', results: [], stopReason: expect.stringMatching(/^the instance registry \(instances\.json\) cannot be read.*\)$/) });
+  }, 30_000);
+
+  it('a file that stops reading while the tag of a database is pulled: its line does not say that nothing was changed', async () => {
+    setup([{ id: 'a', main: {} }]);
+    newBuild('postgres', PG_NEW, '16.11');
+    fake.extra = (_cmd, args) => { if (args[0] === 'pull' && args.includes(PG_TAG)) breakRegistry(); return undefined; };
+    await dbImageScheduleTick(at(19, 5, 0));
+    expect(pulls()).toContain(`pull ${PG_TAG}`);
+    expect(forced()).toEqual([]);
+    expect(resultOf(names.main('a'))).toMatchObject({ outcome: 'skipped', text: expect.stringMatching(/^A: a-fleet-postgres skipped: the instance registry \(instances\.json\) cannot be read[^;]*\); it is tried at the next run$/) });
+    expect(resultOf(names.main('a'))!.text).not.toMatch(/nothing was changed/i);
+  }, 30_000);
+
+  it('a file that stops reading before the new image is recorded: the line names that and does not say that nothing was changed', async () => {
+    setup([{ id: 'a', main: {} }]);
+    newBuild('postgres', PG_NEW, '16.11');
+    const before = fake.extra;
+    fake.extra = (cmd, args, stdin) => { if (args[0] === 'pull' && args[args.length - 1] === PG_NEW) breakRegistry(); return before?.(cmd, args, stdin); };
+    await dbImageScheduleTick(at(19, 5, 0));
+    expect(forced()).toEqual([]);
+    const { outcome, text } = resultOf(names.main('a'))!;
+    expect(outcome).toBe('skipped');
+    expect(text).toMatch(/^A: a-fleet-postgres skipped: the new image of the database container a-fleet-postgres could not be recorded: .*; it is tried at the next run$/);
+    expect(text).not.toMatch(/nothing was changed/i);
+  }, 30_000);
+
+  it('a file that stops reading between two databases stops the run there: the tag of the next one is not pulled', async () => {
+    setup([{ id: 'b', mongo: true }, { id: 'c', main: {} }]);
+    newBuild('postgres', PG_NEW, '16.11');
+    newBuild('mongo', M_NEW, '7.0.14');
+    onReady(names.mongo('b'), breakRegistry);
+    await dbImageScheduleTick(at(19, 5, 0));
+    expect(forced()).toEqual(['b/mongo']);
+    expect(pulls()).not.toContain(`pull ${PG_TAG}`);
+    expect(results().map(r => r.container)).toEqual([names.mongo('b')]);
+    expect(lines).toContainEqual(expect.stringContaining(`[DatabaseImages] The run stopped before ${names.main('c')}: ${FAULT}`));
+    expect(file().lastRun.state).toBe('stopped');
+  }, 30_000);
+});
+
 describe('NM74 the order and the hold', () => {
   it('4. a copy first, then the generated database, then a main, one at a time', async () => {
     setup([{ id: 'c', main: {} }, { id: 'b', mongo: true }, { id: 'a', copy: true }]);

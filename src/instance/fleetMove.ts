@@ -363,6 +363,10 @@ async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOut
     threw = true;
     out = { success: false, status: 500, text: `Receiving stopped on an unexpected error (${errText(err)}).` };
   }
+  if (tried && !out.success && containerManager.registryFault()) {
+    const runs = startError === null ? 'The database was started for Receive and was not stopped again.' : "The manager can't confirm whether its container runs now.";
+    return { ...out, text: `${sentence(withoutNothing(out.text))} ${runs} Once instances.json reads again, press Receive a main again.` };
+  }
   const now = containerManager.getBot(botId)?.fleetDb;
   if (now?.receive || !handedOverNoAddress(now?.handover)) {
     if (startError !== null) return refusal(`${out.text}; receiving stays recorded. Press Receive a main again.`);

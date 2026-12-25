@@ -43,7 +43,7 @@ import * as fleetReplication from '../../src/instance/fleetReplication';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { KEPT_TEXT, newStartNames, startOnNewDatabase } from '../../src/instance/keptData';
 import { resetDocker } from './nm2-docker';
-import { clearRegistry } from './nm2-harness';
+import { clearRegistry, registryPath } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
 import { answerDatabase, app, CONTAINER, COPY_VOLUME, dataDirOf, db, patchRegistry, resetSeed, seedCopy, seedMain, stored } from './nm31-seed';
 
@@ -255,6 +255,24 @@ describe('nm31 l5 t: N7 to N9', () => {
     vi.spyOn(containerManager, 'startFleetDbSidecar').mockImplementation(async () => { gone = true; return { success: true } as any; });
     vi.spyOn(containerManager, 'getBot').mockImplementation((id: string) => (gone ? null : realGet(id)));
     expect(await press()).toEqual({ success: false, status: 404, error: 'Bot not found' });
+  });
+
+  it('NM147: instances.json stops reading once the new database started: the start names the file and stays open, and goes on once it reads', async () => {
+    await seedMain();
+    answerDatabase();
+    const realStart = containerManager.startFleetDbSidecar;
+    let good = '';
+    const start = vi.spyOn(containerManager, 'startFleetDbSidecar').mockImplementation(async (...args) => {
+      const r = await realStart(...args);
+      good = fs.readFileSync(registryPath(), 'utf-8');
+      fs.writeFileSync(registryPath(), '{ not json');
+      return r;
+    });
+    const reason = expect.stringMatching(/^Start on a new database stopped before it finished: The instance registry \(instances\.json\) cannot be read, .* Repair or replace instances\.json \([^)]*\)\. Done so far: the database was stopped, .* Run it again to go on, /);
+    expect(await press()).toEqual({ success: false, status: 503, open: true, error: reason });
+    fs.writeFileSync(registryPath(), good);
+    start.mockImplementation(realStart);
+    expect(await press()).toMatchObject({ success: true });
   });
 
   it('roles failing on a live copy in recovery name it', async () => {

@@ -93,8 +93,8 @@ export interface MigrateFake {
   dbReady: boolean;
   stop: { success: boolean; error?: string };
   start: { success: boolean; error?: string; notApplied?: string[] } | ((id: string) => { success: boolean; error?: string; notApplied?: string[] });
-  sharerStop: { success: boolean; error?: string } | ((id: string) => { success: boolean; error?: string });
-  sharerStart: { success: boolean; error?: string } | ((id: string) => { success: boolean; error?: string });
+  sharerStop: { success: boolean; error?: string } | ((id: string, opts?: { step?: boolean }) => { success: boolean; error?: string });
+  sharerStart: { success: boolean; error?: string } | ((id: string, opts?: { step?: boolean }) => { success: boolean; error?: string });
   containerEnv: { ok: true; env: Record<string, string> } | { ok: false; error: string } | null;
   order: { settled: boolean; text: string } | { refused: true; error: string };
   saveAnswers: Array<Result | (() => Result)>;
@@ -306,6 +306,7 @@ export function cmMock(): Record<string, unknown> {
     MIGRATE_GATE: { needsBuild: "the bot's image or compose is missing, and a build in the middle of a migration would rewrite the compose, so the manager did not build it" },
     isShuttingDown: () => m.shuttingDown,
     registryFault: () => null,
+    noBot: () => ({ status: 404, error: 'Bot not found' }),
     getBot: bot,
     getAllBots: () => Object.keys(m.bots).map(bot),
     isBotBusy: (id: string) => m.lock[id] ?? null,
@@ -413,17 +414,17 @@ export function cmMock(): Record<string, unknown> {
       if (r.success) m.app[id] = true;
       return r;
     }),
-    stopBot: (id: string) => effect(`stop-sharer:${id}`, () => {
+    stopBot: (id: string, opts?: { step?: boolean }) => effect(`stop-sharer:${id}`, () => {
       m.events.push(`stop-sharer:${id}`);
       if (m.lock[id]) throw new Error(`Operation '${m.lock[id]}' is already in progress for this bot`);
-      const r = typeof m.sharerStop === 'function' ? m.sharerStop(id) : m.sharerStop;
+      const r = typeof m.sharerStop === 'function' ? m.sharerStop(id, opts) : m.sharerStop;
       if (r.success) { m.app[id] = false; delete m.live[id]; }
       return r;
     }),
-    startBot: (id: string) => effect(`start-sharer:${id}`, () => {
+    startBot: (id: string, opts?: { step?: boolean }) => effect(`start-sharer:${id}`, () => {
       m.events.push(`start-sharer:${id}`);
       if (m.lock[id]) throw new Error(`Operation '${m.lock[id]}' is already in progress for this bot`);
-      const r = typeof m.sharerStart === 'function' ? m.sharerStart(id) : m.sharerStart;
+      const r = typeof m.sharerStart === 'function' ? m.sharerStart(id, opts) : m.sharerStart;
       if (r.success) m.app[id] = true;
       return r;
     }),

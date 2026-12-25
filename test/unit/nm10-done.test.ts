@@ -122,6 +122,18 @@ describe('G: done', () => {
     await press();
     expect(last().text).toMatch(/ The bot stays in Maintenance: A restore notice stands\. Choose Running in State\.$/);
   });
+  it('NM147 a refusal that ends its own sentence gets no second full stop, with the login blocked again or still open', async () => {
+    seedBot();
+    m.order = { refused: true, error: 'The file cannot be read.' };
+    await press();
+    expect(last().text).toMatch(/ The bot stays in Maintenance: The file cannot be read\. Choose Running in State\.$/);
+    resetMigrate();
+    seedBot({ postgres: true });
+    m.order = { refused: true, error: 'The file cannot be read.' };
+    m.blockResult = { ok: false, cls: 'other', error: 'role locked' };
+    await press('file');
+    expect(rec().text).toContain(' The bot stays in Maintenance: The file cannot be read. The bot');
+  });
   it('G13 the close save fails: the record stays at confirmed; a press runs D4 again and closes', async () => {
     seedBot();
     m.failMigrateWrite = (_n, r) => (r === null ? 'disk full' : null);

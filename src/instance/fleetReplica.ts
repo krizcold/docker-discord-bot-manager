@@ -2288,7 +2288,7 @@ export async function adoptPromotedReplica(
   if (!reload.ok) console.warn(`[FleetReplica] Could not reload the adopted primary's config: ${keptLines(reload.stderr).pop() ?? ''}`);
   if (alone) return { success: true, restartRequired: true, alone: true, flipped: true, addresses: await sendAddresses(instance.id) };
 
-  const enabled = await enableFleetReplication(live, publicHost, hostPort, undefined, { dbPassword: password, offerAddresses: false });
+  const enabled = await enableFleetReplication(live, publicHost, hostPort, undefined, { dbPassword: password, offerAddresses: false, step: true });
   // One offer after the flip covers Enable's own write of the URL key too.
   const addresses = await sendAddresses(instance.id);
   if (!enabled.success) {

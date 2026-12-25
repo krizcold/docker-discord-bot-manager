@@ -44,6 +44,7 @@ vi.mock('../../src/docker/containerManager', () => ({
   SHUTDOWN_REFUSAL: 'shutting down',
   isShuttingDown: () => false,
   registryFault: () => null,
+  noBot: () => ({ status: 404, error: 'Bot not found' }),
   getBot: (id: string) => (h.inst && h.inst.id === id ? JSON.parse(JSON.stringify(h.inst)) : null),
   getAllBots: () => (h.inst ? [JSON.parse(JSON.stringify(h.inst))] : []),
   isBotBusy: () => h.lock,

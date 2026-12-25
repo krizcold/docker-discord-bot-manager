@@ -19,7 +19,7 @@ import * as path from 'path';
 import { startProcess } from '../docker/processStart';
 import { createHash, randomBytes } from 'crypto';
 import { WebSocket } from 'ws';
-import { getBot } from '../docker/containerManager';
+import { getBot, noBotText } from '../docker/containerManager';
 import { getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { grantToApp, grantFd } from '../templates/pcsProcessing';
@@ -95,7 +95,7 @@ type ContainerTarget = Extract<FsTarget, { kind: 'container' }>;
  */
 async function resolveTarget(botId: string, target: string): Promise<FsTarget | { error: string }> {
   const bot = getBot(botId);
-  if (!bot) return { error: 'Bot not found' };
+  if (!bot) return { error: noBotText() };
   const appName = bot.sanitizedName;
 
   if (target === 'host') {
@@ -1417,7 +1417,7 @@ async function startTty(ws: WebSocket, target: string, msg: any): Promise<void> 
 
 async function startTerminal(ws: WebSocket, msg: any): Promise<void> {
   const bot = getBot(msg.botId);
-  if (!bot) { send(ws, 'terminal:error', { message: 'Bot not found' }); return; }
+  if (!bot) { send(ws, 'terminal:error', { message: noBotText() }); return; }
 
   const containers = await getBotContainers(bot.sanitizedName);
   if (!containers) { send(ws, 'terminal:error', { message: CONTAINERS_NO_ANSWER }); return; }

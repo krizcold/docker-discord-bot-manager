@@ -9,6 +9,7 @@ const h = vi.hoisted(() => {
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
   return {
     dir,
+    enabledWith: [] as unknown[],
     enableResult: { success: true } as { success: boolean; error?: string },
     busy: null as string | null,
     conninfo: '',
@@ -47,7 +48,7 @@ vi.mock('child_process', async (importOriginal) => {
 });
 vi.mock('../../src/instance/fleetReplication', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetReplication')>()),
-  enableFleetReplication: async () => h.enableResult,
+  enableFleetReplication: async (...args: unknown[]) => { h.enabledWith.push(args[4]); return h.enableResult; },
 }));
 vi.mock('../../src/instance/fleetJoin', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetJoin')>()),
@@ -145,10 +146,12 @@ describe('the adopt answers', () => {
 
   it('a failed Enable keeps the flip and names the failure', async () => {
     h.enableResult = { success: false, error: 'ssl refused' };
+    h.enabledWith.length = 0;
     expect(await adoptPromotedReplica(bot())).toEqual({
       success: false, flipped: true, addresses: OFFERED,
       error: 'The database was adopted, but enabling replication on it failed (retry from the Replication section): ssl refused',
     });
+    expect(h.enabledWith).toEqual([expect.objectContaining({ step: true })]);
   });
 
   it('NM22 X4: a seed credential of another role is not filed; the posture holds the join login with a new password', async () => {

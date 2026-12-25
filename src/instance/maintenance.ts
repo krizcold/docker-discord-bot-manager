@@ -88,7 +88,9 @@ const EXTERNAL_TAIL = ' Its database login is not blocked: the database is not r
 const RECOVERY_BLOCK = "the database is a live copy in recovery, so its login cannot be blocked on this machine; block it from the main's manager";
 const RECOVERY_OPEN = 'the database is a live copy in recovery';
 const FENCED = 'the database is READ-ONLY under a write fence';
-const NOT_RECORDED = (err: string) => ` The manager could not record this (${err}); the record still holds the order as not confirmed, so the manager runs it again within 30 seconds, except that a retry never starts the bot or its database.`;
+const NOT_RECORDED = (err: string) => containerManager.registryFault()
+  ? ` The manager could not record this: ${err} Once the file reads again, the manager goes by the order it holds; a retry never starts the bot or its database.`
+  : ` The manager could not record this (${err}); the record still holds the order as not confirmed, so the manager runs it again within 30 seconds, except that a retry never starts the bot or its database.`;
 /** The reason runCore's ensureRole stores when the manager's database role cannot be confirmed. */
 export const adminFailText = (err: string): string => `the manager's database role ${dbLogin.MANAGER_DB_ROLE} could not be confirmed (${err})`;
 export const NO_ADMIN_OFF_REASON = adminFailText(dbLogin.NO_ADMIN_ERROR);
@@ -684,7 +686,7 @@ const refuse = (status: number, error: string): CoreResult => ({ refused: true, 
  */
 async function runCore(botId: string, ordered: BotRunState, orderedMessage: string, mode: Mode, onAdmit: () => void = () => {}, inOp?: string): Promise<CoreResult> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refuse(404, 'Bot not found');
+  if (!inst) return { refused: true, ...containerManager.noBot(inOp !== undefined) };
   const before = inst.maintenance ?? null;
   const current = maintenanceOf(inst);
   if (mode !== 'order' && current.settled) {
@@ -997,7 +999,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     await readNoStart();
     if (o.noStart?.endsWith(underWayNext(to)) && await dbLogin.sidecarRunning(target!.container) === false) o.noStart = o.noStart.replace(underWayNext(to), underWayDown(to));
     o.noAdmin = rec.noAdmin;
-    o.app = await containerManager.appContainerRunning(botId);
+    o.app = await containerManager.appContainerRunning(botId, inst.sanitizedName);
     o.baseSettled = settledVerdict({ kind, to, hook: rec.hook, login: rec.login, app: o.app, startOwed, hooks });
     const needsVerdict = saveOrder && to !== 'running' && fullPlan.includes('final');
     if (needsVerdict) {
@@ -1017,7 +1019,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     }
     return unsaved(text + NOT_RECORDED(notRecorded!));
   }
-  return unsaved(`${NAME[to]} is not confirmed.${NOT_RECORDED(notRecorded)}`);
+  const runs = o.started && await containerManager.appContainerRunning(botId, inst.sanitizedName) === true;
+  return unsaved(`${NAME[to]} is not confirmed.${runs ? ' The bot was started and runs.' : ''}${NOT_RECORDED(notRecorded)}`);
 }
 
 async function runLockedCore(botId: string, to: BotRunState, message: string, mode: Mode, onAdmit?: () => void, inOp?: string): Promise<CoreResult> {
@@ -1035,10 +1038,11 @@ async function runLockedCore(botId: string, to: BotRunState, message: string, mo
   }
 }
 
-/** Runs an order under the bot's op lock and answers its result; a refusal answers its text, unsettled. */
+/** Runs an order of a switch or of its check under the bot's op lock and answers its result; a refusal answers its text, unsettled. */
 export async function runMaintenanceOrder(botId: string, to: BotRunState, message: string, opts: { resumed?: boolean; retry?: boolean } = {}): Promise<OrderResult> {
   const busy = containerManager.isBotBusy(botId);
   if (busy) return { settled: false, text: busyText(busy) };
+  if (!containerManager.getBot(botId)) return { settled: false, text: containerManager.noBot(true).error };
   const mode: Mode = opts.retry ? 'retry' : opts.resumed ? 'resumed' : 'order';
   const core = await containerManager.withExternalBotOp(botId, OP, () => runLockedCore(botId, to, message, mode));
   return core.refused ? { settled: false, text: core.error } : core.result;
@@ -1066,7 +1070,7 @@ export function recordHeld(botId: string, held: MaintenanceHeld): void {
 export async function orderMaintenance(botId: string, to: BotRunState, message: string, onDone: (result: OrderResult) => void): Promise<Admission> {
   if (!STATES.includes(to)) return { accepted: false, status: 400, error: R1 };
   if (message.length > MESSAGE_MAX) return { accepted: false, status: 400, error: R2 };
-  if (!containerManager.getBot(botId)) return { accepted: false, status: 404, error: 'Bot not found' };
+  if (!containerManager.getBot(botId)) return { accepted: false, ...containerManager.noBot() };
   const busy = containerManager.isBotBusy(botId);
   if (busy) return { accepted: false, status: 409, error: busyText(busy) };
   let admit!: (a: Admission) => void;
@@ -1096,7 +1100,7 @@ export async function requireMaintenance(botId: string, need: 'database' | 'any'
   const op = containerManager.isBotBusy(botId);
   if (!op || op === OP) return { ok: false, error: 'The maintenance check ran outside an operation on this bot, so its answer could not hold; nothing was changed' };
   const inst = containerManager.getBot(botId);
-  if (!inst) return { ok: false, error: 'Bot not found' };
+  if (!inst) return { ok: false, error: containerManager.noBotText() };
   const migrating = containerManager.migrateRefusal(botId, 'guard') ?? containerManager.keptOpRefusal(botId, 'guard');
   if (migrating) return { ok: false, error: migrating.error };
   const rec = maintenanceOf(inst);

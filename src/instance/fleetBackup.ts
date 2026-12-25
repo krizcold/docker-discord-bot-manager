@@ -1748,7 +1748,7 @@ export async function backupNow(botId: string): Promise<BackupNow> {
   const no = (error: string): BackupNow => ({ success: false, error: `${error}. No backup was made` });
   if (containerManager.isShuttingDown()) return { success: false, error: containerManager.SHUTDOWN_REFUSAL };
   const instance = containerManager.getBot(botId);
-  if (!instance) return no('Bot not found');
+  if (!instance) return no(containerManager.noBotText().replace(/\.$/, ''));
   const family: BackupFamily = instance.fleetDb ? 'main' : 'copy';
   const plan = familyPlan(instance, family);
   if (!plan) return no('This manager holds no database of this bot');
@@ -2930,7 +2930,7 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
 
   const instance = containerManager.getBot(botId);
   const fleetDb = instance?.fleetDb;
-  if (!instance || !fleetDb) return { success: false, error: 'No fleet database record', steps };
+  if (!instance || !fleetDb) return { success: false, error: (!instance && containerManager.operationFault(lane !== null)) || 'No fleet database record', steps };
 
   const dumpPath = path.join(backupDir(botId), file);
   if (!fs.existsSync(dumpPath)) return { success: false, error: 'Dump file not found', steps };
@@ -3029,7 +3029,7 @@ async function restoreLocked(
     if (held) containerManager.releaseDatabaseLane(sharerIds);
     held = false;
   };
-  const nameOf = (id: string) => containerManager.getBot(id)?.displayName || id;
+  const nameOf = (id: string) => sharing.find(b => b.id === id)?.displayName || id;
   let fenced = false;
   let sidecarStartedAlone = false;
   // The restore takes over any layer on the database (it replaces the data) and names itself on each.
@@ -3087,7 +3087,7 @@ async function restoreLocked(
     const unstarted: string[] = [];
     for (const id of steps.stopped) {
       if (id === botId) continue;
-      const start = await asResult(containerManager.startBot(id));
+      const start = await asResult(containerManager.startBot(id, { step: true }));
       if (start.success) steps.restarted.push(id);
       else unstarted.push(nameOf(id));
     }
@@ -3301,7 +3301,7 @@ async function restoreLocked(
       if (live.length === 0) continue;
       const self = b.id === botId;
       if (self && steps.botState === 'maintenance') continue;
-      const stop = await asResult(self ? containerManager.stopBotInOp(botId, lane ?? RESTORE_OP) : containerManager.stopBot(b.id));
+      const stop = await asResult(self ? containerManager.stopBotInOp(botId, lane ?? RESTORE_OP) : containerManager.stopBot(b.id, { step: true }));
       if (!stop.success && stop.error === 'Bot is not running') {
         // Stop's gate counted none of the containers docker named here (a standby, or ones gone between the reads): they are stopped by name.
         const left = await stopListedContainers(b.id, live);
@@ -3314,7 +3314,7 @@ async function restoreLocked(
       }
       if (!stop.success) {
         const note = await undo();
-        return { success: false, error: `Could not stop instance ${b.displayName}: ${stop.error}${note}`, steps };
+        return { success: false, error: `Could not stop instance ${b.displayName}: ${(stop.error || 'no reason given').replace(/\.$/, '')}${note}`, steps };
       }
       steps.stopped.push(b.id);
     }
@@ -3769,11 +3769,11 @@ async function restoreLocked(
     const unstarted: string[] = [];
     for (const id of steps.stopped) {
       if (id === botId) continue;
-      const start = await asResult(containerManager.startBot(id));
+      const start = await asResult(containerManager.startBot(id, { step: true }));
       if (start.success) steps.restarted.push(id);
       else {
         unstarted.push(nameOf(id));
-        console.error(`[FleetBackup] Failed to restart ${id} after restore: ${scrubbed(botId, start.error || 'unknown error')}`);
+        console.error(`[FleetBackup] Failed to restart ${nameOf(id)} after restore: ${scrubbed(botId, start.error || 'unknown error')}`);
       }
     }
     const startWarning = unstarted.length > 0 ? `; these instances were stopped and could not be restarted: ${unstarted.join(', ')} (start them by hand)` : '';

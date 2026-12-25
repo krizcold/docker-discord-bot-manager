@@ -595,7 +595,7 @@ export function enableFleetReplication(
   publicHost: string,
   hostPort?: number,
   slotWalKeepMb?: number,
-  opts: { admit?: Admission; dbPassword?: string; offerAddresses?: boolean } = {},
+  opts: { admit?: Admission; dbPassword?: string; offerAddresses?: boolean; step?: boolean } = {},
 ): Promise<EnableResult> {
   return inReplicationLane<EnableResult>(instance.id, 'Enable', async () => {
     const fresh = containerManager.getBot(instance.id);
@@ -603,7 +603,7 @@ export function enableFleetReplication(
     const refused = opts.admit ? await opts.admit(fresh) : null;
     if (refused) return { success: false, error: refused };
     return enableInLane(fresh, publicHost, hostPort, slotWalKeepMb, opts);
-  });
+  }, opts.step);
 }
 
 /** A caller's own refusal, read inside the lane before anything runs; null admits. */
@@ -617,7 +617,9 @@ type EnableResult = { success: boolean; error?: string; restartRequired?: boolea
  * refuse while one runs, and the backup slot, so no dump or restore runs
  * beside it.
  */
-async function inReplicationLane<T extends { success: boolean; error?: string }>(botId: string, action: string, fn: () => Promise<T>): Promise<T | { success: false; error: string }> {
+async function inReplicationLane<T extends { success: boolean; error?: string }>(botId: string, action: string, fn: () => Promise<T>, step = false): Promise<T | { success: false; error: string }> {
+  const fault = containerManager.operationFault(step);
+  if (fault) return { success: false, error: fault };
   if (!fleetBackupGuards.claimFleetBackupBusy(botId)) {
     return { success: false, error: containerManager.isShuttingDown() ? containerManager.SHUTDOWN_REFUSAL : `A backup, restore or standby re-seed is running on this instance; ${action} is refused until it finishes (nothing was changed)` };
   }

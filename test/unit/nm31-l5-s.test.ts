@@ -31,7 +31,7 @@ import * as fleetBackup from '../../src/instance/fleetBackup';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { KEPT_TEXT, newStartDone, newStartNames, startOnNewDatabase } from '../../src/instance/keptData';
 import { docker, resetDocker } from './nm2-docker';
-import { clearRegistry, seedBot } from './nm2-harness';
+import { clearRegistry, registryPath, seedBot } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
 import { answerDatabase, composePathOf, CONTAINER, COPY_CONTAINER, dataDirOf, db, patchRegistry, resetSeed, seedCopy, seedExternal, seedMain, SMDB, stored } from './nm31-seed';
 import type { InstanceConfig } from '../../src/types';
@@ -217,6 +217,24 @@ describe('nm31 l5 s: N1 to N3', () => {
     vi.spyOn(containerManager, 'getBot').mockImplementation((id) => (out() ? null : realGetBot(id)));
     expect(await press()).toEqual({ success: false, status: 404, error: 'Bot not found' });
     expect(stored().keptOp.step).toBe('db-out');
+  });
+
+  it('N3, NM147: instances.json stops reading once the database is stopped and out: the start names the file and stays open, and goes on once it reads', async () => {
+    await seedMain();
+    answerDatabase();
+    let good = '';
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => {
+      const r = realSave(id, key, patch);
+      if (patch.step === 'db-out') {
+        good = fs.readFileSync(registryPath(), 'utf-8');
+        fs.writeFileSync(registryPath(), '{ not json');
+      }
+      return r;
+    });
+    const reason = expect.stringMatching(/^Start on a new database stopped before it finished: The instance registry \(instances\.json\) cannot be read, .* Repair or replace instances\.json \([^)]*\)\. Done so far: the database was stopped, its service was taken out of the compose\. Run it again to go on, /);
+    expect(await press()).toEqual({ success: false, status: 503, open: true, error: reason });
+    fs.writeFileSync(registryPath(), good);
+    expect(await press()).toMatchObject({ success: true });
   });
 
   it('N3: another kept set on the bot does not stand for this run\'s set', async () => {

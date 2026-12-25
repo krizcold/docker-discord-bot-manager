@@ -242,6 +242,7 @@ export type KeptAnswer =
   | { success: false; status: number; error: string; open?: true };
 
 const refuse = (status: number, error: string): KeptAnswer => ({ success: false, status, error });
+const refuseNoBot = (): KeptAnswer => ({ success: false, ...containerManager.noBot() });
 
 export const NEW_START_OP = 'new-database';
 export const PUT_BACK_OP = 'put-back';
@@ -928,6 +929,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
     const onDisk = loopStateFile && !reached(rec, 'folder') ? folderDoneOnDisk(rec, loopStateFile) : [];
     return { success: false, status, open: true, error: KEPT_TEXT.nOpen(reason, [...newStartDone(rec), ...onDisk], gone ? variant : undefined) };
   };
+  const noInstance = (): KeptAnswer => (containerManager.registryFault() ? open(containerManager.noBotText().replace(/\.$/, ''), 503) : refuse(404, 'Bot not found'));
   const closed = (): KeptAnswer => refuse(409, `${NEW_START} stopped: ${containerManager.KEPT_RECORD_CLOSED}; nothing more was done`);
   const save = (step: KeptStep): KeptAnswer | null => {
     let r: string | null;
@@ -1038,7 +1040,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
   // N3
   if (!reached(rec, 'swapped')) {
     const inst = containerManager.getBot(botId);
-    if (!inst) return refuse(404, 'Bot not found');
+    if (!inst) return noInstance();
     if ((inst.keptSets || []).some(s => s.id === rec.set)) {
       const s = save('swapped');
       if (s) return s;
@@ -1133,7 +1135,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
       if (up.mount) return open(await upMountReason(db.containerName, db.volume, up.mount, up.started === true, up.ran !== undefined));
       if (!up.success) return open(`the new database did not start (${up.error})`);
       const now = containerManager.getBot(botId);
-      if (!now) return refuse(404, 'Bot not found');
+      if (!now) return noInstance();
       const roles = await fleetReplication.provisionManagedRoles(now);
       if (!roles.ok) return open(`its roles could not be set up (${roles.cls === 'in-recovery' ? 'the database is a live copy in recovery' : roles.error})`);
       const sums = await dbLogin.runCall(db.containerName, dbLogin.clusterPsql(db.containerName, 'SHOW data_checksums'));
@@ -1202,7 +1204,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
 
 /** The route of Start on a new database: claims the bot, takes the 'new-database' lock, admits, then runs or resumes. */
 export async function startOnNewDatabase(botId: string): Promise<KeptAnswer> {
-  if (!containerManager.getBot(botId)) return refuse(404, 'Bot not found');
+  if (!containerManager.getBot(botId)) return refuseNoBot();
   if (containerManager.isShuttingDown()) return refuse(503, containerManager.SHUTDOWN_REFUSAL);
   const held = keptRunning.get(botId);
   if (held) return refuse(409, busyText(held));
@@ -1829,7 +1831,7 @@ const keptOpName = (rec: KeptOpRecord) => containerManager.keptOpName(rec.op);
  * it goes on or reverses as admitPutBack says; `reverse` marks the Put back button of an open put-back record.
  */
 export async function putBack(botId: string, setId: string, opts: { reverse?: boolean } = {}): Promise<KeptAnswer> {
-  if (!containerManager.getBot(botId)) return refuse(404, 'Bot not found');
+  if (!containerManager.getBot(botId)) return refuseNoBot();
   if (containerManager.isShuttingDown()) return refuse(503, containerManager.SHUTDOWN_REFUSAL);
   const held = keptRunning.get(botId);
   if (held) return refuse(409, busyText(held));
@@ -2358,7 +2360,7 @@ const deleteHeldText = (held: string) => (held === DELETE_OP || held === ABANDON
  * `again` marks Run again on an open record: with no open Delete of the set it answers T-X-NOREC.
  */
 export async function deleteKept(botId: string, setId: string, opts: { again?: boolean } = {}): Promise<KeptAnswer> {
-  if (!containerManager.getBot(botId)) return refuse(404, 'Bot not found');
+  if (!containerManager.getBot(botId)) return refuseNoBot();
   if (containerManager.isShuttingDown()) return refuse(503, containerManager.SHUTDOWN_REFUSAL);
   const held = keptRunning.get(botId);
   if (held) return refuse(409, deleteHeldText(held));
@@ -2394,7 +2396,7 @@ function rejectedArchives(botId: string, set: string): string[] {
 
 /** Keep it (X11): closes an open Delete before 'removing', then removes its scratch copy and check throwaway. */
 export async function keepKept(botId: string): Promise<KeptAnswer> {
-  if (!containerManager.getBot(botId)) return refuse(404, 'Bot not found');
+  if (!containerManager.getBot(botId)) return refuseNoBot();
   const held = keptRunning.get(botId);
   if (held) return refuse(409, deleteHeldText(held));
   if (!claimKeptRunning(botId, ABANDON_OP)) return refuse(409, deleteHeldText(keptRunning.get(botId) ?? ABANDON_OP));

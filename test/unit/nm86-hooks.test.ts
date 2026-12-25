@@ -146,6 +146,27 @@ async function onlineBot(): Promise<void> {
   recordReport('b1', 'online');
 }
 
+describe('NM147 a hook whose token cannot be checked, because instances.json does not read', () => {
+  const HOOKS: Array<[string, string]> = [['GET', 'updates'], ['POST', 'webui-ready'], ['POST', 'status'], ['POST', 'request-update'], ['GET', 'update-status']];
+  it.each(HOOKS)('%s %s answers 503 and not that the token is invalid, and nothing runs', async (method, name) => {
+    writeBot(false);
+    fs.writeFileSync(path.join(h.dir, 'instances.json'), '{ not json');
+    const from = fake.calls.length;
+    const body = name === 'status' ? { state: 'online' } : undefined;
+    expect(await call(method, name, body)).toEqual({ status: 503, body: { success: false, error: "The manager cannot read its list of bots, so it can't confirm this token. Nothing was changed." } });
+    expect(await call(method, name, body, null)).toEqual({ status: 401, body: { success: false, error: 'X-Bot-Token header required' } });
+    expect(fake.calls.slice(from)).toEqual([]);
+    expect(h.events).toEqual([]);
+  });
+
+  it('a bot that a readable file does not list, and a wrong token, answer 403', async () => {
+    writeBot(false);
+    expect(await call('GET', 'update-status', undefined, 'wrong')).toEqual({ status: 403, body: { success: false, error: 'Invalid token' } });
+    fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: {} }));
+    expect(await call('GET', 'update-status')).toEqual({ status: 403, body: { success: false, error: 'Invalid token' } });
+  });
+});
+
 describe('NM86 9. request-update answers once the update is admitted or refused', () => {
   const refused: Array<[string, () => void, RegExp]> = [
     ['an env store that cannot be read', () => fs.writeFileSync(path.join(h.dir, 'bots', 'b1', 'env', 'storage.json'), '{broken'), /env store for this instance cannot be read/],

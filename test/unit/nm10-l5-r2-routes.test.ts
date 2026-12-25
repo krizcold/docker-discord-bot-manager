@@ -94,6 +94,6 @@ describe('PUT /:id/env with no rename on a migrating bot', () => {
   it('a store holding a value that no longer decrypts logs no more lines than the code reads it', async () => {
     fs.writeFileSync(path.join(ENV_DIR, 'storage.json'), JSON.stringify({ vars: {}, encrypted: { OLD_SECRET: 'not-v2-ciphertext' } }));
     await call('/:id/env', 'b', { vars: { FOO: 'x' } });
-    expect(envErrors()).toBe(7);
+    expect(envErrors()).toBe(6);
   });
 });

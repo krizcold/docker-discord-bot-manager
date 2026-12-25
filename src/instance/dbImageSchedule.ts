@@ -161,7 +161,8 @@ function itemsOnThisMachine(): Item[] {
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const clause = (text: string) => {
-  const t = text.replace(/; nothing was changed$/, '').replace(/\.$/, '');
+  // The run pulled the tag before the step answered, so no form of "nothing was changed" is passed on.
+  const t = text.replace(/(;|, so|,? and) nothing was changed(?=$|[:;.])| Nothing was changed\.$/g, '').replace(/\.$/, '');
   return t.charAt(0).toLowerCase() + t.slice(1);
 };
 const STATE_WORDS: Record<string, string> = { stopped: 'stopped', missing: 'missing' };
@@ -341,7 +342,16 @@ async function runDay(day: string, boundary: number, s: DbImageSetting, now: num
     }
   };
   try {
+    // The run lists and compares the databases of every bot, so it goes no further than a list it can read.
+    const unreadable = (where: string): boolean => {
+      const fault = containerManager.registryFault();
+      if (!fault) return false;
+      console.error(`[DatabaseImages] The run stopped before ${where}: ${fault}`);
+      end('stopped', clause(fault));
+      return true;
+    };
     ctx.named = await repairImageNames();
+    if (unreadable('its first database')) return;
     const items = itemsOnThisMachine();
     console.log(`[DatabaseImages] The daily run started (${String(s.hour).padStart(2, '0')}:00 ${managerTimeZone()}): ${items.length} ${items.length === 1 ? 'database' : 'databases'} on this machine`);
     for (const item of items) {
@@ -359,6 +369,7 @@ async function runDay(day: string, boundary: number, s: DbImageSetting, now: num
         stopOff(off);
         return;
       }
+      if (unreadable(item.container)) return;
       const v = await visit(item, ctx);
       if ('off' in v) {
         stopOff(v.off);

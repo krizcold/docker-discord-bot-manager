@@ -705,6 +705,20 @@ describe('NM110 what the image step refuses, and the bots its question names', (
         expect(r.body.error).toContain(`failed (compose up failed); its data stays on the volume b1-fleet-postgres-data; ${NOT_BACK}: The instance registry`);
       }, 30_000);
 
+      it('NM147: the file stops reading once the step was admitted: the answer names it, and docker is not asked', async () => {
+        const real = containerManager.getBot;
+        let reads = 0;
+        // The step reads the bot once to admit it and once more to read the move.
+        vi.spyOn(containerManager, 'getBot').mockImplementation(id => {
+          if (++reads === 2) fs.writeFileSync(registryPath(), '{ not json');
+          return real(id);
+        });
+        const from = fake.calls.length;
+        expect(await previewDatabaseImage('b1', 'main')).toEqual({ success: false, error: expect.stringMatching(/^The instance registry \(instances\.json\) cannot be read.* Nothing was changed\.$/) });
+        expect(reads).toBe(2);
+        expect(fake.calls.slice(from)).toEqual([]);
+      }, 30_000);
+
       it('the new image cannot be recorded: refused with nothing changed', async () => {
         atNaming(() => fs.writeFileSync(registryPath(), '{ not json'));
         const from = fake.calls.length;

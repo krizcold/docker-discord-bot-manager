@@ -49,7 +49,7 @@ function targetOf(inst: InstanceConfig, which: DbWhich): Target | string {
 /** Why the step must not run now; null when it may. Nothing is changed by a refusal. */
 export function imageStepRefusal(botId: string, which: DbWhich): string | null {
   const inst = containerManager.getBot(botId);
-  if (!inst) return 'Bot not found';
+  if (!inst) return containerManager.noBot().error;
   const t = targetOf(inst, which);
   if (typeof t === 'string') return t;
   if (containerManager.isShuttingDown()) return containerManager.SHUTDOWN_REFUSAL;
@@ -196,8 +196,10 @@ export function tagPullClause(tag: string, r: TagPullRefusal): string {
 }
 
 async function readImageMove(botId: string, which: DbWhich, pull: boolean): Promise<{ preview: ImagePreview; target: Target } | { success: false; error: string }> {
-  const inst = containerManager.getBot(botId)!;
-  const t = targetOf(inst, which) as Target;
+  const inst = containerManager.getBot(botId);
+  if (!inst) return { success: false, error: containerManager.noBot().error };
+  const t = targetOf(inst, which);
+  if (typeof t === 'string') return { success: false, error: t };
   // Named before the pull: a step that cannot name the image it runs could not put the database back on it.
   const old = await keepNamed(t, pull);
   if ('error' in old) return { success: false, error: old.error };

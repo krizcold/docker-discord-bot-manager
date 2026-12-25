@@ -158,9 +158,23 @@ describe('NM133 a Delete whose instances.json stops reading before its first ste
 });
 
 describe('NM133 a Stop whose instances.json does not read', () => {
-  it('says that the stop could not be recorded, and docker gets no call', async () => {
+  it('is refused before it begins, and docker gets no call', async () => {
     breakRegistry();
-    expect(await containerManager.stopBot('b1')).toEqual({ success: false, error: expect.stringMatching(/^The stop could not be recorded, so nothing was stopped: The instance registry \(instances\.json\) cannot be read/) });
+    expect(await containerManager.stopBot('b1')).toEqual({ success: false, error: expect.stringMatching(/^The instance registry \(instances\.json\) cannot be read.* Nothing was changed\.$/) });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('says that the stop could not be recorded when the file stops reading once the stop began, and docker gets no call', async () => {
+    writeBot({ laneStoppedAt: '2026-12-25T00:00:00.000Z' });
+    const state = storeFile.storeFileState;
+    let reads = 0;
+    const broken = vi.spyOn(storeFile, 'storeFileState').mockImplementation(file => (
+      file === REGISTRY && ++reads > 1 ? { kind: 'broken', error: 'EIO' } : state(file)));
+    try {
+      expect(await containerManager.stopBot('b1')).toEqual({ success: false, error: expect.stringMatching(/^The stop could not be recorded, so nothing was stopped: The instance registry \(instances\.json\) cannot be read/) });
+    } finally {
+      broken.mockRestore();
+    }
     expect(fake.calls).toEqual([]);
   });
 });

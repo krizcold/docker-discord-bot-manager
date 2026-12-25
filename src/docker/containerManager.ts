@@ -508,6 +508,29 @@ export function registryFault(): string | null {
   return `The instance registry (instances.json) cannot be read, so the bot list is unknown and every change is refused. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`;
 }
 
+/**
+ * What an operation that may not begin answers while instances.json cannot be read, or null when it reads. With
+ * `step` it is part of another operation, which may have changed something already, so only the sentence stands.
+ */
+export function operationFault(step = false): string | null {
+  const fault = registryFault();
+  return fault && (step ? fault : `${fault} Nothing was changed.`);
+}
+
+/** Why a lookup found no bot. */
+export function noBotText(): string {
+  return registryFault() ?? 'Bot not found';
+}
+
+/** The same as a reason inside another sentence. */
+const noBotReason = () => noBotText().replace(/\.$/, '');
+
+/** The refusal of an operation whose bot was not found: 503 while instances.json cannot be read. */
+export function noBot(step = false): { status: number; error: string } {
+  const fault = operationFault(step);
+  return fault ? { status: 503, error: fault } : { status: 404, error: 'Bot not found' };
+}
+
 function refuseBrokenRegistry(registry: InstanceRegistry): void {
   if (brokenRegistryLoads.has(registry)) throw new Error(registryFault() || `The instance registry (instances.json) cannot be read, so nothing was saved. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
 }
@@ -1441,7 +1464,7 @@ export function takeFleetDbServicesOut(botId: string): LaneResult {
  */
 export async function writeFleetDbService(botId: string, db: FleetDbRecord, service?: string): Promise<LaneResult> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotReason() };
   const composePath = resolveComposePath(botId, resolveAppName(botId));
   try {
     const raw = fs.readFileSync(composePath, 'utf-8');
@@ -1939,7 +1962,7 @@ export async function applyFleetDbReplicaService(botId: string): Promise<LaneRes
  */
 export async function attachFleetDbService(botId: string): Promise<LaneResult> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotReason() };
   let spec: ReturnType<typeof ensureFleetDataBackend>;
   try {
     spec = ensureFleetDataBackend(instance, { forMigrate: true });
@@ -2815,11 +2838,15 @@ export function removeEnvKeyEverywhere(botId: string, key: string): string[] {
 /**
  * removeEnvKeyEverywhere for each given key that is actually stored (the env
  * store or the record). Answers the keys removed, the keys still stored
- * because a compose could not be edited, and those files.
+ * because a compose could not be edited, and those files. Throws while the
+ * registry cannot be read: a key only the record holds would go unseen.
  */
 export function removeStoredEnvKeys(botId: string, keys: string[]): { removed: string[]; stillStored: string[]; composeFailures: string[] } {
+  if (keys.length === 0) return { removed: [], stillStored: [], composeFailures: [] };
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
   const stored = envManager.getEnvVars(botId);
-  const record = getBot(botId)?.envVars || {};
+  const record = registry.instances[botId]?.envVars || {};
   const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
   const removed: string[] = [];
   const stillStored: string[] = [];
@@ -2867,7 +2894,7 @@ export function reassignSource(botId: string, newSourceId: string): InstanceConf
  */
 function resolveAppName(botId: string): string {
   const instance = getBot(botId);
-  if (!instance) throw new Error(`Instance ${botId} not found`);
+  if (!instance) throw new Error(registryFault() ?? `Instance ${botId} not found`);
   return instance.sanitizedName;
 }
 
@@ -3155,10 +3182,16 @@ export function dismissCutOp(botId: string): { success: true; dismissed: boolean
   return { success: true, dismissed: true };
 }
 
-async function withBotOp<T>(botId: string, op: string, fn: () => Promise<T>): Promise<T> {
+/** Refuses an operation that begins while instances.json cannot be read: `refused` words the answer, else it throws. */
+async function withBotOp<T>(botId: string, op: string, fn: () => Promise<T>, refused?: (error: string) => T): Promise<T> {
   const current = activeOps.get(botId);
   if (current) {
     throw new Error(`Operation '${current}' is already in progress for this bot`);
+  }
+  const fault = operationFault();
+  if (fault) {
+    if (refused) return refused(fault);
+    throw new Error(fault);
   }
   activeOps.set(botId, op);
   recordOpBegin(botId, op);
@@ -3289,12 +3322,15 @@ async function withLoggedBotOp(
   botId: string,
   op: string,
   fn: () => Promise<LaneResult>,
-  opId?: string
+  opId?: string,
+  step = false
 ): Promise<LaneResult> {
   const current = activeOps.get(botId);
   if (current) {
     throw new Error(`Operation '${current}' is already in progress for this bot`);
   }
+  const fault = operationFault(step);
+  if (fault) return { success: false, error: fault };
   activeOps.set(botId, op);
   recordOpBegin(botId, op);
   const log = logCollectors.get(botId);
@@ -5016,9 +5052,12 @@ export async function withServingStatus(instance: InstanceConfig): Promise<{ ins
   return { instance: typeof appId === 'string' ? { ...instance, status: 'running' } : instance };
 }
 
-/** Whether this bot's app container runs: null when docker could not answer. */
-export async function appContainerRunning(botId: string): Promise<boolean | null> {
-  const id = await runningAppContainerId(botId, resolveAppName(botId));
+/**
+ * Whether this bot's app container runs: null when docker could not answer.
+ * `appName`: the name the caller read already, so the answer needs no registry.
+ */
+export async function appContainerRunning(botId: string, appName?: string): Promise<boolean | null> {
+  const id = await runningAppContainerId(botId, appName ?? resolveAppName(botId));
   return id === undefined ? null : id !== null;
 }
 
@@ -5142,9 +5181,11 @@ function restoreWebUiReadiness(botId: string, snapshot: { webUiReady?: boolean; 
 
 /** `opId`: the id a route's answer named, which the operation's log gives with its end. */
 export interface OpIdOption { opId?: string }
+/** `step`: another bot's operation runs this one, and puts its error into an answer of its own. */
+export interface StepOption { step?: boolean }
 
-export async function startBot(botId: string, opts: OpIdOption = {}): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'start', () => startBotImpl(botId), opts.opId);
+export async function startBot(botId: string, opts: OpIdOption & StepOption = {}): Promise<LaneResult> {
+  return withLoggedBotOp(botId, 'start', () => startBotImpl(botId), opts.opId, opts.step);
 }
 
 /** The synchronous refusal a start or restart answers before touching anything; null when it may proceed. */
@@ -5173,7 +5214,7 @@ function startRefusal(botId: string, migrateLane: boolean): { success: false; er
  */
 async function startBotImpl(botId: string, opts: { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotText() };
   const preflight = startRefusal(botId, opts.migrateLane === true);
   if (preflight) return preflight;
   let statusBefore = instance.status;
@@ -5880,7 +5921,7 @@ async function getContainerIdsForBot(botId: string, appName: string): Promise<st
 // ─── Stop ───
 
 /** Stop under the 'stop' op; a bot whose status is not running is stopped when docker runs its container. */
-export async function stopBot(botId: string): Promise<LaneResult> {
+export async function stopBot(botId: string, opts: StepOption = {}): Promise<LaneResult> {
   return withBotOp(botId, 'stop', async () => {
     try {
       clearLaneStop(botId);
@@ -5893,7 +5934,7 @@ export async function stopBot(botId: string): Promise<LaneResult> {
     if (result.error !== NOT_RUNNING) return result;
     const uncleared = clearFinishedLane(botId, lane);
     return uncleared ? { ...result, warning: uncleared.text } : result;
-  });
+  }, error => ({ success: false, error: opts.step ? noBotText() : error }));
 }
 
 /** Start for a caller that already holds this instance's op lock under op (withExternalBotOp); refuses when it does not. */
@@ -5915,7 +5956,7 @@ const NOT_RUNNING = 'Bot is not running';
 
 async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?: boolean } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotText() };
   let listed: string[] | null = null;
   if (instance.status !== 'running') {
     listed = await liveForStop(instance);

@@ -108,6 +108,30 @@ describe('F: the close after a failure', () => {
     expect(e.indexOf('start-sharer:s1')).toBeLessThan(e.indexOf('record:closed'));
     expect(last().text).toMatch(/ S2 did not start again \(port in use\); start it by hand\.$/);
   });
+  it('NM147 a sharer is stopped and started as a step of the migration', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    failedJob();
+    const asked: unknown[] = [];
+    m.sharerStop = (id, opts) => { asked.push(['stop', id, opts]); return { success: true }; };
+    m.sharerStart = (id, opts) => { asked.push(['start', id, opts]); return { success: true }; };
+    await press();
+    expect(asked).toEqual([['stop', 's1', { step: true }], ['start', 's1', { step: true }]]);
+  });
+  it('NM147 a sharer whose error ends its own sentence: no full stop inside the parentheses, at its stop and at its start', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    failedJob();
+    m.sharerStart = { success: false, error: 'The file cannot be read.' };
+    await press();
+    expect(last().text).toMatch(/ S1 did not start again \(The file cannot be read\); start it by hand\.$/);
+    resetMigrate();
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    m.sharerStop = { success: false, error: 'The file cannot be read.' };
+    await press();
+    expect(last().text).toContain('S1 uses the same database and could not be stopped (The file cannot be read). Nothing was copied');
+  });
   it('F7 closed: Maintenance unchanged, the env the source', async () => {
     seedBot({ postgres: true });
     failedJob();

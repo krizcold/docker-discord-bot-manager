@@ -26,6 +26,7 @@ export interface Harness {
   /** ran: the container came up although the start failed (the database was not ready in time). */
   dbStart: { success: boolean; error?: string; ran?: boolean };
   start: { success: boolean; error?: string };
+  startOpts?: { step?: boolean };
   memoryNotice: string | null;
   cert: { ok: true; pem: string } | { ok: false; kind: 'unreachable' | 'fingerprint'; reason: string; text: string };
   peer: (host: string, port: number) => Peer;
@@ -176,7 +177,7 @@ export function containerManagerMock(real: typeof import('../../src/docker/conta
     startFleetDbSidecar: async (_id: string, opts: any = {}) => { h.events.push(`db-start${opts.handedOver ? ':override' : ''}`); const c = real.getBot(_id)?.fleetDb?.containerName; if (c && (h.dbStart.success || h.dbStart.ran)) h.sidecar[c] = true; return h.dbStart; },
     stopFleetDbSidecar: async () => { h.events.push('db-stop'); if (h.dbStop.success) h.sidecar['a-pg'] = false; return h.dbStop; },
     appContainerRunning: async () => h.app,
-    startBot: async () => { h.events.push('start-bot'); return h.start; },
+    startBot: async (_id: string, opts?: { step?: boolean }) => { h.events.push('start-bot'); h.startOpts = opts; return h.start; },
     updateInstanceFleetDbSwitch: (id: string, patch: any) => {
       if (h.failSwitchWrite) throw new Error(h.failSwitchWrite);
       return real.updateInstanceFleetDbSwitch(id, patch);

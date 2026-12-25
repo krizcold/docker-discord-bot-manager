@@ -125,7 +125,7 @@ describe('the adopt of a promoted copy', () => {
   it('hands the recovered database password to the enable', async () => {
     const res = await fleetReplica.adoptPromotedReplica(bot());
     expect(res.success).toBe(true);
-    expect(h.enableOpts).toEqual([{ dbPassword: 'Db-Secret-0123456789', offerAddresses: false }]);
+    expect(h.enableOpts).toEqual([{ dbPassword: 'Db-Secret-0123456789', offerAddresses: false, step: true }]);
   });
 
   it('refuses a copy set up without an address for other machines', async () => {

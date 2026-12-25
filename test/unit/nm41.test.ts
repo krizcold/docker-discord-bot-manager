@@ -34,6 +34,7 @@ import { switchDbStartRefusal, switchStartRefusal, switchStateRefusal } from '..
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as containerManager from '../../src/docker/containerManager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
+import * as maintenance from '../../src/instance/maintenance';
 import { COPY, copyFixture, fake, fakeJoin, freshDb, h, mainFixture, registryFile, resetHarness, seedDbs, stored, writeRegistry } from './switch-harness';
 import { TEST_WAIT_MS } from './wait';
 
@@ -507,6 +508,35 @@ describe('NM41 fix 1: a database this press tried to start is stopped again (R2)
     expect(h.events[h.events.length - 1]).toBe('db-stop');
     expect(h.sidecar['a-pg']).toBe(false);
     expect(stored('a').fleetDb.handover).toEqual(record);
+    expect(stored('a').fleetDb.receive).toBeUndefined();
+  });
+
+  it('NM147: Receive: instances.json stops reading after the start: the reply says that the database still runs, not that nothing was changed', async () => {
+    await handedOver();
+    const good = fs.readFileSync(registryFile(), 'utf-8');
+    const spy = vi.spyOn(maintenance, 'requireMaintenance').mockImplementation((async () => {
+      fs.writeFileSync(registryFile(), '{ not json');
+      return { ok: false, error: containerManager.registryFault() };
+    }) as any);
+    const r = await receive('a');
+    spy.mockRestore();
+    fs.writeFileSync(registryFile(), good);
+    expect(r.success).toBe(false);
+    expect(r.text).toMatch(/^Receiving was refused: The instance registry \(instances\.json\) cannot be read, [^;]*\)\. The database was started for Receive and was not stopped again\. Once instances\.json reads again, press Receive a main again\.$/);
+    expect(h.sidecar['a-pg']).toBe(true);
+    expect(h.events).not.toContain('db-stop');
+  });
+  it('NM147: Receive: the start fails because instances.json stopped reading: the reply does not say that a receive is recorded', async () => {
+    await handedOver();
+    const good = fs.readFileSync(registryFile(), 'utf-8');
+    const spy = vi.spyOn(containerManager, 'startFleetDbSidecar').mockImplementation((async () => {
+      fs.writeFileSync(registryFile(), '{ not json');
+      return { success: false, error: 'This instance hosts no managed fleet database' };
+    }) as any);
+    const r = await receive('a');
+    spy.mockRestore();
+    fs.writeFileSync(registryFile(), good);
+    expect(r).toMatchObject({ success: false, text: "Receiving was refused: this machine's database did not start (This instance hosts no managed fleet database). The manager can't confirm whether its container runs now. Once instances.json reads again, press Receive a main again." });
     expect(stored('a').fleetDb.receive).toBeUndefined();
   });
 

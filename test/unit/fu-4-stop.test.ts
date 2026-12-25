@@ -18,6 +18,9 @@ const pg = vi.hoisted(() => ({
   sticky: '',
   stopUnseen: false,
   standalone: {} as Record<string, string[]>,
+  breakAt: '',
+  breakAtStart: false,
+  startOpts: [] as unknown[],
 }));
 
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => {
@@ -33,22 +36,34 @@ vi.mock('../../src/env/manager', async (importOriginal) => {
   };
 });
 vi.mock('../../src/docker/containerManager', async (importOriginal) => {
+  const nodeFs = require('fs') as typeof import('fs');
+  const nodePath = require('path') as typeof import('path');
   const real = await importOriginal<typeof import('../../src/docker/containerManager')>();
   return {
     ...real,
     runningNonSidecarContainers: async (id: string) => (id in pg.live ? pg.live[id] : []),
-    runningInstanceContainers: async (id: string) => (id in pg.live ? pg.live[id] : []),
+    runningInstanceContainers: async (id: string) => {
+      if (id === pg.breakAt) nodeFs.writeFileSync(nodePath.join(tmp.dir, 'instances.json'), '{ not json');
+      return id in pg.live ? pg.live[id] : [];
+    },
     deployedComposeExists: () => true,
     startFleetDbSidecar: async () => { pg.events.push('sidecar-up'); return { success: true }; },
     // The real stop's gate: unanswered, or a record not running with nothing docker runs outside its database and standby.
-    stopBot: async (id: string) => {
+    stopBot: async (id: string, opts?: { step?: boolean }) => {
+      if (real.registryFault()) return real.stopBot(id, opts);
       if (pg.stopUnseen) return { success: false, error: 'Docker did not say whether the bot runs, so nothing was stopped' };
       if (real.getBot(id)?.status !== 'running' && !(pg.live[id] ?? []).some(n => !(pg.standalone[id] ?? []).includes(n))) return { success: false, error: 'Bot is not running' };
       pg.events.push(`stop:${id}`);
       pg.live[id] = [];
       return { success: true };
     },
-    startBot: async (id: string) => { pg.events.push(`start:${id}`); return { success: true }; },
+    startBot: async (id: string, opts?: { step?: boolean }) => {
+      pg.startOpts.push(opts);
+      if (pg.breakAtStart) nodeFs.writeFileSync(nodePath.join(tmp.dir, 'instances.json'), '{ not json');
+      if (real.registryFault()) return real.startBot(id, opts);
+      pg.events.push(`start:${id}`);
+      return { success: true };
+    },
     retireFleetDbSidecar: async () => { pg.events.push('retire'); return { success: true }; },
     applyFleetDbReplicaService: async () => ({ success: false, error: 'fake apply failure' }),
   };
@@ -134,6 +149,9 @@ beforeEach(() => {
   pg.sticky = '';
   pg.stopUnseen = false;
   pg.standalone = {};
+  pg.breakAt = '';
+  pg.breakAtStart = false;
+  pg.startOpts = [];
   fs.rmSync(DIR, { recursive: true, force: true });
   fs.mkdirSync(DIR, { recursive: true });
   fs.writeFileSync(path.join(DIR, 'old.dump'), 'dump');
@@ -190,6 +208,44 @@ describe('B14-2s: the restore stops what docker runs, whatever the record says',
     expect(r.error?.startsWith('Could not stop instance w: Docker did not say whether the bot runs, so nothing was stopped')).toBe(true);
     expect(pg.events).not.toContain('fence');
     expect(pg.events).not.toContain('drop');
+  });
+
+  it('NM147: instances.json stops reading after the first sharer was stopped: the answer names both and does not say that nothing was changed', async () => {
+    const reg = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+    reg.instances.x = { ...reg.instances.w, id: 'x', sanitizedName: 'bot-x', displayName: 'Second bot' };
+    reg.instances.w.displayName = 'First bot';
+    fs.writeFileSync(REGISTRY, JSON.stringify(reg));
+    pg.live = { w: ['bot-w-app'], x: ['bot-x-app'] };
+    pg.breakAt = 'x';
+    const r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+    expect(r.success).toBe(false);
+    expect(r.steps.stopped).toEqual(['w']);
+    expect(pg.events.filter(e => /^(stop|start):/.test(e))).toEqual(['stop:w']);
+    expect(r.error).toMatch(/^Could not stop instance Second bot: The instance registry \(instances\.json\) cannot be read, .* Repair or replace instances\.json \([^)]*\); these instances were stopped and could not be restarted: First bot \(start them by hand\)$/);
+    expect(r.error).not.toMatch(/nothing was changed/i);
+    expect(pg.startOpts).toEqual([{ step: true }]);
+    expect(pg.events).not.toContain('fence');
+  });
+
+  it('NM147: instances.json stops reading when a finished restore starts a sharer: the answer and the log line name the bot, and the line does not say that nothing was changed', async () => {
+    const reg = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+    reg.instances.w.displayName = 'First bot';
+    fs.writeFileSync(REGISTRY, JSON.stringify(reg));
+    pg.live.w = ['bot-w-app'];
+    pg.breakAtStart = true;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let lines: string[];
+    let r: Awaited<ReturnType<typeof fleetBackup.restoreFleetBackup>>;
+    try {
+      r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+      lines = error.mock.calls.map(c => String(c[0])).filter(l => l.includes('Failed to restart'));
+    } finally {
+      error.mockRestore();
+    }
+    expect(r.success).toBe(true);
+    expect(pg.events).toContain('drop');
+    expect(r.warning).toBe('these instances were stopped and could not be restarted: First bot (start them by hand)');
+    expect(lines).toEqual([expect.stringMatching(/^\[FleetBackup\] Failed to restart First bot after restore: The instance registry \(instances\.json\) cannot be read, .* Repair or replace instances\.json \([^)]*\)\.$/)]);
   });
 });
 

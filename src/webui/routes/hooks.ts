@@ -26,6 +26,7 @@ export const UPDATE_FETCH = { boundMs: 90_000 };
 
 const NOT_FOUND = { success: false, error: 'Not found' };
 const INVALID_TOKEN = { success: false, error: 'Invalid token' };
+const TOKEN_UNREAD = { success: false, error: "The manager cannot read its list of bots, so it can't confirm this token. Nothing was changed." };
 const TOKEN_REQUIRED = { success: false, error: 'X-Bot-Token header required' };
 
 /** Whether the source was fetched within the bound; a fetch that takes longer goes on by itself. */
@@ -72,7 +73,7 @@ export function tokenMatches(given: string, expected: string | undefined | null)
   return same && !!expected;
 }
 
-/** The bot whose token the request carries, or null once the refusal is sent: 401 without a token, 403 otherwise. */
+/** The bot whose token the request carries, or null once the refusal is sent: 401 without a token, 503 while the list of bots cannot be read, 403 otherwise. */
 function tokenBot(req: Request, res: Response): InstanceConfig | null {
   const given = req.headers['x-bot-token'];
   if (typeof given !== 'string' || !given) {
@@ -80,6 +81,10 @@ function tokenBot(req: Request, res: Response): InstanceConfig | null {
     return null;
   }
   const bot = containerManager.getBot(req.params.id);
+  if (!bot && containerManager.registryFault()) {
+    res.status(503).json(TOKEN_UNREAD);
+    return null;
+  }
   if (!tokenMatches(given, bot?.updateToken) || !bot) {
     res.status(403).json(INVALID_TOKEN);
     return null;

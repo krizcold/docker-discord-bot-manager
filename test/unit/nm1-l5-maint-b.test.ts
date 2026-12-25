@@ -61,6 +61,8 @@ vi.mock('../../src/docker/containerManager', () => ({
   SHUTDOWN_REFUSAL: 'shutting down',
   isShuttingDown: () => (h.shutFn ? h.shutFn() : false),
   registryFault: () => { h.passes++; return null; },
+  noBot: () => ({ status: 404, error: 'Bot not found' }),
+  noBotText: () => 'Bot not found',
   getBot: (id: string) => (h.inst && h.inst.id === id ? JSON.parse(JSON.stringify(h.inst)) : null),
   getAllBots: () => (h.inst ? [JSON.parse(JSON.stringify(h.inst))] : []),
   isBotBusy: () => (h.busyFn ? h.busyFn() : h.lock),

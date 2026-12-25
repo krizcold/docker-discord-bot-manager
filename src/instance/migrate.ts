@@ -401,7 +401,7 @@ const T = {
   unsaved: (g: number, f: number) => `The migration did not start: the bot reports changes it could not save (${g} guild(s), ${f} file(s)), and a migration now would leave them behind. Nothing was copied, and the bot stays in Maintenance; its log names what it could not save. Press Migrate again once they are saved.`,
   unsavedUnknown: (reason: string) => `The migration did not start: the bot did not confirm that it saved every change it holds (${reason}). Nothing was copied, and the bot stays in Maintenance; press Migrate to try again.`,
   cSharerBusy: (name: string, op: string) => `${name} uses the same database and is running '${op}'`,
-  cSharer: (name: string, err: string) => `${name} uses the same database and could not be stopped (${err})`,
+  cSharer: (name: string, err: string) => `${name} uses the same database and could not be stopped (${err.replace(/\.$/, '')})`,
   cSharerStill: (name: string) => `${name} uses the same database, and docker still shows a container of it running, so the manager could not stop it`,
   cUnchecked: (names: string, n: number) => n === 1 ? `the manager could not read from docker whether ${names} uses this database, so ${names} could not be checked` : `the manager could not read from docker whether ${names} use this database, so they could not be checked`,
   searchWait: (jobId: string, clause: string) => `The manager did not go on following migration ${jobId}: ${clause}. The bot stays in Maintenance with the migration open; press Migrate to try again.`,
@@ -439,7 +439,7 @@ const T = {
   fenceSome: " The manager can't confirm whether the database admits other connections meanwhile: any lines written to its pg_hba.conf before the failure stay there, refusing every connection but this bot's and the manager's, until the migration ends or a press of Migrate writes them again.",
   whyLiftLocked: (detail: string) => `docker could not change the file in the database container or in its volume (${detail})`,
   whyLiftVolume: (volume: string) => `docker did not answer whether the database volume ${volume} exists`,
-  wSharer: (name: string, err: string) => ` ${name} did not start again (${err}); start it by hand.`,
+  wSharer: (name: string, err: string) => ` ${name} did not start again (${err.replace(/\.$/, '')}); start it by hand.`,
   wSharerBusy: (name: string, op: string) => ` ${name} was not started again: it is running '${op}'; start it by hand once that ends.`,
 
   kept: (jobId: string, clause: string, err: string, retry: string) => `Migration ${jobId} is not finished: ${clause} (${err}). The bot stays in Maintenance; ${retry}.`,
@@ -491,8 +491,8 @@ const T = {
   sharersUnsure: (names: string, n: number) => n === 1 ? ` ${names} uses the old database, and docker did not say whether it runs: its data is renamed aside, so that bot cannot load it.` : ` ${names} use the old database, and docker did not say whether they run: its data is renamed aside, so they cannot load it.`,
   doneOpen: " The bot started this copy itself, and the database stayed open to other connections while it copied; the manager can't confirm that no other bot or program wrote to the database during the copy.",
   doneUnsure: " The bot started this copy itself, and the manager's step that stops the other bots on the database and closes it to other connections had begun on this migration without finishing; the manager can't confirm whether the database was closed during the copy, or that no other bot or program wrote to it.",
-  wRunning: (refusal: string) => ` The bot stays in Maintenance: ${refusal}. Choose Running in State.`,
-  wRunningOpen: (refusal: string) => ` The bot stays in Maintenance: ${refusal}.`,
+  wRunning: (refusal: string) => ` The bot stays in Maintenance: ${refusal.replace(/\.$/, '')}. Choose Running in State.`,
+  wRunningOpen: (refusal: string) => ` The bot stays in Maintenance: ${refusal.replace(/\.$/, '')}.`,
   loginBackDone: (err: string) => ` The bot's database login, which the migration opened, could not be blocked again (${err}), so the migration stays open with the login open; press Migrate: it asks for Running again, and blocks the login again if Running is still refused.`,
 
   pDb: 'Starting the managed database',
@@ -572,7 +572,7 @@ type Facts = { inst: InstanceConfig; env: Record<string, string>; urlKey: string
 function admitSync(botId: string, toRaw: unknown, held: boolean): Admission | { open: MigrateRecord; inst: InstanceConfig } | { facts: Facts } {
   if (containerManager.isShuttingDown()) return refuse(503, containerManager.SHUTDOWN_REFUSAL);
   const inst = containerManager.getBot(botId);
-  if (!inst) return refuse(404, 'Bot not found');
+  if (!inst) return { accepted: false, ...containerManager.noBot() };
   if (toRaw !== 'postgres' && toRaw !== 'file') return refuse(400, T.badTo);
   const to = toRaw as MigrateTo;
   const caps = findAppCapabilities(inst.sourceUrl);
@@ -945,7 +945,7 @@ class Lane {
           if (!this.rec.sharersStopped.includes(id) && !this.save({ sharersStopped: [...this.rec.sharersStopped, id] })) return this.stop();
           let stopped: { success: boolean; error?: string };
           try {
-            stopped = await containerManager.stopBot(id);
+            stopped = await containerManager.stopBot(id, { step: true });
           } catch (err) {
             return no({ clause: T.cSharer(s.displayName, errText(err)) });
           }
@@ -1596,7 +1596,7 @@ class Lane {
       if (app === null) { warnings += T.wSharer(s.displayName, 'docker did not say whether it runs'); continue; }
       if (app) continue;
       try {
-        const r = await containerManager.startBot(id);
+        const r = await containerManager.startBot(id, { step: true });
         if (!r.success && r.error !== 'Bot is already running') warnings += T.wSharer(s.displayName, r.error || 'no reason given');
       } catch (err) {
         warnings += T.wSharer(s.displayName, errText(err));

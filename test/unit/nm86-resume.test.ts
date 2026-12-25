@@ -151,11 +151,21 @@ function beforeCall(mod: any, name: string): () => void {
   return () => spy.mockRestore();
 }
 
+/** Cuts once the bot's own text is on the disk and the platform's file is in place, before the own file is. */
+function beforeOwnPut(): () => void {
+  const real = composeFile.stageComposeFile;
+  const spy = vi.spyOn(composeFile, 'stageComposeFile').mockImplementation((...args) => {
+    const staged = real(...args);
+    return { ...staged, put: () => { takeCut(); staged.put(); } };
+  });
+  return () => spy.mockRestore();
+}
+
 const CUTS: Record<string, () => (() => void)> = {
   'before the fetch': () => { h.onFetch = takeCut; return () => {}; },
   'while the image is built': () => { fake.onBuild = takeCut; return () => {}; },
-  'between the image and the compose': () => beforeCall(composeFile, 'writeComposeFile'),
-  'between the compose and the CasaOS copy': () => beforeCall(pcs, 'saveToCasaOSMetadata'),
+  'between the image and the compose': () => (h.mode === 'casaos' ? beforeCall(pcs, 'saveToCasaOSMetadata') : beforeCall(composeFile, 'writeComposeFile')),
+  "between the CasaOS compose and the bot's own": beforeOwnPut,
   'between the compose and the commit': () => beforeRecord(r => r.lastBuiltCommit === B),
   'between the commit and the pending flag': () => beforeRecord(r => r.pendingApply === true),
   'between the pending flag and the step start': () => beforeRecord(r => r.lane?.step === 'start'),
@@ -231,7 +241,7 @@ describe.each(['docker', 'casaos'] as const)('NM86 7. a cut Update is run again 
     await cutAt(point, update);
     const container = structuredClone(app());
     const inPlace = fake.images[services().app.image].labels!['dbm.commit'];
-    const switched = /^between the (compose and the commit|commit|pending)/.test(point);
+    const switched = /^between the (CasaOS|compose and the commit|commit|pending)/.test(point);
     expect(inPlace).toBe(switched ? B : A);
     fake.buildFail = () => TS_LINE;
     const from = fake.calls.length;

@@ -2783,6 +2783,11 @@ export async function createVolumeDirectories(
 
 // ─── CasaOS Metadata File Management ───────────────────────────────────────
 
+/** The compose file a CasaOS app is deployed from. */
+export function casaosComposePath(appName: string): string {
+  return path.join(getPCSEnvironment().DATA_ROOT, 'AppData', 'casaos', 'apps', appName, 'docker-compose.yml');
+}
+
 /**
  * Save processed compose to CasaOS metadata path.
  * Creates /DATA/AppData/casaos/apps/{appName}/ and writes docker-compose.yml.
@@ -2794,10 +2799,8 @@ export async function saveToCasaOSMetadata(
   logFn?: (msg: string) => void
 ): Promise<string> {
   const log = logFn || ((msg: string) => console.log(`[PCS] ${msg}`));
-  const pcs = getPCSEnvironment();
-
-  const metadataDir = path.join(pcs.DATA_ROOT, 'AppData', 'casaos', 'apps', appName);
-  const composePath = path.join(metadataDir, 'docker-compose.yml');
+  const composePath = casaosComposePath(appName);
+  const metadataDir = path.dirname(composePath);
 
   // Create metadata directory
   mkdirForApp(metadataDir, log);

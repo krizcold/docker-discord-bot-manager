@@ -85,7 +85,8 @@ function inPlaceText(place: InPlace): string {
 export const UPDATE_TEXT = {
   notStartedFetch: (error: string): string => `The update did not start: ${reason(error)}. Nothing was changed.`,
   notStarted: (error: string): string => `The update did not start: ${sentence(plain(error))}`,
-  buildFailed: (to: string, error: string, runs: string): string => `The update to ${short(to)} failed while it was built, so nothing was changed. ${runs} ${plain(error)}`,
+  /** `composeChanged`: the deployed compose already names the new version and could not be put back. */
+  buildFailed: (to: string | undefined, error: string, runs: string, composeChanged = false): string => `The update${to ? ` to ${short(to)}` : ''} failed while it was built${composeChanged ? '' : ', so nothing was changed'}. ${runs} ${plain(error)}`,
   cutFailed: (to: string | undefined, error: string, place: InPlace, answer: AppAnswer, wasRunning: boolean, again?: StartedAgain): string => {
     const runs = `${runText(answer, wasRunning, again && { error: again.error })}${answer.app === 'before' && !again ? ' Restart applies the version in place.' : ''}`;
     return `The update${to ? ` to ${short(to)}` : ''} was cut by a restart of the manager and failed when it was run again. ${inPlaceText(place)} ${runs} ${sentence(plain(error))}`;

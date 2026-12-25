@@ -111,12 +111,16 @@ function replaceViaTmp(tmp: string, steps: () => void): void {
   try {
     steps();
   } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch (cleanupErr: any) {
-      if (cleanupErr?.code !== 'ENOENT') console.error(`[Files] Could not remove ${tmp} after a failed write: ${cleanupErr}`);
-    }
+    removeTmp(tmp);
     throw err;
+  }
+}
+
+function removeTmp(tmp: string): void {
+  try {
+    fs.unlinkSync(tmp);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') console.error(`[Files] Could not remove ${tmp} after a failed write: ${err}`);
   }
 }
 
@@ -149,6 +153,14 @@ export function writeFileAtomic(filePath: string, data: string, mode?: number): 
  * that cannot be set and an owner that cannot be kept are both logged.
  */
 export function writeFileKeepingOwner(filePath: string, data: string, mode?: number): void {
+  stageFileKeepingOwner(filePath, data, mode).put();
+}
+
+/** A file's new text, whole on the disk beside it: `put` renames it into place, `drop` removes it. */
+export interface StagedFile { put(): void; drop(): void }
+
+/** The first half of writeFileKeepingOwner: everything that needs disk space, with the target untouched. */
+export function stageFileKeepingOwner(filePath: string, data: string, mode?: number): StagedFile {
   let target = filePath;
   let before: fs.Stats | null = null;
   try {
@@ -174,6 +186,6 @@ export function writeFileKeepingOwner(filePath: string, data: string, mode?: num
         console.warn(`[Files] Could not set mode ${finalMode.toString(8)} on ${target}: ${err}`);
       }
     }
-    fs.renameSync(tmp, target);
   });
+  return { put: () => replaceViaTmp(tmp, () => fs.renameSync(tmp, target)), drop: () => removeTmp(tmp) };
 }

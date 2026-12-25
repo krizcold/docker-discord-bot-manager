@@ -14,7 +14,8 @@ import { parseDocument, stringify } from 'yaml';
 import { BotConfig, DetectionResult, DeploymentMode } from '../types';
 import { applyVariableSubstitution } from './variableSubstitution';
 import { processComposeForCasaOS, extractAppName, composeEnvValue, composeEnvLiteral } from './pcsProcessing';
-import { writePrivateFile } from '../config/fileModes';
+import { PRIVATE_FILE_MODE } from '../config/fileModes';
+import { stageFileKeepingOwner, StagedFile } from '../config/storeFile';
 export { extractAppName } from './pcsProcessing';
 
 export interface ComposeResult {
@@ -564,9 +565,20 @@ function formatComposeYaml(compose: ComposeFile): string {
  * Write docker-compose.yml to bot directory
  */
 export function writeComposeFile(botDir: string, content: string): void {
+  stageComposeFile(botDir, content).put();
+}
+
+/** The same write in two steps: once this returns, only a rename is left to put the file in place. */
+export function stageComposeFile(botDir: string, content: string): StagedFile {
   const composePath = path.join(botDir, 'docker-compose.yml');
-  writePrivateFile(composePath, content);
-  console.log(`[Compose] Wrote docker-compose.yml to ${composePath}`);
+  const staged = stageFileKeepingOwner(composePath, content, PRIVATE_FILE_MODE);
+  return {
+    put: () => {
+      staged.put();
+      console.log(`[Compose] Wrote docker-compose.yml to ${composePath}`);
+    },
+    drop: staged.drop,
+  };
 }
 
 /**

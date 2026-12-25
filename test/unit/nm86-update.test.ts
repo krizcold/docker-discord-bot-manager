@@ -72,9 +72,9 @@ import { forgetReport, recordReport } from '../../src/instance/botReport';
 import { bot, fakeClient, listBody, ok, refused, script } from './m1-fake';
 import { composeCalls, fake } from './nm72-fake';
 import { DB, D_REF } from './nm72-bot';
-import { buildBench } from './nm86-bot';
+import { buildBench, refuseComposeWrites } from './nm86-bot';
 
-const { stored, services, botCompose, repoFile, reset, writeBot, runningBot, state, touched } = buildBench(h);
+const { stored, services, botCompose, deployedCompose, repoFile, reset, writeBot, runningBot, state, touched } = buildBench(h);
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -315,6 +315,66 @@ describe.each(['docker', 'casaos'] as const)('NM86 an Update whose build fails (
     const r = await containerManager.pullAndRebuild('b1');
     expect(r.error).toMatch(/The bot does not run: its start failed \(.*compose up failed.*\)\./s);
     expect(stored().lane).toMatchObject({ op: 'update', wasRunning: true, ended: true });
+  }, 40_000);
+});
+
+describe('NM140 an Update on CasaOS whose compose files cannot be written', () => {
+  const update = async (refusal: Parameters<typeof refuseComposeWrites>[0]) => {
+    const lift = refuseComposeWrites(refusal);
+    try {
+      return await containerManager.pullAndRebuild('b1');
+    } finally {
+      lift();
+    }
+  };
+  /** The bot's own file cannot be renamed into place, and the disk has no room for the put-back of the platform's. */
+  const notPutBack = () => {
+    let written = 0;
+    return { stuck: botCompose(), noSpace: () => written++ >= 2 };
+  };
+  const AS_IT_SAYS = () => `EPERM; ${deployedCompose()} already has the version of this build and could not be put back as it was (ENOSPC), so the next Start runs the version of this build`;
+  beforeEach(async () => {
+    h.mode = 'casaos';
+    await onlineBot();
+  });
+
+  it.each(['platform', 'own'] as const)('the %s file: both are as before, the text says that nothing was changed, and a Restart runs the version from before', async (which) => {
+    const before = state();
+    const image = app().image;
+    const from = fake.calls.length;
+    const text = `The update to bbbbbbb failed while it was built, so nothing was changed. ${RUNS_BEFORE} ${which === 'own' ? 'EPERM' : 'ENOSPC'}`;
+    expect(await update(which === 'own' ? { stuck: botCompose() } : { noSpace: f => f === deployedCompose() })).toMatchObject({ success: false, error: text });
+    expect(state()).toEqual(before);
+    expect(touched(from)).toEqual([]);
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', from: A, to: B, text });
+    expect(stored().lane).toBeUndefined();
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(app()).toMatchObject({ image, state: 'running' });
+  }, 40_000);
+
+  it("the bot's own, and the platform's cannot be put back: the text names the file and does not say that nothing was changed, and a Restart runs the new version", async () => {
+    const r = await update(notPutBack());
+    expect(r).toMatchObject({ success: false, error: `The update to bbbbbbb failed while it was built. ${RUNS_BEFORE} ${AS_IT_SAYS()}` });
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', text: r.error });
+    expect(fake.images[app().image].labels!['dbm.commit']).toBe(A);
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(fake.images[app().image].labels!['dbm.commit']).toBe(B);
+  }, 40_000);
+
+  it("the same for a bot from an image: the text says that the update failed while it was built, not that it did not start", async () => {
+    reset();
+    h.mode = 'casaos';
+    for (const tag of ['1', '2']) fake.images[`example/bot:${tag}`] = { id: `sha256:example${tag}`, digests: [] };
+    writeBot(false, { sourceType: 'docker-image', sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
+    await onlineBot();
+    patchRecord({ imageRef: 'example/bot:2' });
+    const r = await update(notPutBack());
+    expect(r).toMatchObject({ success: false, error: `The update failed while it was built. ${RUNS_BEFORE} ${AS_IT_SAYS()}` });
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', text: r.error });
+    const runs = () => Object.values(fake.containers).find(c => c.service === 'bot' && c.state === 'running')?.image;
+    expect(runs()).toBe('example/bot:1');
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(runs()).toBe('example/bot:2');
   }, 40_000);
 });
 

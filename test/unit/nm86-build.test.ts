@@ -9,9 +9,18 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm86-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null };
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, keepFile: null as string | null };
 });
 
+// The one file named by h.keepFile cannot be removed.
+vi.mock('fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('fs')>();
+  const rmSync: typeof real.rmSync = (p, options) => {
+    if (h.keepFile !== null && p === h.keepFile) throw new Error('EBUSY');
+    real.rmSync(p, options);
+  };
+  return { ...real, rmSync, default: { ...real, rmSync } };
+});
 vi.mock('child_process', async (importOriginal) => (await import('./nm72-fake')).childProcessMock(await importOriginal()));
 vi.mock('../../src/casaos/detector', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/casaos/detector')>()),
@@ -64,11 +73,10 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
 import * as sourceManager from '../../src/source/sourceManager';
-import * as pcs from '../../src/templates/pcsProcessing';
 import { FLEET_DB } from './migrate-fake';
 import { answer, composeCalls, fake } from './nm72-fake';
 import { DB } from './nm72-bot';
-import { buildBench, STAMP, tagOf } from './nm86-bot';
+import { buildBench, refuseComposeWrites, STAMP, tagOf } from './nm86-bot';
 
 const { stored, services, botCompose, deployedCompose, mountsFile, configHostFile, repoFile, reset, writeBot, runningBot, state, touched, builtImages } = buildBench(h);
 
@@ -82,7 +90,7 @@ const compose = (extra = '') => `services:\n  app:\n    image: ghcr.io/x/app:1\n
 const builds = (from: number) => fake.calls.slice(from).filter(c => c.startsWith('build '));
 const logged = () => containerManager.getBotLogCollector('b1').getLogs().map(e => e.message);
 
-beforeEach(reset);
+beforeEach(() => { h.keepFile = null; reset(); });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 describe.each(['docker', 'casaos'] as const)('NM86 a build that fails changes nothing (%s mode)', (mode) => {
@@ -230,6 +238,155 @@ describe('NM86 the deployed compose is the last step that can fail', () => {
   }, 40_000);
 });
 
+describe.each(['git', 'docker-image'] as const)('NM140 casaos: a build that fails while it writes its two compose files (%s bot)', (sourceType) => {
+  const service = sourceType === 'git' ? 'app' : 'bot';
+  const imageNow = () => Object.values(fake.containers).find(c => c.service === service && c.state === 'running')?.image;
+  const bot = () => {
+    h.mode = 'casaos';
+    for (const tag of ['1', '2']) fake.images[`example/bot:${tag}`] = { id: `sha256:example${tag}`, digests: [] };
+    writeBot(false, sourceType === 'git' ? {} : { sourceType, sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
+  };
+  /** The bot runs its first version, and the next build makes another one. */
+  const running = async () => {
+    bot();
+    await runningBot(false);
+    if (sourceType === 'git') return;
+    const file = path.join(h.dir, 'instances.json');
+    const reg = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    reg.instances.b1.imageRef = 'example/bot:2';
+    fs.writeFileSync(file, JSON.stringify(reg));
+  };
+  const leftTemps = () => [botCompose(), deployedCompose()].filter(p => fs.existsSync(`${p}.tmp`));
+  const buildRefused = async (refusal: Parameters<typeof refuseComposeWrites>[0]) => {
+    const lift = refuseComposeWrites(refusal);
+    try {
+      return await containerManager.buildBot('b1');
+    } finally {
+      lift();
+    }
+  };
+  /** The disk has room for this many more compose files. */
+  const room = (files: number) => () => files-- <= 0;
+
+  it("the platform's save fails on a first build: neither file is there, and a Start builds first and names the reason", async () => {
+    bot();
+    expect(await buildRefused({ noSpace: f => f === deployedCompose() })).toMatchObject({ success: false, error: 'Error: ENOSPC' });
+    expect(state()).toMatchObject({ bot: null, deployed: null, mounts: null });
+    expect(leftTemps()).toEqual([]);
+    const lift = refuseComposeWrites({ noSpace: f => f === deployedCompose() });
+    try {
+      expect(await containerManager.startBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('Build failed: Error: ENOSPC') });
+    } finally {
+      lift();
+    }
+    expect(logged()).toContain('[Build] No compose file found, running build first...');
+    expect(imageNow()).toBeUndefined();
+  }, 40_000);
+
+  it("the platform's save fails on a later build: both files are as before, and a Restart runs the version from before", async () => {
+    await running();
+    const before = state();
+    const image = imageNow();
+    expect(await buildRefused({ noSpace: f => f === deployedCompose() })).toMatchObject({ success: false, error: 'Error: ENOSPC' });
+    expect(state()).toEqual(before);
+    expect(leftTemps()).toEqual([]);
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(services()[service].image).toBe(image);
+    expect(imageNow()).toBe(image);
+  }, 40_000);
+
+  it.each([0, 1])('the disk is full after %i of the two files on a later build: the deployed one is not replaced, and both are as before', async (files) => {
+    await running();
+    const before = state();
+    const image = imageNow();
+    const r = await buildRefused({ noSpace: room(files) });
+    expect(r).toMatchObject({ success: false, error: 'Error: ENOSPC' });
+    expect(r).not.toHaveProperty('composeChanged');
+    expect(logged()).not.toContain(`[PCS] Saved CasaOS metadata compose to ${deployedCompose()}`);
+    expect(state()).toEqual(before);
+    expect(leftTemps()).toEqual([]);
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(imageNow()).toBe(image);
+  }, 40_000);
+
+  it('the disk has room for exactly the two files on a later build: the build is good', async () => {
+    await running();
+    expect(await buildRefused({ noSpace: room(2) })).toMatchObject({ success: true });
+    expect(state().bot).toBe(state().deployed);
+  }, 40_000);
+
+  it("the bot's own file fails on a first build, after the platform's was written: neither file is there", async () => {
+    bot();
+    expect(await buildRefused({ stuck: botCompose() })).toMatchObject({ success: false, error: 'Error: EPERM' });
+    expect(logged()).toContain(`[PCS] Saved CasaOS metadata compose to ${deployedCompose()}`);
+    expect(logged()).toContain("[PCS] Removed the CasaOS metadata compose, because the bot's own compose file could not be written");
+    expect(logged()).not.toContain('[Done] Compose file written');
+    expect(state()).toMatchObject({ bot: null, deployed: null, mounts: null });
+    expect(leftTemps()).toEqual([]);
+  }, 40_000);
+
+  it("the bot's own file fails on a later build, after the platform's was written: both files are as before, and a Restart runs the version from before", async () => {
+    await running();
+    const before = state();
+    const image = imageNow();
+    expect(await buildRefused({ stuck: botCompose() })).toMatchObject({ success: false, error: 'Error: EPERM' });
+    expect(logged()).toContain(`[PCS] Saved CasaOS metadata compose to ${deployedCompose()}`);
+    expect(logged()).toContain("[PCS] Put back the CasaOS metadata compose, because the bot's own compose file could not be written");
+    expect(state()).toEqual(before);
+    expect(leftTemps()).toEqual([]);
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(imageNow()).toBe(image);
+  }, 40_000);
+
+  it("the platform's file cannot be put back: the answer names it, and the next Start runs the version of the build, as it says", async () => {
+    await running();
+    const { bot: own } = state();
+    const image = imageNow();
+    expect(await buildRefused({ stuck: botCompose(), noSpace: room(2) })).toMatchObject({ success: false, error: `Error: EPERM; ${deployedCompose()} already has the version of this build and could not be put back as it was (ENOSPC), so the next Start runs the version of this build` });
+    expect(state().bot).toBe(own);
+    const built = services()[service].image;
+    expect(built).not.toBe(image);
+    expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
+    expect(imageNow()).toBe(built);
+  }, 40_000);
+
+  it("the platform's new file cannot be removed: the answer names it, and the next Start builds first, as it says", async () => {
+    bot();
+    h.keepFile = deployedCompose();
+    expect(await buildRefused({ stuck: botCompose() })).toMatchObject({ success: false, error: `Error: EPERM; ${deployedCompose()} already has the version of this build and could not be removed (EBUSY), so the next Start builds the bot again first` });
+    expect(state().bot).toBeNull();
+    const image = services()[service].image;
+    expect(logged()).not.toContain('[Build] No compose file found, running build first...');
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(logged()).toContain('[Build] No compose file found, running build first...');
+    if (sourceType === 'git') expect(imageNow()).not.toBe(image);
+    expect(imageNow()).toBe(services()[service].image);
+  }, 40_000);
+
+  it('a good build writes the same text to both files, and the log names them in the order they are written', async () => {
+    await running();
+    const { deployed } = state();
+    const log = containerManager.getBotLogCollector('b1');
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    expect(state().deployed).not.toBe(deployed);
+    expect(state().bot).toBe(state().deployed);
+    expect(log.getLogs().map(e => e.message).filter(l => /^\[PCS\] Sav|^\[Done\] Compose/.test(l))).toEqual([
+      '[PCS] Saving CasaOS metadata...', `[PCS] Saved CasaOS metadata compose to ${deployedCompose()}`, '[Done] Compose file written',
+    ]);
+  }, 40_000);
+});
+
+it("NM140 casaos: a platform's compose that cannot be read is not replaced, and the build says so", async () => {
+  h.mode = 'casaos';
+  fake.images['example/bot:1'] = { id: 'sha256:example', digests: [] };
+  writeBot(false, { sourceType: 'docker-image', sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
+  fs.mkdirSync(deployedCompose(), { recursive: true });
+  const r = await containerManager.buildBot('b1');
+  expect(r.success).toBe(false);
+  expect(r.error).toMatch(/docker-compose\.yml cannot be read \(EISDIR.*\), so it was not replaced$/);
+  expect(fs.existsSync(botCompose())).toBe(false);
+}, 40_000);
+
 describe.each(['docker', 'casaos'] as const)('NM86 a failed build that would have added the managed database (%s mode)', (mode) => {
   const urlNow = () => envManager.getEnvVars('b1').DATA_BACKEND_URL;
   const switched = async () => {
@@ -300,20 +457,35 @@ describe('NM134 what a failed build takes back of a database', () => {
     expect(recordNow()).toMatchObject({ containerName: DB, password: 'pw' });
   }, 40_000);
 
-  it('casaos: a build that fails after the bot\'s own compose has the new database keeps its URL and record', async () => {
+  it.each(['platform', 'own'] as const)('casaos: a build whose %s compose cannot be written takes the URL and the record of its new database back', async (which) => {
     h.mode = 'casaos';
     writeBot(false);
     envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
-    const refused = vi.spyOn(pcs, 'saveToCasaOSMetadata').mockRejectedValue(new Error('ENOSPC'));
+    const lift = refuseComposeWrites(which === 'own' ? { stuck: botCompose() } : { noSpace: f => f === deployedCompose() });
     try {
-      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('ENOSPC') });
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: which === 'own' ? 'Error: EPERM' : 'Error: ENOSPC' });
     } finally {
-      refused.mockRestore();
+      lift();
+    }
+    expect(recordNow()).toBeUndefined();
+    expect(urlNow()).toBe('');
+  }, 40_000);
+
+  it('casaos: a failed build whose platform compose has the new database and cannot be put back keeps its URL and record', async () => {
+    h.mode = 'casaos';
+    writeBot(false);
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
+    h.keepFile = deployedCompose();
+    const lift = refuseComposeWrites({ stuck: botCompose() });
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('EPERM') });
+    } finally {
+      lift();
     }
     expect(recordNow()).toBeDefined();
     const { password } = recordNow()!;
     expect(password).toEqual(expect.stringMatching(/.{8}/));
-    expect(fs.readFileSync(botCompose(), 'utf-8')).toContain(password);
+    expect(fs.readFileSync(deployedCompose(), 'utf-8')).toContain(password);
     expect(urlNow()).toContain(`:${password}@${DB}:`);
   }, 40_000);
 
@@ -885,19 +1057,20 @@ describe('NM133 instances.json cannot be saved or read while a Build runs', () =
     expect(logged().filter(l => l.includes('taken back'))).toEqual([]);
   }, 40_000);
 
-  it("casaos: the Build fails after the bot's own compose has the new database: its URL stays", async () => {
+  it("casaos: the Build fails, and the platform's compose has the new database and cannot be put back: its URL stays", async () => {
     h.mode = 'casaos';
     writeBot(false);
     envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
     fake.onBuild = breakRegistry;
-    const refused = vi.spyOn(pcs, 'saveToCasaOSMetadata').mockRejectedValue(new Error('ENOSPC'));
+    h.keepFile = deployedCompose();
+    const lift = refuseComposeWrites({ stuck: botCompose() });
     try {
-      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('ENOSPC') });
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('EPERM') });
     } finally {
-      refused.mockRestore();
+      lift();
     }
     expect(urlNow()).toMatch(/^postgresql:/);
-    expect(fs.readFileSync(botCompose(), 'utf-8')).toContain(new URL(urlNow()).password);
+    expect(fs.readFileSync(deployedCompose(), 'utf-8')).toContain(new URL(urlNow()).password);
     expect(logged().filter(l => l.includes('taken back'))).toEqual([]);
   }, 40_000);
 

@@ -38,6 +38,7 @@ import { generateDockerfile } from '../templates/dockerfiles';
 import {
   generateCompose,
   writeComposeFile,
+  stageComposeFile,
   hasExistingCompose,
   generateImageCompose,
   getComposeBuildInfo,
@@ -76,6 +77,7 @@ import {
   getAppServiceName,
   extractAppName,
   createVolumeDirectories,
+  casaosComposePath,
   saveToCasaOSMetadata,
   writeStatusPage,
   writeComposeEnvFile,
@@ -581,8 +583,8 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 
 /** fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran. */
 export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null };
-/** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed. */
-export type BuildResult = LaneResult & { commit?: string; unfetched?: true };
+/** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back. */
+export type BuildResult = LaneResult & { commit?: string; unfetched?: true; composeChanged?: true };
 /**
  * `requireFetch`: a source that cannot be fetched fails the build; without it the build takes the newest commit fetched before.
  * `commit`: builds this commit of the clone and fetches nothing; the clone is back on its branch when the build returns.
@@ -6205,7 +6207,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
     const asItWas = answer.app === 'before' && !again && confirmedToRun(answer);
     const changed = wasRunning && !asItWas ? ` ${runs}` : '';
     const text = build.unfetched ? UPDATE_TEXT.notStartedFetch(error) + changed
-      : to ? UPDATE_TEXT.buildFailed(to, error, runs)
+      : to || build.composeChanged ? UPDATE_TEXT.buildFailed(to, error, runs, build.composeChanged)
         : UPDATE_TEXT.notStarted(error) + changed;
     return finishUpdate(botId, { ...lane, to }, 'failed', text, answer, emit);
   }
@@ -6581,12 +6583,12 @@ async function finishBuild(instance: InstanceConfig, emit: EmitFn, before: Unsav
 }
 
 /** One run of a build: the caller's options (`at`: the commit to build in place of the newest one), the commit once it is pinned, and the database it added when it did. */
-interface BuildRun { requireFetch: boolean; at?: string; commit: string | null; unfetched?: true; minted?: MintedDatabase }
+interface BuildRun { requireFetch: boolean; at?: string; commit: string | null; unfetched?: true; composeChanged?: true; minted?: MintedDatabase }
 
 async function buildBotImpl(botId: string, opts: BuildOptions = {}): Promise<BuildResult> {
   const run: BuildRun = { requireFetch: opts.requireFetch === true, ...(opts.commit ? { at: opts.commit } : {}), commit: null };
   const result = await runBuild(botId, run);
-  return { ...result, ...(run.commit ? { commit: run.commit } : {}), ...(run.unfetched ? { unfetched: true } : {}) };
+  return { ...result, ...(run.commit ? { commit: run.commit } : {}), ...(run.unfetched ? { unfetched: true } : {}), ...(run.composeChanged ? { composeChanged: true } : {}) };
 }
 
 async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
@@ -6625,6 +6627,7 @@ async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
     return await buildGitInstance(instance, emit, isCasaOS, run);
   } catch (error) {
     const msg = String(error);
+    if (error instanceof ComposeNotPutBack) run.composeChanged = true;
     emit(`[Error] Build failed: ${msg}`, 'error');
     emit('[Fatal] Build process terminated with error', 'error');
     console.error(`[ContainerManager] Failed to build instance ${botId}:`, error);
@@ -6633,6 +6636,50 @@ async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
     await stampFailureFromDocker(botId, instance.status);
     return { success: false, error: msg };
   }
+}
+
+class ComposeNotPutBack extends Error {}
+
+/**
+ * Writes a build's compose. On CasaOS the bot's own text is on the disk before the platform's file is replaced, so a full
+ * disk stops the build before that; when the own file still cannot be put in place, the platform's gets its old text
+ * back, or goes away when it was new. A build that fails leaves both files as they were.
+ */
+async function writeBuiltCompose(botDir: string, appName: string, content: string, isCasaOS: boolean, emit: EmitFn): Promise<void> {
+  if (!isCasaOS) {
+    writeComposeFile(botDir, content);
+    emit('[Done] Compose file written', 'success');
+    return;
+  }
+  const platformPath = casaosComposePath(appName);
+  let before: string | null = null;
+  try {
+    before = fs.readFileSync(platformPath, 'utf-8');
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw new Error(`${platformPath} cannot be read (${errorText(err)}), so it was not replaced`);
+  }
+  const own = stageComposeFile(botDir, content);
+  emit('[PCS] Saving CasaOS metadata...', 'info');
+  try {
+    await saveToCasaOSMetadata(appName, content, (msg) => emit(msg, 'info'));
+  } catch (err) {
+    own.drop();
+    throw err;
+  }
+  try {
+    own.put();
+  } catch (err) {
+    try {
+      if (before === null) fs.rmSync(platformPath, { force: true });
+      else rewriteComposeFile(platformPath, before);
+    } catch (backErr) {
+      const next = fs.existsSync(path.join(botDir, 'docker-compose.yml')) ? 'runs the version of this build' : 'builds the bot again first';
+      throw new ComposeNotPutBack(`${errorText(err)}; ${platformPath} already has the version of this build and could not be ${before === null ? 'removed' : 'put back as it was'} (${errorText(backErr)}), so the next Start ${next}`);
+    }
+    emit(`[PCS] ${before === null ? 'Removed' : 'Put back'} the CasaOS metadata compose, because the bot's own compose file could not be written`, 'warning');
+    throw err;
+  }
+  emit('[Done] Compose file written', 'success');
 }
 
 async function buildDockerImageInstance(
@@ -6718,13 +6765,7 @@ async function buildDockerImageInstance(
   // Write .botmanager marker (CasaOS AppData folder, or the bot dir in docker mode)
   writeBotManagerMarker(instance, appName, isCasaOS);
 
-  writeComposeFile(botDir, composeContent);
-  emit('[Done] Compose file written', 'success');
-
-  if (isCasaOS) {
-    emit('[PCS] Saving CasaOS metadata...', 'info');
-    await saveToCasaOSMetadata(appName, composeContent, (msg) => emit(msg, 'info'));
-  }
+  await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit);
 
   recordBuiltMounts(botId, configFiles, emit);
   return finishBuild(instance, emit, unrecorded);
@@ -7357,13 +7398,10 @@ async function buildGitInstanceHeld(
   // Docker mode: publish the bot's web UI on a host port (no gateway).
   if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance, unrecorded);
 
-  writeComposeFile(botDir, composeContent);
-  emit('[Done] Compose file written', 'success');
+  await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit);
 
   // The deployed compose is the switch between versions: nothing after it fails the build.
   if (isCasaOS) {
-    emit('[PCS] Saving CasaOS metadata...', 'info');
-    await saveToCasaOSMetadata(appName, composeContent, (msg) => emit(msg, 'info'));
     try {
       await writeComposeEnvFile(appName, buildEffectiveEnv(instance), (msg) => emit(msg, 'info'));
     } catch (err) {

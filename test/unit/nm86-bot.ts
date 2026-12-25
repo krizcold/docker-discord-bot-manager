@@ -3,7 +3,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import YAML from 'yaml';
-import { expect } from 'vitest';
+import { expect, vi } from 'vitest';
+import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { composeCalls, fake, resetFake } from './nm72-fake';
@@ -14,6 +15,24 @@ export interface Host { dir: string; repo: string; head: string; mode: 'docker' 
 
 export const STAMP = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/;
 export const tagOf = (image: string): string => image.slice(image.lastIndexOf(':') + 1);
+
+/**
+ * Refuses writes of compose files until it is lifted. `noSpace` picks the files whose new text finds no room on the
+ * disk; `stuck` is the file whose new text is on the disk and cannot be renamed into place.
+ */
+export function refuseComposeWrites({ noSpace = () => false, stuck }: { noSpace?: (file: string) => boolean; stuck?: string }): () => void {
+  const { stageFileKeepingOwner: stage, writeFileKeepingOwner: write } = storeFile;
+  const check = (file: string) => { if (file.endsWith('docker-compose.yml') && noSpace(file)) throw new Error('ENOSPC'); };
+  const spies = [
+    vi.spyOn(storeFile, 'writeFileKeepingOwner').mockImplementation((file, data, mode) => { check(file); write(file, data, mode); }),
+    vi.spyOn(storeFile, 'stageFileKeepingOwner').mockImplementation((file, data, mode) => {
+      check(file);
+      const staged = stage(file, data, mode);
+      return file === stuck ? { drop: staged.drop, put: () => { staged.drop(); throw new Error('EPERM'); } } : staged;
+    }),
+  ];
+  return () => spies.forEach(s => s.mockRestore());
+}
 
 export function buildBench(h: Host) {
   const registryPath = () => path.join(h.dir, 'instances.json');

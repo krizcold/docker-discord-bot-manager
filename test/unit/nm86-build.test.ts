@@ -63,6 +63,8 @@ import * as atomicFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
+import * as pcs from '../../src/templates/pcsProcessing';
+import { FLEET_DB } from './migrate-fake';
 import { answer, composeCalls, fake } from './nm72-fake';
 import { DB } from './nm72-bot';
 import { buildBench, STAMP, tagOf } from './nm86-bot';
@@ -277,6 +279,136 @@ describe.each(['docker', 'casaos'] as const)('NM86 a failed build that would hav
   }, 40_000);
 });
 
+describe('NM134 what a failed build takes back of a database', () => {
+  const registryFile = path.join(h.dir, 'instances.json');
+  const urlNow = () => envManager.getEnvVars('b1').DATA_BACKEND_URL;
+  const recordNow = () => containerManager.getBot('b1')!.fleetDb;
+  const switched = async () => {
+    await runningBot(false);
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
+  };
+  const failsOnCompiler = async () => expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining(TS_LINE) });
+
+  it('a URL that names another database than the record stays, and so does the record', async () => {
+    const mine = 'postgresql://u:mine-1234@db.example:5432/x';
+    writeBot();
+    envManager.setEnvVars('b1', { DATA_BACKEND_URL: mine });
+    fake.buildFail = () => failure(TS_LINE);
+    await failsOnCompiler();
+    expect(urlNow()).toBe(mine);
+    expect(recordNow()).toMatchObject({ containerName: DB, password: 'pw' });
+  }, 40_000);
+
+  it('casaos: a build that fails after the bot\'s own compose has the new database keeps its URL and record', async () => {
+    h.mode = 'casaos';
+    writeBot(false);
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
+    const refused = vi.spyOn(pcs, 'saveToCasaOSMetadata').mockRejectedValue(new Error('ENOSPC'));
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('ENOSPC') });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(recordNow()).toBeDefined();
+    const { password } = recordNow()!;
+    expect(password).toEqual(expect.stringMatching(/.{8}/));
+    expect(fs.readFileSync(botCompose(), 'utf-8')).toContain(password);
+    expect(urlNow()).toContain(`:${password}@${DB}:`);
+  }, 40_000);
+
+  it('another database record written while the build ran stays', async () => {
+    await switched();
+    fake.buildFail = () => failure(TS_LINE);
+    fake.onBuild = () => {
+      const reg = JSON.parse(fs.readFileSync(registryFile, 'utf-8'));
+      reg.instances.b1.fleetDb = { ...FLEET_DB, password: 'other-1234' };
+      fs.writeFileSync(registryFile, JSON.stringify(reg));
+    };
+    await failsOnCompiler();
+    expect(recordNow()).toMatchObject({ containerName: DB, password: 'other-1234' });
+  }, 40_000);
+
+  it('a bot whose record went away while the build ran: the URL is blank again and the log has no warning', async () => {
+    await switched();
+    fake.buildFail = () => {
+      fs.writeFileSync(registryFile, JSON.stringify({ instances: {} }));
+      return failure(TS_LINE);
+    };
+    await failsOnCompiler();
+    expect(urlNow()).toBe('');
+    expect(logged().filter(l => l.includes('could not all be taken back'))).toEqual([]);
+  }, 40_000);
+
+  it('the database record from before the build is put back', async () => {
+    writeBot();
+    envManager.setEnvVars('b1', { DATA_BACKEND_URL: '' });
+    fake.buildFail = () => failure(TS_LINE);
+    let during = '';
+    fake.onBuild = () => { during = urlNow(); };
+    await failsOnCompiler();
+    expect(during).toMatch(new RegExp(`^postgresql://smdb:.+@${DB}:5432/smdb$`));
+    expect(urlNow()).toBe('');
+    expect(recordNow()).toMatchObject({ ...FLEET_DB, password: 'pw' });
+  }, 40_000);
+
+  it('the log says that the URL and the record could not be taken back and what to do', async () => {
+    await switched();
+    let failed = false;
+    fake.buildFail = () => { failed = true; return failure(TS_LINE); };
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (failed && String(file).endsWith('instances.json') && !JSON.parse(String(data)).instances.b1.fleetDb) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    try {
+      await failsOnCompiler();
+    } finally {
+      refused.mockRestore();
+    }
+    expect(logged()).toContain('[Fleet] The build failed before its new database was added, and the database URL and record it had saved could not all be taken back (ENOSPC). Build again before the next Restart: until a build succeeds, DATA_BACKEND_URL can name a database that does not exist');
+  }, 40_000);
+});
+
+describe('NM134 a build of a bot from an image', () => {
+  const built = async (mode: 'docker' | 'casaos') => {
+    h.mode = mode;
+    fake.images['example/bot:1'] = { id: 'sha256:example', digests: [] };
+    writeBot(false, { sourceType: 'docker-image', sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+  };
+
+  it('docker: the folder of the bot has the marker of the manager', async () => {
+    await built('docker');
+    const marker = path.join(h.dir, 'bots', 'b1', '.botmanager');
+    expect(fs.existsSync(marker)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(marker, 'utf-8'))).toMatchObject({ managedBy: 'docker-discord-bot-manager', instanceId: 'b1', sourceType: 'docker-image', imageRef: 'example/bot:1' });
+  }, 40_000);
+
+  it('docker: the compose is in the folder of the bot, and none is written for the platform', async () => {
+    await built('docker');
+    expect(fs.existsSync(botCompose())).toBe(true);
+    expect(services().bot.image).toBe('example/bot:1');
+    expect(fs.existsSync(path.join(h.dir, 'DATA', 'AppData', 'casaos', 'apps', 'b1', 'docker-compose.yml'))).toBe(false);
+  }, 40_000);
+
+  it('docker: the log says that the compose file was written', async () => {
+    await built('docker');
+    expect(logged()).toContain('[Done] Compose file written');
+    expect(logged().filter(l => l.startsWith('[PCS] Sav'))).toEqual([]);
+  }, 40_000);
+
+  it('casaos: the platform has the same compose as the folder of the bot', async () => {
+    await built('casaos');
+    expect(fs.existsSync(deployedCompose())).toBe(true);
+    expect(fs.readFileSync(deployedCompose(), 'utf-8')).toBe(fs.readFileSync(botCompose(), 'utf-8'));
+  }, 40_000);
+
+  it('casaos: the log says that the platform compose is saved and where', async () => {
+    await built('casaos');
+    expect(logged().filter(l => l.startsWith('[PCS] Sav'))).toEqual(['[PCS] Saving CasaOS metadata...', `[PCS] Saved CasaOS metadata compose to ${deployedCompose()}`]);
+  }, 40_000);
+});
+
 describe('NM86 the generated Dockerfile', () => {
   const app = () => {
     repoFile('docker-compose.yml', null);
@@ -453,6 +585,7 @@ describe('NM86 the names, the labels and the answer of a build', () => {
     expect(r.error).toMatch(/^the source could not be fetched \(unable to access .*503\)$/);
     expect(r.error).not.toContain('s3cret-token');
     expect(r.commit).toBeUndefined();
+    expect(logged()).toContain('[Error] Build failed: the source could not be fetched (unable to access https://***@github.com/x/fully-modular-discord-bot/: 503)');
     expect(builds(from)).toEqual([]);
     expect(state()).toEqual(before);
     expect(await containerManager.buildBot('b1')).toMatchObject({ success: true, commit: 'b'.repeat(40) });

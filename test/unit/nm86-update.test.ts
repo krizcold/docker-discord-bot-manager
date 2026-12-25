@@ -204,6 +204,23 @@ describe('NM86 an Update refuses before it changes anything', () => {
     expect(stored().lane).toBeUndefined();
   }, 40_000);
 
+  it('a Build whose lane cannot be written: the answer names the Build, and nothing is built', async () => {
+    await runningBot(false);
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (/"op":\s*"build"/.test(String(data)) && String(file).endsWith('instances.json')) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    const from = fake.calls.length;
+    try {
+      expect(await containerManager.buildBot('b1')).toEqual({ success: false, error: 'The build did not start: the manager could not record it before changing anything (ENOSPC)' });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+    expect(stored().lane).toBeUndefined();
+  }, 40_000);
+
   it('a resume of a bot without a cut Update is refused with the reason', async () => {
     writeBot(false);
     expect(await containerManager.pullAndRebuild('b1', { resume: true })).toEqual({ success: false, error: 'No cut update stands on this instance' });
@@ -614,6 +631,7 @@ describe('NM86 4. the check of the new version', () => {
     expect(stored().lastUpdate).toBeUndefined();
     expect(stored().lane).toMatchObject({ op: 'update', step: 'start', to: B });
     expect(stored().lane.ended).toBeUndefined();
+    expect(logged()).toContain('[Warning] The manager could not record how the update ended: ENOSPC');
   }, 40_000);
 
   it('the bounds are 10 minutes and 60 seconds', async () => {

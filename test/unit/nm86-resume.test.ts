@@ -728,6 +728,26 @@ describe('NM86 8. a cut Restart and a cut Build', () => {
     expect(stored().lastUpdate).toBeUndefined();
   }, 40_000);
 
+  it('a cut Build that is run again keeps its lane, marked as cut and run again', async () => {
+    await runningBot(false);
+    await cutAt('while the image is built', () => containerManager.buildBot('b1'));
+    const lane = stored().lane;
+    expect(lane).toMatchObject({ op: 'build', id: expect.any(String) });
+    let during: any;
+    fake.onBuild = () => { during = stored().lane; };
+    await boot();
+    await idle();
+    expect(during).toEqual({ ...lane, interrupted: true, resumed: true });
+  }, 40_000);
+
+  it('the log says that a restart of the manager cut the build and that it is run again', async () => {
+    await runningBot(false);
+    await cutAt('while the image is built', () => containerManager.buildBot('b1'));
+    await boot();
+    await idle();
+    expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message).filter(l => l.startsWith('[Resume]'))).toEqual(['[Resume] A restart of the manager cut this build, so it is run again']);
+  }, 40_000);
+
   it('a Build run again that fails ends its lane, and is not run a third time', async () => {
     await runningBot(false);
     await cutAt('while the image is built', () => containerManager.buildBot('b1'));

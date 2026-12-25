@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 // A fake docker (docker.cmd running this script under node) records every call in $FAKE/log. The Nth `compose up`
 // exits with line N of $FAKE/upcodes; `compose ps` prints $FAKE/ps, `inspect` prints $FAKE/inspect-<id>,
-// `network ls` prints $FAKE/nets and `network inspect` prints $FAKE/net-<network>.
+// `network ls` prints $FAKE/nets and `network inspect` prints $FAKE/net-<network>. With $FAKE/refusal, every compose
+// call prints it as an error and exits 1, as compose does for a file it cannot load.
 const FAKE_DOCKER_JS = `
 const fs = require('fs');
 const path = require('path');
@@ -15,7 +16,10 @@ const a = process.argv.slice(2);
 const read = (n) => { try { return fs.readFileSync(path.join(F, n), 'utf8'); } catch { return null; } };
 fs.appendFileSync(path.join(F, 'log'), a.join(' ') + '\\n');
 const last = a[a.length - 1];
-if (a[0] === 'compose' && a.includes('up')) {
+if (a[0] === 'compose' && read('refusal')) {
+  process.stderr.write(read('refusal') + '\\n');
+  process.exitCode = 1;
+} else if (a[0] === 'compose' && a.includes('up')) {
   const n = Number(read('ups') || 0) + 1;
   fs.writeFileSync(path.join(F, 'ups'), String(n));
   process.exitCode = Number((read('upcodes') || '').split('\\n')[n - 1]) || 0;
@@ -82,6 +86,10 @@ function recreateBlock(): string {
 function run(): { status: number | null; out: string; calls: string[] } {
   const script = path.join(tmp, 'run.ps1');
   fs.writeFileSync(script, `$ErrorActionPreference = 'Stop'\n$compose = 'docker-compose.remote.yml'\n${recreateBlock()}\nWrite-Host 'after-up'\n`);
+  return powershell(script);
+}
+
+function powershell(script: string): { status: number | null; out: string; calls: string[] } {
   const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
   const env = { ...process.env, FAKE: fake, [pathKey]: bin + path.delimiter + (process.env[pathKey] || '') };
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { cwd: tmp, env, encoding: 'utf-8' });
@@ -140,5 +148,32 @@ describe.skipIf(!hasPowershell)('NM80 update.ps1 recovers once from a stale netw
     expect(r.out).toContain('docker compose up failed again');
     expect(r.out).toContain('docker compose up failed (exit 1)');
     expect(r.out).not.toContain('after-up');
+  }, 60000);
+});
+
+describe.skipIf(!hasPowershell)('NM104 a compose file that compose refuses for a missing BOT_DOMAIN_BASE', () => {
+  const REFUSAL = 'required variable BOT_DOMAIN_BASE is missing a value';
+
+  it('update.ps1 stops at the build with the text, and the stack was not touched', () => {
+    fs.writeFileSync(path.join(fake, 'refusal'), REFUSAL);
+    fs.writeFileSync(path.join(bin, 'git.cmd'), '@echo abc\r\n@exit /b 0\r\n');
+    for (const f of ['update.ps1', 'docker-compose.remote.yml']) fs.copyFileSync(path.join(root, f), path.join(tmp, f));
+    fs.writeFileSync(path.join(tmp, '.env'), 'AUTHELIA_HOST=auth.dbot.example.com\n');
+    const r = powershell(path.join(tmp, 'update.ps1'));
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(REFUSAL);
+    expect(r.out).toContain('docker compose build failed (exit 1)');
+    expect(r.calls).toEqual(['compose -f docker-compose.remote.yml build']);
+  }, 60000);
+
+  it('stack-recover.ps1 passes the text on and removes nothing', () => {
+    stage([1, 0], STALE);
+    fs.writeFileSync(path.join(fake, 'refusal'), REFUSAL);
+    const script = path.join(tmp, 'recover-only.ps1');
+    fs.writeFileSync(script, "& \"$PSScriptRoot/stack-recover.ps1\" -Compose 'docker-compose.remote.yml' -UpArgs @('up', '-d')\nexit $LASTEXITCODE\n");
+    const r = powershell(script);
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(REFUSAL);
+    expect(r.calls).toEqual(['compose -f docker-compose.remote.yml ps -a -q']);
   }, 60000);
 });

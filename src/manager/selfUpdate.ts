@@ -247,8 +247,15 @@ async function gitAsync(args: string[], opts: { writes?: boolean; termAfterMs?: 
   return stdout.trim();
 }
 
+/** Compose prefers its environment to .env, and the recreate helper has only .env, so the check and the build before it read BOT_DOMAIN_BASE from .env too. */
+function composeEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.BOT_DOMAIN_BASE;
+  return env;
+}
+
 /** One docker CLI call off the event loop. A read passes a timeout; a call that changes the stack passes none. */
-function dockerCall(args: string[], opts: { timeout?: number; cwd?: string; maxBuffer?: number } = {}): Promise<{ status: number; stdout: string; stderr: string }> {
+function dockerCall(args: string[], opts: { timeout?: number; cwd?: string; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}): Promise<{ status: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFileGuarded('docker', args, { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
       const timedOut = !!err && (err as { killed?: boolean }).killed === true;
@@ -327,7 +334,7 @@ async function composeHasService(self: SelfInfo, service: string): Promise<boole
 /** Stream a child process's stdout+stderr to emit(), line by line. */
 function streamProc(cmd: string, args: string[], emit: Emit, cwd?: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const started = startProcess(cmd, args, { cwd, env: { ...process.env, DOCKER_BUILDKIT: '1' } });
+    const started = startProcess(cmd, args, { cwd, env: { ...composeEnv(), DOCKER_BUILDKIT: '1' } });
     if (!started.child) return reject(new Error(started.error));
     const child = started.child;
     const onData = (buf: Buffer) => buf.toString().split(/[\r\n]+/).forEach((l) => { if (l.trim()) emit(l); });
@@ -362,7 +369,7 @@ export async function updateBlocker(): Promise<string | null> {
   if (!isGitRepo()) return 'Self-update needs the repo mounted at /repo (rebuild from docker-compose).';
   const self = await inspectSelf();
   if (!self) return 'Could not read this container\'s compose labels (is it compose-managed?).';
-  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS });
+  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv() });
   let build: unknown;
   try {
     if (r.status !== 0) throw new Error((r.stderr || '').trim() || 'docker compose config failed');
@@ -585,6 +592,10 @@ async function doManagerUpdate(
   const oldAuthHash = autheliaConfigHash(REPO);
   await streamProc('git', ['-c', 'safe.directory=*', '-C', REPO, 'pull', '--ff-only'], emit);
   const newHead = await gitAsync(['rev-parse', 'HEAD']);
+  const loads = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--quiet'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv() });
+  if (loads.status !== 0) {
+    throw new Error(`The stack was not rebuilt or recreated: could not read the compose file ${self.composeFile}: ${loads.stderr.trim() || 'docker compose config failed'}`);
+  }
   const restartAuthelia = autheliaConfigHash(REPO) !== oldAuthHash && await composeHasService(self, 'authelia');
 
   emit('[Update] Rebuilding the stack images...', 'info');

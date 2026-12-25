@@ -332,7 +332,7 @@ In a containerized manager, only the keys listed in the compose file's `environm
 | `HOST_DATA_DIR` | = `DATA_DIR` | Host path the data dir is mounted from (containerized standalone) |
 | `BOT_PORT_BIND` | `127.0.0.1` | Interface bots' host ports bind to (`0.0.0.0` for LAN) |
 | `BOT_HOST_PORT_BASE` / `BOT_HOST_PORT_RANGE` | `20000` / `10000` | Host-port auto-assign range |
-| `BOT_DOMAIN_BASE` | (unset) | Base for per-bot HTTPS subdomains (remote mode) |
+| `BOT_DOMAIN_BASE` | (unset) | Base for per-bot HTTPS subdomains. Remote mode requires it: `docker-compose.remote.yml` does not start without it |
 | `ENV_ENCRYPTION_KEY` | (generated) | Key material for the encrypted secret storage; use a long random value if set. When unset, a random key file is generated under the data dir on first run. Set it before the first run only: setting or changing it on an existing data dir leaves every stored secret undecryptable until the old key is restored |
 | `NODE_ENV` | `production` | Node environment |
 | `MANAGER_SOCKET` | `/run/dbm/manager.sock` | Path of the local socket the manager listens on and `dbm` connects to |

@@ -40,8 +40,8 @@ services:
       TZ: ${TZ:-UTC}
       HOST_DATA_DIR: ${HOST_DATA_DIR:?set HOST_DATA_DIR to an absolute host path, e.g. /opt/dbm/data}
       # Base for per-bot HTTPS hosts (<botname>.<base>, a dedicated sub-level like dbot.<domain>) via the same Caddy;
-      # usually the same value as COOKIE_DOMAIN. Set it on this stack: Authelia's access rules cover *.<base> and *.dev.<base>.
-      BOT_DOMAIN_BASE: ${BOT_DOMAIN_BASE:-}
+      # usually the same value as COOKIE_DOMAIN. This stack needs it: Authelia's access rules cover *.<base> and *.dev.<base>.
+      BOT_DOMAIN_BASE: ${BOT_DOMAIN_BASE:?set BOT_DOMAIN_BASE in .env to the name the bots' web addresses end in, e.g. dbot.example.com}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOST_DATA_DIR}:/data/data
@@ -94,9 +94,9 @@ services:
       # two_factor (default) or one_factor (password-only; setup.sh's MFA question).
       # The *.dev. access rule is always password-only.
       ACCESS_POLICY: ${ACCESS_POLICY:-two_factor}
-      # Bot web UIs live under this base (<name>.<BOT_DOMAIN_BASE>); the access
-      # rules in configuration.yml are emitted only when it is set.
-      BOT_DOMAIN_BASE: ${BOT_DOMAIN_BASE:-}
+      # Bot web UIs live under this base (<name>.<BOT_DOMAIN_BASE>); both access
+      # rules in configuration.yml are written with it.
+      BOT_DOMAIN_BASE: ${BOT_DOMAIN_BASE:?set BOT_DOMAIN_BASE in .env to the name the bots' web addresses end in, e.g. dbot.example.com}
       AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /secrets/JWT_SECRET
       AUTHELIA_SESSION_SECRET_FILE: /secrets/SESSION_SECRET
       AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /secrets/STORAGE_ENCRYPTION_KEY

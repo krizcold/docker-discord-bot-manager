@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
 // Runs the whole setup.sh (and update.sh) in a temporary clone, with every program that reaches the machine replaced by
-// a stub on PATH. The stub docker keeps its state in files of $FAKE and writes each call to $FAKE/log.
+// a stub on PATH. The stub docker keeps its state in files of $FAKE and writes each call to $FAKE/log. Like compose, it
+// refuses a file that requires BOT_DOMAIN_BASE when the value is empty, and takes the shell's value before .env's.
 
 const root = path.resolve(__dirname, '../..');
 const SETUP = process.env.NM90_SETUP || path.join(root, 'setup.sh');
@@ -22,7 +23,12 @@ proj() { case "$1" in *remote*) echo ${WEB};; *) echo ${LOCAL};; esac; }
 case "$1" in
 compose)
   [ "$2" = version ] && exit 0
-  p=$(proj "$3"); shift 3
+  p=$(proj "$3")
+  asks=$(sed -n 's/.*[$]{BOT_DOMAIN_BASE:?\\([^}]*\\)}.*/\\1/p' "$3" | head -n1)
+  if [ -n "$asks" ] && [ -z "\${BOT_DOMAIN_BASE-$(sed -n 's/^BOT_DOMAIN_BASE=//p' .env 2>/dev/null)}" ]; then
+    echo "required variable BOT_DOMAIN_BASE is missing a value: $asks" >&2; exit 1
+  fi
+  shift 3
   case "$1" in
   build) exit "$(cat "$FAKE/build-exit")";;
   rm) : > "$FAKE/$p"; grep -vx discordbotmanagerapp "$FAKE/running" > "$FAKE/r2"; mv "$FAKE/r2" "$FAKE/running";;
@@ -109,7 +115,7 @@ interface Result { status: number | null; out: string; calls: string[] }
 function bash(script: string, args: string[], input: string): Result {
   set('log', '');
   const env: NodeJS.ProcessEnv = { ...process.env, FAKE: fake.replace(/\\/g, '/'), PATH: bin + path.delimiter + process.env.PATH, SSH_CONNECTION: ssh };
-  for (const k of ['HOST_DATA_DIR', 'DOCKER_HOST', 'TZ']) delete env[k];
+  for (const k of ['HOST_DATA_DIR', 'DOCKER_HOST', 'TZ', 'BOT_DOMAIN_BASE']) delete env[k];
   const r = spawnSync('sh', ['-c', 'exec bash "$@"', 'sh', script, ...args], { cwd: clone, env, encoding: 'utf8', input });
   // eslint-disable-next-line no-control-regex
   return { status: r.status, out: `${r.stdout}${r.stderr}`.replace(/\x1b\[\d+m/g, ''), calls: fs.readFileSync(path.join(fake, 'log'), 'utf8').split('\n').filter(Boolean) };
@@ -364,6 +370,67 @@ describe('setup.sh without web pages (M4)', () => {
     expect(r.status, r.out).toBe(0);
     expect(has(r, upLocal)).toBe(true);
     expect(has(r, upWeb)).toBe(false);
+  }, TIMEOUT);
+});
+
+describe('a remote stack whose .env has no BOT_DOMAIN_BASE (NM104)', () => {
+  const REFUSAL = "required variable BOT_DOMAIN_BASE is missing a value: set BOT_DOMAIN_BASE in .env to the name the bots' web addresses end in, e.g. dbot.example.com";
+  const changing = (r: Result): string[] => r.calls.filter((c) => / (up|rm|restart|stop|down|disconnect) ?/.test(c));
+  const without = (): string => {
+    installed(WEB, data);
+    saveEnv(envFile().replace(/^BOT_DOMAIN_BASE=.*$/m, 'BOT_DOMAIN_BASE='));
+    return envFile();
+  };
+
+  it('update.sh stops at the build with the text, and the stack was not touched', () => {
+    without();
+    const r = bash('update.sh', [], '');
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(REFUSAL);
+    expect(r.out).toContain('docker compose build failed.');
+    expect(changing(r)).toEqual([]);
+  }, TIMEOUT);
+
+  it('stack-recover.sh passes the text on and removes nothing', () => {
+    without();
+    fs.copyFileSync(path.join(root, 'stack-recover.sh'), path.join(clone, 'stack-recover.sh'));
+    const r = bash('stack-recover.sh', ['', 'docker-compose.remote.yml', 'up', '-d'], '');
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(REFUSAL);
+    expect(changing(r)).toEqual([]);
+  }, TIMEOUT);
+
+  it('setup.sh sets the value before compose reads the file, so a re-run repairs the stack', () => {
+    without();
+    const r = setup(KEEP);
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).not.toContain(REFUSAL);
+    expect(has(r, upWeb)).toBe(true);
+    expect(envFile()).toContain(`BOT_DOMAIN_BASE=${HOST.slice(5)}\n`);
+  }, TIMEOUT);
+
+  it('setup.sh takes such a web stack down when the answer is no', () => {
+    without();
+    const r = setup(['n', '']);
+    expect(r.status, r.out).toBe(0);
+    expect(fs.readFileSync(path.join(fake, WEB), 'utf8')).toBe('');
+    expect(has(r, upLocal)).toBe(true);
+  }, TIMEOUT);
+
+  it('setup.sh passes a refusal on before it stops the present stack', () => {
+    installed(LOCAL, data);
+    saveEnv(`HOST_DATA_DIR=${posix(data)}\nTZ=UTC\n`);
+    const before = envFile();
+    const file = path.join(clone, 'setup.sh');
+    const text = fs.readFileSync(file, 'utf8');
+    expect(text.split('export AUTHELIA_HOST COOKIE_DOMAIN ACME_EMAIL BOT_DOMAIN_BASE ACCESS_POLICY')).toHaveLength(2);
+    fs.writeFileSync(file, text.replace('ACME_EMAIL BOT_DOMAIN_BASE ACCESS_POLICY; fi', 'ACME_EMAIL ACCESS_POLICY; fi'));
+    const r = setup(yes());
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(REFUSAL);
+    expect(r.out).toContain('The present stack was left as it is.');
+    expect(changing(r)).toEqual([]);
+    expect(envFile()).toBe(before);
   }, TIMEOUT);
 });
 

@@ -44,13 +44,11 @@ authentication_backend:
 # covers the bot web UIs (<name>.<BOT_DOMAIN_BASE>, e.g. <name>.dbot.<domain>) and
 # admits the group admins only; its factor count comes from setup.sh's MFA question:
 # ACCESS_POLICY=two_factor|one_factor (compose defaults it to two_factor). Both rules
-# are emitted only when BOT_DOMAIN_BASE is set (env returns '' when unset, so the `if`
-# is false and no `*.` rule - which Authelia would reject - is produced); setup.sh
+# need BOT_DOMAIN_BASE, so docker-compose.remote.yml refuses to load without it; setup.sh
 # always sets it.
 access_control:
   default_policy: 'deny'
   rules:
-    {{- if env "BOT_DOMAIN_BASE" }}
     - domain: '*.dev.{{ env "BOT_DOMAIN_BASE" }}'
       policy: 'one_factor'
       subject:
@@ -60,7 +58,6 @@ access_control:
       policy: '{{ env "ACCESS_POLICY" }}'
       subject:
         - 'group:admins'
-    {{- end }}
 
 session:
   # session.secret comes from AUTHELIA_SESSION_SECRET_FILE.

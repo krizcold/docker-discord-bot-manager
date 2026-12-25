@@ -6,10 +6,9 @@ import { validateName } from '../../src/naming';
 
 const file = path.resolve(__dirname, '../../authelia/configuration.yml');
 
-// Authelia renders the file as a Go template; only `if env` and `env` are used in it.
+// Authelia renders the file as a Go template; only `env` is used in it.
 function config(env: Record<string, string>): any {
   const text = fs.readFileSync(file, 'utf8')
-    .replace(/\{\{- if env "(\w+)" \}\}([\s\S]*?)\{\{- end \}\}/g, (_, name, body) => (env[name] ? body : ''))
     .replace(/\{\{ env "(\w+)" \}\}/g, (_, name) => env[name] ?? '');
   expect(text).not.toContain('{{');
   return parse(text);
@@ -31,8 +30,14 @@ describe("Authelia's access rules", () => {
     });
   }
 
-  it('writes no rule without BOT_DOMAIN_BASE', () => {
-    expect(config({ ...env('two_factor'), BOT_DOMAIN_BASE: '' }).access_control.rules ?? []).toEqual([]);
+  it('no rule is left out by a condition, and the remote compose refuses an empty BOT_DOMAIN_BASE at every place it reads it', () => {
+    expect(fs.readFileSync(file, 'utf8')).not.toMatch(/\{\{-? *(if|end)\b/);
+    const compose = fs.readFileSync(path.resolve(__dirname, '../../docker-compose.remote.yml'), 'utf8');
+    const { services } = parse(compose);
+    const refusal = "${BOT_DOMAIN_BASE:?set BOT_DOMAIN_BASE in .env to the name the bots' web addresses end in, e.g. dbot.example.com}";
+    expect(services.discordbotmanagerapp.environment.BOT_DOMAIN_BASE).toBe(refusal);
+    expect(services.authelia.environment.BOT_DOMAIN_BASE).toBe(refusal);
+    expect(compose.match(/\$\{?BOT_DOMAIN_BASE\b/g)).toHaveLength(2);
   });
 });
 

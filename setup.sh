@@ -662,7 +662,8 @@ fi
 if [ -n "$other_containers" ]; then
   info "Stopping the present stack (the bots keep running) ..."
   # rm and not down: down also removes the networks, and a stopped bot needs them at its next start.
-  docker compose -f "$OTHER_COMPOSE" rm -s -f || die "The present stack could not be taken down, so the new one was not started. Re-run this script."
+  # The web stack's file does not load without BOT_DOMAIN_BASE, which a hand-made .env can lack; rm uses no value of it.
+  BOT_DOMAIN_BASE=unused docker compose -f "$OTHER_COMPOSE" rm -s -f || die "The present stack could not be taken down, so the new one was not started. Re-run this script."
   left="$(containers_of "$(project_of "$OTHER_COMPOSE")")" || die "Docker did not say whether the present stack is gone, so the new one was not started. Re-run this script."
   [ -z "$left" ] || die "Containers of the present stack are left ($(xargs <<<"$left")), so the new one was not started. Re-run this script."
 fi

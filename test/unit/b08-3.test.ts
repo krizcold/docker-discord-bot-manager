@@ -12,7 +12,14 @@ const h = vi.hoisted(() => ({
   repo: '', head: '', newHead: '', fetchFails: false, calls: [] as string[][],
   want: '' as string, stack: [] as string[], imageIds: {} as Record<string, string>,
   helper: '' as string, helperExit: 0, build: true as boolean, hashArgs: [] as string[], runningImage: '', helperErr: '', helperLog: null as null | ((args: string[]) => string),
-  helperLogFails: false,
+  helperLogFails: false, dotenvBase: null as string | null, spawned: [] as string[][],
+  // What compose answers for a file that requires BOT_DOMAIN_BASE: its environment goes before .env, also when empty.
+  refusal: (args: string[], opts: any): string => {
+    if (h.dotenvBase === null || args[0] !== 'compose') return '';
+    const env = opts?.env ?? process.env;
+    const value = env.BOT_DOMAIN_BASE === undefined ? h.dotenvBase : env.BOT_DOMAIN_BASE;
+    return value ? '' : 'required variable BOT_DOMAIN_BASE is missing a value: set BOT_DOMAIN_BASE in .env';
+  },
 }));
 
 vi.mock('../../src/casaos/detector', () => ({ getDeploymentMode: async () => 'docker' }));
@@ -38,10 +45,11 @@ vi.mock('child_process', async (importOriginal) => {
     if (cmd.includes('rev-parse HEAD')) return h.head;
     return '';
   };
-  const execFile = (cmd: string, args: string[], _opts: unknown, cb: (e: unknown, r?: unknown, r2?: unknown) => void) => {
+  const execFile = (cmd: string, args: string[], opts: unknown, cb: (e: unknown, r?: unknown, r2?: unknown) => void) => {
     if (cmd === 'docker') {
       const viaExec = (args[0] === 'inspect' && args.length === 2) || args[0] === 'logs';
-      const r = args[0] === 'logs' && h.helperLogFails ? { status: 1, stdout: '', stderr: 'error during connect: context deadline exceeded' }
+      const refused = h.refusal(args, opts);
+      const r = refused ? { status: 1, stdout: '', stderr: refused } : args[0] === 'logs' && h.helperLogFails ? { status: 1, stdout: '', stderr: 'error during connect: context deadline exceeded' }
         : args[0] === 'logs' && h.helperLog ?{ status: 0, stdout: h.helperLog(args), stderr: '' }
         : viaExec ? { status: 0, stdout: String(execSync(`docker ${args.join(' ')}`)), stderr: '' } : spawnSync(cmd, args);
       queueMicrotask(() => cb(r.status === 0 ? null : Object.assign(new Error(r.stderr), { stderr: r.stderr }), r.stdout, r.stderr));
@@ -59,12 +67,13 @@ vi.mock('child_process', async (importOriginal) => {
     else if (args.includes('rev-list')) stdout = '0';
     setImmediate(() => cb(null, { stdout, stderr: '' }));
   };
-  const spawn = (cmd: string, args: string[]) => {
+  const spawn = (cmd: string, args: string[], opts: unknown) => {
     const child: any = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
+    h.spawned.push([cmd, ...args]);
     if (cmd === 'git' && args.includes('pull')) h.head = h.newHead;
-    setImmediate(() => child.emit('close', 0));
+    setImmediate(() => child.emit('close', cmd === 'docker' && h.refusal(args, opts) ? 1 : 0));
     return child;
   };
   const spawnSync = (cmd: string, args: string[]) => {
@@ -131,10 +140,13 @@ beforeEach(() => {
   h.helperErr = '';
   h.helperLog = null;
   h.helperLogFails = false;
+  h.dotenvBase = null;
+  h.spawned = [];
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   h.repo = '';
   delete process.env.DATA_DIR;
   delete process.env.MANAGER_BUILD_COMMIT;
@@ -225,6 +237,46 @@ describe('nothing to apply is decided from the whole stack', () => {
     h.helperExit = 1;
     const { err } = await update(await load());
     expect(err?.message).toMatch(/docker compose -f docker-compose\.remote\.yml up -d$/);
+  });
+});
+
+describe('NM104 a pulled compose file that requires BOT_DOMAIN_BASE', () => {
+  const REFUSAL = 'required variable BOT_DOMAIN_BASE is missing a value: set BOT_DOMAIN_BASE in .env';
+  const builds = () => h.spawned.filter((c) => c[0] === 'docker');
+
+  it('an empty value fails the update with the text, before the build and the recreate', async () => {
+    vi.stubEnv('BOT_DOMAIN_BASE', '');
+    h.newHead = B;
+    h.dotenvBase = '';
+    const mod = await load();
+    const { err } = await update(mod);
+    expect(err?.message).toBe(`The stack was not rebuilt or recreated: could not read the compose file docker-compose.remote.yml: ${REFUSAL}`);
+    expect(builds()).toEqual([]);
+    expect(launched()).toBe(false);
+    expect(await mod.readLastUpdate()).toMatchObject({ state: 'failed', message: err?.message });
+    expect(await mod.updateBlocker()).toContain(REFUSAL);
+  });
+
+  it('a value written into .env after the refusal is used, though the running manager still has the empty one', async () => {
+    vi.stubEnv('BOT_DOMAIN_BASE', '');
+    h.newHead = B;
+    h.dotenvBase = 'dbot.example.com';
+    const mod = await load();
+    expect(await mod.updateBlocker()).toBeNull();
+    const { err } = await update(mod);
+    expect(err).toBeNull();
+    expect(builds()).toHaveLength(1);
+    expect(launched()).toBe(true);
+  });
+
+  it("a value that only the running manager has is refused, since the recreate helper reads .env alone", async () => {
+    vi.stubEnv('BOT_DOMAIN_BASE', 'dbot.example.com');
+    h.newHead = B;
+    h.dotenvBase = '';
+    const mod = await load();
+    expect(await mod.updateBlocker()).toContain(REFUSAL);
+    expect((await update(mod)).err?.message).toContain(REFUSAL);
+    expect(launched()).toBe(false);
   });
 });
 

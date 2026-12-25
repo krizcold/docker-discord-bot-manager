@@ -325,6 +325,26 @@ describe("NM86 7. docker's one answer after a cut Update whose build fails when 
     expect(stored().ownerMessage.text).toContain('docker was restarting it');
   }, 60_000);
 
+  it('the container goes between the listing and the question for its version: the version in place is started', async () => {
+    await runningBot(false);
+    await cutAt('between the compose and the commit', update);
+    let failed = false;
+    fake.buildFail = () => { failed = true; return TS_LINE; };
+    fake.extra = (_cmd, args) => {
+      if (failed && args[0] === 'container' && args.some(a => a.includes('dbm.commit'))) {
+        failed = false;
+        delete fake.containers['b1-app-1'];
+      }
+      if (!app() && args.some(a => a.includes('.State.Restarting'))) return { code: 1, out: '', err: 'no answer' };
+      return undefined;
+    };
+    await boot();
+    await idle();
+    expect(stored().lastUpdate.text).toBe(`${CUT}The bot had stopped, so it was started again. Docker build failed with exit code 1: ${TS_LINE}`);
+    expect(runs()).toBe(B);
+    expect(app()?.state).toBe('running');
+  }, 60_000);
+
   it('the container was down and its start fails too: the text says why the start failed, and the lane stays, ended', async () => {
     await runningBot(false);
     await cutAt('between the compose and the commit', update);

@@ -274,6 +274,7 @@ describe.each(['docker', 'casaos'] as const)('NM86 an Update whose build fails (
     expect(app()).toMatchObject({ image, state: 'running' });
     expect(stored().lane).toBeUndefined();
     expect(stored().lastUpdate.result).toBe('failed');
+    expect(logged()).toContain('[Update] The build failed and the bot does not run; starting the version in place');
   }, 40_000);
 
   it('a Build that was never applied stands in between: the text names the version that was started', async () => {
@@ -428,6 +429,18 @@ describe('NM86 4. the check of the new version', () => {
     fake.extra = null;
     expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
     expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+
+  it('docker answers only once the build runs, and the start fails before the swap: the version from before still runs', async () => {
+    await runningBot(false);
+    const old = app();
+    fake.silent = ['ps'];
+    fake.onBuild = () => { fake.silent = []; };
+    fake.upFail = /./;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.endsWith(`${RUNS_BEFORE} ${APPLY}`), r.error).toBe(true);
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', to: B });
+    expect(app()).toBe(old);
   }, 40_000);
 
   it('the key the text names, pressed while the cause stands, leaves the bot running', async () => {
@@ -692,6 +705,19 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     expect(r.error).toContain('The bot had stopped, so it was started again with aaaaaaa, the version in place. Docker build failed');
     expect(app().state).toBe('running');
     expectEnd('failed', r.error!, false, false);
+  }, 40_000);
+
+  it('the record of the bot is gone when the Update ends: the answer is the text of the end alone', async () => {
+    await onlineBot();
+    let failed = false;
+    fake.buildFail = () => { failed = true; return TS_LINE; };
+    fake.extra = (_cmd, args) => {
+      if (failed && asksRestarts(args)) fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: {} }));
+      return undefined;
+    };
+    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: `The update to bbbbbbb failed while it was built, so nothing was changed. ${RUNS_BEFORE} Docker build failed with exit code 1: ${TS_LINE}` });
+    expect(stored()).toBeUndefined();
+    expect(logged().filter(l => l.includes('could not record'))).toEqual([]);
   }, 40_000);
 
   it('the build fails, the bot was down and its image names no commit: the text says that the version in place was started', async () => {

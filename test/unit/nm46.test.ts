@@ -1123,14 +1123,11 @@ describe('NM106: what the watcher, Remove replica and the refusals say of an owe
   };
   const FAILED = (reason: string) => `[FleetCopy] Contabo: joining main.invalid at main.invalid:15432 did not finish: ${UNREACHED(reason)}`;
 
-  it.each([
-    { name: 'the registry becomes unreadable', state: { kind: 'broken' as const, error: 'x' }, why: /^The instance registry \(instances\.json\) cannot be read/ },
-    { name: 'the bot leaves the registry', state: { kind: 'absent' as const }, why: /^the bot is no longer in the registry$/ },
-  ])('the end of the lane-stop mark says why it was not saved when $name after the mark was read', ({ state, why }) => {
+  it('the end of the lane-stop mark says why it was not saved when the registry becomes unreadable after the mark was read', () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     let loads = 0;
-    h.onState = f => (f.endsWith('instances.json') && ++loads > 1 ? state : null);
-    expect(() => containerManager.clearLaneStop(ID)).toThrow(why);
+    h.onState = f => (f.endsWith('instances.json') && ++loads > 1 ? { kind: 'broken' as const, error: 'x' } : null);
+    expect(() => containerManager.clearLaneStop(ID)).toThrow(/^The instance registry \(instances\.json\) cannot be read/);
     h.onState = null;
     expect(rawReg().laneStoppedAt).toBe(MARK);
   });

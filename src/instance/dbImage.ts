@@ -278,17 +278,33 @@ async function runImageStep(botId: string, which: DbWhich, only?: string): Promi
   if (unnamed) return refuse(`The new build ${dbPin.shortDigest(to.image)} of ${t.tag} could not be given a name of its own on this machine (${unnamed}), so a later move of the tag could leave the database on an image with no name; nothing was changed`);
   say(`[Database] Updating the database image of ${t.name} from ${versionText(from.version)} (${dbPin.shortDigest(from.image)}) to ${versionText(to.version)} (${dbPin.shortDigest(to.image)}); this restarts the database container ${t.name}, and every bot that uses it loses its connection until it answers${preview.copiesFirst ? '; update the copies on the other machines first' : ''}`, 'warning');
   const previous = from.image;
-  const record = (patch: { image: string; previousImage?: string }) => {
-    if (t.owner) containerManager.updateCompanionRecord(botId, t.owner, patch);
-  };
-  record({ image: to.image, previousImage: previous });
-  const written = containerManager.setDeployedServiceImage(botId, t.name, to.image);
-  if ('error' in written) {
-    record({ image: previous });
-    const error = `The database service could not be rewritten (${written.error}); nothing was restarted`;
-    say(`[Database] ${error}`, 'error');
-    return { success: false, error };
+  if (t.owner) {
+    try {
+      containerManager.updateCompanionRecord(botId, t.owner, { image: to.image, previousImage: previous });
+    } catch (err) {
+      return refuse(containerManager.unsavedBy(`The new image of the database container ${t.name} could not be recorded, so nothing was changed`, err).text);
+    }
   }
+  /** Puts the record back on the previous image; answers how `text` ends when that was refused. */
+  const recordBack = (): ((text: string) => string) => {
+    try {
+      if (t.owner) containerManager.updateCompanionRecord(botId, t.owner, { image: previous });
+      return text => text;
+    } catch (err) {
+      const newer = `${versionText(to.version)} (${dbPin.shortDigest(to.image)})`;
+      const unsaved = containerManager.unsavedBy(`the bot's record could not be changed back from ${newer}, so the next Build or Update writes that image into the bot's compose, and the database runs on it once its container is created again`, err);
+      return text => containerManager.joinTexts(text, unsaved);
+    }
+  };
+  const rewrite = () => {
+    try {
+      return containerManager.setDeployedServiceImage(botId, t.name, to.image);
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+  const written = rewrite();
+  if ('error' in written) return refuse(recordBack()(`The database service could not be rewritten (${written.error}); nothing was restarted`));
   const ready = () => dbPin.engineReady(t.name, t.repository, { user: t.user, db: t.db }, DB_IMAGE_TIMING);
   const upError = await recreate(written.composePath, written.appName, written.service);
   if (!upError && await ready() === true) {
@@ -297,14 +313,15 @@ async function runImageStep(botId: string, which: DbWhich, only?: string): Promi
     say(line, 'success');
     return { success: true, restarted: true, message: line.replace(/^\[Database\] /, '') };
   }
-  record({ image: previous });
-  const back = containerManager.setDeployedServiceImage(botId, t.name, previous);
+  // Past the record the put-back reads no registry: the database is down until it ends.
+  const withRecord = recordBack();
+  const back = containerManager.setServiceImageIn(written.composePath, t.name, previous);
   const backError = 'error' in back ? back.error : await recreate(written.composePath, written.appName, written.service);
   const backUp = !backError && await ready() === true;
   const why = upError ? `did not start on ${versionText(to.version)} (${upError})` : `did not answer within ${Math.round(DB_IMAGE_TIMING.readyMs / 1000)} seconds on ${versionText(to.version)}`;
-  const error = backUp
+  const error = withRecord(backUp
     ? `The database container ${t.name} ${why}, so it was started again on ${versionText(from.version)} (${dbPin.shortDigest(previous)}); its data stays on the volume ${t.volume}`
-    : `The database container ${t.name} ${why}, and starting it again on ${versionText(from.version)} (${dbPin.shortDigest(previous)}) ${backError ? `failed (${backError})` : 'gave no answer either'}; its data stays on the volume ${t.volume}`;
+    : `The database container ${t.name} ${why}, and starting it again on ${versionText(from.version)} (${dbPin.shortDigest(previous)}) ${backError ? `failed (${backError})` : 'gave no answer either'}; its data stays on the volume ${t.volume}`);
   say(`[Database] ${error}`, 'error');
   return { success: false, error, restarted: true, back: backUp };
 }

@@ -58,6 +58,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof imp
 import * as fs from 'fs';
 import * as path from 'path';
 import YAML from 'yaml';
+import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { createBotRoutes } from '../../src/webui/routes/bots';
@@ -647,6 +648,89 @@ describe('NM110 what the image step refuses, and the bots its question names', (
       expect(await step()).toMatchObject({ status: 409, body: { success: false, error: text } });
       expect(lines()).toContain(`[Database] ${text}`);
     }, 30_000);
+
+    describe('NM133: instances.json stops reading during the step', () => {
+      const UNREAD = 'The instance registry \\(instances\\.json\\) cannot be read, so nothing was saved: a save would erase every bot it lists\\. Repair or replace instances\\.json \\([^)]*\\)\\.';
+      const quoted = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const NOT_BACK = `the bot's record could not be changed back from PostgreSQL 16.6 (${E12}), so the next Build or Update writes that image into the bot's compose, and the database runs on it once its container is created again`;
+      const BACK_UP = `The database container ${DB} did not answer within 2 seconds on PostgreSQL 16.6, so it was started again on PostgreSQL 16.4 (${D12}); its data stays on the volume b1-fleet-postgres-data`;
+      const refusedLike = (pattern: string) => ({ status: 409, body: { success: false, error: expect.stringMatching(new RegExp(`^${pattern}$`)) } });
+      /** From the call of `arm` on, the reads of instances.json that `broken` names (the first is 1) fail. */
+      const failReads = (broken: (read: number) => boolean) => {
+        let reads = -1;
+        const state = storeFile.storeFileState;
+        vi.spyOn(storeFile, 'storeFileState').mockImplementation(file => (
+          reads >= 0 && file === registryPath() && broken(++reads) ? { kind: 'broken', error: 'EIO' } : state(file)));
+        return () => { if (reads < 0) reads = 0; };
+      };
+      /** Runs at the pull that names the new build, the last docker call before the record is written. */
+      const atNaming = (fn: () => void) => {
+        fake.extra = (_cmd, args) => { if (args[0] === 'pull' && args[args.length - 1] === E_REF) fn(); return undefined; };
+      };
+      beforeEach(newer);
+
+      it('the file stays unreadable from the recreate on: the database runs again on the old image, and the answer tells once that the record was not changed back', async () => {
+        fake.unready = ['sha256:new'];
+        fake.onUp = () => fs.writeFileSync(registryPath(), '{ not json');
+        const lines = botLog();
+        const from = fake.calls.length;
+        const r = await step();
+        expect(r).toEqual({ status: 409, body: { success: false, restarted: true, back: true, error: expect.stringMatching(new RegExp(`^${quoted(`${BACK_UP}; ${NOT_BACK}`)}: ${UNREAD}$`)) } });
+        expect(forced(from)).toEqual(['up -d --no-deps --force-recreate fleet-postgres', 'up -d --no-deps --force-recreate fleet-postgres']);
+        expect(services()['fleet-postgres'].image).toBe(D_REF);
+        expect(fake.containers[DB]).toMatchObject({ imageId: 'sha256:old', state: 'running' });
+        expect(lines().filter(l => l.includes(NOT_BACK))).toEqual([`[Database] ${r.body.error}`]);
+      }, 30_000);
+
+      it('only the read of the put-back fails: the same answer, and the next Build writes the new image again without recreating the database', async () => {
+        fake.unready = ['sha256:new'];
+        fake.onUp = failReads(read => read === 1);
+        expect((await step()).body).toEqual({ success: false, restarted: true, back: true, error: expect.stringMatching(new RegExp(`^${quoted(`${BACK_UP}; ${NOT_BACK}`)}: ${UNREAD}$`)) });
+        expect(services()['fleet-postgres'].image).toBe(D_REF);
+        expect(fake.containers[DB]).toMatchObject({ imageId: 'sha256:old', state: 'running' });
+        expect(stored().fleetDb).toMatchObject({ image: E_REF, previousImage: D_REF });
+        fake.onUp = null;
+        expect((await containerManager.restartBot('b1')).success).toBe(true);
+        expect(services()['fleet-postgres'].image).toBe(D_REF);
+        expect((await containerManager.buildBot('b1')).success).toBe(true);
+        expect(services()['fleet-postgres'].image).toBe(E_REF);
+        expect(fake.containers[DB]).toMatchObject({ imageId: 'sha256:old', state: 'running' });
+      }, 30_000);
+
+      it('a put-back that fails too tells its reason and the record', async () => {
+        fake.upFail = /--force-recreate/;
+        fake.onUp = failReads(() => true);
+        const r = await step();
+        expect(r.body).toMatchObject({ success: false, restarted: true, back: false });
+        expect(r.body.error).toContain(`failed (compose up failed); its data stays on the volume b1-fleet-postgres-data; ${NOT_BACK}: The instance registry`);
+      }, 30_000);
+
+      it('the new image cannot be recorded: refused with nothing changed', async () => {
+        atNaming(() => fs.writeFileSync(registryPath(), '{ not json'));
+        const from = fake.calls.length;
+        expect(await step()).toEqual(refusedLike(`The new image of the database container ${DB} could not be recorded, so nothing was changed: ${UNREAD}`));
+        expect(composeCalls(from, 'up')).toEqual([]);
+        expect(services()['fleet-postgres'].image).toBe(D_REF);
+      }, 30_000);
+
+      // The record's save reads the file twice; the third read is the compose rewrite's.
+      it('only the read of the compose rewrite fails: refused with that reason, and the record is back on the old image', async () => {
+        atNaming(failReads(read => read === 3));
+        const from = fake.calls.length;
+        expect(await step()).toEqual(refusedLike(`The database service could not be rewritten \\(${UNREAD}\\); nothing was restarted`));
+        expect(composeCalls(from, 'up')).toEqual([]);
+        expect(services()['fleet-postgres'].image).toBe(D_REF);
+        expect(stored().fleetDb.image).toBe(D_REF);
+      }, 30_000);
+
+      it('the compose rewrite and the record after it both fail: the reason stands once', async () => {
+        atNaming(failReads(read => read >= 3));
+        const from = fake.calls.length;
+        expect(await step()).toEqual(refusedLike(`The database service could not be rewritten \\(${UNREAD}\\); nothing was restarted; ${quoted(NOT_BACK)}`));
+        expect(composeCalls(from, 'up')).toEqual([]);
+        expect(services()['fleet-postgres'].image).toBe(D_REF);
+      }, 30_000);
+    });
 
     it('the recreated database is asked whether it answers with its own user and database', async () => {
       newer();

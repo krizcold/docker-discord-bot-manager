@@ -819,7 +819,7 @@ export async function createDockerImageInstance(request: CreateDockerImageInstan
  */
 export function updateInstanceAutoUpdate(botId: string, autoUpdate: boolean, autoUpdateInterval?: number, autoUpdateHour?: number): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
 
   instance.autoUpdate = autoUpdate;
@@ -838,7 +838,7 @@ export function updateInstanceAutoUpdate(botId: string, autoUpdate: boolean, aut
 /** Keeps the module repositories of the install form on the record until the bot has them; a second call replaces the first one's. */
 export function setFirstRepos(botId: string, repos: ModuleRepoEntry[]): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
   instance.firstRepos = repos.map(r => ({ id: uuidv4(), name: r.name, url: r.url, branch: r.branch, ...(r.githubToken ? { token: r.githubToken } : {}) }));
   instance.updatedAt = new Date().toISOString();
@@ -849,9 +849,9 @@ export function setFirstRepos(botId: string, repos: ModuleRepoEntry[]): Instance
 /** One registry save of an entry's state (null removes a field); false when the entry is gone. */
 export function patchFirstRepo(botId: string, entryId: string, patch: { sent?: FirstRepo['sent'] | null; refused?: string | null; error?: string | null }): boolean {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   const at = instance?.firstRepos?.findIndex(r => r.id === entryId) ?? -1;
-  if (at < 0) return false;
+  if (!instance || at < 0) return false;
   const was = instance.firstRepos![at];
   const next = Object.fromEntries(Object.entries({ ...was, ...patch }).filter(([, v]) => v !== null && v !== undefined)) as unknown as FirstRepo;
   if (JSON.stringify(next) === JSON.stringify(was)) return true;
@@ -864,9 +864,9 @@ export function patchFirstRepo(botId: string, entryId: string, patch: { sent?: F
 /** Takes an entry off the record and returns it, or null when it is gone already. */
 export function dropFirstRepo(botId: string, entryId: string): FirstRepo | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   const entry = instance?.firstRepos?.find(r => r.id === entryId);
-  if (!entry) return null;
+  if (!instance || !entry) return null;
   instance.firstRepos = instance.firstRepos!.filter(r => r !== entry);
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
@@ -882,7 +882,7 @@ export function updateInstanceFleetBackup(
   expected?: Partial<FleetBackupConfig>
 ): { instance: InstanceConfig | null; conflict?: FleetBackupConfig } {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return { instance: null };
 
   const current = { enabled: instance.fleetBackup?.enabled ?? true, hour: instance.fleetBackup?.hour ?? 4 };
@@ -913,7 +913,7 @@ export function updateInstanceFleetDbReplication(
   keptPlain: string[] = [],
 ): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance || !instance.fleetDb) return null;
   const { replication: _drop, keptPlain: _kept, ...rest } = instance.fleetDb;
   if (replication) {
@@ -931,7 +931,7 @@ type CompanionRecordPatch = { image?: string; previousImage?: string; restartOwe
 /** One registry save of the image, owed restart or definition version on the database record or the copy's record; false when the record is gone. */
 export function updateCompanionRecord(botId: string, owner: 'fleetDb' | 'fleetDbReplica', patch: CompanionRecordPatch): boolean {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   const rec = instance?.[owner];
   if (!instance || !rec) return false;
   const next: Record<string, unknown> = { ...rec };
@@ -971,7 +971,7 @@ export function clearOwedRestart(botId: string, owner: 'fleetDb' | 'fleetDbRepli
 /** Record the bot role's password for the managed database; null when the instance or its record is gone. */
 export function updateInstanceFleetDbPassword(botId: string, password: string): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance || !instance.fleetDb) return null;
   instance.fleetDb = { ...instance.fleetDb, password };
   instance.updatedAt = new Date().toISOString();
@@ -982,7 +982,7 @@ export function updateInstanceFleetDbPassword(botId: string, password: string): 
 /** Persist (or clear) the standby record (PLAN_REPLICATION.md Stage 2). */
 export function updateInstanceFleetDbReplica(botId: string, replica: FleetDbReplicaRecord | null): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
   if (replica) instance.fleetDbReplica = replica;
   else delete instance.fleetDbReplica;
@@ -1641,7 +1641,7 @@ function buildArgSecrets(args: Record<string, string>): string[] {
 
 export function updateInstanceFleetDbReplicaSeed(botId: string, seed: FleetReplicaSeedRecord | null): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
   if (seed) instance.fleetDbReplicaSeed = seed;
   else delete instance.fleetDbReplicaSeed;
@@ -1652,7 +1652,7 @@ export function updateInstanceFleetDbReplicaSeed(botId: string, seed: FleetRepli
 
 export function updateInstanceFleetDbPinsWarning(botId: string, warning: string | null): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return;
   if (warning) instance.fleetDbPinsWarning = warning;
   else delete instance.fleetDbPinsWarning;
@@ -1730,7 +1730,7 @@ export function updateInstanceFleetFenceStuck(botId: string, containerName: stri
 /** Set or clear one family's test restore record. Throws when the registry cannot be saved. */
 export function updateInstanceFleetBackupTest(botId: string, family: BackupFamily, tests: FleetBackupTests | null): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return;
   if (!tests && !instance.fleetBackupTests?.[family]) return;
   const all = { ...(instance.fleetBackupTests ?? {}) };
@@ -1744,7 +1744,7 @@ export function updateInstanceFleetBackupTest(botId: string, family: BackupFamil
 /** Set or clear when the scheduler first found a family to back up. Throws when the registry cannot be saved. */
 export function updateInstanceFleetBackupStart(botId: string, family: BackupFamily, at: number | null): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return;
   if ((instance.fleetBackupStarts?.[family] ?? null) === at) return;
   const all = { ...(instance.fleetBackupStarts ?? {}) };
@@ -1775,11 +1775,9 @@ export function updateInstanceFleetDbSwitch(botId: string, patch: { [K in keyof 
 
 /** Ends the mark of a lane's stop, on a main and on a copy alike. Throws when the registry cannot be saved. */
 export function clearLaneStop(botId: string): void {
-  if (getBot(botId)?.laneStoppedAt === undefined) return;
   const registry = loadRegistry();
-  refuseBrokenRegistry(registry);
-  const instance = registry.instances[botId];
-  if (!instance) throw new Error('the bot is no longer in the registry');
+  const instance = recordToUpdate(registry, botId, false);
+  if (instance?.laneStoppedAt === undefined) return;
   delete instance.laneStoppedAt;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
@@ -1862,7 +1860,7 @@ export function updateInstanceFleetCopyAlert(botId: string, key: string, alert: 
 /** Set or clear one backup alert, keyed <family>:<dumps|test>. Throws when the registry cannot be saved. */
 export function updateInstanceFleetBackupAlert(botId: string, key: string, alert: FleetBackupAlert | null): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return;
   if (!alert && !instance.fleetBackupAlerts?.[key]) return;
   const all = { ...(instance.fleetBackupAlerts ?? {}) };
@@ -1876,7 +1874,7 @@ export function updateInstanceFleetBackupAlert(botId: string, key: string, alert
 /** Records that the bot took the owner's message with this key; a later message is left as it is. */
 export function markOwnerMessageSent(botId: string, key: string): void {
   const registry = loadRegistry();
-  const message = registry.instances[botId]?.ownerMessage;
+  const message = recordToUpdate(registry, botId, false)?.ownerMessage;
   if (message?.key !== key || message.sent) return;
   message.sent = true;
   saveRegistry(registry);
@@ -1999,10 +1997,16 @@ function rewriteComposeFile(composePath: string, content: string): void {
   writeFileKeepingOwner(composePath, content);
 }
 
-/** Writes `image` into the deployed compose's service whose container is containerName; its key, file and project, or why not. */
+/** Writes `image` into the deployed compose's service whose container is containerName; its key, file and project, or why not. Throws when the bot's record cannot be read. */
 export function setDeployedServiceImage(botId: string, containerName: string, image: string): { composePath: string; appName: string; service: string } | { error: string } {
-  const appName = resolveAppName(botId);
+  const appName = recordToUpdate(loadRegistry(), botId, true)!.sanitizedName;
   const composePath = resolveComposePath(botId, appName);
+  const written = setServiceImageIn(composePath, containerName, image);
+  return 'error' in written ? written : { composePath, appName, service: written.service };
+}
+
+/** Writes `image` into the service of this compose file whose container is containerName; reads no registry. */
+export function setServiceImageIn(composePath: string, containerName: string, image: string): { service: string } | { error: string } {
   try {
     const raw = fs.readFileSync(composePath, 'utf-8');
     const compose = YAML.parseDocument(raw).toJSON();
@@ -2011,7 +2015,7 @@ export function setDeployedServiceImage(botId: string, containerName: string, im
     compose.services[service].image = image;
     const next = YAML.stringify(compose, { lineWidth: 0 });
     if (next !== raw) rewriteComposeFile(composePath, next);
-    return { composePath, appName, service };
+    return { service };
   } catch (err) {
     return { error: errorText(err) };
   }
@@ -2060,7 +2064,7 @@ export function adoptFleetDbReplicaAsPrimary(
   botId: string, replication?: FleetDbReplication, restoreNotice?: InstanceConfig['fleetRestoreError'], formerMain?: { machine: string; generation: number; code?: string }, password?: string,
 ): { success: boolean; error?: string } {
   const registry = loadRegistry();
-  const stored = registry.instances[botId];
+  const stored = recordToUpdate(registry, botId, false);
   if (!stored) return { success: false, error: 'Bot not found' };
   const replica = stored.fleetDbReplica;
   if (!replica) return { success: false, error: 'This instance has no standby to adopt' };
@@ -2463,7 +2467,7 @@ export async function retireFleetDbSidecar(botId: string, rejoin?: FleetJoinReco
     if (stripped.error) throw new Error(`the deployed compose could not be read: ${stripped.error}`);
     if (stripped.content !== null) rewriteComposeFile(composePath, stripped.content);
     const registry = loadRegistry();
-    const stored = registry.instances[botId];
+    const stored = recordToUpdate(registry, botId, false);
     if (stored) {
       delete stored.fleetDb;
       delete stored.fleetRestoreError;
@@ -2511,11 +2515,12 @@ function strippedDeployedCompose(composePath: string, strip: (content: string) =
 
 function setFleetDbRetiringAt(botId: string, at: string | null): void {
   const registry = loadRegistry();
-  const stored = registry.instances[botId]?.fleetDb;
+  const instance = recordToUpdate(registry, botId, false);
+  const stored = instance?.fleetDb;
   if (!stored) throw new Error('the instance record no longer names this database');
   if (at) stored.retiringAt = at;
   else delete stored.retiringAt;
-  registry.instances[botId].updatedAt = new Date().toISOString();
+  instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
 }
 
@@ -2597,7 +2602,7 @@ export function releaseFleetDbFromLane(botId: string): LaneResult {
  */
 export function updateInstanceWebAuth(botId: string, mode: 'auto' | 'managed' | 'public'): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
 
   instance.webAuth = mode;
@@ -2646,12 +2651,13 @@ export async function updateBotInOp(botId: string, update: UpdateInstanceRequest
 
 async function updateBotCore(botId: string, update: UpdateInstanceRequest, migrateLane: boolean): Promise<InstanceConfig | null> {
   const before = loadRegistry();
-  if (!before.instances[botId]) return null;
-  const foreignProjects = update.displayName && resolveNames(update.displayName).sanitizedName !== before.instances[botId].sanitizedName
+  const known = recordToUpdate(before, botId, false);
+  if (!known) return null;
+  const foreignProjects = update.displayName && resolveNames(update.displayName).sanitizedName !== known.sanitizedName
     ? await foreignDockerProjects(Object.keys(before.instances))
     : null;
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
   let envVars = update.envVars;
   if (envVars && !migrateLane) {
@@ -2734,7 +2740,7 @@ async function updateBotCore(botId: string, update: UpdateInstanceRequest, migra
  */
 export function removeBotEnvVars(botId: string, keys: string[]): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
   if (instance.envVars) for (const key of keys) delete instance.envVars[key];
   instance.updatedAt = new Date().toISOString();
@@ -2830,7 +2836,7 @@ export function removeStoredEnvKeys(botId: string, keys: string[]): { removed: s
  */
 export function reassignSource(botId: string, newSourceId: string): InstanceConfig | null {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
   const migrating = migrateRefusal(botId, 'setup') ?? keptOpRefusal(botId, 'setup');
   if (migrating) throw new Error(migrating.error);
@@ -2877,10 +2883,11 @@ function resolveComposePath(botId: string, appName: string): string {
 
 /**
  * The deployed compose body for a bot, or null when it has never been deployed.
+ * `appName`: the name the caller read already, so the answer needs no registry.
  */
-export function readDeployedCompose(botId: string): string | null {
+export function readDeployedCompose(botId: string, appName?: string): string | null {
   try {
-    const composePath = resolveComposePath(botId, resolveAppName(botId));
+    const composePath = resolveComposePath(botId, appName ?? resolveAppName(botId));
     if (!fs.existsSync(composePath)) return null;
     return fs.readFileSync(composePath, 'utf-8');
   } catch {
@@ -3165,7 +3172,7 @@ async function withBotOp<T>(botId: string, op: string, fn: () => Promise<T>): Pr
 /** Throws when the registry cannot be written; the lane must then not start. */
 function writeLane(botId: string, lane: InstanceLane | undefined): void {
   const registry = loadRegistry();
-  const inst = registry.instances[botId];
+  const inst = recordToUpdate(registry, botId, false);
   if (!inst) return;
   if (lane) inst.lane = lane;
   else if (!inst.lane) return;
@@ -3178,16 +3185,20 @@ function newLane(op: InstanceLane['op'], wasRunning: boolean, keepData?: boolean
   return { op, id: uuidv4(), wasRunning, ...(keepData === undefined ? {} : { keepData }), startedAt: new Date().toISOString() };
 }
 
-/** Clears an update, restart or build record once its obligation is met; a delete record stands. */
-function clearFinishedLane(botId: string): string | null {
-  if (getBot(botId)?.lane?.op === 'delete') return null;
+/**
+ * Clears an update, restart or build record once its obligation is met; a delete record stands. `stood`: the lane the
+ * caller knows of, which tells whether there is one to clear when the registry no longer reads. `unable`: what a refusal says.
+ */
+function clearFinishedLane(botId: string, stood: InstanceConfig['lane'], unable = 'the record of the earlier lane could not be cleared'): Unsaved | null {
+  const lane = getBot(botId)?.lane ?? stood;
+  if (!lane || lane.op === 'delete') return null;
   try {
     writeLane(botId, undefined);
     return null;
   } catch (err) {
-    const msg = `the record of the earlier lane could not be cleared: ${err instanceof Error ? err.message : String(err)}`;
-    console.error(`[ContainerManager] ${botId}: ${msg}`);
-    return msg;
+    const unsaved = unsavedBy(unable, err);
+    console.error(`[ContainerManager] ${botId}: ${unsaved.text}`);
+    return unsaved;
   }
 }
 
@@ -3198,27 +3209,30 @@ function owesStart(instance: InstanceConfig): boolean {
 
 /**
  * Runs a restart or build whose lane is written, then ends the lane: it stays, ended, while the bot is owed a start,
- * which one that docker says runs is not.
+ * which one that docker says runs is not. `run` calls `cleared` when it has cleared the lane itself.
  */
-async function endingLane<T extends LaneResult>(botId: string, run: () => Promise<T>): Promise<T> {
-  let unended: string | null = null;
+async function endingLane<T extends LaneResult>(botId: string, run: (cleared: () => void) => Promise<T>): Promise<T> {
+  let lane = getBot(botId)?.lane;
+  const unable = `the end of the ${lane?.op ?? 'operation'} could not be recorded`;
+  let unended: Unsaved | null = null;
   let result: T;
   try {
-    result = await run();
+    result = await run(() => { lane = undefined; });
   } finally {
     const instance = getBot(botId);
-    if (instance?.lane && owesStart(instance) && typeof await runningAppContainerId(botId, resolveAppName(botId)) !== 'string') {
+    if (instance?.lane && owesStart(instance) && typeof await runningAppContainerId(botId, instance.sanitizedName) !== 'string') {
       try {
         writeLane(botId, { ...instance.lane, ended: true });
       } catch (err) {
-        unended = `the end of the ${instance.lane.op} could not be recorded: ${errorText(err)}`;
-        console.error(`[ContainerManager] ${botId}: ${unended}`);
+        unended = unsavedBy(unable, err);
+        console.error(`[ContainerManager] ${botId}: ${unended.text}`);
       }
     } else {
-      unended = clearFinishedLane(botId);
+      unended = clearFinishedLane(botId, lane, unable);
     }
   }
-  return withWarning(result, unended);
+  if (!unended || result.success) return withWarning(result, unended);
+  return { ...result, error: joinTexts(result.error || 'unknown error', unended) };
 }
 
 export function deleteLaneRefusal(botId: string, action: string): { success: false; error: string } | null {
@@ -3235,9 +3249,27 @@ function laneRecordRefusal(op: string, err: unknown): { success: false; error: s
   return { success: false, error: `The ${op} did not start: the manager could not record it before changing anything (${err instanceof Error ? err.message : String(err)})` };
 }
 
-function withWarning<T extends LaneResult>(result: T, extra: string | null): T {
+/** What could not be saved and the reason, which ends the text. */
+export interface Unsaved { text: string; why: string }
+
+export function unsavedBy(what: string, err: unknown): Unsaved {
+  const why = errorText(err);
+  return { text: `${what}: ${why}`, why };
+}
+
+/** `extra` as it is added to `text`: without its reason when the text has that already. The reason of a plain string is the unreadable registry. */
+function untold(text: string | undefined, extra: string | Unsaved): string {
+  const added = typeof extra === 'string' ? { text: extra, why: brokenRegistryError().message } : extra;
+  return added.why && text?.includes(added.why) ? added.text.split(`: ${added.why}`).join('') : added.text;
+}
+
+export function joinTexts(text: string | undefined, extra: string | Unsaved): string {
+  return text ? `${text}; ${untold(text, extra)}` : untold(text, extra);
+}
+
+function withWarning<T extends LaneResult>(result: T, extra: string | Unsaved | null): T {
   if (!extra || !result.success) return result;
-  return { ...result, warning: result.warning ? `${result.warning}; ${extra}` : extra };
+  return { ...result, warning: joinTexts(result.warning, extra) };
 }
 
 /** Op-lock for long-running work owned by other modules (e.g. replica seeding):
@@ -3675,7 +3707,7 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
   let volumesVerified = true;
   if (!keepData) {
     const registry = loadRegistry();
-    const record = registry.instances[botId];
+    const record = recordToUpdate(registry, botId, false);
     if (record) {
       recordProjectVolumes(record, ownProjectVolumes(botId, appName));
       saveRegistry(registry);
@@ -3889,7 +3921,7 @@ function updateBotStatus(botId: string, status: BotStatus, containerIds?: string
   // The container that sent the last report is gone or about to be replaced.
   if (status === 'starting' || status === 'stopped' || status === 'error') botReport.forgetReport(botId);
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (instance) {
     instance.status = status;
     if (started) instance.hasBeenStarted = true;
@@ -3920,9 +3952,10 @@ function updateBotStatus(botId: string, status: BotStatus, containerIds?: string
 }
 
 /**
- * A status written after a docker step took effect. A refused write never
- * replaces the lane's own answer: the card is told the docker-read status and
- * the refusal comes back for the lane to word.
+ * A status written after a docker step took effect, before the up of a start,
+ * whose bot may be down already, or while a build runs. A refused write never replaces the lane's own
+ * answer: the card is told the status and the refusal comes back for the lane
+ * to word.
  */
 function recordStatusAfterDockerStep(botId: string, status: BotStatus, containerIds?: string[] | null, started = false): string | null {
   try {
@@ -3942,15 +3975,11 @@ function recordStatusAfterDockerStep(botId: string, status: BotStatus, container
  * when docker does not answer.
  */
 async function stampFailureFromDocker(botId: string, statusBefore: BotStatus): Promise<void> {
-  let appId: string | null | undefined;
-  try {
-    appId = await runningAppContainerId(botId, resolveAppName(botId));
-  } catch {
-    appId = undefined;
-  }
+  const appName = getBot(botId)?.sanitizedName;
+  const appId = appName === undefined ? undefined : await runningAppContainerId(botId, appName);
   const kept = statusBefore === 'running' || statusBefore === 'stopped' || statusBefore === 'error' ? statusBefore : 'error';
   const status: BotStatus = typeof appId === 'string' ? 'running' : appId === null ? 'error' : kept;
-  const ids = typeof appId === 'string' ? (await getContainerIdsForBot(botId).catch(() => null)) ?? undefined : undefined;
+  const ids = appName !== undefined && typeof appId === 'string' ? (await getContainerIdsForBot(botId, appName).catch(() => null)) ?? undefined : undefined;
   try {
     updateBotStatus(botId, status, ids);
   } catch (err) {
@@ -3968,7 +3997,7 @@ function stampErrorBestEffort(botId: string): void {
 
 function updateLastBuiltCommit(botId: string, commitHash: string | null): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (instance) {
     instance.lastBuiltCommit = commitHash;
     instance.updatedAt = new Date().toISOString();
@@ -3977,11 +4006,13 @@ function updateLastBuiltCommit(botId: string, commitHash: string | null): void {
   }
 }
 
-function startedResult(emit: EmitFn, unrecorded: string | null, notApplied: string[]): LaneResult {
+/** `startUnrecorded`: why the 'starting' status was refused, told when the 'running' one was saved. */
+function startedResult(emit: EmitFn, startUnrecorded: string | null, unrecorded: string | null, notApplied: string[]): LaneResult {
   const warnings: string[] = [];
   const retry = notApplied.some(n => !n.includes('press Build')) ? '. Apply or Restart to retry' : '';
   if (notApplied.length > 0) warnings.push(`The bot is running, but these changes were not applied: ${notApplied.join('; ')}${retry}`);
   if (unrecorded) warnings.push(`The bot is running, but its status could not be recorded: ${unrecorded}`);
+  else if (startUnrecorded) warnings.push(`The bot is running, but the time of its start and the volumes of its compose could not be recorded: ${startUnrecorded}`);
   for (const w of warnings) emit(`[Warning] ${w}`, 'warning');
   return warnings.length > 0
     ? { success: true, warning: warnings.join('; '), ...(notApplied.length > 0 ? { notApplied } : {}) }
@@ -4013,7 +4044,7 @@ function refuseUndelivered(report: DeliveryReport): void {
 
 function setPendingApply(botId: string, pending: boolean): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (!instance || (instance.pendingApply === true) === pending) return;
   if (pending) instance.pendingApply = true;
   else delete instance.pendingApply;
@@ -4036,7 +4067,7 @@ export async function markPendingApplyIfRunning(botId: string): Promise<void> {
 /** Bot -> manager readiness ping: the bot's web UI is serving. Gates the Open button. */
 export function setWebUiReady(botId: string, ready: boolean): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (instance && instance.webUiReady !== ready) {
     instance.webUiReady = ready;
     instance.updatedAt = new Date().toISOString();
@@ -4052,7 +4083,7 @@ const BOT_DOMAIN_BASE = process.env.BOT_DOMAIN_BASE || '';
 
 function updateInstanceWebAccess(botId: string, hostPort?: number, webContainerPort?: number, publicUrl?: string, webUiPath?: string): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (instance) {
     instance.hostPort = hostPort;
     instance.webContainerPort = webContainerPort;
@@ -4067,9 +4098,10 @@ function updateInstanceWebAccess(botId: string, hostPort?: number, webContainerP
 /**
  * Docker mode: publish the bot's web UI on a host port (no Caddy gateway) and
  * persist it on the instance. A bot keeps its port across rebuilds. Headless bots
- * (no detectable web port) get no host port. Returns the updated compose content.
+ * (no detectable web port) get no host port. Returns the updated compose content;
+ * a refused save goes into `unrecorded`.
  */
-export function applyDockerHostPort(composeContent: string, instance: InstanceConfig): string {
+export function applyDockerHostPort(composeContent: string, instance: InstanceConfig, unrecorded: Unsaved[] = []): string {
   const info = getMainServiceWebPort(composeContent);
   let content = composeContent;
   let webUiPath: string | undefined;
@@ -4139,7 +4171,7 @@ export function applyDockerHostPort(composeContent: string, instance: InstanceCo
     }
   }
 
-  updateInstanceWebAccess(instance.id, hostPort, info ? info.containerPort : undefined, publicUrl, webUiPath);
+  saveBesideBuild(unrecorded, 'the web address', () => updateInstanceWebAccess(instance.id, hostPort, info ? info.containerPort : undefined, publicUrl, webUiPath));
   return content;
 }
 
@@ -4161,9 +4193,18 @@ export function writeDockerEnvFile(botDir: string, env: Record<string, string>):
   }
 }
 
+/** A save that no build fails on: a refusal goes into the build's answer. */
+function saveBesideBuild(unrecorded: Unsaved[], what: string, save: () => void): void {
+  try {
+    save();
+  } catch (err) {
+    unrecorded.push(unsavedBy(what, err));
+  }
+}
+
 function updateInstanceDetection(botId: string, detection: DetectionResult): void {
   const registry = loadRegistry();
-  const instance = registry.instances[botId];
+  const instance = recordToUpdate(registry, botId, false);
   if (instance) {
     instance.botType = detection.type;
     instance.hasDatabase = detection.hasDatabase;
@@ -5082,13 +5123,13 @@ async function runningProjectContainerIds(appName: string): Promise<string[] | u
 
 /** The Open-button readiness an in-place apply must not reset when it recreated nothing. */
 function restoreWebUiReadiness(botId: string, snapshot: { webUiReady?: boolean; lastStartAt?: number }): void {
-  const registry = loadRegistry();
-  const instance = registry.instances[botId];
-  if (!instance) return;
-  instance.webUiReady = snapshot.webUiReady;
-  instance.lastStartAt = snapshot.lastStartAt;
-  instance.updatedAt = new Date().toISOString();
   try {
+    const registry = loadRegistry();
+    const instance = recordToUpdate(registry, botId, false);
+    if (!instance) return;
+    instance.webUiReady = snapshot.webUiReady;
+    instance.lastStartAt = snapshot.lastStartAt;
+    instance.updatedAt = new Date().toISOString();
     saveRegistry(registry);
   } catch (err) {
     console.error(`[ContainerManager] ${botId}: web UI readiness could not be restored: ${err instanceof Error ? err.message : String(err)}`);
@@ -5124,8 +5165,11 @@ function startRefusal(botId: string, migrateLane: boolean): { success: false; er
   return (migrateLane ? null : migrateRefusal(botId, 'start')) ?? sharerRefusal(botId, { closingStart: true }) ?? keptSharerRefusal(botId, 'Start') ?? databaseHoldRefusal(botId, 'Start') ?? deleteLaneRefusal(botId, 'Start');
 }
 
-/** `updateLane`: the start of an Update, which applies the deployed compose even when no build is marked pending and leaves the lane to the Update. */
-async function startBotImpl(botId: string, opts: { migrateLane?: boolean; updateLane?: boolean } = {}): Promise<LaneResult> {
+/**
+ * `updateLane`: the start of an Update, which applies the deployed compose even when no build is marked pending and leaves the lane to the Update.
+ * `cleared`: the start of a lane that ends itself; called when the start has cleared its record, and a refusal is left to that lane to tell.
+ */
+async function startBotImpl(botId: string, opts: { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: 'Bot not found' };
   const preflight = startRefusal(botId, opts.migrateLane === true);
@@ -5164,7 +5208,8 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
   // the project was reached (Restart, Stop then Start, Update).
   if (result.success) {
     // An unsettled state order ends the mark itself, once it settles with the bot running.
-    if (getBot(botId)?.maintenance?.settled !== false) {
+    const now = getBot(botId) ?? instance;
+    if (now.laneStoppedAt !== undefined && now.maintenance?.settled !== false) {
       try {
         clearLaneStop(botId);
       } catch (err) {
@@ -5174,15 +5219,15 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
     try {
       setPendingApply(botId, !!result.notApplied);
     } catch (err) {
-      const why = err instanceof Error ? err.message : String(err);
-      const msg = result.notApplied
-        ? `The changes listed as not applied could not be recorded as pending, so this instance may not offer to apply them: ${why}`
-        : `The deployed build is applied, but that could not be recorded: ${why}`;
-      logCollectors.get(botId).addLog(`[Start] ${msg}`, 'warning');
-      result.warning = result.warning ? `${result.warning}; ${msg}` : msg;
+      const unsaved = unsavedBy(result.notApplied
+        ? 'The changes listed as not applied could not be recorded as pending, so this instance may not offer to apply them'
+        : 'The deployed build is applied, but that could not be recorded', err);
+      logCollectors.get(botId).addLog(`[Start] ${unsaved.text}`, 'warning');
+      result.warning = joinTexts(result.warning, unsaved);
     }
-    const laneUncleared = opts.updateLane ? null : clearFinishedLane(botId);
-    if (laneUncleared) result.warning = result.warning ? `${result.warning}; ${laneUncleared}` : laneUncleared;
+    const laneUncleared = opts.updateLane ? null : clearFinishedLane(botId, instance.lane);
+    if (!laneUncleared) opts.cleared?.();
+    else if (!opts.cleared) result.warning = joinTexts(result.warning, laneUncleared);
     const keptFleetDb = getBot(botId)?.fleetDb;
     if (keptFleetDb?.replication?.keptPlain?.length || keptFleetDb?.keptPlain?.length) {
       // Imported here: fleetReplication imports this module.
@@ -5234,7 +5279,7 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
   }
   const appId = await runningAppContainerId(botId, instance.sanitizedName);
   if (typeof appId === 'string') {
-    recordStatusAfterDockerStep(botId, 'running', (await getContainerIdsForBot(botId)) ?? undefined);
+    recordStatusAfterDockerStep(botId, 'running', (await getContainerIdsForBot(botId, instance.sanitizedName)) ?? undefined);
     const project = await projectAfter();
     logCollectors.get(botId).addLog(project === 'same'
       ? '[Start] The apply failed; the previous build keeps running and the new one stays unapplied'
@@ -5362,7 +5407,7 @@ async function upProjectKeepingDatabase(botId: string, composePath: string, appN
     if (c.owner) {
       const rec = instance[c.owner]!;
       if (rec.restartOwed) owe(c.key, rec.restartOwed.split(' and '));
-      if (rec.definitionVersion === undefined) updateCompanionRecord(botId, c.owner, { definitionVersion: dbPin.DB_DEFINITION_VERSION });
+      if (rec.definitionVersion === undefined) recordCompanionBestEffort(botId, c, { definitionVersion: dbPin.DB_DEFINITION_VERSION }, emit);
       else if (rec.definitionVersion < dbPin.DB_DEFINITION_VERSION) owe(c.key, [dbPin.DEFINITION_REASON]);
     } else {
       const stored = dbPin.definitionLabel(compose.services[c.key]);
@@ -5460,8 +5505,18 @@ async function pinDeployedCompanion(botId: string, c: dbPin.Companion, emit: Emi
     emit(dbPin.unpinnedLine(c.containerName, c.image, pin.error), 'warning');
     return null;
   }
-  if (c.owner && rec?.image !== pin.image) updateCompanionRecord(botId, c.owner, { image: pin.image });
+  if (rec?.image !== pin.image) recordCompanionBestEffort(botId, c, { image: pin.image }, emit);
   return pin.image;
+}
+
+/** Saves a database container's record during an up or a build. A refusal is logged and the operation goes on: at an up the app may be down already. */
+function recordCompanionBestEffort(botId: string, c: dbPin.Companion, patch: CompanionRecordPatch, emit: EmitFn): void {
+  if (!c.owner) return;
+  try {
+    updateCompanionRecord(botId, c.owner, patch);
+  } catch (err) {
+    emit(`[Database] The record of the database container ${c.containerName} could not be updated: ${errorText(err)}`, 'warning');
+  }
 }
 
 async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): Promise<LaneResult> {
@@ -5472,6 +5527,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
     console.log(`[Start ${botId}] ${msg}`);
     log.addLog(msg, type, key);
   };
+  let startUnrecorded: string | null = null;
   let unrecorded: string | null = null;
   const notApplied: string[] = [];
   const syncedPorts = new Set<string>();
@@ -5519,7 +5575,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied);
 
       emit(`[Start] Starting containers (${appName})...`, 'info');
-      updateBotStatus(botId, 'starting');
+      startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
       await upProjectKeepingDatabase(botId, composePath, appName, true, emit, syncedPorts);
 
@@ -5543,7 +5599,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
         }
       }
 
-      const containerIds = await getContainerIdsForBot(botId);
+      const containerIds = await getContainerIdsForBot(botId, appName);
       unrecorded = recordStatusAfterDockerStep(botId, 'running', containerIds ?? undefined, !postInstallFailed);
       if (postInstallFailed) notApplied.push('the post-install command (it runs again at the next start)');
       emit(`[Done] Bot deployed (${containerCountText(containerIds)})`, 'success');
@@ -5565,7 +5621,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       fixDockerBotOwnership(botDir, (msg) => emit(msg, 'info'));
 
       emit(`[Start] Starting containers (${appName})...`, 'info');
-      updateBotStatus(botId, 'starting');
+      startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
       await upProjectKeepingDatabase(botId, composePath, appName, false, emit, syncedPorts);
       const verify = await dockerClient.verifyComposeProjectRunning(appName, 15000, undefined, completingServices(botId, composePath));
@@ -5573,13 +5629,13 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
         throw new Error(`Containers did not reach running state: ${verify.problems.join('; ')}`);
       }
 
-      const containerIds = await getContainerIdsForBot(botId);
+      const containerIds = await getContainerIdsForBot(botId, appName);
       unrecorded = recordStatusAfterDockerStep(botId, 'running', containerIds ?? undefined, true);
       emit(`[Done] Bot deployed (${containerCountText(containerIds)})`, 'success');
     }
 
     emit(`[Success] ${instance.displayName} is now running!`, 'success');
-    return startedResult(emit, unrecorded, notApplied);
+    return startedResult(emit, startUnrecorded, unrecorded, notApplied);
   } catch (error) {
     const msg = String(error);
     emit(`[Error] Start failed: ${msg}`, 'error');
@@ -5711,6 +5767,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
   if (!instance.imageRef) {
     return { success: false, error: 'imageRef is required for docker-image source type' };
   }
+  let startUnrecorded: string | null = null;
   let unrecorded: string | null = null;
   const notApplied: string[] = [];
   const syncedPorts = new Set<string>();
@@ -5745,7 +5802,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       }
 
       emit(`[Start] Starting containers (${appName})...`, 'info');
-      updateBotStatus(botId, 'starting');
+      startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
       // Re-apply edited config files so config changes take effect on start.
       await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied);
@@ -5756,7 +5813,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       emit('[PCS] Fixing post-deploy ownership...', 'info');
       await fixPostDeployOwnership(appName, (msg) => emit(msg, 'info'));
 
-      const containerIds = await getContainerIdsForBot(botId);
+      const containerIds = await getContainerIdsForBot(botId, appName);
       unrecorded = recordStatusAfterDockerStep(botId, 'running', containerIds ?? undefined, true);
       emit(`[Done] Bot deployed (${containerCountText(containerIds)})`, 'success');
     } else {
@@ -5773,19 +5830,19 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       // PUID:GID before the container starts; mirrors casaos fixPostDeployOwnership.
       fixDockerBotOwnership(botDir, (msg) => emit(msg, 'info'));
       emit(`[Start] Starting containers (${appName})...`, 'info');
-      updateBotStatus(botId, 'starting');
+      startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
       await upProjectKeepingDatabase(botId, composePath, appName, false, emit, syncedPorts);
       const verify = await dockerClient.verifyComposeProjectRunning(appName, 15000, undefined, completingServices(botId, composePath));
       if (!verify.allRunning) {
         throw new Error(`Containers did not reach running state: ${verify.problems.join('; ')}`);
       }
-      const containerIds = await getContainerIdsForBot(botId);
+      const containerIds = await getContainerIdsForBot(botId, appName);
       unrecorded = recordStatusAfterDockerStep(botId, 'running', containerIds ?? undefined, true);
       emit(`[Done] Bot deployed (${containerCountText(containerIds)})`, 'success');
     }
 
     emit(`[Success] ${instance.displayName} is now running!`, 'success');
-    return startedResult(emit, unrecorded, notApplied);
+    return startedResult(emit, startUnrecorded, unrecorded, notApplied);
   } catch (error) {
     const msg = String(error);
     emit(`[Error] Start failed: ${msg}`, 'error');
@@ -5813,11 +5870,9 @@ function ownedBotContainers(containers: ContainerInfo[], botId: string, appName:
 }
 
 /** The bot's container ids; null when docker did not answer the listing. */
-async function getContainerIdsForBot(botId: string): Promise<string[] | null> {
+async function getContainerIdsForBot(botId: string, appName: string): Promise<string[] | null> {
   const containers = await dockerClient.listBotContainers();
-  if (!containers) return null;
-  const appName = resolveAppName(botId);
-  return ownedBotContainers(containers, botId, appName).map(c => c.id);
+  return containers && ownedBotContainers(containers, botId, appName).map(c => c.id);
 }
 
 // ─── Stop ───
@@ -5830,11 +5885,12 @@ export async function stopBot(botId: string): Promise<LaneResult> {
     } catch (err) {
       return { success: false, error: `The stop could not be recorded, so nothing was stopped: ${err instanceof Error ? err.message : String(err)}` };
     }
+    const lane = getBot(botId)?.lane;
     const result = await stopBotImpl(botId);
-    if (result.success) return withWarning(result, clearFinishedLane(botId));
+    if (result.success) return withWarning(result, clearFinishedLane(botId, lane));
     if (result.error !== NOT_RUNNING) return result;
-    const uncleared = clearFinishedLane(botId);
-    return uncleared ? { ...result, warning: uncleared } : result;
+    const uncleared = clearFinishedLane(botId, lane);
+    return uncleared ? { ...result, warning: uncleared.text } : result;
   });
 }
 
@@ -5847,8 +5903,9 @@ export async function startBotInOp(botId: string, op: string): Promise<LaneResul
 /** Stop for a caller that already holds this instance's op lock under op (withExternalBotOp); refuses when it does not. */
 export async function stopBotInOp(botId: string, op: string): Promise<LaneResult> {
   if (activeOps.get(botId) !== op) return { success: false, error: `the stop must run under the '${op}' operation, which is not held` };
+  const lane = getBot(botId)?.lane;
   const result = await stopBotImpl(botId);
-  return result.success ? withWarning(result, clearFinishedLane(botId)) : result;
+  return result.success ? withWarning(result, clearFinishedLane(botId, lane)) : result;
 }
 
 export const STOP_UNSEEN = 'Docker did not say whether the bot runs, so nothing was stopped';
@@ -5968,7 +6025,7 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
       return { success: false, error };
     }
     if (survivors && survivors.length > 0) {
-      const unrecorded = recordStatusAfterDockerStep(botId, 'running', (await getContainerIdsForBot(botId)) ?? undefined);
+      const unrecorded = recordStatusAfterDockerStep(botId, 'running', (await getContainerIdsForBot(botId, appName)) ?? undefined);
       const error = `The stop failed: ${survivors.length} container${survivors.length === 1 ? '' : 's'} of the project still run${downError ? ` (${downError})` : ''}${unrecorded ? `; the status could not be recorded: ${unrecorded}` : ''}`;
       emit?.(`[Stop] ${error}`, 'error');
       return { success: false, error };
@@ -6017,10 +6074,10 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
       console.log(`[Restart ${botId}] ${msg}`);
       log.addLog(msg, type, key);
     };
-    return endingLane(botId, async () => {
+    return endingLane(botId, async cleared => {
       const stopResult = await stopBotImpl(botId, emit, { keepCompanion: true });
       if (!stopResult.success && stopResult.error !== NOT_RUNNING) return stopResult;
-      return startBotImpl(botId);
+      return startBotImpl(botId, { cleared });
     });
   }, opts.opId);
 }
@@ -6071,20 +6128,19 @@ async function resumeUpdate(botId: string, instance: InstanceConfig): Promise<La
   if (instance.lane?.op !== 'update') return { success: false, error: 'No cut update stands on this instance' };
   const lane: InstanceLane = { ...instance.lane, wasRunning: instance.lane.wasRunning && instance.maintenance?.state !== 'off' };
   noteResumed(botId, 'update');
-  if (lane.step === 'start') return startAndCheck(botId, lane);
-  if (isGoingBack(lane)) return goBack(botId, lane);
+  if (lane.step === 'start') return startAndCheck(botId, instance.sanitizedName, lane);
+  if (isGoingBack(lane)) return goBack(botId, instance.sanitizedName, lane);
   setUpdatePhase(botId, lane, 'building');
   return runUpdate(botId, instance, lane, { cut: true });
 }
 
 /** The version the deployed compose names, by the commit label of its app image. */
-async function versionInPlace(botId: string): Promise<InPlace> {
-  const appName = resolveAppName(botId);
+async function versionInPlace(botId: string, appName: string): Promise<InPlace> {
   if (!fs.existsSync(resolveComposePath(botId, appName))) return { none: true };
   const service = appServiceName(botId, appName);
   let image: unknown;
   try {
-    image = service && YAML.parse(readDeployedCompose(botId) ?? '')?.services?.[service]?.image;
+    image = service && YAML.parse(readDeployedCompose(botId, appName) ?? '')?.services?.[service]?.image;
   } catch { /* answered as unreadable below */ }
   if (typeof image !== 'string' || !image) return { unknown: 'the deployed compose file names no image for the bot' };
   const label = await dockerClient.imageLabel(image, IMAGE_COMMIT_LABEL);
@@ -6122,6 +6178,7 @@ function updateStart(botId: string): Promise<LaneResult> {
 async function runUpdate(botId: string, instance: InstanceConfig, lane: InstanceLane, { owed, cut }: { owed?: boolean; cut?: boolean }): Promise<LaneResult> {
   const emit = updateEmit(botId);
   const { wasRunning } = lane;
+  const appName = instance.sanitizedName;
   emit(`[Update] Updating ${instance.displayName}...`, 'system');
   if (owed) emit('[Update] An earlier operation left this bot without the start it was owed; it is started again after this build', 'warning');
 
@@ -6130,16 +6187,16 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   const to = build.commit;
 
   if (!build.success) {
-    let place = cut ? await versionInPlace(botId) : undefined;
+    let place = cut ? await versionInPlace(botId, appName) : undefined;
     const compared: Compared = !place ? 'unswapped' : 'commit' in place ? { commit: place.commit } : 'unread';
-    let answer = await appAfterUpdate(botId, compared);
+    let answer = await appAfterUpdate(botId, appName, compared);
     let again: StartedAgain | undefined;
     if (wasRunning && answer.app === 'down') {
       emit(`[Update] The build failed and the bot does not run; starting the version in place`, 'warning');
       const started = await updateStart(botId);
-      place ??= await versionInPlace(botId);
+      place ??= await versionInPlace(botId, appName);
       again = { place, ...(started.success ? {} : { error: started.error }) };
-      answer = await appAfterUpdate(botId, compared);
+      answer = await appAfterUpdate(botId, appName, compared);
     }
     const error = build.error || 'unknown error';
     if (cut && place) return finishUpdate(botId, { ...lane, to }, 'failed', UPDATE_TEXT.cutFailed(to, error, place, answer, wasRunning, again), answer, emit);
@@ -6154,29 +6211,29 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   }
 
   if (!wasRunning) {
-    const answer = await appAfterUpdate(botId, 'unswapped');
+    const answer = await appAfterUpdate(botId, appName, 'unswapped');
     const off = getBot(botId)?.maintenance?.state === 'off';
     return finishUpdate(botId, { ...lane, to }, 'updated', UPDATE_TEXT.built(to, runText(answer, false), off), answer, emit, build);
   }
 
   const report = botReport.current(botId);
   const expect = !!lane.from && report?.state === 'online';
-  const container = await runningAppContainerId(botId, resolveAppName(botId));
+  const container = await runningAppContainerId(botId, appName);
   const starting: InstanceLane = { ...lane, step: 'start', ...(to ? { to } : {}), expect, ...(container ? { container } : {}) };
   try {
     writeLane(botId, starting);
   } catch (err) {
-    const answer = await appAfterUpdate(botId, 'unswapped');
+    const answer = await appAfterUpdate(botId, appName, 'unswapped');
     return finishUpdate(botId, { ...lane, to }, 'failed', UPDATE_TEXT.builtNotStarted(to, errorText(err), runText(answer, true)), answer, emit);
   }
-  return startAndCheck(botId, starting, build.warning);
+  return startAndCheck(botId, appName, starting, build.warning);
 }
 
 /** The start of the version just built. When it fails, docker is read once, and what Apply needs is recorded from that answer. */
-async function startBuilt(botId: string, compared: Compared, emit: EmitFn): Promise<{ started: LaneResult; failed?: AppAnswer }> {
+async function startBuilt(botId: string, appName: string, compared: Compared, emit: EmitFn): Promise<{ started: LaneResult; failed?: AppAnswer }> {
   const started = await updateStart(botId);
   if (started.success) return { started };
-  const answer = await appAfterUpdate(botId, compared);
+  const answer = await appAfterUpdate(botId, appName, compared);
   if (answer.app === 'before' || answer.app === 'other') {
     try {
       setPendingApply(botId, true);
@@ -6199,10 +6256,10 @@ function checkStarted(botId: string, version: string, emit: EmitFn): Promise<bot
 }
 
 /** The Update from its step start on: the start, the check of the new version, going back when it is not online, and the recorded end. */
-async function startAndCheck(botId: string, lane: InstanceLane, buildWarning?: string): Promise<LaneResult> {
+async function startAndCheck(botId: string, appName: string, lane: InstanceLane, buildWarning?: string): Promise<LaneResult> {
   const emit = updateEmit(botId);
   setUpdatePhase(botId, lane, 'starting');
-  const { started, failed } = await startBuilt(botId, { container: lane.container }, emit);
+  const { started, failed } = await startBuilt(botId, appName, { container: lane.container }, emit);
   if (failed) return finishUpdate(botId, lane, failed.app === 'before' ? 'failed' : 'not-online', UPDATE_TEXT.startFailed(lane.to, started.error || 'no reason given', failed), failed, emit);
   let why: string | null = null;
   let online = false;
@@ -6223,10 +6280,10 @@ async function startAndCheck(botId: string, lane: InstanceLane, buildWarning?: s
     } catch (err) {
       unsaved = errorText(err);
     }
-    if (unsaved === null) return goBack(botId, back);
+    if (unsaved === null) return goBack(botId, appName, back);
     emit(`[Update] The version from before is not built again, because that step could not be recorded: ${unsaved}`, 'warning');
   }
-  const answer = await appAfterUpdate(botId, { container: lane.container });
+  const answer = await appAfterUpdate(botId, appName, { container: lane.container });
   if (why !== null) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.notOnline(lane.to, why, runText(answer, true)), answer, emit);
   if (answer.app === 'down' || isRestarting(answer)) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.wentDown(lane.to, answer), answer, emit);
   const text = [UPDATE_TEXT.updated(lane.to, Date.now(), detail)];
@@ -6238,7 +6295,7 @@ async function startAndCheck(botId: string, lane: InstanceLane, buildWarning?: s
 const isGoingBack = (lane: InstanceLane): lane is BackLane => lane.step === 'back' && !!lane.from && !!lane.reason;
 
 /** The Update from its step back on: the commit that ran before is built again, started and checked, and the end is recorded. */
-async function goBack(botId: string, lane: BackLane): Promise<LaneResult> {
+async function goBack(botId: string, appName: string, lane: BackLane): Promise<LaneResult> {
   const emit = updateEmit(botId);
   setUpdatePhase(botId, lane, 'going-back');
   emit(`[Update] The new version did not come online; the version from before, ${lane.from.slice(0, 7)}, is built again`, 'warning');
@@ -6246,23 +6303,23 @@ async function goBack(botId: string, lane: BackLane): Promise<LaneResult> {
   const refusal = updatePreflightRefusal(botId) ?? (instance && sourceRefusal(instance));
   const build: BuildResult = refusal ?? await buildBotImpl(botId, { commit: lane.from }).catch(failedBy);
   if (!build.success) {
-    const place = await versionInPlace(botId);
+    const place = await versionInPlace(botId, appName);
     const fromInPlace = 'commit' in place && place.commit === lane.from;
     const compared: Compared = fromInPlace ? { commit: lane.from } : 'swapped';
-    let answer = await appAfterUpdate(botId, compared);
+    let answer = await appAfterUpdate(botId, appName, compared);
     let again: StartedAgain | undefined;
     if (lane.wasRunning && fromInPlace && answer.app === 'down') {
       emit('[Update] The build failed and the bot does not run; starting the version from before, which is in place', 'warning');
       const started = await updateStart(botId);
       again = started.success ? {} : { error: started.error };
-      answer = await appAfterUpdate(botId, compared);
+      answer = await appAfterUpdate(botId, appName, compared);
     }
     return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backNotBuilt(lane, build.error || 'no reason given', place, answer, again), answer, emit);
   }
-  const { started, failed } = await startBuilt(botId, 'swapped', emit);
+  const { started, failed } = await startBuilt(botId, appName, 'swapped', emit);
   if (failed) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backNotStarted(lane, started.error || 'no reason given', runText(failed, true)), failed, emit);
   const report = await checkStarted(botId, 'The version from before', emit);
-  const answer = await appAfterUpdate(botId, 'swapped');
+  const answer = await appAfterUpdate(botId, appName, 'swapped');
   const online = report?.state === 'online';
   if ((online || !report) && (answer.app === 'down' || isRestarting(answer))) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backWentDown(lane, runText(answer, true)), answer, emit);
   const text = [online ? UPDATE_TEXT.wentBack(lane, report.detail) : UPDATE_TEXT.backNotOnline(lane, report)];
@@ -6278,8 +6335,8 @@ async function goBack(botId: string, lane: BackLane): Promise<LaneResult> {
 type Compared = 'unswapped' | 'swapped' | 'unread' | { container: string | undefined } | { commit: string };
 
 /** Docker's one answer about the app container at the end of an Update: the text, the lane and the owner's message all follow from it. */
-async function appAfterUpdate(botId: string, compared: Compared): Promise<AppAnswer> {
-  const appId = await runningAppContainerId(botId, resolveAppName(botId));
+async function appAfterUpdate(botId: string, appName: string, compared: Compared): Promise<AppAnswer> {
+  const appId = await runningAppContainerId(botId, appName);
   if (appId === undefined) return { app: 'unknown' };
   if (appId === null) return { app: 'down' };
   let app: 'before' | 'other';
@@ -6302,11 +6359,11 @@ async function appAfterUpdate(botId: string, compared: Compared): Promise<AppAns
  */
 function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['result'], text: string, answer: AppAnswer, emit: EmitFn, good: LaneResult = { success: true }, online = false): LaneResult {
   const shown = scrubbedRecordText(botId, text);
-  let unsaved: string | null = null;
+  let unsaved: Unsaved | null = null;
   const owed = lane.wasRunning && !confirmedToRun(answer, online);
   try {
     const registry = loadRegistry();
-    const inst = registry.instances[botId];
+    const inst = recordToUpdate(registry, botId, false);
     if (inst) {
       const finishedAt = new Date().toISOString();
       endUpdate(inst, {
@@ -6318,15 +6375,17 @@ function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['
       void tellOwner(botId);
     }
   } catch (err) {
-    unsaved = `The manager could not record how the update ended: ${errorText(err)}`;
-    emit(`[Warning] ${unsaved}`, 'warning');
+    unsaved = unsavedBy('The manager could not record how the update ended', err);
+    emit(`[Warning] ${unsaved.text}`, 'warning');
   }
   if (result === 'updated') {
     emit(`[Update] ${shown}`, 'success');
     return withWarning(good, unsaved);
   }
   emit(`[Error] ${shown}`, 'error');
-  return { success: false, error: unsaved ? `${shown} ${unsaved}` : shown };
+  if (!unsaved) return { success: false, error: shown };
+  const added = untold(shown, unsaved);
+  return { success: false, error: `${shown} ${added}${added === unsaved.text ? '' : '.'}` };
 }
 
 /** An Update or Build of a bot whose database list is owed would author a deployment it must not start on. */
@@ -6487,34 +6546,36 @@ export async function buildBot(botId: string, opts: BuildOptions & ResumeOption 
  * refused it, the reconciler flipped it back, Start refused it as already
  * running, and only an Update issued after the flip applied anything.
  */
-async function stampBuildOutcome(botId: string, emit: EmitFn, statusBefore: BotStatus): Promise<string | null> {
-  const appId = await runningAppContainerId(botId, resolveAppName(botId));
+async function stampBuildOutcome({ id: botId, sanitizedName: appName, status: statusBefore }: InstanceConfig, emit: EmitFn): Promise<Unsaved[]> {
+  const unrecorded: Unsaved[] = [];
+  const stamp = (status: BotStatus, ids?: string[]) => {
+    const why = recordStatusAfterDockerStep(botId, status, ids);
+    if (why) unrecorded.push({ text: `the status: ${why}`, why });
+    return unrecorded;
+  };
+  const appId = await runningAppContainerId(botId, appName);
   // Docker not answering is evidence of nothing: what was known before the
   // build stands.
   if (appId === undefined) {
     emit('[Build] Could not check whether the project is running; keeping what was known before the build', 'warning');
     const kept: BotStatus = statusBefore === 'running' || statusBefore === 'stopped' || statusBefore === 'error' ? statusBefore : 'error';
-    return recordStatusAfterDockerStep(botId, kept);
+    return stamp(kept);
   }
   const running = appId !== null;
   // Ids are refreshed only from an answer; an unanswered listing keeps them.
-  const ids = running ? (await getContainerIdsForBot(botId)) ?? undefined : undefined;
+  const ids = running ? (await getContainerIdsForBot(botId, appName)) ?? undefined : undefined;
   if (running) emit('[Build] The running project was not recreated; Start (applies in place) or Restart applies this build', 'warning');
   // Nothing runs that the next Start would not deploy whole.
-  try {
-    setPendingApply(botId, running);
-  } catch (err) {
-    recordStatusAfterDockerStep(botId, running ? 'running' : 'stopped', ids);
-    return err instanceof Error ? err.message : String(err);
-  }
-  return recordStatusAfterDockerStep(botId, running ? 'running' : 'stopped', ids);
+  saveBesideBuild(unrecorded, 'whether the build waits for Apply', () => setPendingApply(botId, running));
+  return stamp(running ? 'running' : 'stopped', ids);
 }
 
-async function finishBuild(botId: string, emit: EmitFn, statusBefore: BotStatus, displayName: string, commitUnrecorded: string | null): Promise<LaneResult> {
-  const unrecorded = [commitUnrecorded, await stampBuildOutcome(botId, emit, statusBefore)].filter((m): m is string => !!m);
-  emit(`[Success] Build completed for ${displayName}`, 'success');
+/** `instance`: the record the build started from. `before`: what it could not save on its way. */
+async function finishBuild(instance: InstanceConfig, emit: EmitFn, before: Unsaved[]): Promise<LaneResult> {
+  const unrecorded = [...before, ...await stampBuildOutcome(instance, emit)];
+  emit(`[Success] Build completed for ${instance.displayName}`, 'success');
   if (unrecorded.length === 0) return { success: true };
-  const warning = `The build completed, but its outcome could not be recorded: ${unrecorded.join('; ')}`;
+  const warning = `The build completed, but its outcome could not be recorded: ${unrecorded.reduce(joinTexts, '')}`;
   emit(`[Warning] ${warning}`, 'warning');
   return { success: true, warning };
 }
@@ -6555,7 +6616,7 @@ async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
     const joinRefusal = await (await import('../instance/fleetJoin')).resolveStoredJoinCode(instance, emit);
     if (joinRefusal) return { success: false, error: joinRefusal };
 
-    updateBotStatus(botId, 'building');
+    recordStatusAfterDockerStep(botId, 'building');
 
     if (sourceType === 'docker-image') {
       return await buildDockerImageInstance(instance, emit, isCasaOS);
@@ -6568,7 +6629,7 @@ async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
     emit('[Fatal] Build process terminated with error', 'error');
     console.error(`[ContainerManager] Failed to build instance ${botId}:`, error);
     const minted = run.minted ?? unbuiltDatabase(botId);
-    if (minted) putBackMintedDatabase(botId, minted, emit);
+    if (minted) putBackMintedDatabase(botId, instance.sanitizedName, minted, emit);
     await stampFailureFromDocker(botId, instance.status);
     return { success: false, error: msg };
   }
@@ -6580,10 +6641,11 @@ async function buildDockerImageInstance(
   isCasaOS: boolean,
 ): Promise<LaneResult> {
   const botId = instance.id;
+  const unrecorded: Unsaved[] = [];
 
   if (!instance.imageRef) {
     emit('[Error] imageRef is required for docker-image source type', 'error');
-    updateBotStatus(botId, 'stopped');
+    recordStatusAfterDockerStep(botId, 'stopped');
     return { success: false, error: 'imageRef is required' };
   }
 
@@ -6624,7 +6686,7 @@ async function buildDockerImageInstance(
   refuseUndelivered(delivery);
 
   // Docker mode: publish the bot's web UI on a host port (no gateway).
-  if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance);
+  if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance, unrecorded);
 
   // Same rule as the git lanes: a rebuilt compose missing the standby service
   // would destroy the replica on the next up --remove-orphans.
@@ -6665,7 +6727,7 @@ async function buildDockerImageInstance(
   }
 
   recordBuiltMounts(botId, configFiles, emit);
-  return finishBuild(botId, emit, instance.status, instance.displayName, null);
+  return finishBuild(instance, emit, unrecorded);
 }
 
 // Safe defaults for build args a Dockerfile commonly declares WITHOUT a default
@@ -6759,9 +6821,11 @@ export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigr
     }
     const password = crypto.randomBytes(24).toString('base64url');
     const newUrl = `postgresql://${spec.user}:${password}@${containerName}:5432/${spec.database}`;
-    opts.onMint?.({ key: spec.env.url, url: newUrl, password, stored: envManager.snapshotStoredKeys(instance.id, [spec.env.url]), record: instance.fleetDb });
+    const minted: MintedDatabase = { key: spec.env.url, url: newUrl, password, stored: envManager.snapshotStoredKeys(instance.id, [spec.env.url]), record: instance.fleetDb, recorded: false };
+    opts.onMint?.(minted);
     envManager.setEnvVars(instance.id, { [spec.env.url]: newUrl });
     stampFleetDb(instance, { containerName, user: spec.user, db: spec.database, volume, password });
+    minted.recorded = true;
     return { containerName, volume, password, user: spec.user, db: spec.database };
   }
 
@@ -6796,8 +6860,8 @@ export function sameNameInstallReusesDb(instance: InstanceConfig, env: Record<st
     && readDatabaseUrl(url).addresses[0]?.host === `${instance.sanitizedName}-fleet-postgres`;
 }
 
-/** A database URL and record a build made, with what the env store and the instance held before. */
-interface MintedDatabase { key: string; url: string; password: string; stored: envManager.StoredKeys; record: FleetDbRecord | undefined }
+/** A database URL and record a build made, with what the env store and the instance held before. `recorded`: the record was saved too. */
+interface MintedDatabase { key: string; url: string; password: string; stored: envManager.StoredKeys; record: FleetDbRecord | undefined; recorded: boolean }
 
 /**
  * The database an earlier build made a URL and record for and was cut before it wrote a compose with it: no deployed
@@ -6810,30 +6874,31 @@ function unbuiltDatabase(botId: string): MintedDatabase | null {
   if (!key || !record?.password || readDeployedCompose(botId)?.includes(record.password)) return null;
   const url = envManager.getEnvVars(botId)[key] || '';
   if (!url.includes(`:${record.password}@${record.containerName}:`) || dockerClient.volumeState(record.volume) !== 'absent') return null;
-  return { key, url, password: record.password, stored: { keys: [key], vars: {}, encrypted: {} }, record: undefined };
+  return { key, url, password: record.password, stored: { keys: [key], vars: {}, encrypted: {} }, record: undefined, recorded: true };
 }
 
 /** After a failed build: puts the URL and the record back unless the deployed compose has the database they are for. */
-function putBackMintedDatabase(botId: string, minted: MintedDatabase, emit: EmitFn): void {
-  if (readDeployedCompose(botId)?.includes(minted.password)) return;
+function putBackMintedDatabase(botId: string, appName: string, minted: MintedDatabase, emit: EmitFn): void {
+  if (readDeployedCompose(botId, appName)?.includes(minted.password)) return;
   try {
     if (envManager.getEnvVars(botId)[minted.key] === minted.url) envManager.restoreStoredKeys(botId, minted.stored);
+    if (!minted.recorded) return;
     const registry = loadRegistry();
-    const inst = registry.instances[botId];
+    const inst = recordToUpdate(registry, botId, false);
     if (inst?.fleetDb?.password !== minted.password) return;
     if (minted.record) inst.fleetDb = minted.record;
     else delete inst.fleetDb;
     inst.updatedAt = new Date().toISOString();
     saveRegistry(registry);
   } catch (err) {
-    emit(`[Fleet] The build failed before its new database was added, and the database URL and record it had saved could not all be taken back (${err instanceof Error ? err.message : String(err)}). Build again before the next Restart: until a build succeeds, ${minted.key} can name a database that does not exist`, 'warning');
+    emit(`[Fleet] The build failed before its new database was added, and the database URL ${minted.recorded ? 'and record it had saved could not all' : 'it had saved could not'} be taken back (${err instanceof Error ? err.message : String(err)}). Build again before the next Restart: until a build succeeds, ${minted.key} can name a database that does not exist`, 'warning');
   }
 }
 
 /** Persist the fleetDb record on the instance, in-memory and in the registry (the URL lives only in the encrypted env store). */
 function stampFleetDb(instance: InstanceConfig, record: FleetDbRecord): void {
   const registry = loadRegistry();
-  const inst = registry.instances[instance.id];
+  const inst = recordToUpdate(registry, instance.id, false);
   if (inst) {
     inst.fleetDb = record;
     inst.updatedAt = new Date().toISOString();
@@ -6845,7 +6910,7 @@ function stampFleetDb(instance: InstanceConfig, record: FleetDbRecord): void {
 /**
  * The database services of a built compose, each written with its pinned image (the record's digest, the deployed
  * compose's, the running container's, or the tag's) under the key its existing container carries; the records get the
- * digest before the compose is written.
+ * digest before the compose is written, and a refused save is logged.
  */
 async function pinCompanionsForBuild(botId: string, content: string, emit: EmitFn): Promise<string> {
   const instance = getBot(botId);
@@ -6863,7 +6928,7 @@ async function pinCompanionsForBuild(botId: string, content: string, emit: EmitF
     const p = resolveComposePath(botId, resolveAppName(botId));
     if (fs.existsSync(p)) deployed = YAML.parseDocument(fs.readFileSync(p, 'utf-8')).toJSON()?.services ?? {};
   } catch { /* nothing deployed to carry over */ }
-  const patches: Array<['fleetDb' | 'fleetDbReplica', CompanionRecordPatch]> = [];
+  const patches: Array<[dbPin.Companion, CompanionRecordPatch]> = [];
   for (const c of companions) {
     const svc = compose.services[c.key];
     const dep = Object.entries(deployed).find(([, s]) => s?.container_name === c.containerName);
@@ -6873,7 +6938,7 @@ async function pinCompanionsForBuild(botId: string, content: string, emit: EmitF
       const pin = await dbPin.resolveCompanionImage({ recorded: rec?.image, deployed: dep?.[1]?.image, containerName: c.containerName, tag: c.image });
       svc.image = pin.image;
       if (!pin.pinned) emit(dbPin.unpinnedLine(c.containerName, c.image, pin.error), 'warning');
-      else if (c.owner && rec?.image !== pin.image) patches.push([c.owner, { image: pin.image }]);
+      else if (rec?.image !== pin.image) patches.push([c, { image: pin.image }]);
     }
     if (!c.owner) {
       const stored = dep ? dbPin.definitionLabel(dep[1]) : dbPin.DB_DEFINITION_VERSION;
@@ -6883,7 +6948,7 @@ async function pinCompanionsForBuild(botId: string, content: string, emit: EmitF
     const keep = live && /^[A-Za-z0-9._-]+$/.test(live) ? live : dep?.[0];
     if (keep && keep !== c.key && !compose.services[keep]) dbPin.renameService(compose, c.key, keep);
   }
-  for (const [owner, patch] of patches) updateCompanionRecord(botId, owner, patch);
+  for (const [c, patch] of patches) recordCompanionBestEffort(botId, c, patch, emit);
   return YAML.stringify(compose, { lineWidth: 0 });
 }
 
@@ -6909,7 +6974,7 @@ async function buildGitInstanceHeld(
   run: BuildRun,
 ): Promise<LaneResult> {
   const botId = instance.id;
-  let commitUnrecorded: string | null = null;
+  const unrecorded: Unsaved[] = [];
   let envFileNotWritten: string | null = null;
   let pinnedCommit: string | null = null;
 
@@ -7010,7 +7075,7 @@ async function buildGitInstanceHeld(
   emit('[Detect] Detecting bot type...', 'info');
   const detection = detectBotType(repoPath);
   emit(`[Info] Detected: ${detection.type} bot (compose: ${detection.hasCompose}, databases: [${detection.databases.join(', ')}], music: ${detection.hasMusic}, lavalink: ${detection.needsLavalink}, web: ${detection.hasWebDashboard})`, 'info');
-  updateInstanceDetection(botId, detection);
+  saveBesideBuild(unrecorded, 'what the build detected', () => updateInstanceDetection(botId, detection));
 
   // Before env assembly so a freshly provisioned database URL rides this deploy.
   const fleetDb = ensureFleetDataBackend(instance, { forMigrate: getBot(botId)?.migrate?.companion === true, onMint: minted => { run.minted = minted; } });
@@ -7290,7 +7355,7 @@ async function buildGitInstanceHeld(
   }
 
   // Docker mode: publish the bot's web UI on a host port (no gateway).
-  if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance);
+  if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance, unrecorded);
 
   writeComposeFile(botDir, composeContent);
   emit('[Done] Compose file written', 'success');
@@ -7315,21 +7380,15 @@ async function buildGitInstanceHeld(
     let recordCommit = pinnedCommit;
     const headNow = await sourceManager.readSourceHead(instance.sourceId);
     if (!pinnedCommit) {
-      commitUnrecorded = 'the built commit: the commit of the source checkout could not be read';
+      unrecorded.push({ text: 'the built commit: the commit of the source checkout could not be read', why: '' });
     } else if (headNow !== pinnedCommit) {
-      commitUnrecorded = `the built commit: the source moved from ${pinnedCommit.substring(0, 7)} to ${headNow ? headNow.substring(0, 7) : 'an unreadable commit'} during the build; build again`;
+      unrecorded.push({ text: `the built commit: the source moved from ${pinnedCommit.substring(0, 7)} to ${headNow ? headNow.substring(0, 7) : 'an unreadable commit'} during the build; build again`, why: '' });
       recordCommit = null;
     }
-    if (recordCommit) {
-      try {
-        updateLastBuiltCommit(botId, recordCommit);
-      } catch (err) {
-        commitUnrecorded = `the built commit: ${err instanceof Error ? err.message : String(err)}`;
-      }
-    }
+    if (recordCommit) saveBesideBuild(unrecorded, 'the built commit', () => updateLastBuiltCommit(botId, recordCommit));
   }
 
-  const built = await finishBuild(botId, emit, instance.status, instance.displayName, commitUnrecorded);
+  const built = await finishBuild(instance, emit, unrecorded);
   if (!envFileNotWritten) return built;
   const notWritten = `The build completed, but these changes were not applied: ${envFileNotWritten}`;
   emit(`[Warning] ${notWritten}`, 'warning');
@@ -7585,7 +7644,7 @@ export async function syncContainerStates(): Promise<void> {
     };
     reconcileReads.set(instance.id, checked[instance.id]);
     // The start an ended lane reminds of is not owed to a bot that runs.
-    if (appRunning && instance.lane?.ended && !activeOps.has(instance.id) && !clearFinishedLane(instance.id)) broadcastBotUpdated(instance.id);
+    if (appRunning && instance.lane?.ended && !activeOps.has(instance.id) && !clearFinishedLane(instance.id, instance.lane)) broadcastBotUpdated(instance.id);
 
     if (status === 'running' && runningContainers.length === 0) {
       console.log(`[Reconciler] ${instance.id} registry=running but no running containers - marking stopped`);

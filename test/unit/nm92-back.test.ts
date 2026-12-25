@@ -312,6 +312,21 @@ describe('NM92 3. the old commit cannot be built again', () => {
     expect(stored().lastUpdate).toMatchObject({ result: 'not-online', text: `${notOnline()} ${before()} could not be built again (the source could not be set to that commit: hint: the disk is full), so the new version is still in place. ${RUNS} ${PUSH}` });
   }, 60_000);
 
+  it('NM133 instances.json stops reading while the old commit is built: the error says what is in place and that the end was not recorded', async () => {
+    await onlineBot();
+    fake.buildFail = (_name, args) => {
+      if (!args.includes(`dbm.commit=${commits.from}`)) return null;
+      fs.writeFileSync(path.join(h.dir, 'instances.json'), '{ not json');
+      return LINE;
+    };
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    const r = await press();
+    expect(r.success).toBe(false);
+    expect(r.error!.startsWith(`${notOnline()} ${before()} could not be built again (`), r.error).toBe(true);
+    expect(r.error).toContain(`), so the new version is still in place. ${RUNS} ${PUSH} The manager could not record how the update ended: The instance registry (instances.json) cannot be read`);
+    expect(app()).toMatchObject({ state: 'running' });
+  }, 60_000);
+
   it('docker does not say which version the compose names: the text says that', async () => {
     await onlineBot();
     fake.buildFail = (_name, args) => {

@@ -63,6 +63,7 @@ import * as atomicFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
+import * as sourceManager from '../../src/source/sourceManager';
 import * as pcs from '../../src/templates/pcsProcessing';
 import { FLEET_DB } from './migrate-fake';
 import { answer, composeCalls, fake } from './nm72-fake';
@@ -786,4 +787,231 @@ describe('NM86 the text of a build error', () => {
   it('is the exit code alone when the build printed nothing', async () => {
     expect(await buildError([])).toBe('Docker build failed with exit code 1');
   });
+});
+
+describe('NM133 instances.json cannot be saved or read while a Build runs', () => {
+  const registryFile = path.join(h.dir, 'instances.json');
+  /** The refusal of a change to instances.json while it does not read; the name of the kept copy differs per run. */
+  const UNREAD = String.raw`The instance registry \(instances\.json\) cannot be read, so nothing was saved: a save would erase every bot it lists\. Repair or replace instances\.json \(the damaged bytes are kept beside it as instances\.json\.corrupt-[\w-]+\)\.`;
+  /** The end of the error of a Build that this refusal stopped. */
+  const ONCE = `${UNREAD}; the end of the build could not be recorded`;
+  /** What the end of a Build cannot save then, after an entry that has the reason. */
+  const UNSTAMPED = 'whether the build waits for Apply; the status';
+  const breakRegistry = () => fs.writeFileSync(registryFile, '{ not json');
+  /** Every save of instances.json that `when` picks is refused with ENOSPC. */
+  const refuseSaves = (when: (b1: any) => boolean) => {
+    const write = atomicFile.writeFileAtomic;
+    return vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && when(JSON.parse(String(data)).instances.b1)) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+  };
+  const urlNow = () => envManager.getEnvVars('b1').DATA_BACKEND_URL;
+  const switched = async () => {
+    await runningBot(false);
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
+  };
+
+  it('a failed Build whose lane cannot be ended names that in its error', async () => {
+    writeBot(false, { status: 'error', lane: { op: 'restart', id: 'old', wasRunning: true, startedAt: '2026-12-22T00:00:00.000Z', ended: true } });
+    fake.buildFail = () => failure(TS_LINE);
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && JSON.parse(String(data)).instances.b1.lane?.ended) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    let r: Awaited<ReturnType<typeof containerManager.buildBot>>;
+    try {
+      r = await containerManager.buildBot('b1');
+    } finally {
+      refused.mockRestore();
+    }
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(TS_LINE);
+    expect(r.error!.endsWith('; the end of the build could not be recorded: ENOSPC'), r.error).toBe(true);
+    expect(r.error!.split('could not be recorded')).toHaveLength(2);
+  }, 40_000);
+
+  it('a failed Build that added a database: the URL is blank again, the log says that the record could not be taken back, and the error that the end of the build could not be recorded', async () => {
+    await switched();
+    fake.buildFail = () => { breakRegistry(); return failure(TS_LINE); };
+    const r = await containerManager.buildBot('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(TS_LINE);
+    expect(r.error).toMatch(new RegExp(`; the end of the build could not be recorded: ${UNREAD}$`));
+    expect(urlNow()).toBe('');
+    expect(logged().filter(l => l.includes('taken back'))).toEqual([expect.stringMatching(new RegExp(
+      `^\\[Fleet\\] The build failed before its new database was added, and the database URL and record it had saved could not all be taken back \\(${UNREAD}\\)\\. Build again before the next Restart: until a build succeeds, DATA_BACKEND_URL can name a database that does not exist$`))]);
+  }, 40_000);
+
+  it('the record of a new database cannot be saved: the Build stops before it builds, and no URL stays', async () => {
+    await switched();
+    fake.extra = (_cmd, args) => {
+      if (args[0] === 'volume' && args[1] === 'inspect') breakRegistry();
+      return undefined;
+    };
+    const from = fake.calls.length;
+    const r = await containerManager.buildBot('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(new RegExp(`^Error: ${ONCE}$`));
+    expect(builds(from)).toEqual([]);
+    expect(urlNow()).toBe('');
+    expect(logged().filter(l => l.includes('taken back'))).toEqual([]);
+  }, 40_000);
+
+  it('neither the record of a new database can be saved nor its URL be put back: the log names the URL alone', async () => {
+    await switched();
+    fake.extra = (_cmd, args) => {
+      if (args[0] === 'volume' && args[1] === 'inspect') breakRegistry();
+      return undefined;
+    };
+    const refused = vi.spyOn(envManager, 'restoreStoredKeys').mockImplementation(() => { throw new Error('ENOSPC'); });
+    try {
+      expect((await containerManager.buildBot('b1')).success).toBe(false);
+    } finally {
+      refused.mockRestore();
+    }
+    expect(logged().filter(l => l.includes('taken back'))).toEqual(['[Fleet] The build failed before its new database was added, and the database URL it had saved could not be taken back (ENOSPC). Build again before the next Restart: until a build succeeds, DATA_BACKEND_URL can name a database that does not exist']);
+  }, 40_000);
+
+  it('casaos: the file stops reading while the image of a bot with a new database is built: the Build is good, and the compose and the URL name that database', async () => {
+    h.mode = 'casaos';
+    await switched();
+    fake.onBuild = breakRegistry;
+    const r = await containerManager.buildBot('b1');
+    expect(r).toEqual({ success: true, commit: h.head, warning: expect.stringMatching(new RegExp(`^The build completed, but its outcome could not be recorded: the built commit: ${UNREAD}; ${UNSTAMPED}; the end of the build could not be recorded$`)) });
+    expect(urlNow()).toMatch(/^postgresql:/);
+    expect(fs.readFileSync(deployedCompose(), 'utf-8')).toContain(new URL(urlNow()).password);
+    expect(logged().filter(l => l.includes('taken back'))).toEqual([]);
+  }, 40_000);
+
+  it("casaos: the Build fails after the bot's own compose has the new database: its URL stays", async () => {
+    h.mode = 'casaos';
+    writeBot(false);
+    envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
+    fake.onBuild = breakRegistry;
+    const refused = vi.spyOn(pcs, 'saveToCasaOSMetadata').mockRejectedValue(new Error('ENOSPC'));
+    try {
+      expect(await containerManager.buildBot('b1')).toMatchObject({ success: false, error: expect.stringContaining('ENOSPC') });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(urlNow()).toMatch(/^postgresql:/);
+    expect(fs.readFileSync(botCompose(), 'utf-8')).toContain(new URL(urlNow()).password);
+    expect(logged().filter(l => l.includes('taken back'))).toEqual([]);
+  }, 40_000);
+
+  it.each(['docker', 'casaos'] as const)('a bot from an image (%s mode): the file stops reading just before the up of its Start, and the bot is started', async (mode) => {
+    h.mode = mode;
+    fake.images['example/bot:1'] = { id: 'sha256:example', digests: [] };
+    writeBot(false, { sourceType: 'docker-image', sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    const log = containerManager.getBotLogCollector('b1');
+    const add = log.addLog.bind(log);
+    const line = vi.spyOn(log, 'addLog').mockImplementation((message, type, key) => {
+      if (message.startsWith('[Start] Starting containers')) breakRegistry();
+      add(message, type, key);
+    });
+    let r: Awaited<ReturnType<typeof containerManager.startBot>>;
+    try {
+      r = await containerManager.startBot('b1');
+    } finally {
+      line.mockRestore();
+    }
+    expect(r.success, r.error).toBe(true);
+    expect(r.warning).toMatch(new RegExp(`^The bot is running, but its status could not be recorded: ${UNREAD}`));
+    expect(Object.values(fake.containers).find(c => c.service === 'bot')).toMatchObject({ image: 'example/bot:1', state: 'running' });
+  }, 40_000);
+
+  it('the file does not read from the status "building" on: the Build is made, and its answer names all that was not saved, with the reason once', async () => {
+    writeBot(false);
+    const log = containerManager.getBotLogCollector('b1');
+    const add = log.addLog.bind(log);
+    const line = vi.spyOn(log, 'addLog').mockImplementation((message, type, key) => {
+      if (message.startsWith('[Build] Build process started')) breakRegistry();
+      add(message, type, key);
+    });
+    const from = fake.calls.length;
+    let r: Awaited<ReturnType<typeof containerManager.buildBot>>;
+    try {
+      r = await containerManager.buildBot('b1');
+    } finally {
+      line.mockRestore();
+    }
+    expect(r).toEqual({ success: true, commit: h.head, warning: expect.stringMatching(new RegExp(`^The build completed, but its outcome could not be recorded: what the build detected: ${UNREAD}; the web address; the built commit; ${UNSTAMPED}; the end of the build could not be recorded$`)) });
+    expect(builds(from)).toHaveLength(1);
+    expect(services().app.image).toMatch(/^b1-b1/);
+  }, 40_000);
+
+  it('the web address cannot be saved: the Build replaces the compose file, and its answer names the web address', async () => {
+    await runningBot(false);
+    const before = services().app.image;
+    fake.onBuild = breakRegistry;
+    expect(await containerManager.buildBot('b1')).toEqual({ success: true, commit: h.head, warning: expect.stringMatching(new RegExp(`^The build completed, but its outcome could not be recorded: the web address: ${UNREAD}; the built commit; ${UNSTAMPED}; the end of the build could not be recorded$`)) });
+    expect(services().app.image).not.toBe(before);
+  }, 40_000);
+
+  it('the image of the database cannot be saved: the log says so, and the Build is good', async () => {
+    writeBot();
+    const refused = refuseSaves(b1 => b1.fleetDb?.image !== undefined);
+    try {
+      expect(await containerManager.buildBot('b1')).toEqual({ success: true, commit: h.head });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(logged()).toContain(`[Database] The record of the database container ${DB} could not be updated: ENOSPC`);
+    expect(Object.values(services()).find((s: any) => s.container_name === DB).image).toContain('@sha256:');
+  }, 40_000);
+
+  it('a bot from an image without its image name: the error stays when the status cannot be saved', async () => {
+    writeBot(false, { status: 'error', sourceType: 'docker-image', sourceId: null, sourceUrl: null });
+    const refused = refuseSaves(b1 => b1.status !== 'error');
+    try {
+      expect(await containerManager.buildBot('b1')).toEqual({ success: false, error: 'imageRef is required' });
+    } finally {
+      refused.mockRestore();
+    }
+  }, 40_000);
+
+  it.each([
+    ['git', 'docker'], ['git', 'casaos'], ['docker-image', 'docker'], ['docker-image', 'casaos'],
+  ] as const)('a Start (%s bot, %s mode) whose status "starting" alone is refused: its answer says what was not recorded', async (sourceType, mode) => {
+    h.mode = mode;
+    fake.images['example/bot:1'] = { id: 'sha256:example', digests: [] };
+    writeBot(false, sourceType === 'git' ? {} : { sourceType, sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    const refused = refuseSaves(b1 => b1.status === 'starting');
+    try {
+      expect(await containerManager.startBot('b1')).toEqual({ success: true, warning: 'The bot is running, but the time of its start and the volumes of its compose could not be recorded: ENOSPC' });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(stored().status).toBe('running');
+  }, 40_000);
+
+  it('the file does not read at the one moment the built commit is saved: the answer says that the commit is not recorded', async () => {
+    writeBot(false);
+    let good = '';
+    let reads = 0;
+    const head = vi.spyOn(sourceManager, 'readSourceHead').mockImplementation(async () => {
+      if (++reads === 2) {
+        good = fs.readFileSync(registryFile, 'utf-8');
+        breakRegistry();
+      }
+      return h.head;
+    });
+    // The first failed read is logged once, and the file reads again from there.
+    const error = vi.spyOn(console, 'error').mockImplementation((line) => {
+      if (good && String(line).includes('Failed to load registry')) fs.writeFileSync(registryFile, good);
+    });
+    let r: Awaited<ReturnType<typeof containerManager.buildBot>>;
+    try {
+      r = await containerManager.buildBot('b1');
+    } finally {
+      head.mockRestore();
+      error.mockRestore();
+    }
+    expect(r).toMatchObject({ success: true, warning: expect.stringMatching(/^The build completed, but its outcome could not be recorded: the built commit: The instance registry \(instances\.json\) cannot be read, so nothing was saved/) });
+    expect(stored().lastBuiltCommit).toBeNull();
+  }, 40_000);
 });

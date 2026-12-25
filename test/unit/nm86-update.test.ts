@@ -71,9 +71,10 @@ import { Session } from '../../src/cli/tui/session';
 import { forgetReport, recordReport } from '../../src/instance/botReport';
 import { bot, fakeClient, listBody, ok, refused, script } from './m1-fake';
 import { composeCalls, fake } from './nm72-fake';
+import { DB, D_REF } from './nm72-bot';
 import { buildBench } from './nm86-bot';
 
-const { stored, services, repoFile, reset, writeBot, runningBot, state, touched } = buildBench(h);
+const { stored, services, botCompose, repoFile, reset, writeBot, runningBot, state, touched } = buildBench(h);
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -1312,5 +1313,251 @@ describe('NM86 the lanes that stay', () => {
     fake.upFail = null;
     expect(await containerManager.restartBot('b1')).toMatchObject({ success: true });
     expect(stored().lane).toBeUndefined();
+  }, 40_000);
+});
+
+describe('NM133 instances.json stops reading while an operation runs', () => {
+  const registryFile = path.join(h.dir, 'instances.json');
+  /** The refusal of a change to instances.json while it does not read; the name of the kept copy differs per run. */
+  const UNREAD = String.raw`The instance registry \(instances\.json\) cannot be read, so nothing was saved: a save would erase every bot it lists\. Repair or replace instances\.json \(the damaged bytes are kept beside it as instances\.json\.corrupt-[\w-]+\)\.`;
+  const breakRegistry = () => fs.writeFileSync(registryFile, '{ not json');
+  const asksRestarts = (args: string[]) => args.some(a => a.includes('.State.Restarting'));
+  const listsProject = (args: string[]) => args[0] === 'ps' && args.includes('-q');
+
+  /** instances.json is no JSON from the docker call on that `when` picks; answers how it read just before. */
+  function breaksAt(when: (args: string[]) => boolean): { before: () => string } {
+    let before = '';
+    fake.extra = (cmd, args) => {
+      if (before === '' && cmd === 'docker' && when(args)) {
+        before = fs.readFileSync(registryFile, 'utf-8');
+        breakRegistry();
+      }
+      return undefined;
+    };
+    return { before: () => before };
+  }
+
+  it('before a good Update ends: the answer and the log say once that its end could not be recorded, and its lane still stands', async () => {
+    await runningBot(false);
+    const broken = breaksAt(asksRestarts);
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r).toEqual({ success: true, warning: expect.stringMatching(new RegExp(`^The manager could not record how the update ended: ${UNREAD}$`)) });
+    expect(logged().filter(l => l.includes('could not record'))).toEqual([`[Warning] ${r.warning}`]);
+    expect(app()).toMatchObject({ state: 'running' });
+    fs.writeFileSync(registryFile, broken.before());
+    expect(stored().lane).toMatchObject({ op: 'update', step: 'start', to: B });
+    expect(stored().lastUpdate).toBeUndefined();
+  }, 40_000);
+
+  it('before a failed Update ends: its error says both, each once', async () => {
+    await onlineBot();
+    let failed = false;
+    fake.buildFail = () => { failed = true; return TS_LINE; };
+    breaksAt(args => failed && asksRestarts(args));
+    const r = await containerManager.pullAndRebuild('b1');
+    const text = `The update to bbbbbbb failed while it was built, so nothing was changed. ${RUNS_BEFORE} Docker build failed with exit code 1: ${TS_LINE}`;
+    expect(r.success).toBe(false);
+    expect(r.error!.startsWith(`${text} The manager could not record how the update ended: `), r.error).toBe(true);
+    expect(r.error!.slice(text.length + 1)).toMatch(new RegExp(`^The manager could not record how the update ended: ${UNREAD}$`));
+    expect(logged().filter(l => l.includes('could not record how') && l.startsWith('[Warning]'))).toHaveLength(1);
+  }, 40_000);
+
+  it('before the lane of an Update is written: the Update does not start and nothing is built', async () => {
+    await runningBot(false);
+    breaksAt(args => args.some(a => a.includes('"dbm.commit"')));
+    const from = fake.calls.length;
+    const admitted = vi.fn();
+    const r = await containerManager.pullAndRebuild('b1', { onAdmitted: admitted });
+    expect(r).toEqual({ success: false, error: expect.stringMatching(new RegExp(`^The update did not start: the manager could not record it before changing anything \\(${UNREAD}\\)$`)) });
+    expect(admitted).not.toHaveBeenCalled();
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+  }, 40_000);
+
+  it('while an Update waits for the report of the new version: a good end is told as good, with what was not recorded', async () => {
+    await onlineBot();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    breakRegistry();
+    recordReport('b1', 'online');
+    expect(await update).toEqual({ success: true, warning: expect.stringMatching(new RegExp(`^The manager could not record how the update ended: ${UNREAD}$`)) });
+    expect(logged()).toContainEqual(expect.stringMatching(new RegExp(`^\\[Update\\] Updated to bbbbbbb on ${AT}\\.$`)));
+    expect(app()).toMatchObject({ image: services().app.image, state: 'running' });
+  }, 40_000);
+
+  it('while an Update waits, and the new version gives up: the error says that and what was not recorded', async () => {
+    await onlineBot();
+    const update = containerManager.pullAndRebuild('b1');
+    await checking();
+    breakRegistry();
+    recordReport('b1', 'held', 'it crashed 3 times');
+    const r = await update;
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(new RegExp(`^The new version bbbbbbb was started but did not come online \\(it crashed 3 times\\)\\. The bot's container runs\\. Push a fix, then press Update\\. The manager could not record how the update ended: ${UNREAD}$`));
+  }, 40_000);
+
+  it.each(['docker', 'casaos'] as const)('while an Update builds (%s mode): the error says how the Update ended and that it was not recorded, with the reason once', async (mode) => {
+    h.mode = mode;
+    await onlineBot();
+    const old = app();
+    fake.onBuild = breakRegistry;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(new RegExp(`^Built bbbbbbb, but it was not started: ${UNREAD} ${RUNS_BEFORE} .* The manager could not record how the update ended\\.$`));
+    expect(r.error!.split('cannot be read')).toHaveLength(2);
+    expect(app()).toBe(old);
+  }, 40_000);
+
+  it('at the one moment the built commit of an Update is saved, and again from its up on: the answer names all that was not saved, with the reason once', async () => {
+    await runningBot(false);
+    let good = '';
+    let reads = 0;
+    const head = vi.spyOn(sourceManager, 'readSourceHead').mockImplementation(async () => {
+      if (++reads === 2) {
+        good = fs.readFileSync(registryFile, 'utf-8');
+        breakRegistry();
+      }
+      return h.head;
+    });
+    // The file reads again once its damaged bytes are kept, until the up.
+    const keep = atomicFile.preserveCorruptCopy;
+    const kept = vi.spyOn(atomicFile, 'preserveCorruptCopy').mockImplementation((file) => {
+      const copy = keep(file);
+      if (good) fs.writeFileSync(registryFile, good);
+      return copy;
+    });
+    fake.onUp = () => { good = ''; breakRegistry(); };
+    let r: Awaited<ReturnType<typeof containerManager.pullAndRebuild>>;
+    try {
+      r = await containerManager.pullAndRebuild('b1');
+    } finally {
+      head.mockRestore();
+      kept.mockRestore();
+    }
+    expect(r).toEqual({ success: true, warning: expect.stringMatching(new RegExp(`^The bot is running, but its status could not be recorded: ${UNREAD}; The deployed build is applied, but that could not be recorded; The build completed, but its outcome could not be recorded: the built commit; The manager could not record how the update ended$`)) });
+  }, 40_000);
+
+  it.each([
+    ['a mark that a lane stopped the bot', { laneStoppedAt: '2026-12-22T00:00:00.000Z' }, 1],
+    ['no such mark', {}, 0],
+  ] as const)('during the up of a Start with %s: the console tells of the mark only when there is one', async (_name, record, lines) => {
+    await runningBot(false);
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    patchRecord(record);
+    fake.onUp = breakRegistry;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect((await containerManager.startBot('b1')).success).toBe(true);
+      expect(error.mock.calls.filter(c => String(c[0]).includes('the mark that a lane stopped the bot could not be removed'))).toHaveLength(lines);
+    } finally {
+      error.mockRestore();
+    }
+  }, 40_000);
+
+  it('while a Stop takes the containers down: the answer says that the status could not be recorded, and names no lane', async () => {
+    await runningBot(false);
+    breaksAt(listsProject);
+    const r = await containerManager.stopBot('b1');
+    expect(r).toEqual({ success: true, warning: expect.stringMatching(new RegExp(`^The containers were stopped, but the status could not be recorded: ${UNREAD}$`)) });
+    expect(app()).toBeUndefined();
+  }, 40_000);
+
+  it('while a Stop takes down a bot with an earlier lane: the answer says that the lane could not be cleared either', async () => {
+    await runningBot(false);
+    patchRecord({ lane: { op: 'restart', id: 'old', wasRunning: true, startedAt: '2026-12-22T00:00:00.000Z', ended: true } });
+    breaksAt(listsProject);
+    const r = await containerManager.stopBot('b1');
+    expect(r).toEqual({ success: true, warning: expect.stringMatching(new RegExp(`^The containers were stopped, but the status could not be recorded: ${UNREAD}; the record of the earlier lane could not be cleared$`)) });
+  }, 40_000);
+
+  it.each([
+    ['docker', false], ['docker', true], ['casaos', false], ['casaos', true],
+  ] as const)('between the stop and the start of a Restart (%s mode, database: %s): the bot is started, and the answer says what was not recorded', async (mode, database) => {
+    h.mode = mode;
+    await runningBot(database);
+    const old = app().created;
+    const broken = breaksAt(args => !app() && args[0] === 'image' && args[1] === 'inspect');
+    const r = await containerManager.restartBot('b1');
+    expect(broken.before()).not.toBe('');
+    expect(app()).toMatchObject({ state: 'running' });
+    expect(app().created).toBeGreaterThan(old);
+    expect(r.success, r.error).toBe(true);
+    expect(r.warning).toMatch(new RegExp(`^The bot is running, but its status could not be recorded: ${UNREAD}; .*; the end of the restart could not be recorded$`));
+    expect(r.warning).not.toContain('earlier lane');
+  }, 40_000);
+
+  it('during an Apply whose up fails: the answer is the failure of the up, and the bot runs on', async () => {
+    await runningBot(false);
+    patchRecord({ pendingApply: true });
+    const old = app();
+    fake.onUp = breakRegistry;
+    fake.upFail = /./;
+    expect(await containerManager.startBot('b1')).toEqual({ success: false, error: expect.stringMatching(/compose up failed$/) });
+    expect(app()).toBe(old);
+  }, 40_000);
+
+  it('during the up of a Start: the records of the database container are not saved, the log says so, and the bot is started', async () => {
+    await runningBot();
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    const { image: _image, definitionVersion: _version, ...fleetDb } = stored().fleetDb;
+    patchRecord({ fleetDb });
+    fs.writeFileSync(botCompose(), fs.readFileSync(botCompose(), 'utf-8').replace(D_REF, 'postgres:16-alpine'));
+    const broken = breaksAt(args => args[0] === 'ps' && stored().status === 'starting');
+    const r = await containerManager.startBot('b1');
+    expect(broken.before()).not.toBe('');
+    expect(app()).toMatchObject({ state: 'running' });
+    expect(r.success, r.error).toBe(true);
+    const line = expect.stringMatching(new RegExp(`^\\[Database\\] The record of the database container ${DB} could not be updated: ${UNREAD}$`));
+    expect(logged().filter(l => l.includes('The record of the database container'))).toEqual([line, line]);
+  }, 40_000);
+
+  it('after a Restart cleared its lane: the Restart is good, and nothing is told about the lane', async () => {
+    await runningBot(false);
+    const broken = breaksAt(args => args[0] === 'images');
+    expect(await containerManager.restartBot('b1')).toEqual({ success: true });
+    expect(JSON.parse(broken.before()).instances.b1.lane).toBeUndefined();
+  }, 40_000);
+
+  it('at the end of an Apply that recreated nothing: the console says that the web UI readiness was not put back', async () => {
+    repoFile('docker-compose.yml', 'services:\n  app:\n    image: redis:7\n');
+    await runningBot(false);
+    patchRecord({ pendingApply: true, webUiReady: true });
+    let imagesListed = false;
+    breaksAt(args => { imagesListed ||= args[0] === 'images'; return imagesListed && listsProject(args); });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let lines: string[];
+    try {
+      expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+      lines = error.mock.calls.map(c => String(c[0]));
+    } finally {
+      error.mockRestore();
+    }
+    expect(lines.filter(l => l.includes('web UI readiness'))).toEqual([expect.stringMatching(new RegExp(`^\\[ContainerManager\\] b1: web UI readiness could not be restored: ${UNREAD}$`))]);
+  }, 40_000);
+
+  it('a failed Restart whose lane cannot be ended names that in its error, once', async () => {
+    await runningBot(false);
+    fake.upFail = /./;
+    const write = atomicFile.writeFileAtomic;
+    const refusedWrite = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && JSON.parse(String(data)).instances.b1.lane?.ended) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    let r: Awaited<ReturnType<typeof containerManager.restartBot>>;
+    try {
+      r = await containerManager.restartBot('b1');
+    } finally {
+      refusedWrite.mockRestore();
+    }
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^Error: .*compose up failed.*; the end of the restart could not be recorded: ENOSPC$/s);
+    expect(r.error!.split('could not be recorded')).toHaveLength(2);
+    expect(r.warning).toBeUndefined();
+    expect(stored().lane.ended).toBeUndefined();
+  }, 40_000);
+
+  it('a failed Restart whose lane is ended has the reason of the failure alone', async () => {
+    await runningBot(false);
+    fake.upFail = /./;
+    expect((await containerManager.restartBot('b1')).error).toMatch(/compose up failed$/);
   }, 40_000);
 });

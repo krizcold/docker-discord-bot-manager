@@ -242,6 +242,44 @@ describe('NM86 the up of a start', () => {
       deploy.mockRestore();
     }
   }, 40_000);
+
+  it('NM144: a Start of a running bot with nothing to apply is refused and touches no container', async () => {
+    await runningBot(false);
+    const app = fake.containers['b1-app-1'];
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toEqual({ success: false, error: 'Bot is already running' });
+    expect(touched(from)).toEqual([]);
+    expect(fake.containers['b1-app-1']).toBe(app);
+    expect(stored().status).toBe('running');
+  }, 40_000);
+
+  const PAIR = 'services:\n  app:\n    build: .\n  cache:\n    image: redis:7\n';
+
+  it.each([
+    ['ipc', 'service:cache'], ['pid', 'service:cache'], ['links', ['cache:db']], ['volumes_from', ['cache:ro']],
+  ])('NM144: a service the app needs by %s comes up before the app', async (key, value) => {
+    repoFile('docker-compose.yml', PAIR);
+    await runningBot(false);
+    stopAll();
+    edit((s) => { s.app[key] = value; });
+    const from = fake.calls.length;
+    const r = await containerManager.startBot('b1');
+    expect(composeCalls(from, 'up')).toEqual(['up -d --no-deps --remove-orphans cache', 'up -d --no-deps --renew-anon-volumes --remove-orphans app']);
+    expect(r).toMatchObject({ success: true });
+  }, 40_000);
+
+  it.each([
+    ['a container whose name holds service:', 'container:service:cache'],
+    ['a value with a line break at its end', 'service:cache\n'],
+  ])('NM144: an ipc that names no service leaves the app first: %s', async (_name, value) => {
+    repoFile('docker-compose.yml', PAIR);
+    await runningBot(false);
+    stopAll();
+    edit((s) => { s.app.ipc = value; });
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(composeCalls(from, 'up')).toEqual(['up -d --no-deps --renew-anon-volumes --remove-orphans app', 'up -d --remove-orphans cache']);
+  }, 40_000);
 });
 
 describe.each(['docker', 'casaos'] as const)('NM86 a built service that needs another service (%s mode)', (mode) => {

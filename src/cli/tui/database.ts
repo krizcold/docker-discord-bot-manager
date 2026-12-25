@@ -3,7 +3,7 @@ import {
   ActionResult, backUpNow, BackupEntry, Bot, botName, decommissionDb, previewDbImage, updateDbImage, dismissRestoreNotice, FleetBackupStatus, Outcome, readConnections, readFleetBackups,
   cancelSeed, dropReplicationSlot, finishRetire, joinFleet, provisionReplica, ProvisionBody, readJoinCode, readMaintenance, readMemory, readReplica, readReplication,
   readRestorePreview, readSwitch, removeReplica, ReplicationStatus, reseedCopy, restoreBackup, RestoreChoices, saveBackupConfig, setReplication,
-  laneCall, lanePath, LaneResult, rejoinCopy, removeMachineLogin, renewJoinCode, KeptAnswer, keptDelete, keptKeep, keptNewStart, keptPutBack,
+  laneCall, lanePath, LaneResult, RejoinBody, rejoinCopy, removeMachineLogin, renewJoinCode, KeptAnswer, keptDelete, keptKeep, keptNewStart, keptPutBack,
 } from './api';
 import {
   ActionRow, actionRows, boundOutcome, SeedCancelAnswer, boundReadFailure, DISABLE_QUESTION, disableOutcome, dropOutcome, dropQuestion, EnableForm, enableOutcome,
@@ -532,7 +532,7 @@ export class DatabaseScreen {
       const machine = form.opts.machine || 'the main';
       const joinCode = body.joinCode ?? '';
       this.ask(rejoinQuestion(machine, true), 'Y Rejoin', () => {
-        if (!this.refuseWhileChecking()) this.rejoin({ joinCode }, form);
+        if (!this.refuseWhileChecking()) this.rejoin({ joinCode }, form, 0);
       }, 'Cancelled: nothing was started.');
       return;
     }
@@ -708,11 +708,21 @@ export class DatabaseScreen {
     this.showCode(this.untilWhole(codes, shown));
   }
 
-  // rejoinFleet: one POST, recorded or with a pasted code. A lost answer is checked as a lost re-seed is: the
-  // route starts the same seed run (rejoinComposed).
-  private rejoin(body: { replaced: true } | { joinCode: string }, form: JoinForm | null): void {
+  // rejoinFleet: recorded or with a pasted code, one POST per round of questions. A lost answer is checked as a
+  // lost re-seed is: the route starts the same seed run (rejoinComposed).
+  private rejoin(body: RejoinBody, form: JoinForm | null, round: number): void {
     void this.act('Starting the rejoin.', true, async () => {
       const r = await rejoinCopy(this.client, this.botId, body);
+      const v = r.ok === true ? (r.value as CopyAnswer) : null;
+      if (v && v.success !== true && v.needsConfirm === true && round < PROVISION_ROUNDS) {
+        const q = provisionQuestion(v.error || '', v.confirmVolume, body, 'rejoin');
+        return {
+          ask: () => this.ask(q.lines, q.yes, () => {
+            if (!this.refuseWhileChecking()) this.rejoin(q.body, form, round + 1);
+          }, 'Cancelled: nothing was started.'),
+          lost: { ok: false, text: `Nothing was started: the manager asked to confirm after the Database screen was closed (${v.error || ''}).` },
+        };
+      }
       if (r.ok === null) this.followLost();
       const said = rejoinOutcome(r as Outcome<CopyAnswer>);
       if (said.ok === true && form) this.dropForm(form);
@@ -861,7 +871,7 @@ export class DatabaseScreen {
         return;
       }
       this.ask(rejoinQuestion(row.machine, false), 'Y Rejoin', () => {
-        if (!this.refuseWhileChecking()) this.rejoin({ replaced: true }, null);
+        if (!this.refuseWhileChecking()) this.rejoin({ replaced: true }, null, 0);
       }, 'Cancelled: nothing was started.');
       return;
     }

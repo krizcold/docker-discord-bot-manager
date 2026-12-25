@@ -85,6 +85,25 @@ describe('O4 the old main rejoins as a copy', () => {
     await switchTick(now + 31 * 60_000);
     expect(h.reseedCalls).toHaveLength(2);
   });
+  it('NM84: a question stands: the text names it and the action that asks it; every retry goes without a yes, and the line is logged once', async () => {
+    h.peer = writable(4);
+    h.reseed = { success: false, needsConfirm: true, confirmVolume: 'a-left', error: 'The replica volume a-left already exists' };
+    const lines: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((l) => { lines.push(String(l)); });
+    const warn = vi.spyOn(console, 'warn').mockImplementation((l) => { lines.push(String(l)); });
+    const text = 'Rejoining copy.example as a copy did not start, because it needs your yes: The replica volume a-left already exists. Press Rejoin as a copy to answer it. The manager does not start the rejoin by itself while the question stands.';
+    for (const m of [0, 31, 62]) await switchTick(now + m * 60_000);
+    const asked = lines.filter(l => l.includes('copy.example'));
+    expect(asked).toEqual([`[Switch] A: ${text}`]);
+    expect(stored('a').fleetDb.handover.rejoinError).toBe(text);
+    expect(switchView(stored('a')).lines).toContain(text);
+    expect(h.reseedCalls.map(c => ({ opts: c.opts, confirm: c.confirm }))).toEqual([0, 1, 2].map(() => ({ opts: {}, confirm: undefined })));
+    h.reseed = { success: false, error: 'the volume is busy' };
+    await switchTick(now + 93 * 60_000);
+    log.mockRestore();
+    warn.mockRestore();
+    expect(lines.filter(l => l.includes('copy.example'))).toEqual([`[Switch] A: ${text}`, '[Switch] A: Rejoining copy.example as a copy did not start: the volume is busy. The manager tries again in 30 minutes, or press Rejoin as a copy.']);
+  });
   it('J8: the operator Rejoin of a replaced main composes the code from replacedBy', async () => {
     writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), replacedBy: { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: null, at: 'x', cert: COPY_PEM } } }) });
     expect(await rejoinComposed('a')).toMatchObject({ success: true });

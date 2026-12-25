@@ -249,6 +249,27 @@ describe('NM45: Rejoin as a copy of a recorded push', () => {
     else expect(r.error).toMatch(error);
     expect(h.reseedCalls).toEqual([]);
   });
+  it('NM84: a question comes back as it is, and the yes goes on after the receiver is read again', async () => {
+    h.peer = answers('writable', 4);
+    h.reseed = { success: false, needsConfirm: true, confirmVolume: 'a-left', error: 'The replica volume a-left already exists' };
+    expect(await rejoinComposed('a')).toEqual(h.reseed);
+    h.reseed = { success: true, started: true };
+    h.events.length = 0;
+    expect(await rejoinComposed('a', { confirm: true, confirmVolume: 'a-left' })).toEqual({ success: true, started: true });
+    expect(h.events).toEqual(['mint:srv.example:smdb_join', `probe:srv.example:${ID}`, 'reseed']);
+    expect(h.reseedCalls).toEqual([{ code: JOIN_TEXT, opts: {} }, { code: JOIN_TEXT, opts: { confirmVolume: 'a-left' }, confirm: true }]);
+  });
+  it('NM84: a receiver that changed between the question and the yes: refused, no rebuild', async () => {
+    h.peer = answers('writable', 4);
+    h.reseed = { success: false, needsConfirm: true, confirmVolume: 'a-left', error: 'The replica volume a-left already exists' };
+    expect(await rejoinComposed('a')).toMatchObject({ needsConfirm: true });
+    h.peer = answers('writable', 4, false, false);
+    h.reseed = { success: true, started: true };
+    const r = await rejoinComposed('a', { confirm: true, confirmVolume: 'a-left' });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('it holds no record that this push finished there');
+    expect(h.reseedCalls).toHaveLength(1);
+  });
   it('a record without a code asks for one', async () => {
     withMark({ code: undefined });
     expect(await rejoinComposed('a')).toEqual({ success: false, error: 'No main is recorded to rejoin; paste its join code instead' });

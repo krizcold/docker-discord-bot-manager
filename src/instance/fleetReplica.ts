@@ -1788,7 +1788,21 @@ export async function reseedStalePrimary(
     fleetBackupGuards.releaseFleetBackupBusy(instance.id);
     return started;
   }
+  dropRejoinError(instance.id);
   return { success: true, started: true };
+}
+
+/** The hand-over's "did not rejoin" line, untrue once a rejoin started. The run goes on when it cannot be removed. */
+function dropRejoinError(botId: string): void {
+  const bot = containerManager.getBot(botId);
+  const handover = bot?.fleetDb?.handover;
+  if (!handover?.rejoinError) return;
+  const { rejoinError: _dropped, ...kept } = handover;
+  try {
+    containerManager.updateInstanceFleetDbSwitch(botId, { handover: kept });
+  } catch (err) {
+    console.warn(`[FleetReplica] ${bot!.displayName}: the rejoin started, but the Database screen still shows why the last one did not, because that line could not be removed (${errorText(err)})`);
+  }
 }
 
 /**

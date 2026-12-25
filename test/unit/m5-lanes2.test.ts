@@ -9,7 +9,7 @@ import {
   STOP_FIRST, switchFrame, TAKEN_OVER, UNCHECKED_Q, UNPLANNED_Q, VOLUME, VOLUME_QUESTION,
 } from './m5-fake';
 import {
-  bars, calls, closeAll, copyRoutes, db, END, ENTER, ESC, flat, mainLaneBot, mainRoutes, openDb, readWhole, RESEED_STALE, START, take, TAKEOVER, tick, toDb, V,
+  bars, calls, closeAll, copyRoutes, db, END, ENTER, ESC, flat, held, mainLaneBot, mainRoutes, openDb, readWhole, RESEED_STALE, START, take, TAKEOVER, tick, toDb, V,
 } from './m5-lanekit';
 
 vi.setConfig({ testTimeout: 40_000 });
@@ -218,6 +218,80 @@ describe('m5 Rejoin as a copy', () => {
     expect(v.session.codeFocus).toBeNull();
     expect(calls(f, 'POST', RESEED_STALE)).toHaveLength(2);
     noCodeAnywhere(v);
+  });
+
+  const recordedBot = () => mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } });
+
+  it('NM84, recorded: each question is shown, another key starts nothing, and each Y sends what was asked', async () => {
+    const answers: Reply[] = [staleVolume(), staleVolume(), staleSameHost(), rejoinStarted()];
+    const f = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, () => answers.shift()!);
+    const v = await toDb(f);
+    await take(v, 'Rejoin as a copy');
+    await v.until('Y Rejoin');
+    await v.press('y');
+    await v.until(`${VOLUME_QUESTION} Clear ${VOLUME} and rejoin?`);
+    await v.press('n');
+    await v.until('Cancelled: nothing was started.');
+    expect(calls(f, 'POST', RESEED_STALE)).toHaveLength(1);
+    await take(v, 'Rejoin as a copy');
+    await v.until('Y Rejoin');
+    await v.press('y');
+    await v.until('Y Clear and rejoin');
+    await v.press('y');
+    await v.until(`${SAME_HOST} Rejoin it here anyway?`);
+    await v.press('y');
+    await v.until('Rejoining as a copy; the Database screen shows its progress');
+    expect(calls(f, 'POST', RESEED_STALE).map((c) => c.body)).toEqual([
+      { replaced: true }, { replaced: true }, { replaced: true, confirmVolume: VOLUME }, { replaced: true, confirmVolume: VOLUME, confirm: true },
+    ]);
+  });
+
+  it('NM84: after three rounds the answer is shown and nothing more is asked', async () => {
+    const f = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, () => staleSameHost());
+    const v = await toDb(f);
+    await take(v, 'Rejoin as a copy');
+    await v.until('Y Rejoin');
+    await v.press('y');
+    for (let round = 1; round <= 3; round++) {
+      await v.untilFn(() => calls(f, 'POST', RESEED_STALE).length === round && db(v).confirm !== null);
+      await v.press('y');
+    }
+    await v.untilFn(() => calls(f, 'POST', RESEED_STALE).length === 4 && !db(v).busy);
+    await v.until(SAME_HOST);
+    expect(db(v).confirm).toBeNull();
+  });
+
+  it('NM84, a pasted code: the question keeps the code, and Y sends it again with the yes', async () => {
+    const answers: Reply[] = [staleVolume(), rejoinStarted()];
+    const f = mainRoutes({ bot: mainLaneBot({ mainConflict: { machine: 'yundera' } }) }).on('POST', RESEED_STALE, () => answers.shift()!);
+    const v = await toDb(f);
+    await take(v, 'Rejoin as a copy');
+    await v.until("Paste yundera's join code");
+    await paste(v);
+    await v.until('Y Rejoin');
+    await v.press('y');
+    await v.until(`Clear ${VOLUME} and rejoin?`);
+    expect(db(v).joinForm?.code.text).toBe(JOIN_CODE);
+    await v.press('y');
+    await v.until('Rejoining as a copy; the Database screen shows its progress');
+    expect(calls(f, 'POST', RESEED_STALE).map((c) => c.body)).toEqual([{ joinCode: JOIN_CODE }, { joinCode: JOIN_CODE, confirmVolume: VOLUME }]);
+    expect(db(v).joinForm).toBeNull();
+    noCodeAnywhere(v);
+  });
+
+  it('NM84: a question that lands after the screen closed is not asked, and the bot screen says nothing was started', async () => {
+    const q = held();
+    const f = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, q.answer);
+    const v = await toDb(f);
+    await take(v, 'Rejoin as a copy');
+    await v.until('Y Rejoin');
+    await v.press('y');
+    await v.until('Starting the rejoin.');
+    await v.press(ESC);
+    await v.until('Name mybot');
+    q.release(staleVolume());
+    await v.until(`mybot: Nothing was started: the manager asked to confirm after the Database screen was closed (${VOLUME_QUESTION}).`);
+    expect(calls(f, 'POST', RESEED_STALE)).toHaveLength(1);
   });
 });
 

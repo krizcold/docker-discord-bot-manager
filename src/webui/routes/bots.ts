@@ -2136,7 +2136,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }
       const { joinCode, publicHost, hostPort, confirm, confirmVolume, replaced } = (req.body ?? {}) as { joinCode?: string; publicHost?: string; hostPort?: number; confirm?: boolean; confirmVolume?: string; replaced?: boolean };
       if (replaced === true && (typeof joinCode !== 'string' || !joinCode.trim())) {
-        res.json(await fleetSwitch.rejoinComposed(bot.id));
+        res.json(await fleetSwitch.rejoinComposed(bot.id, { confirm: confirm === true, confirmVolume: typeof confirmVolume === 'string' ? confirmVolume : undefined }));
         return;
       }
       if (typeof joinCode !== 'string' || !joinCode.trim()) {

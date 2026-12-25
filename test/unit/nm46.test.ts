@@ -20,6 +20,8 @@ const h = vi.hoisted(() => {
     onState: null as ((file: string) => import('../../src/config/storeFile').StoreFileState | null) | null,
     snapshots: [] as Array<{ reg: string; env: string }>,
     modeFail: '',
+    /** The one volume docker says exists. */
+    leftVolume: '',
     /** The real start lane runs; only docker's compose up and the check after it are faked. */
     copyMute: false, realStart: false, ups: [] as Array<{ compose: string; dotenv: string }>,
   };
@@ -82,6 +84,7 @@ vi.mock('child_process', async (importOriginal) => {
   const execFileSync = (cmd: string, args: string[]) => {
     h.sync.push(args);
     if (cmd !== 'docker') return '';
+    if (args[0] === 'volume' && args[1] === 'inspect' && args[2] === h.leftVolume) return '[]';
     if (args[0] === 'volume' && args[1] === 'inspect') throw Object.assign(new Error('x'), { stderr: 'Error: No such volume' });
     return '';
   };
@@ -145,7 +148,7 @@ import * as envManager from '../../src/env/manager';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import { certSource, COPY_WAIT, joinFleet, readCopyFactsWhenUp, startOwedCopy } from '../../src/instance/fleetJoin';
 import { joinView, runFleetCopyTick } from '../../src/instance/fleetCopyWatch';
-import { rejoinComposed, resetSwitchState, switchTick, takeOverMain } from '../../src/instance/fleetSwitch';
+import { rejoinComposed, resetSwitchState, switchTick, switchView, takeOverMain } from '../../src/instance/fleetSwitch';
 import { MAINTENANCE_TIMING, readKind, resetMaintenanceState, runMaintenanceOrder } from '../../src/instance/maintenance';
 import { runMigration } from '../../src/instance/migrate';
 import { admitNewStart, putBack } from '../../src/instance/keptData';
@@ -268,7 +271,7 @@ beforeEach(() => {
   resetMaintenanceState();
   releaseFleetBackupBusy(ID);
   certSource.fetch = fixtureCert;
-  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, onState: null, modeFail: '', copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
+  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, onState: null, modeFail: '', leftVolume: '', copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
   for (const list of [h.starts, h.execs, h.sync, h.snapshots, h.ups]) list.length = 0;
   Object.assign(COPY_WAIT, { ms: 30, pauseMs: 5 });
   Object.assign(MAINTENANCE_TIMING, { hookWaitMs: 20, hookWaitPauseMs: 1, hookWaitTryMs: 10, sessionPauseMs: 0 });
@@ -297,6 +300,57 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
 
   it('the automatic rejoin of a hand-over', async () => {
     await switchTick(Date.now());
+    await settled();
+    expectJoined();
+  });
+
+  it('NM84: the automatic rejoin starts nothing while a volume asks; Rejoin as a copy asks the same and its yes starts it', async () => {
+    h.leftVolume = 'a-fleet-postgres-replica-data';
+    await switchTick(Date.now());
+    expect(containerManager.isBotBusy(ID)).toBeNull();
+    expect(bot().fleetDbReplicaSeed).toBeUndefined();
+    expect(bot().fleetDb?.volume).toBe('a-fleet-postgres-data');
+    const asked = await rejoinComposed(ID);
+    expect(asked).toMatchObject({ success: false, needsConfirm: true, confirmVolume: h.leftVolume });
+    const text = `Rejoining yundera as a copy did not start, because it needs your yes: ${asked.error}. Press Rejoin as a copy to answer it. The manager does not start the rejoin by itself while the question stands.`;
+    expect(switchView(bot()).lines).toContain(text);
+    expect(await rejoinComposed(ID, { confirmVolume: h.leftVolume })).toEqual({ success: true, started: true });
+    expect(bot().fleetDb?.handover?.machine).toBe('yundera');
+    expect(switchView(bot()).lines).not.toContain(text);
+    await settled();
+    expectJoined();
+  });
+
+  it.each([
+    { name: 'Rejoin as a copy of the recorded main', start: () => rejoinComposed(ID, { confirmVolume: h.leftVolume }) },
+    { name: 'Rejoin as a copy with a pasted code', start: () => fleetReplica.reseedStalePrimary(bot(), fakeJoinCode(), 'old.invalid', 15433, true, { confirmVolume: h.leftVolume }) },
+    { name: 'the automatic retry once the volume is gone', start: () => { h.leftVolume = ''; return switchTick(Date.now() + 31 * 60_000); } },
+  ])('NM84: $name drops the line that said why the rejoin did not start, and keeps the rest of the hand-over', async ({ start }) => {
+    h.leftVolume = 'a-fleet-postgres-replica-data';
+    await switchTick(Date.now());
+    const { rejoinError, ...rest } = rawReg().fleetDb.handover;
+    expect(rejoinError).toContain('needs your yes');
+    await start();
+    await settled();
+    expectJoined();
+    const last = h.snapshots.map(s => JSON.parse(s.reg).instances[ID]).filter(i => i.fleetDb).pop();
+    expect(last.fleetDb.handover).toEqual(rest);
+  });
+
+  it('NM84: a rejoin whose line cannot be removed still runs, and the log says so', async () => {
+    h.leftVolume = 'a-fleet-postgres-replica-data';
+    await switchTick(Date.now());
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    h.onWrite = (f, d) => {
+      const i = f.endsWith('instances.json') ? JSON.parse(d).instances[ID] : null;
+      if (i?.fleetDbReplicaSeed && i.fleetDb && !i.fleetDb.handover.rejoinError) throw new Error('ENOSPC');
+    };
+    const r = await rejoinComposed(ID, { confirmVolume: h.leftVolume });
+    h.onWrite = null;
+    const lines = warn.mock.calls.map(c => c[0]);
+    warn.mockRestore();
+    expect(r).toEqual({ success: true, started: true });
+    expect(lines).toContain('[FleetReplica] Contabo: the rejoin started, but the Database screen still shows why the last one did not, because that line could not be removed (ENOSPC)');
     await settled();
     expectJoined();
   });

@@ -13,6 +13,8 @@ const h = vi.hoisted(() => {
     events: [] as string[],
     volumes: new Map<string, 'exists' | 'absent' | 'unknown'>(),
     onRetire: null as null | (() => void),
+    /** The certificate a main on this machine shows. */
+    mainPem: '',
   };
 });
 
@@ -69,6 +71,7 @@ vi.mock('child_process', async (importOriginal) => {
       return cb(new Error('fail'), '', state === 'absent' ? 'Error: No such volume' : 'Cannot connect to the Docker daemon');
     }
     if (args[0] === 'inspect') return cb(null, 'true\n', '');
+    if (args[0] === 'exec' && args[2] === 'cat' && sql.endsWith('/server.crt')) return cb(null, h.mainPem, '');
     if (sql.includes('ALTER SYSTEM SET default_transaction_read_only = on')) { h.events.push('fence'); return cb(null, '0\n', ''); }
     if (sql.includes('ALTER SYSTEM RESET')) { h.events.push('lift'); return cb(null, '', ''); }
     if (sql.includes('SHOW default_transaction_read_only')) return cb(null, 'off\n', '');
@@ -117,7 +120,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import { reseedStalePrimary } from '../../src/instance/fleetReplica';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { certSource } from '../../src/instance/fleetJoin';
-import { codeFor, fixtureCert } from './join-fake';
+import { codeFor, FIXTURE_PEM, fixtureCert } from './join-fake';
 
 beforeEach(() => { certSource.fetch = fixtureCert; });
 
@@ -250,6 +253,56 @@ describe('B15-1r: the stale-primary re-seed asks before it clears an existing re
     expect(asked.body).toMatchObject({ success: false, needsConfirm: true, confirmVolume: REPLICA_VOL });
     const ran = await call('/:id/fleet-reseed', { params: { id: 'a' }, body: { ...body, confirmVolume: REPLICA_VOL } });
     expect(ran.body).toMatchObject({ success: true, started: true });
+    await settled();
+    expect(h.events).toContain('wipe');
+  });
+});
+
+describe('NM84: Rejoin as a copy of the recorded main asks, and takes the yes for what it asked', () => {
+  const at = { machine: 'primary.invalid', host: 'primary.invalid', port: 5433, generation: 5, at: '2026-12-01T00:00:00.000Z' };
+  const replaced = {
+    ...primary, replication: { publicHost: 'standby.invalid', hostPort: 5440 }, replacedBy: { ...at, own: 4, since: null, cert: FIXTURE_PEM }, formerMain: { ...at, slot: 'slot_c', code: codeFor(DSN) },
+  };
+  const rejoin = async (yes: Record<string, unknown> = {}) => (await call('/:id/fleet-reseed', { params: { id: 'a' }, body: { replaced: true, ...yes } })).body;
+  const untouched = async () => {
+    await new Promise(r => setTimeout(r, 60));
+    expect(h.events).toEqual([]);
+    expect(bot().fleetDbReplicaSeed).toBeUndefined();
+    expect(bot().fleetDb).toMatchObject(replaced);
+  };
+
+  it('the left volume: asked with nothing touched, and the yes for it starts the seed that clears it', async () => {
+    writeRegistry({ fleetDb: replaced });
+    h.volumes.set(REPLICA_VOL, 'exists');
+    const asked = await rejoin();
+    expect(asked).toMatchObject({ success: false, needsConfirm: true, confirmVolume: REPLICA_VOL });
+    expect(asked.error).toMatch(/bota-fleet-postgres-replica-data already exists/);
+    await untouched();
+    expect(await rejoin({ confirmVolume: REPLICA_VOL })).toEqual({ success: true, started: true });
+    await settled();
+    expect(h.events.filter(e => ['dump', 'retire', 'wipe'].includes(e))).toEqual(['dump', 'retire', 'wipe']);
+  });
+
+  it.each([['another volume', { confirmVolume: 'other-volume' }], ['a yes that names no volume', { confirm: true }], ['a value that is no name', { confirmVolume: 4 }]])('%s: asked again, nothing touched', async (_n, yes) => {
+    writeRegistry({ fleetDb: replaced });
+    h.volumes.set(REPLICA_VOL, 'exists');
+    expect(await rejoin(yes)).toMatchObject({ success: false, needsConfirm: true, confirmVolume: REPLICA_VOL });
+    await untouched();
+  });
+
+  it('the main on this machine: asked, then the volume, and only both yeses start the seed', async () => {
+    const main = { b: { id: 'b', displayName: 'Bot B', sanitizedName: 'botb', status: 'stopped', fleetDb: { containerName: 'b-pg', user: 'app', db: 'app', volume: 'b-pgdata', replication: { publicHost: 'primary.invalid', hostPort: 5433 } } } };
+    h.mainPem = FIXTURE_PEM;
+    writeRegistry({ fleetDb: replaced }, main);
+    h.volumes.set(REPLICA_VOL, 'exists');
+    for (const yes of [{}, { confirm: 'yes' }, { confirmVolume: REPLICA_VOL }]) {
+      const asked = await rejoin(yes);
+      expect(asked).toMatchObject({ success: false, needsConfirm: true, error: expect.stringContaining('That primary ("Bot B") lives on THIS machine') });
+      expect(asked.confirmVolume).toBeUndefined();
+    }
+    expect(await rejoin({ confirm: true })).toMatchObject({ success: false, needsConfirm: true, confirmVolume: REPLICA_VOL });
+    await untouched();
+    expect(await rejoin({ confirm: true, confirmVolume: REPLICA_VOL })).toEqual({ success: true, started: true });
     await settled();
     expect(h.events).toContain('wipe');
   });

@@ -1723,9 +1723,11 @@ export async function laneCall(
 }
 
 /** POST /api/bots/:id/fleet-reseed: `{replaced: true}` answers rejoinComposed; a code goes to reseedStalePrimary. No time limit. */
-export function rejoinCopy(client: Client, botId: string, body: { replaced: true } | ProvisionBody): Promise<Outcome<Body>> {
+export function rejoinCopy(client: Client, botId: string, body: RejoinBody): Promise<Outcome<Body>> {
   return call(client, 'POST', `/api/bots/${botId}/fleet-reseed`, body);
 }
+
+export type RejoinBody = { replaced: true; confirm?: boolean; confirmVolume?: string } | ProvisionBody;
 
 /** POST /api/bots/:id/fleet-replication: enable or update with a host, or disable; no time limit. */
 export function setReplication(

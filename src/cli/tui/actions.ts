@@ -1,4 +1,4 @@
-import { Bot, LaneResult, laneName, Outcome, ProvisionBody, ReplicaStatus, ReplicationStatus, SwitchAnswer } from './api';
+import { Bot, LaneResult, laneName, Outcome, ProvisionBody, RejoinBody, ReplicaStatus, ReplicationStatus, SwitchAnswer } from './api';
 import { CodeField } from './codes';
 import { DbLayout, keptDoing, keptOpName, keptSetDate, keptStartShown, loginWho } from './dbtext';
 import { editField, Field, field, FieldKey, showField } from './field';
@@ -430,8 +430,8 @@ export const addQuestion = (name: string, coded: boolean) => [
   `${coded ? 'The manager joins the main in the pasted join code first. ' : ''}The copy then seeds in the background: it copies the whole database from the main, and its phase shows in the copy's lines here.`,
 ];
 
-/** postProvision: the question for one round and the body that confirms it; `verb` is 'provision' or 're-seed'. */
-export function provisionQuestion(error: string, confirmVolume: string | undefined, body: ProvisionBody, verb = 'provision'): { lines: string[]; yes: string; body: ProvisionBody } {
+/** postProvision: the question for one round and the body that confirms it; `verb` is 'provision', 're-seed' or 'rejoin'. */
+export function provisionQuestion<B extends RejoinBody>(error: string, confirmVolume: string | undefined, body: B, verb = 'provision'): { lines: string[]; yes: string; body: B } {
   const Verb = `${verb.charAt(0).toUpperCase()}${verb.slice(1)}`;
   if (confirmVolume) return { lines: [error, `Clear ${confirmVolume} and ${verb}?`], yes: `Y Clear and ${verb}`, body: { ...body, confirmVolume } };
   return { lines: [error, `${Verb} it here anyway?`], yes: `Y ${Verb}`, body: { ...body, confirm: true } };

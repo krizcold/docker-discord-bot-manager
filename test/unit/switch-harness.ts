@@ -35,14 +35,15 @@ export interface Harness {
   /** Why a stopped copy of a half state did not start; null when it runs. */
   owedCopy: string | null;
   adopt: { success: boolean; error?: string; alone?: boolean; flipped?: boolean } | null;
-  reseed: { success: boolean; error?: string; started?: boolean };
+  reseed: { success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string };
   hook: (action: string, body: unknown) => { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown };
   dump: { success: boolean; file?: string; error?: string };
   /** fleetBackup.readArchiveCounts: what the count of an uploaded file answers. */
   archiveCounts: { ok: true; counts: Record<string, number> } | { ok: false; error: string };
   notified: Array<{ text: string; key?: string }>;
   hookCalls: Array<{ action: string; body: unknown }>;
-  reseedCalls: Array<{ code: string; opts: unknown }>;
+  /** confirm is there only when the call carried a yes. */
+  reseedCalls: Array<{ code: string; opts: unknown; confirm?: true }>;
   adoptCalls: Array<{ opts: unknown }>;
   failSwitchWrite: string | null;
   failTakeoverWrite: string | null;
@@ -235,8 +236,8 @@ export function fleetReplicaMock(real: typeof import('../../src/instance/fleetRe
       const r = cm.adoptFleetDbReplicaAsPrimary(inst.id, repl as any, opts.restoreNotice, opts.formerMain);
       return r.success ? { success: true, restartRequired: true, flipped: true, ...(opts.alone ? { alone: true } : {}) } : r;
     },
-    reseedStalePrimary: (_inst: unknown, code: string, _h?: string, _p?: number, _c?: boolean, opts: unknown = {}) => {
-      h.reseedCalls.push({ code, opts });
+    reseedStalePrimary: (_inst: unknown, code: string, _h?: string, _p?: number, confirm?: boolean, opts: unknown = {}) => {
+      h.reseedCalls.push({ code, opts, ...(confirm ? { confirm: true as const } : {}) });
       h.events.push('reseed');
       return h.reseed;
     },

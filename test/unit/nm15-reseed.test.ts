@@ -7,14 +7,14 @@ const r = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm15-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, calls: [] as unknown[][] };
+  return { dir, calls: [] as unknown[][], yes: [] as unknown[] };
 });
 
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => undefined }));
 vi.mock('../../src/casaos/detector', () => ({ getDeploymentMode: async () => 'docker' }));
 vi.mock('../../src/instance/fleetSwitch', async (o) => ({
   ...(await o<typeof import('../../src/instance/fleetSwitch')>()),
-  rejoinComposed: (id: string) => { r.calls.push(['rejoin', id]); return { success: true, rejoined: true }; },
+  rejoinComposed: (id: string, opts: unknown) => { r.calls.push(['rejoin', id]); r.yes.push(opts); return { success: true, rejoined: true }; },
 }));
 vi.mock('../../src/instance/fleetReplica', async (o) => ({
   ...(await o<typeof import('../../src/instance/fleetReplica')>()),
@@ -46,7 +46,7 @@ const seed = (fleetDb?: Record<string, unknown>) => {
 const refused = { status: 200, body: { success: false, error: 'Replication is not enabled on this database, so it cannot rejoin as a copy from a join code; enable it in the Replication section first; nothing was changed' } };
 const reseeded = { status: 200, body: { success: true, reseeded: true } };
 
-beforeEach(() => { r.calls = []; });
+beforeEach(() => { r.calls = []; r.yes = []; });
 afterAll(() => fs.rmSync(r.dir, { recursive: true, force: true }));
 
 describe('NM15: fleet-reseed with replication off', () => {
@@ -88,5 +88,11 @@ describe('NM15: fleet-reseed with replication off', () => {
     seed({});
     expect(await post({ replaced: true })).toEqual({ status: 200, body: { success: true, rejoined: true } });
     expect(r.calls).toEqual([['rejoin', 'a']]);
+  });
+  it('NM84: replaced passes the yes on, and only a true and a string count as one', async () => {
+    seed({});
+    await post({ replaced: true, confirm: true, confirmVolume: 'v-left' });
+    await post({ replaced: true, confirm: 'yes', confirmVolume: 4 });
+    expect(r.yes).toEqual([{ confirm: true, confirmVolume: 'v-left' }, { confirm: false, confirmVolume: undefined }]);
   });
 });

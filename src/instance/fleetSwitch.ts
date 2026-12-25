@@ -2608,20 +2608,26 @@ async function rejoinNow(inst: InstanceConfig, h: FleetDbHandover, now: number):
   const machine = h.machine || h.host || 'the main';
   const composed = composeJoinCode(inst, { host: h.host!, port: h.port!, cert: h.cert!, machine });
   if (!composed.ok) return { success: false, error: composed.error };
-  console.log(`[Switch] ${inst.displayName}: ${machine} is the main now (generation ${h.generation}); rebuilding this machine's database as its copy after a dump of it`);
   const repl = inst.fleetDb?.replication;
   const r = await fleetReplica.reseedStalePrimary(inst, composed.text, repl?.publicHost, repl?.hostPort, false);
-  if (!r.success) {
-    saveSwitch(inst.id, { handover: { ...h, rejoinTriedAt: now, rejoinError: `Rejoining ${machine} as a copy did not start: ${r.error}. The manager tries again in 30 minutes, or press Rejoin as a copy.` } });
+  if (r.success) {
+    console.log(`[Switch] ${inst.displayName}: ${machine} is the main now (generation ${h.generation}); rebuilding this machine's database as its copy after a dump of it`);
+    return r;
   }
+  const rejoinError = r.needsConfirm
+    ? `Rejoining ${machine} as a copy did not start, because it needs your yes: ${r.error}. Press Rejoin as a copy to answer it. The manager does not start the rejoin by itself while the question stands.`
+    : `Rejoining ${machine} as a copy did not start: ${r.error}. The manager tries again in 30 minutes, or press Rejoin as a copy.`;
+  if (h.rejoinError !== rejoinError) console.warn(`[Switch] ${inst.displayName}: ${rejoinError}`);
+  saveSwitch(inst.id, { handover: { ...h, rejoinTriedAt: now, rejoinError } });
   return r;
 }
 
 /**
  * The operator's Rejoin of a replaced main or a handed-over one, with the code composed from the recorded target; after
- * a push, with the code its record keeps, and only while the receiver answers as a main that holds the push.
+ * a push, with the code its record keeps, and only while the receiver answers as a main that holds the push. A question
+ * of the re-seed is answered as it comes; `opts` carries the operator's yes to it.
  */
-export async function rejoinComposed(botId: string): Promise<{ success: boolean; error?: string; started?: boolean }> {
+export async function rejoinComposed(botId: string, opts: { confirm?: boolean; confirmVolume?: string } = {}): Promise<{ success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string }> {
   const inst = containerManager.getBot(botId);
   if (!inst?.fleetDb) return { success: false, error: 'This instance holds no main database to rebuild' };
   const h = inst.fleetDb.handover;
@@ -2642,7 +2648,7 @@ export async function rejoinComposed(botId: string): Promise<{ success: boolean;
     if (!read.success) return { success: false, error: read.text };
     const fresh = containerManager.getBot(botId);
     if (!fresh?.fleetDb?.handover || fresh.fleetDb.handover.at !== h.at) return { success: false, error: `The record of the push to ${machine} changed while the manager read that machine, ${untouched}` };
-    return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, false);
+    return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, opts.confirm === true, { confirmVolume: opts.confirmVolume });
   }
   const t = inst.fleetDb.replacedBy ?? inst.fleetDb.mainConflict ?? (inst.fleetDb.handover?.mode === 'stream' ? inst.fleetDb.handover : null);
   if (!t || !t.host || !t.port || !t.cert) {
@@ -2657,7 +2663,7 @@ export async function rejoinComposed(botId: string): Promise<{ success: boolean;
     return { success: false, error };
   }
   const repl = inst.fleetDb.replication;
-  return await fleetReplica.reseedStalePrimary(inst, composed.text, repl?.publicHost, repl?.hostPort, false);
+  return await fleetReplica.reseedStalePrimary(inst, composed.text, repl?.publicHost, repl?.hostPort, opts.confirm === true, { confirmVolume: opts.confirmVolume });
 }
 
 /** N-f: the restore record's pending flag cleared on a main that holds no notice and no read-only layer. */

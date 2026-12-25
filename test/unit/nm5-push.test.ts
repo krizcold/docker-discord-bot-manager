@@ -29,6 +29,8 @@ import { encodeMoveCode } from '../../src/config/joinCode';
 import { push } from '../../src/instance/fleetMove';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as containerManager from '../../src/docker/containerManager';
+import * as fleetReplica from '../../src/instance/fleetReplica';
+import { resetSwitchState, switchTick, switchView } from '../../src/instance/fleetSwitch';
 import { orderPlan } from '../../src/instance/maintenance';
 import { fake, fakeJoin, freshDb, h, mainFixture, registryFile, resetHarness, stored, writeRegistry } from './switch-harness';
 
@@ -165,10 +167,101 @@ describe('O6 Push', () => {
     const r = await push('a', CODE);
     expect(r.text.endsWith(' The bot here did not stop (compose stop timed out); stop it, then press Rejoin as a copy.')).toBe(true);
     expect(h.events).not.toContain('reseed');
+    expect(stored('a').fleetDb.handover).toMatchObject({ phase: 'done', rejoinOwed: true });
   });
-  it('P17: the rejoin refuses: S-PUSH + MV-REJOIN', async () => {
+  const REFUSED = 'Rejoining win.example as a copy did not start: the safety dump folder is full. The manager tries again in 30 minutes, or press Rejoin as a copy.';
+  it('P17, NM85: the rejoin refuses: the reply, the record and the Database screen say why and that the manager tries again', async () => {
     h.reseed = { success: false, error: 'the safety dump folder is full' };
-    expect((await push('a', CODE)).text.endsWith(' Rejoining as a copy did not start: the safety dump folder is full; press Rejoin as a copy.')).toBe(true);
+    const before = Date.now();
+    expect((await push('a', CODE)).text.endsWith(` Once this machine serves as a copy, choose Running on the State screen to start the bot here. ${REFUSED}`)).toBe(true);
+    const mark = stored('a').fleetDb.handover;
+    expect(mark).toMatchObject({ mode: 'push', phase: 'done', pushId: PUSH_ID, generation: 4, rejoinError: REFUSED });
+    expect(mark.rejoinTriedAt).toBeGreaterThanOrEqual(before);
+    expect(mark.rejoinTriedAt).toBeLessThanOrEqual(Date.now());
+    expect(switchView(containerManager.getBot('a')!).lines).toEqual(['A move is recorded: a push to win.example.', REFUSED]);
+  });
+  it('NM85: a rebuild that throws is a failure to start, and the push stays finished in the reply', async () => {
+    const spy = vi.spyOn(fleetReplica, 'reseedStalePrimary').mockRejectedValue(new Error('EMFILE'));
+    try {
+      const r = await push('a', CODE);
+      expect(r.success).toBe(true);
+      expect(r.text.startsWith('The database was pushed to win.example and checked')).toBe(true);
+      expect(stored('a').fleetDb.handover.rejoinError).toBe('Rejoining win.example as a copy did not start: EMFILE. The manager tries again in 30 minutes, or press Rejoin as a copy.');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it('NM85: a failure that cannot be saved promises no further try', async () => {
+    h.reseed = { success: false, error: 'the safety dump folder is full' };
+    const inner = fleetReplica.reseedStalePrimary;
+    const spy = vi.spyOn(fleetReplica, 'reseedStalePrimary').mockImplementation(((...a: Parameters<typeof inner>) => { h.failSwitchWrite = 'disk full'; return inner(...a); }) as typeof inner);
+    try {
+      expect((await push('a', CODE)).text.endsWith(' Rejoining as a copy did not start: the safety dump folder is full; press Rejoin as a copy.')).toBe(true);
+      expect(stored('a').fleetDb.handover.rejoinError).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it('NM85: a rebuild that another press started meanwhile is not recorded as one that did not start', async () => {
+    const spy = vi.spyOn(fleetReplica, 'reseedStalePrimary').mockImplementation(async () => {
+      containerManager.updateInstanceFleetDbReplicaSeed('a', { purpose: 'reseed-stale-primary', phase: 'preparing', startedAt: 1, updatedAt: 1, primaryHost: 'win.example', primaryPort: 5440, slot: 's' });
+      return { success: false, error: 'Provisioning is already running' };
+    });
+    try {
+      await push('a', CODE);
+      expect(stored('a').fleetDb.handover.phase).toBe('done');
+      expect(stored('a').fleetDb.handover.rejoinError).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it('NM85: the rebuild the push did not start is started by the switch check 30 minutes later, after it read the receiver', async () => {
+    h.reseed = { success: false, error: 'the safety dump folder is full' };
+    await push('a', CODE);
+    const at = stored('a').fleetDb.handover.rejoinTriedAt;
+    h.reseed = { success: true, started: true };
+    h.sidecar['a-pg'] = false;
+    h.reseedCalls.length = 0;
+    h.events.length = 0;
+    h.peer = () => ({ kind: 'writable', systemId: '9009', timeline: 1, gen: { generation: 4, machine: 'win.example', since: null }, receiveMark: false, received: true }) as any;
+    resetSwitchState();
+    await switchTick(at + 30 * 60_000 - 1);
+    expect(h.events).toEqual([]);
+    await switchTick(at + 30 * 60_000);
+    expect(h.events).toEqual(['mint:win.example:replicator', `probe:win.example:${PUSH_ID}`, 'reseed']);
+    expect(h.reseedCalls[0].opts).toEqual({});
+  });
+  it('NM85: the manager stops after the push is recorded as finished and before the rebuild: the restarted manager shows it and starts it', async () => {
+    let atCrash: Buffer | null = null;
+    const run = fake.run!;
+    fake.run = (args, env, input) => {
+      if (!atCrash && args.includes('a-fleet-move-last')) atCrash = fs.readFileSync(registryFile());
+      return run(args, env, input);
+    };
+    await push('a', CODE);
+    fs.writeFileSync(registryFile(), atCrash!);
+    const mark = stored('a').fleetDb.handover;
+    expect(mark).toMatchObject({ phase: 'done', rejoinOwed: true });
+    expect(mark.rejoinError).toBeUndefined();
+    expect(switchView(containerManager.getBot('a')!).lines[1]).toMatch(/^The rebuild of this machine as a copy of win\.example has not started\. /);
+    h.sidecar['a-pg'] = false;
+    h.reseedCalls.length = 0;
+    h.events.length = 0;
+    h.peer = () => ({ kind: 'writable', systemId: '9009', timeline: 1, gen: { generation: 4, machine: 'win.example', since: null }, receiveMark: false, received: true }) as any;
+    resetSwitchState();
+    await switchTick(mark.rejoinTriedAt + 30 * 60_000 - 1);
+    expect(h.events).toEqual([]);
+    await switchTick(mark.rejoinTriedAt + 30 * 60_000);
+    expect(h.events).toEqual(['mint:win.example:replicator', `probe:win.example:${PUSH_ID}`, 'reseed']);
+  });
+  it('NM85: a new push to the same address takes the error of the earlier rebuild away', async () => {
+    writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), handover: { ...PUSH_MARK, phase: 'done', rejoinError: REFUSED, rejoinTriedAt: 1 } } }) });
+    answers.commit = { code: 1, stdout: '', stderr: 'ERROR:  could not serialize access' };
+    await push('a', CODE);
+    const mark = stored('a').fleetDb.handover;
+    expect(mark.phase).toBe('pushing');
+    expect(mark).not.toHaveProperty('rejoinError');
+    expect(mark).not.toHaveProperty('rejoinTriedAt');
   });
   it('NM83: the rejoin refusal is logged', async () => {
     h.reseed = { success: false, error: 'the safety dump folder is full' };

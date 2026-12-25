@@ -1829,20 +1829,20 @@ export async function reseedStalePrimary(
     fleetBackupGuards.releaseFleetBackupBusy(instance.id);
     return started;
   }
-  dropRejoinError(instance.id);
+  clearRejoinError(instance.id);
   return { success: true, started: true };
 }
 
-/** The hand-over's "did not rejoin" line, untrue once a rejoin started. The run goes on when it cannot be removed. */
-function dropRejoinError(botId: string): void {
+/** A rebuild that runs ends the mark that one is owed and the recorded reason why an earlier one did not start; it goes on when they cannot be removed. */
+function clearRejoinError(botId: string): void {
   const bot = containerManager.getBot(botId);
   const handover = bot?.fleetDb?.handover;
-  if (!handover?.rejoinError) return;
-  const { rejoinError: _dropped, ...kept } = handover;
+  if (!handover?.rejoinError && !handover?.rejoinOwed) return;
+  const { rejoinError: _ended, rejoinOwed: _started, ...kept } = handover;
   try {
     containerManager.updateInstanceFleetDbSwitch(botId, { handover: kept });
   } catch (err) {
-    console.warn(`[FleetReplica] ${bot!.displayName}: the rejoin started, but the Database screen still shows why the last one did not, because that line could not be removed (${errorText(err)})`);
+    console.warn(`[Switch] ${bot!.displayName}: the rebuild as a copy started, but the record that it had not started could not be removed (${errorText(err)})`);
   }
 }
 

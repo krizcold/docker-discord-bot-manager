@@ -30,8 +30,8 @@ import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { push } from '../../src/instance/fleetMove';
 import { metaTransactionSql } from '../../src/instance/fleetBackup';
 import { ensureGenerationSql, GENERATION_SCHEMA_SQL, raiseSql, SAVE_ORDER_DDL } from '../../src/instance/switchSql';
-import { cancelHandOver, PUSH_STEPS, rejoinComposed, switchView } from '../../src/instance/fleetSwitch';
-import { fake, fakeJoin, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
+import { cancelHandOver, PUSH_STEPS, rejoinComposed, resetSwitchState, switchTick, switchView } from '../../src/instance/fleetSwitch';
+import { COPY_PEM, fake, fakeJoin, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
 
 const FILE = 'pre-push-2026-10-28T12-00-00-000Z.dump';
 const JOIN = fakeJoin({ host: 'srv.example', port: 5440, machine: 'srv', db: 'app', repl: { user: 'smdb_join', password: 'joinpw' }, app: { user: 'app', password: 'apppw' } });
@@ -273,6 +273,132 @@ describe('NM45: Rejoin as a copy of a recorded push', () => {
   it('a record without a code asks for one', async () => {
     withMark({ code: undefined });
     expect(await rejoinComposed('a')).toEqual({ success: false, error: 'No main is recorded to rejoin; paste its join code instead' });
+  });
+});
+
+describe('NM85: the switch check tries the rebuild of a finished push again', () => {
+  const T0 = Date.parse('2026-12-01T12:00:00Z');
+  const MIN = 60_000;
+  const OLD = 'Rejoining srv as a copy did not start: the volume is busy. The manager tries again in 30 minutes, or press Rejoin as a copy.';
+  const failed = (over: Record<string, unknown> = {}) => withMark({ phase: 'done', rejoinError: OLD, rejoinTriedAt: T0, ...over });
+  const mark = () => stored('a').fleetDb.handover;
+  const lines = () => switchView(containerManager.getBot('a')!).lines;
+  beforeEach(() => {
+    resetSwitchState();
+    h.sidecar['a-pg'] = false;
+    h.peer = answers('writable', 4);
+    failed();
+  });
+  it('the receiver holds the push: the rebuild starts with the code of the record, 30 minutes after the last try and not before', async () => {
+    await switchTick(T0 + 30 * MIN - 1);
+    expect(h.events).toEqual([]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await switchTick(T0 + 30 * MIN);
+    const logs = log.mock.calls.map(c => String(c[0]));
+    log.mockRestore();
+    expect(h.events).toEqual(['mint:srv.example:smdb_join', `probe:srv.example:${ID}`, 'reseed']);
+    expect(h.reseedCalls).toEqual([{ code: JOIN_TEXT, opts: {} }]);
+    expect(logs).toContain("[Switch] A: srv is the main now and holds the finished push (generation 4); rebuilding this machine's database as its copy after a dump of it");
+  });
+  it('a rebuild refused again: the new reason is recorded and shown, and the clock starts over, also across a manager restart', async () => {
+    h.reseed = { success: false, error: 'the disk is full' };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await switchTick(T0 + 31 * MIN);
+    const warned = warn.mock.calls.map(c => String(c[0]));
+    warn.mockRestore();
+    const text = 'Rejoining srv as a copy did not start: the disk is full. The manager tries again in 30 minutes, or press Rejoin as a copy.';
+    expect(mark()).toMatchObject({ phase: 'done', pushId: ID, rejoinError: text, rejoinTriedAt: T0 + 31 * MIN });
+    expect(lines()).toEqual(['A move is recorded: a push to srv.', text]);
+    expect(warned).toEqual([`[Switch] A: ${text}`]);
+    resetSwitchState();
+    await switchTick(T0 + 60 * MIN);
+    expect(h.reseedCalls).toHaveLength(1);
+    h.reseed = { success: true, started: true };
+    await switchTick(T0 + 61 * MIN);
+    expect(h.reseedCalls).toHaveLength(2);
+  });
+  it.each([
+    ['does not answer', () => ({ kind: 'unreachable', reason: 'connection refused' }) as any, "The manager could not read srv's database (connection refused), so it can't confirm whether srv took over as the main, and the database here was not touched."],
+    ['answers below the push', answers('writable', 3), "srv's database answers with generation 3, below the 4 this push writes, so srv has not taken over as the main with this push, and the database here was not touched."],
+    ['holds no record of the push', answers('writable', 4, false, false), "srv's database answers with generation 4, and this push writes 4, but it holds no record that this push finished there"],
+    ['follows another database', answers('in-recovery', 5), "srv's database follows another database now"],
+  ])('the receiver %s: no rebuild, and the screen says why', async (_n, peer, why) => {
+    h.peer = peer;
+    await switchTick(T0 + 31 * MIN);
+    expect(h.reseedCalls).toEqual([]);
+    expect(mark().rejoinTriedAt).toBe(T0 + 31 * MIN);
+    expect(lines()[1].startsWith(`Rejoining srv as a copy did not start: ${why}`)).toBe(true);
+    expect(lines()[1].endsWith('. The manager tries again in 30 minutes, or press Rejoin as a copy.')).toBe(true);
+    expect(lines()[1]).not.toContain('..');
+  });
+  it('a rebuild that needs a confirmation is not started: the screen says what it asks and that Rejoin as a copy asks it', async () => {
+    h.reseed = { success: false, needsConfirm: true, confirmVolume: 'v', error: 'The replica volume v already exists, and provisioning clears everything in it for good' };
+    await switchTick(T0 + 31 * MIN);
+    expect(h.reseedCalls).toEqual([{ code: JOIN_TEXT, opts: {} }]);
+    expect(lines()[1]).toBe('Rejoining srv as a copy did not start, because it needs your confirmation first: The replica volume v already exists, and provisioning clears everything in it for good. Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.');
+  });
+  it.each([
+    ['a push not finished', { phase: 'pushing' }, {}],
+    ['a rebuild with no failure to start on record', { rejoinError: undefined }, {}],
+    ['a push into this database that did not finish', {}, { pushBroken: { at: 'x', safetyDump: 'd.dump' } }],
+    ['a receive', {}, { receive: { startedAt: 'x', expiresAt: '2099-01-01T00:00:00Z', safetyDump: 'd.dump', pushId: 'p', dbOid: '1' } }],
+    ['another main that replaced this one', {}, { replacedBy: { machine: 'b', host: 'b.example', port: 1, generation: 9, own: 3, since: null, at: 'x', cert: COPY_PEM } }],
+    ['an unfinished removal of this database', {}, { retiringAt: '2026-12-01T11:00:00Z' }],
+    ['two mains', {}, { mainConflict: { machine: 'b', host: 'b.example', port: 1, generation: 3, at: 'x', cert: COPY_PEM } }],
+  ])('%s: nothing is read or rebuilt, and no line promises a try', async (_n, over, db) => {
+    writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), ...db, handover: { ...MARK, phase: 'done', rejoinError: OLD, rejoinTriedAt: T0, ...over } } }) });
+    await switchTick(T0 + 31 * MIN);
+    expect(h.events).toEqual([]);
+    expect(lines().filter(l => l.startsWith('Rejoining'))).toEqual([]);
+  });
+  it('the same reason is logged once for as long as it stands, and another one on its own', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    h.reseed = { success: false, error: 'the disk is full' };
+    for (const m of [30, 60, 90]) await switchTick(T0 + m * MIN);
+    h.reseed = { success: false, error: 'the volume is busy' };
+    await switchTick(T0 + 120 * MIN);
+    const warned = warn.mock.calls.map(c => String(c[0]));
+    warn.mockRestore();
+    expect(h.reseedCalls).toHaveLength(4);
+    expect(warned).toEqual([`[Switch] A: ${OLD.replace('the volume is busy', 'the disk is full')}`, `[Switch] A: ${OLD}`]);
+  });
+  it.each([['no longer decrypts', ''], ['is missing', undefined]])('the recorded join code %s: no try, one line in the log, and the screen asks for the code', async (_n, code) => {
+    failed({ code });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const m of [30, 60, 90]) await switchTick(T0 + m * MIN);
+    const warned = warn.mock.calls.map(c => String(c[0]));
+    warn.mockRestore();
+    const text = "The manager can't rebuild this machine as a copy of srv by itself: the join code recorded with the push is missing or no longer decrypts. Copy srv's join code and paste it into Rejoin as a copy.";
+    expect(h.events).toEqual([]);
+    expect(warned).toEqual([`[Switch] A: ${text}`]);
+    expect(lines()).toEqual(['A move is recorded: a push to srv.', text]);
+    failed({ rejoinError: text });
+    await switchTick(T0 + 120 * MIN);
+    expect(h.reseedCalls).toHaveLength(1);
+  });
+  it('a rebuild that was owed and never tried is refused: the reason takes the place of the line that it has not started', async () => {
+    withMark({ phase: 'done', rejoinOwed: true, rejoinTriedAt: T0 });
+    expect(lines()).toEqual(['A move is recorded: a push to srv.', 'The rebuild of this machine as a copy of srv has not started. The manager tries it once 30 minutes have passed since the push finished, or press Rejoin as a copy.']);
+    h.reseed = { success: false, error: 'the disk is full' };
+    await switchTick(T0 + 30 * MIN);
+    expect(h.reseedCalls).toHaveLength(1);
+    expect(lines()).toEqual(['A move is recorded: a push to srv.', 'Rejoining srv as a copy did not start: the disk is full. The manager tries again in 30 minutes, or press Rejoin as a copy.']);
+  });
+  it('a cancelled push: nothing is read or rebuilt', async () => {
+    withMark({ rejoinError: OLD, rejoinTriedAt: T0 });
+    h.peer = answers('writable', 3);
+    expect((await cancelHandOver('a', true, 'below')).success).toBe(true);
+    h.peer = answers('writable', 4);
+    h.events.length = 0;
+    await switchTick(T0 + 31 * MIN);
+    expect(h.events).toEqual([]);
+    expect(lines()).toEqual([]);
+  });
+  it('the record that went during the read is not written back', async () => {
+    h.peer = () => { writeRegistry({ a: mainFixture() }); return answers('writable', 4)(); };
+    await switchTick(T0 + 31 * MIN);
+    expect(h.reseedCalls).toEqual([]);
+    expect(stored('a').fleetDb.handover).toBeUndefined();
   });
 });
 

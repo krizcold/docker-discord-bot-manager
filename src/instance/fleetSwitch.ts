@@ -2607,14 +2607,75 @@ function formerError(inst: InstanceConfig, fm: FleetDbFormerMain, checkError: No
     : `[Switch] ${inst.displayName}: the join code kept from the old main ${fm.machine} does not read (${checkError.reason}); the manager can't check it`);
 }
 
-/** N-e: the old main of a planned move rejoins as a copy once its target is the main. */
-async function rejoinCheck(inst: InstanceConfig, now: number): Promise<void> {
-  const h = inst.fleetDb?.handover;
-  if (!h || h.mode !== 'stream' || h.phase !== 'stopped' || handoverNoAddress(h)) return;
+/** A finished push with nothing else recorded about the main or a removal: only then does the tick try, and rejoinComposed read the push's receiver first. */
+const pushRejoins = (db: NonNullable<InstanceConfig['fleetDb']>): boolean =>
+  db.handover?.mode === 'push' && db.handover.phase === 'done' && !db.replacedBy && !db.mainConflict && !db.pushBroken && !db.receive && !db.retiringAt;
+
+/** The bot and its hand-over as the registry holds them now; null once `h` is not that hand-over any more, or a rebuild runs. */
+function rejoinRecord(botId: string, h: FleetDbHandover): { inst: InstanceConfig; handover: FleetDbHandover } | null {
+  const inst = containerManager.getBot(botId);
+  const handover = inst?.fleetDb?.handover;
+  if (!inst || !handover || handover.mode !== h.mode || handover.at !== h.at) return null;
+  const seed = fleetReplica.seedView(inst);
+  return seed && seed.parked !== true ? null : { inst, handover };
+}
+
+/**
+ * Why a rejoin as a copy did not start, saved with the time of the try on the hand-over `h`; the tick tries again by
+ * them. Answers the saved text, or null when nothing was saved: the record changed, a rebuild runs, or the save failed.
+ */
+export function saveRejoinFailure(botId: string, h: FleetDbHandover, r: { error?: string; needsConfirm?: boolean }, now: number): string | null {
+  const record = rejoinRecord(botId, h);
+  if (!record || (h.mode === 'push' && !pushRejoins(record.inst.fleetDb!))) return null;
+  const machine = h.machine || h.host || 'the main';
+  const why = sentence(r.error || 'no reason given');
+  const rejoinError = r.needsConfirm
+    ? `Rejoining ${machine} as a copy did not start, because it needs your confirmation first: ${why} Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.`
+    : `Rejoining ${machine} as a copy did not start: ${why} The manager tries again in 30 minutes, or press Rejoin as a copy.`;
+  return saveSwitch(botId, { handover: { ...record.handover, rejoinTriedAt: now, rejoinError } }) ? null : rejoinError;
+}
+
+/** A try of the tick that did not start: recorded, and logged when the record held another reason. */
+function rejoinNotStarted(inst: InstanceConfig, h: FleetDbHandover, r: { error?: string; needsConfirm?: boolean }, now: number): void {
+  const saved = saveRejoinFailure(inst.id, h, r, now);
+  if (saved === null) console.warn(`[Switch] ${inst.displayName}: rejoining as a copy of ${h.machine || h.host || 'the main'} did not start: ${r.error}`);
+  else if (saved !== h.rejoinError) console.warn(`[Switch] ${inst.displayName}: ${saved}`);
+}
+
+/** The rebuild of a finished push's old main that did not start, tried again the way the operator's Rejoin goes. */
+async function pushRejoinCheck(inst: InstanceConfig, h: FleetDbHandover, now: number): Promise<void> {
+  if (!pushRejoins(inst.fleetDb!) || !(h.rejoinOwed || h.rejoinError) || now - (h.rejoinTriedAt ?? 0) < SWITCH_TIMING.rejoinRetryMs) return;
   if (now - (rejoinCheckedAt.get(inst.id) ?? 0) < SWITCH_TIMING.peerEveryMs) return;
   rejoinCheckedAt.set(inst.id, now);
-  const machine = h.machine || h.host;
-  const probe = await probeTarget(inst, h);
+  const machine = h.machine || 'another machine';
+  if (!h.code) {
+    const record = rejoinRecord(inst.id, h);
+    const rejoinError = `The manager can't rebuild this machine as a copy of ${machine} by itself: the join code recorded with the push is missing or no longer decrypts. Copy ${machine}'s join code and paste it into Rejoin as a copy.`;
+    if (!record || record.handover.rejoinError === rejoinError) return;
+    saveSwitch(inst.id, { handover: { ...record.handover, rejoinError } });
+    console.warn(`[Switch] ${inst.displayName}: ${rejoinError}`);
+    return;
+  }
+  const r: Awaited<ReturnType<typeof rejoinComposed>> = await rejoinComposed(inst.id).catch(err => ({ success: false, error: errText(err) }));
+  if (r.success) {
+    console.log(`[Switch] ${inst.displayName}: ${machine} is the main now and holds the finished push (generation ${h.generation}); rebuilding this machine's database as its copy after a dump of it`);
+    return;
+  }
+  rejoinNotStarted(inst, h, r, now);
+}
+
+/** N-e: the old main of a planned move rejoins as a copy once its target is the main; that of a push when its rebuild did not start. */
+async function rejoinCheck(listed: InstanceConfig, now: number): Promise<void> {
+  const before = listed.fleetDb?.handover;
+  if (before?.mode === 'push') return pushRejoinCheck(listed, before, now);
+  if (!before || before.mode !== 'stream' || before.phase !== 'stopped' || handoverNoAddress(before)) return;
+  if (now - (rejoinCheckedAt.get(listed.id) ?? 0) < SWITCH_TIMING.peerEveryMs) return;
+  rejoinCheckedAt.set(listed.id, now);
+  const machine = before.machine || before.host;
+  const probe = await probeTarget(listed, before);
+  const record = rejoinRecord(listed.id, before);
+  if (!record || containerManager.isBotBusy(listed.id)) return;
+  const { inst, handover: h } = record;
   if (probe.fpError) {
     saveSwitch(inst.id, { handover: { ...h, rejoinError: `${machine} shows another certificate than the one it registered (${probe.fpError}), so this machine did not rejoin it. Copy ${machine}'s join code and paste it into Rejoin as a copy.` } });
     return;
@@ -2646,11 +2707,7 @@ async function rejoinNow(inst: InstanceConfig, h: FleetDbHandover, now: number):
     console.log(`[Switch] ${inst.displayName}: ${machine} is the main now (generation ${h.generation}); rebuilding this machine's database as its copy after a dump of it`);
     return r;
   }
-  const rejoinError = r.needsConfirm
-    ? `Rejoining ${machine} as a copy did not start, because it needs your yes: ${r.error}. Press Rejoin as a copy to answer it. The manager does not start the rejoin by itself while the question stands.`
-    : `Rejoining ${machine} as a copy did not start: ${r.error}. The manager tries again in 30 minutes, or press Rejoin as a copy.`;
-  if (h.rejoinError !== rejoinError) console.warn(`[Switch] ${inst.displayName}: ${rejoinError}`);
-  saveSwitch(inst.id, { handover: { ...h, rejoinTriedAt: now, rejoinError } });
+  rejoinNotStarted(inst, h, r, now);
   return r;
 }
 
@@ -2937,6 +2994,10 @@ export function switchView(inst: InstanceConfig): SwitchView {
     } else {
       lines.push(`A move is recorded: ${moveModeText(h)}${h.phase === 'done' ? '' : ', not finished'}.`);
       if (h.lastError) lines.push(h.lastError);
+      if (db && pushRejoins(db)) {
+        if (h.rejoinError) lines.push(h.rejoinError);
+        else if (h.rejoinOwed) lines.push(`The rebuild of this machine as a copy of ${machine} has not started. The manager tries it once 30 minutes have passed since the push finished, or press Rejoin as a copy.`);
+      }
       badges.push({ text: h.phase === 'done' ? 'Handed over' : 'Hand-over not finished', title: moveModeText(h), danger: h.phase !== 'done' });
     }
   }

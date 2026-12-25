@@ -206,6 +206,47 @@ describe('NM45: the receiver of a recorded push is another cluster, so its gener
   });
 });
 
+describe('NM85: a rebuild that started takes the recorded failure of an earlier one away', () => {
+  const OLD = { phase: 'done', rejoinError: 'did not start: x', rejoinTriedAt: 5 };
+  it('once it started, the record holds the push and no reason', async () => {
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n1\n';
+    pushedTo('primary.invalid', OLD);
+    expect(await startPushed()).toMatchObject({ success: true, started: true });
+    const mark = containerManager.getBot('a')!.fleetDb!.handover!;
+    expect(mark).toMatchObject({ mode: 'push', phase: 'done', generation: 4, pushId: 'p1', at: 'x' });
+    expect(mark).not.toHaveProperty('rejoinError');
+    await settled();
+  });
+  it('once it started, a push whose rebuild was never tried no longer owes one', async () => {
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n1\n';
+    pushedTo('primary.invalid', { phase: 'done', rejoinOwed: true, rejoinTriedAt: 5 });
+    expect(await startPushed()).toMatchObject({ success: true, started: true });
+    const mark = containerManager.getBot('a')!.fleetDb!.handover!;
+    await settled();
+    expect(mark).toMatchObject({ mode: 'push', phase: 'done' });
+    expect(mark).not.toHaveProperty('rejoinOwed');
+  });
+  it('one that did not start keeps it', async () => {
+    pushedTo('primary.invalid', OLD);
+    expect((await reseedStalePrimary(containerManager.getBot('a')!, 'nope', 'standby.invalid', 5440, true)).success).toBe(false);
+    expect(containerManager.getBot('a')!.fleetDb!.handover!.rejoinError).toBe('did not start: x');
+  });
+  it('a removal that cannot be saved leaves the rebuild started', async () => {
+    pg.gen = 'false\n4|srv|2026-12-01T00:00:00Z\n1\n';
+    pushedTo('primary.invalid', OLD);
+    const spy = vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(() => { throw new Error('disk full'); });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(await startPushed()).toMatchObject({ success: true, started: true });
+      expect(warn.mock.calls.map(c => String(c[0]))).toContain('[Switch] a: the rebuild as a copy started, but the record that it had not started could not be removed (disk full)');
+      await settled();
+    } finally {
+      spy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+});
+
 const start = () => reseedStalePrimary(containerManager.getBot('a')!, codeFor('postgresql://replicator:fakepass@primary.invalid:5433/app'), 'standby.invalid', 5440, true);
 
 describe('R23-J3: the stale-primary re-seed compares the pasted primary with this database before the delete', () => {

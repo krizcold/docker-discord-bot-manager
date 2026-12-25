@@ -22,6 +22,8 @@ const h = vi.hoisted(() => {
     modeFail: '',
     /** The one volume docker says exists. */
     leftVolume: '',
+    /** Runs while the switch check reads the new main, before its answer. */
+    onPeer: null as (() => Promise<void>) | null,
     /** The real start lane runs; only docker's compose up and the check after it are faked. */
     copyMute: false, realStart: false, ups: [] as Array<{ compose: string; dotenv: string }>,
   };
@@ -65,7 +67,7 @@ vi.mock('child_process', async (importOriginal) => {
       const { PassThrough } = require('stream') as typeof import('stream');
       const c: any = new EventEmitter();
       c.stdout = new PassThrough(); c.stderr = new PassThrough(); c.stdin = new PassThrough(); c.kill = () => true;
-      setTimeout(() => { c.stdout.end(`${h.peerLines.join('\n')}\n`); c.stderr.end(''); setTimeout(() => c.emit('close', 0), 2); }, 2);
+      setTimeout(async () => { await h.onPeer?.(); c.stdout.end(`${h.peerLines.join('\n')}\n`); c.stderr.end(''); setTimeout(() => c.emit('close', 0), 2); }, 2);
       return c;
     }
     const before = jf.docker.events.length;
@@ -271,7 +273,7 @@ beforeEach(() => {
   resetMaintenanceState();
   releaseFleetBackupBusy(ID);
   certSource.fetch = fixtureCert;
-  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, onState: null, modeFail: '', leftVolume: '', copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
+  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, onState: null, modeFail: '', leftVolume: '', onPeer: null, copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
   for (const list of [h.starts, h.execs, h.sync, h.snapshots, h.ups]) list.length = 0;
   Object.assign(COPY_WAIT, { ms: 30, pauseMs: 5 });
   Object.assign(MAINTENANCE_TIMING, { hookWaitMs: 20, hookWaitPauseMs: 1, hookWaitTryMs: 10, sessionPauseMs: 0 });
@@ -312,7 +314,7 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
     expect(bot().fleetDb?.volume).toBe('a-fleet-postgres-data');
     const asked = await rejoinComposed(ID);
     expect(asked).toMatchObject({ success: false, needsConfirm: true, confirmVolume: h.leftVolume });
-    const text = `Rejoining yundera as a copy did not start, because it needs your yes: ${asked.error}. Press Rejoin as a copy to answer it. The manager does not start the rejoin by itself while the question stands.`;
+    const text = `Rejoining yundera as a copy did not start, because it needs your confirmation first: ${asked.error}. Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.`;
     expect(switchView(bot()).lines).toContain(text);
     expect(await rejoinComposed(ID, { confirmVolume: h.leftVolume })).toEqual({ success: true, started: true });
     expect(bot().fleetDb?.handover?.machine).toBe('yundera');
@@ -329,7 +331,7 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
     h.leftVolume = 'a-fleet-postgres-replica-data';
     await switchTick(Date.now());
     const { rejoinError, ...rest } = rawReg().fleetDb.handover;
-    expect(rejoinError).toContain('needs your yes');
+    expect(rejoinError).toContain('needs your confirmation first');
     await start();
     await settled();
     expectJoined();
@@ -350,9 +352,53 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
     const lines = warn.mock.calls.map(c => c[0]);
     warn.mockRestore();
     expect(r).toEqual({ success: true, started: true });
-    expect(lines).toContain('[FleetReplica] Contabo: the rejoin started, but the Database screen still shows why the last one did not, because that line could not be removed (ENOSPC)');
+    expect(lines).toContain('[Switch] Contabo: the rebuild as a copy started, but the record that it had not started could not be removed (ENOSPC)');
     await settled();
     expectJoined();
+  });
+
+  it("NM85: the operator's yes given while the switch check reads the new main: the check does not write the reason back", async () => {
+    h.leftVolume = 'a-fleet-postgres-replica-data';
+    await switchTick(Date.now());
+    expect(rawReg().fleetDb.handover.rejoinError).toContain('needs your confirmation first');
+    h.peerLines = ['7001|2|0/5000000|', 'false', '1|yundera|2026-12-01T02:05:00Z', '0'];
+    let yes: unknown;
+    h.onPeer = async () => { h.onPeer = null; yes = await rejoinComposed(ID, { confirmVolume: h.leftVolume }); };
+    h.snapshots.length = 0;
+    await switchTick(Date.now() + 31 * 60_000);
+    expect(yes).toEqual({ success: true, started: true });
+    await settled();
+    expectJoined();
+    const last = h.snapshots.map(s => JSON.parse(s.reg).instances[ID]).filter(i => i.fleetDb).pop().fleetDb.handover;
+    expect(last).toMatchObject({ mode: 'stream', machine: 'yundera' });
+    expect(last).not.toHaveProperty('rejoinError');
+    expect(last).not.toHaveProperty('lastCheck');
+  });
+
+  it('NM84 and NM85: after a push the automatic try meets a question; the yes to Rejoin as a copy starts the rebuild, and the record owes nothing more', async () => {
+    const at = Date.now();
+    writeState(main({}, { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code: fakeJoinCode(), pushId: 'p1', generation: 2, at: 'x', rejoinOwed: true, rejoinTriedAt: at } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    h.peerLines = ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0', '1'];
+    h.leftVolume = 'a-fleet-postgres-replica-data';
+    await switchTick(at + 30 * 60_000);
+    expect(containerManager.isBotBusy(ID)).toBeNull();
+    expect(bot().fleetDbReplicaSeed).toBeUndefined();
+    expect(docker.events).not.toContain('wipe');
+    expect(rawReg().fleetDb.handover).toMatchObject({ rejoinOwed: true, rejoinTriedAt: at + 30 * 60_000 });
+    const asked = await rejoinComposed(ID);
+    expect(asked).toMatchObject({ success: false, needsConfirm: true, confirmVolume: h.leftVolume });
+    expect(switchView(bot()).lines).toEqual(['A move is recorded: a push to yundera.', `Rejoining yundera as a copy did not start, because it needs your confirmation first: ${asked.error}. Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.`]);
+    h.snapshots.length = 0;
+    expect(await rejoinComposed(ID, { confirmVolume: asked.confirmVolume })).toEqual({ success: true, started: true });
+    expect(switchView(bot()).lines).toEqual(['A move is recorded: a push to yundera.']);
+    await settled();
+    expectJoined();
+    expect(bot().fleetDbReplica?.volume).toBe(asked.confirmVolume);
+    expect(docker.events).toContain('wipe');
+    const last = h.snapshots.map(s => JSON.parse(s.reg).instances[ID]).filter(i => i.fleetDb).pop().fleetDb.handover;
+    expect(last).toMatchObject({ mode: 'push', phase: 'done', pushId: 'p1' });
+    expect(last).not.toHaveProperty('rejoinError');
+    expect(last).not.toHaveProperty('rejoinOwed');
   });
 
   it('the rejoin of a push', async () => {

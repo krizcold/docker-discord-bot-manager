@@ -25,7 +25,7 @@ import {
 } from './switchSql';
 import {
   clusterSql, DbStop, ensureMainGeneration, finishUnconnectedHandover, finishWaitingHandover, handedOverNoAddress, handoverNoAddress, LaneOutcome, mainAdmission, metaSql, noticeRefusal, ownGeneration,
-  provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, sentence, setReceiveStep, startHere, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
+  provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, saveRejoinFailure, sentence, setReceiveStep, startHere, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
 } from './fleetSwitch';
 import { FleetDbReceive, InstanceConfig, JoinAddress } from '../types';
 
@@ -667,9 +667,17 @@ export async function pushMain(botId: string, moveCode: string, confirm: boolean
     after: async () => {
       const fresh = containerManager.getBot(botId);
       if (!fresh) return first;
-      const re = await fleetReplica.reseedStalePrimary(fresh, joinTextOf(code), fresh.fleetDb?.replication?.publicHost, fresh.fleetDb?.replication?.hostPort, false, { dumpDone: !!safetyDump, ...(safetyDump ? { safetyDump } : {}) });
-      if (!re.success) console.warn(`[Switch] ${fresh.displayName}: rejoining as a copy of ${code.machine} did not start: ${re.error}`);
-      return re.success ? first : { ...first, text: `${first.text} Rejoining as a copy did not start: ${re.error}; press Rejoin as a copy.` };
+      const mark = fresh.fleetDb?.handover;
+      let re: Awaited<ReturnType<typeof fleetReplica.reseedStalePrimary>>;
+      try {
+        re = await fleetReplica.reseedStalePrimary(fresh, joinTextOf(code), fresh.fleetDb?.replication?.publicHost, fresh.fleetDb?.replication?.hostPort, false, { dumpDone: !!safetyDump, ...(safetyDump ? { safetyDump } : {}) });
+      } catch (err) {
+        re = { success: false, error: errText(err) };
+      }
+      if (re.success) return first;
+      console.warn(`[Switch] ${fresh.displayName}: rejoining as a copy of ${code.machine} did not start: ${re.error}`);
+      const saved = mark ? saveRejoinFailure(botId, mark, re, Date.now()) : null;
+      return { ...first, text: `${first.text} ${saved ?? `Rejoining as a copy did not start: ${re.error}; press Rejoin as a copy.`}` };
     },
   };
 }
@@ -756,7 +764,7 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
   }
   const prior = containerManager.getBot(botId)?.fleetDb?.handover;
   const { lastError: _cleared, ...kept } = prior?.mode === 'push' ? prior : { mode: 'push' as const, machine, host: code.host, port: code.port, code: joinTextOf(code), pushId: code.recv.id, generation: target, file, at: new Date().toISOString(), phase: 'pushing' as const, lastError: undefined };
-  const doneError = saveSwitch(botId, { handover: { ...kept, phase: 'done' } });
+  const doneError = saveSwitch(botId, { handover: { ...kept, phase: 'done', rejoinOwed: true, rejoinTriedAt: Date.now() } });
   if (committedNow) await lastStep(inst, code, cert.pem);
   const meta = file ? readMeta(path.join(backupDir(botId), file)) : null;
   const compared = meta ? withoutAddresses(meta.counts) : null;

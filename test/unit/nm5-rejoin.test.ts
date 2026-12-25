@@ -24,6 +24,7 @@ vi.mock('../../src/config/appCapabilities', async (o) => (await import('./switch
 
 import * as fs from 'fs';
 import { decodeJoinCode } from '../../src/config/joinCode';
+import * as containerManager from '../../src/docker/containerManager';
 import { rejoinComposed, resetSwitchState, switchTick, switchView } from '../../src/instance/fleetSwitch';
 import { COPY_PEM, fake, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
 import { COPY_FP, fakeJoinCode } from './join-fake';
@@ -91,7 +92,7 @@ describe('O4 the old main rejoins as a copy', () => {
     const lines: string[] = [];
     const log = vi.spyOn(console, 'log').mockImplementation((l) => { lines.push(String(l)); });
     const warn = vi.spyOn(console, 'warn').mockImplementation((l) => { lines.push(String(l)); });
-    const text = 'Rejoining copy.example as a copy did not start, because it needs your yes: The replica volume a-left already exists. Press Rejoin as a copy to answer it. The manager does not start the rejoin by itself while the question stands.';
+    const text = 'Rejoining copy.example as a copy did not start, because it needs your confirmation first: The replica volume a-left already exists. Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.';
     for (const m of [0, 31, 62]) await switchTick(now + m * 60_000);
     const asked = lines.filter(l => l.includes('copy.example'));
     expect(asked).toEqual([`[Switch] A: ${text}`]);
@@ -103,6 +104,67 @@ describe('O4 the old main rejoins as a copy', () => {
     log.mockRestore();
     warn.mockRestore();
     expect(lines.filter(l => l.includes('copy.example'))).toEqual([`[Switch] A: ${text}`, '[Switch] A: Rejoining copy.example as a copy did not start: the volume is busy. The manager tries again in 30 minutes, or press Rejoin as a copy.']);
+  });
+  it('NM85: a re-seed that needs a confirmation: the screen says what it asks and that Rejoin as a copy asks it', async () => {
+    h.peer = writable(4);
+    h.reseed = { success: false, needsConfirm: true, error: 'The replica volume v already exists' };
+    await switchTick(now);
+    expect(switchView(stored('a')).lines[1]).toBe('Rejoining copy.example as a copy did not start, because it needs your confirmation first: The replica volume v already exists. Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.');
+  });
+  describe('NM85: the record that changed while the manager read the target', () => {
+    const OLD = 'Rejoining copy.example as a copy did not start: the volume is busy. The manager tries again in 30 minutes, or press Rejoin as a copy.';
+    const refused = () => ({ kind: 'login-refused', reason: 'password authentication failed' }) as any;
+    const during = (change: () => void, answer: () => any) => { h.peer = () => { change(); return answer(); }; };
+    const seedRuns = () => {
+      containerManager.updateInstanceFleetDbSwitch('a', { handover: MARK as any });
+      containerManager.updateInstanceFleetDbReplicaSeed('a', { purpose: 'reseed-stale-primary', phase: 'preparing', startedAt: 1, updatedAt: 1, primaryHost: 'copy.example', primaryPort: 5434, slot: 's' });
+    };
+    beforeEach(() => handedOver({ ...MARK, rejoinError: OLD }));
+
+    it.each([
+      ['the target is not the main yet', writable(3)],
+      ['the target refuses the login', refused],
+      ['the target is the main', writable(4)],
+    ])("the operator's yes started the rebuild, and %s: the reason stays gone", async (_n, answer) => {
+      during(seedRuns, answer);
+      await switchTick(now);
+      expect(stored('a').fleetDb.handover).toEqual(MARK);
+      expect(h.reseedCalls).toEqual([]);
+    });
+    it('another certificate read while the rebuild started: the reason stays gone', async () => {
+      h.cert = { ok: false, kind: 'fingerprint', reason: 'fingerprint 0123456789abcdef...', text: 'x' };
+      const pending = switchTick(now);
+      seedRuns();
+      await pending;
+      expect(stored('a').fleetDb.handover).toEqual(MARK);
+    });
+    it.each([['not the main yet', writable(3)], ['the main', writable(4)]])('the hand-over was cancelled, the target %s: not written back, no rebuild', async (_n, answer) => {
+      during(() => containerManager.updateInstanceFleetDbSwitch('a', { handover: null }), answer);
+      await switchTick(now);
+      expect(stored('a').fleetDb.handover).toBeUndefined();
+      expect(h.reseedCalls).toEqual([]);
+    });
+    it('another hand-over took its place: untouched, no rebuild', async () => {
+      const other = { ...MARK, at: '2026-10-30T09:30:00.000Z', generation: 6 };
+      during(() => containerManager.updateInstanceFleetDbSwitch('a', { handover: other as any }), writable(4));
+      await switchTick(now);
+      expect(stored('a').fleetDb.handover).toEqual(other);
+      expect(h.reseedCalls).toEqual([]);
+    });
+    it('an operation began on the bot: nothing is saved or rebuilt', async () => {
+      let end = () => {};
+      let op: Promise<unknown> | undefined;
+      during(() => { op = containerManager.withExternalBotOp('a', 'cancel', () => new Promise<void>(r => { end = r; })); }, writable(3));
+      await switchTick(now);
+      end();
+      await op;
+      expect(stored('a').fleetDb.handover).toEqual({ ...MARK, rejoinError: OLD });
+    });
+    it('a field saved meanwhile stays beside the last check', async () => {
+      during(() => containerManager.updateInstanceFleetDbSwitch('a', { handover: { ...MARK, runAgainGeneration: 7 } as any }), writable(3));
+      await switchTick(now);
+      expect(stored('a').fleetDb.handover).toEqual({ ...MARK, runAgainGeneration: 7, lastCheck: 'copy.example has generation 3' });
+    });
   });
   it('J8: the operator Rejoin of a replaced main composes the code from replacedBy', async () => {
     writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), replacedBy: { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: null, at: 'x', cert: COPY_PEM } } }) });

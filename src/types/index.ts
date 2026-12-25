@@ -100,7 +100,10 @@ export interface FleetDbHandover {
   generation?: number;
   file?: string;
   lastError?: string;
+  /** A finished push whose rebuild here as a copy has not started; cleared once one starts. */
+  rejoinOwed?: true;
   rejoinError?: string;
+  /** The last try of the rejoin; for a push whose rebuild was not tried yet, the time it finished. */
   rejoinTriedAt?: number;
   lastCheck?: string;
   /** Run the main here again's target generation, fixed before its raise; a rerun raises to it. */

@@ -440,7 +440,7 @@ describe('Finish retire', () => {
     vi.spyOn(envManager, 'deleteEnvVar').mockImplementation(() => { throw new Error('disk full'); });
     const r = await fleetReplica.finishPinsRetire(bot());
     const keys = r.error!.split(' could still not be removed')[0];
-    expect(keys).toBe('DATA_BACKEND_URL');
+    expect(keys).toBe('X, DATA_BACKEND_URL');
     expect(bot().fleetDbReplicaSeed?.lastError).toBe(`the stale database was retired, but the env pins ${keys} could not be removed (disk full), so this node stays pinned to the retired database and the standby was not seeded; Finish retire removes the pins, then Dismiss this and provision the standby from the join code`);
   });
 });

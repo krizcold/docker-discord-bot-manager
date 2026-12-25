@@ -73,6 +73,7 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
+import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { disableFleetReplication as disableInLane, enableFleetReplication as enableInLane } from '../../src/instance/fleetReplication';
@@ -202,5 +203,107 @@ describe('R43-J1: a re-seed whose pins retire was refused offers Finish retire',
     expect(res.error).toMatch(/DATA_BACKEND_URL/);
     expect(envManager.getEnvVars('b1b1b1b1-0000-4000-8000-000000000001').DATA_BACKEND).toBe('postgres');
     expect(bot().fleetDbReplicaSeed?.pinsUnretired).toEqual(['DATA_BACKEND_URL']);
+  });
+
+  const ID = 'b1b1b1b1-0000-4000-8000-000000000001';
+  const COMPOSE = path.join(h.dir, 'bots', ID, 'docker-compose.yml');
+  const OTHER_APP = 'https://example.invalid/other/app';
+  const writeCompose = (environment: Record<string, string>) => fs.writeFileSync(COMPOSE, YAML.stringify({ name: 'bot1', services: { bot: { image: 'bot:latest', environment } } }));
+  const composeEnv = () => YAML.parse(fs.readFileSync(COMPOSE, 'utf-8')).services.bot.environment;
+  /** A folder where the rewrite puts its temporary file: the compose reads, and its rewrite is refused. */
+  const refuseCompose = () => fs.mkdirSync(`${COMPOSE}.tmp`);
+  const composeWarning = `The database env pins could not be removed from ${COMPOSE}, which still set them: every start passes them to the bot, pointing it at the retired database, until those files are edited or rewritten`;
+  const twoPins = { APP_DB_URL: dbUrl, APP_DB_READ_URL: dbUrl, OTHER: 'kept' };
+  const undeclared = (vars: Record<string, string> = twoPins) => {
+    writeRegistry({ sourceUrl: OTHER_APP, envVars: { ...vars }, fleetDbReplicaSeed: seed({ pinsUnretired: ['APP_DB_URL', 'APP_DB_READ_URL'] }) });
+    envManager.setEnvVars(ID, vars);
+    writeCompose(vars);
+  };
+
+  it('removes both recorded keys of an app with no capability record from the env store, the record and the compose', async () => {
+    undeclared();
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+    expect(envManager.getEnvVars(ID)).toEqual({ OTHER: 'kept' });
+    expect(bot().envVars).toEqual({ OTHER: 'kept' });
+    expect(composeEnv()).toEqual({ OTHER: 'kept' });
+    expect(bot().fleetDbReplicaSeed?.pinsUnretired).toBeUndefined();
+    expect(bot().fleetDbReplicaSeed?.lastError).toMatch(/its env pins are removed now/);
+  });
+
+  it('names the recorded key it could not remove when the app has no capability record, and removes the other', async () => {
+    undeclared();
+    h.refuseDelete = 'APP_DB_URL';
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({
+      success: false, error: 'APP_DB_URL could still not be removed (ENOSPC: no space left on device); the others are removed. Finish retire again once the store can be written',
+    });
+    expect(envManager.getEnvVars(ID)).toEqual({ APP_DB_URL: dbUrl, OTHER: 'kept' });
+    expect(composeEnv()).toEqual({ APP_DB_URL: dbUrl, OTHER: 'kept' });
+    expect(bot().fleetDbReplicaSeed?.pinsUnretired).toEqual(['APP_DB_URL']);
+  });
+
+  it('answers no success while a compose still sets a recorded key, and finishes once the file can be edited', async () => {
+    undeclared();
+    refuseCompose();
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({
+      success: false, error: `APP_DB_URL, APP_DB_READ_URL could still not be removed (${COMPOSE} could not be edited). ${composeWarning}. Finish retire again once those files can be edited`,
+    });
+    expect(composeEnv()).toEqual(twoPins);
+    expect(bot().fleetDbPinsWarning).toBe(composeWarning);
+    expect(bot().fleetDbReplicaSeed?.pinsUnretired).toEqual(['APP_DB_URL', 'APP_DB_READ_URL']);
+    expect(bot().fleetDbReplicaSeed?.lastError).toContain(`the env pins APP_DB_URL, APP_DB_READ_URL could not be removed (${COMPOSE} could not be edited), so this node stays pinned`);
+    fs.rmdirSync(`${COMPOSE}.tmp`);
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+    expect(composeEnv()).toEqual({ OTHER: 'kept' });
+    expect(bot().fleetDbPinsWarning).toBeUndefined();
+  });
+
+  it('keeps the saved compose warning when the store then refuses the key', async () => {
+    undeclared();
+    refuseCompose();
+    await fleetReplica.finishPinsRetire(bot());
+    fs.rmdirSync(`${COMPOSE}.tmp`);
+    h.refuseDelete = 'APP_DB_URL';
+    expect(await fleetReplica.finishPinsRetire(bot())).toMatchObject({ success: false });
+    expect(composeEnv()).toEqual({ APP_DB_URL: dbUrl, OTHER: 'kept' });
+    expect(bot().fleetDbPinsWarning).toBe(composeWarning);
+  });
+
+  it('names both a key the store kept and a key the compose kept', async () => {
+    undeclared();
+    refuseCompose();
+    h.refuseDelete = 'APP_DB_URL';
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({
+      success: false, error: `APP_DB_URL, APP_DB_READ_URL could still not be removed (ENOSPC: no space left on device). ${composeWarning}. Finish retire again once the store can be written and those files can be edited`,
+    });
+    expect(bot().fleetDbReplicaSeed?.pinsUnretired).toEqual(['APP_DB_URL', 'APP_DB_READ_URL']);
+  });
+
+  it('removes the URL key of the capability record too when the re-seed did not record it', async () => {
+    const vars = { DATA_BACKEND_URL: dbUrl, APP_DB_URL: dbUrl, DATA_BACKEND: 'postgres' };
+    writeRegistry({ fleetDbReplicaSeed: seed({ pinsUnretired: ['APP_DB_URL'] }) });
+    envManager.setEnvVars(ID, vars);
+    writeCompose(vars);
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+    expect(envManager.getEnvVars(ID)).toEqual({ DATA_BACKEND: 'postgres' });
+    expect(composeEnv()).toEqual({ DATA_BACKEND: 'postgres' });
+  });
+
+  it('a compose that keeps only a key the re-seed did not record is a success with its warning', async () => {
+    writeRegistry({ fleetDbReplicaSeed: seed({ pinsUnretired: ['APP_DB_URL'] }) });
+    envManager.setEnvVars(ID, { DATA_BACKEND_URL: dbUrl, APP_DB_URL: dbUrl });
+    writeCompose({ DATA_BACKEND_URL: dbUrl });
+    refuseCompose();
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true, warning: composeWarning });
+    expect(envManager.getEnvVars(ID)).toEqual({});
+    expect(bot().fleetDbReplicaSeed?.pinsUnretired).toBeUndefined();
+  });
+
+  it('a stopped re-seed that names no key says nothing was changed and stays as it is', async () => {
+    writeRegistry({ sourceUrl: OTHER_APP, fleetDbReplicaSeed: seed({ pinsUnretired: [] }) });
+    envManager.setEnvVars(ID, twoPins);
+    const before = fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8');
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: false, error: 'No re-seed on this instance is waiting for its env pins to be removed (nothing was changed)' });
+    expect(envManager.getEnvVars(ID)).toEqual(twoPins);
+    expect(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).toBe(before);
   });
 });

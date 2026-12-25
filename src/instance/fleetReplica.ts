@@ -34,7 +34,7 @@ import { decodeJoinCode, formatBackendUrlList, HOST_RE, JoinCode, lsnText, split
 import { hasHostParam, readDatabaseUrl } from '../config/databaseUrl';
 import { alertStep, dmOutcomeText, ownerMessageKey, stampOf, utcText } from './backupFiles';
 import {
-  AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sendAddresses, inRecoveryText, machineNameOf,
+  AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sameAddress, sendAddresses, inRecoveryText, machineNameOf,
   mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PEER_RECOVERY_SQL, PrimaryLogin, probeFailureText, readCopyFacts, registerOwnCopy, runPrimaryClient, seedDsnFor,
   storedJoin, currentMainCode, movedMain, writeEnvList, joinFleet,
 } from './fleetJoin';
@@ -1452,20 +1452,26 @@ export async function instanceRemovalRefusal(
  * stopped having one. A rejoin keeps it: the join record saved with the retire
  * is what keeps a rebuild from minting one, and the bot stays on the database.
  */
-function retireFleetDbEnvPins(botId: string, rejoin = false): { unedited: string[]; unretired: { key: string; error: string }[]; removed: string[]; allGone: boolean } {
+function retireFleetDbEnvPins(botId: string, rejoin = false, recorded: string[] = []): { unedited: string[]; uneditedKeys: string[]; unknown: string[]; unretired: { key: string; error: string }[]; removed: string[]; allGone: boolean } {
+  const unknown: string[] = [];
   const unedited = new Set<string>();
   const uneditedKeys = new Set<string>();
   const unretired: { key: string; error: string }[] = [];
-  const keys = rejoin ? rejoinEnvKeys(botId) : companionEnvKeys(botId);
-  const recorded = containerManager.getBot(botId)?.envVars ?? {};
+  const keys = rejoin ? rejoinEnvKeys(botId, recorded) : companionEnvKeys(botId);
+  const onRecord = containerManager.getBot(botId)?.envVars ?? {};
   let inStore: envManager.StoredKeys | null = null;
   try { inStore = envManager.snapshotStoredKeys(botId, keys); } catch { inStore = null; }
-  const storedBefore = keys.filter(key => Object.prototype.hasOwnProperty.call(recorded, key)
+  const storedBefore = keys.filter(key => Object.prototype.hasOwnProperty.call(onRecord, key)
     || (inStore !== null && (Object.prototype.hasOwnProperty.call(inStore.vars, key) || Object.prototype.hasOwnProperty.call(inStore.encrypted, key))));
   // Every key is tried: one refused write must not leave the others pinned.
   for (const key of keys) {
     try {
-      if (!rejoin || !holdsJoinedList(botId, key)) {
+      const pin = rejoin ? storedPin(botId, key) : 'old';
+      if (pin === 'unknown' && recorded.length > 0) {
+        unknown.push(key);
+        continue;
+      }
+      if (pin !== 'joined') {
         envManager.deleteEnvVar(botId, key);
         containerManager.removeBotEnvVars(botId, [key]);
       }
@@ -1477,15 +1483,16 @@ function retireFleetDbEnvPins(botId: string, rejoin = false): { unedited: string
       unretired.push({ key, error: errorText(err) });
     }
   }
+  const left = new Set([...unretired.map(p => p.key), ...uneditedKeys, ...unknown]);
   // On the instance, not on a seed record: a Dismiss must not clear it while
-  // the pins remain.
+  // the pins remain. When no file was refused here, a key left before its compose was read keeps the saved one.
   try {
-    containerManager.updateInstanceFleetDbPinsWarning(botId, unedited.size > 0 ? uneditedPinsWarning([...unedited]) : null);
+    if (unedited.size > 0) containerManager.updateInstanceFleetDbPinsWarning(botId, uneditedPinsWarning([...unedited]));
+    else if (left.size === 0) containerManager.updateInstanceFleetDbPinsWarning(botId, null);
   } catch (err) {
     console.warn(`[FleetReplica] ${botId}: the env pins warning could not be saved: ${errorText(err)}`);
   }
-  const left = new Set([...unretired.map(p => p.key), ...uneditedKeys]);
-  return { unedited: [...unedited], unretired, removed: storedBefore.filter(key => !left.has(key)), allGone: left.size === 0 };
+  return { unedited: [...unedited], uneditedKeys: [...uneditedKeys], unknown, unretired, removed: storedBefore.filter(key => !left.has(key)), allGone: left.size === 0 };
 }
 
 /** What a decommission's removed env keys change for the operator; undefined when none was stored. */
@@ -1512,12 +1519,21 @@ export async function finishPinsRetire(instance: InstanceConfig): Promise<{ succ
   if (!seed?.parked || !seed.pinsUnretired?.length) return { success: false, error: 'No re-seed on this instance is waiting for its env pins to be removed (nothing was changed)' };
   const busyOp = containerManager.isBotBusy(instance.id);
   if (busyOp) return { success: false, error: `Operation '${busyOp}' is running on this instance; wait for it to finish (nothing was changed)` };
-  const pins = retireFleetDbEnvPins(instance.id, true);
+  const recorded = seed.pinsUnretired;
+  const pins = retireFleetDbEnvPins(instance.id, true, recorded);
   const warning = pins.unedited.length > 0 ? uneditedPinsWarning(pins.unedited) : undefined;
-  if (pins.unretired.length > 0) {
-    const left = pins.unretired.map(p => p.key);
-    saveSeedOrHold(instance.id, { pinsUnretired: left, lastError: unretiredPinsText(pins.unretired) });
-    return { success: false, error: `${left.join(', ')} could still not be removed (${pins.unretired[0].error}); the others are removed. Finish retire again once the store can be written` };
+  const inCompose = pins.uneditedKeys.filter(key => recorded.includes(key))
+    .map(key => ({ key, error: `${pins.unedited.join(', ')} could not be edited` }));
+  const left = [...pins.unretired, ...inCompose];
+  const unknown = pins.unknown.length > 0 ? unknownPinsText(pins.unknown) : '';
+  if (left.length > 0) {
+    saveSeedOrHold(instance.id, { pinsUnretired: [...left.map(p => p.key), ...pins.unknown], lastError: `${unretiredPinsText(left)}${unknown ? `. Also, ${unknown}` : ''}` });
+    const again = [...(pins.unretired.length > 0 ? ['the store can be written'] : []), ...(warning ? ['those files can be edited'] : [])].join(' and ');
+    return { success: false, error: `${left.map(p => p.key).join(', ')} could still not be removed (${left[0].error})${warning ? `. ${warning}` : unknown ? '' : '; the others are removed'}. Finish retire again once ${again}${unknown ? `. Also, ${unknown}` : ''}` };
+  }
+  if (unknown) {
+    saveSeedOrHold(instance.id, { pinsUnretired: pins.unknown, lastError: `the stale database was retired, but ${unknown}` });
+    return { success: false, error: `${unknown[0].toUpperCase()}${unknown.slice(1)}${warning ? `. ${warning}` : ''}` };
   }
   const done = 'the stale database was retired and its env pins are removed now; the seed did not run, so this instance has no copy of its database: Dismiss this, then provision the standby from the join code';
   try {
@@ -1560,16 +1576,41 @@ function companionEnvKeys(botId: string): string[] {
   return Array.from(new Set(keys.filter((k): k is string => !!k)));
 }
 
-function rejoinEnvKeys(botId: string): string[] {
-  const url = findAppCapabilities(containerManager.getBot(botId)?.sourceUrl)?.companionDb?.env.url;
-  return url ? [url] : [];
+/** The keys a re-seed recorded and the app's URL key, each once; never the mode key, which a rejoin keeps. */
+function rejoinEnvKeys(botId: string, recorded: string[]): string[] {
+  const env = findAppCapabilities(containerManager.getBot(botId)?.sourceUrl)?.companionDb?.env;
+  return Array.from(new Set([...recorded, env?.url].filter((k): k is string => !!k && k !== env?.mode?.key)));
 }
 
-/** The stored value is already the joined main's list, which no retire of the old database's pins may delete. */
-function holdsJoinedList(botId: string, key: string): boolean {
+/**
+ * What the stored value is: the joined main's list, which no retire of the old database's pins may delete, or the old
+ * database's own URL. A list stored earlier can differ from the one computed now (a copy came or went, the app has no
+ * capability record any more), so it is also known by the main and the login it names.
+ */
+function storedPin(botId: string, key: string): 'joined' | 'old' | 'unknown' {
   const bot = containerManager.getBot(botId);
-  const list = bot ? computeEnvList(bot) : null;
-  return !!list?.length && (envManager.getEnvVars(botId)[key] || '').trim() === formatBackendUrlList(list);
+  const value = (envManager.getEnvVars(botId)[key] || '').trim();
+  const join = bot?.fleetJoin;
+  if (!bot || !value || !join) return 'old';
+  const list = computeEnvList(bot);
+  if (list?.length && value === formatBackendUrlList(list)) return 'joined';
+  const copy = bot.fleetDbReplica?.containerName.toLowerCase();
+  const retired = `${bot.sanitizedName}-fleet-postgres`.toLowerCase();
+  const { addresses } = readDatabaseUrl(value);
+  // A main that was a taken-over copy ran in the container the new copy is named after.
+  if (addresses.length > 0 && addresses.every(a => [copy, retired, `${retired}-replica`].includes(a.host))) return 'old';
+  const code = storedJoin(bot);
+  const mains = [join, ...(code ? [code] : []), ...(join.addresses ?? [])];
+  const local = new Set(containerManager.getAllBots().filter(b => b.id !== botId)
+    .flatMap(b => [b.fleetDb?.containerName, b.fleetDbReplica?.containerName]).flatMap(name => (name ? [name.toLowerCase()] : [])));
+  if (!addresses.some(a => local.has(a.host) || mains.some(m => sameAddress(m, a)))) return join.pending ? 'old' : 'unknown';
+  const login = code ? `postgresql://${encodeURIComponent(code.app.user)}:${encodeURIComponent(code.app.password)}@` : null;
+  const ours = !!login && splitBackendUrls(value).every(url => url.startsWith(login)) && addresses.every(a => a.db === code?.db);
+  return ours && !addresses.some(a => a.host === retired && a.host !== copy) ? 'joined' : 'unknown';
+}
+
+function unknownPinsText(keys: string[]): string {
+  return `the manager can't confirm whether the stored ${keys.join(', ')} names the retired database or the ones this bot joined, so nothing was removed there. Read the value in this instance's environment variables: when it names the retired database, remove it there and Finish retire again; otherwise Dismiss this`;
 }
 
 /**

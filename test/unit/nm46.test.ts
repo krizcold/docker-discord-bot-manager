@@ -146,7 +146,7 @@ import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as fleetReplica from '../../src/instance/fleetReplica';
-import { certSource, COPY_WAIT, joinFleet, readCopyFactsWhenUp, startOwedCopy } from '../../src/instance/fleetJoin';
+import { certSource, COPY_WAIT, joinFleet, readCopyFactsWhenUp, startOwedCopy, writeEnvList } from '../../src/instance/fleetJoin';
 import { joinView, runFleetCopyTick } from '../../src/instance/fleetCopyWatch';
 import { rejoinComposed, resetSwitchState, switchTick, switchView, takeOverMain } from '../../src/instance/fleetSwitch';
 import { MAINTENANCE_TIMING, readKind, resetMaintenanceState, runMaintenanceOrder } from '../../src/instance/maintenance';
@@ -154,7 +154,7 @@ import { runMigration } from '../../src/instance/migrate';
 import { admitNewStart, putBack } from '../../src/instance/keptData';
 import { joinOwed, joinOwedText, startsFromOff, switchStateRefusal } from '../../src/instance/switchSql';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
-import { docker, fakeJoin, fakeJoinCode, fakeJoinRecord, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
+import { COPY_PEM, docker, fakeJoin, fakeJoinCode, fakeJoinRecord, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
 import { TEST_WAIT_MS } from './wait';
 
 const REGISTRY = path.join(h.dir, 'instances.json');
@@ -1266,17 +1266,143 @@ describe('NM106: what the watcher, Remove replica and the refusals say of an owe
     });
   });
 
-  it('Finish retire touches no env key of an app that declares no database', async () => {
+  it.each([
+    { name: 'before the join removes the old URL', joined: false },
+    { name: 'after the join keeps the list', joined: true },
+  ])('Finish retire of an app that declares no database any more, $name', async ({ joined }) => {
     h.onWrite = f => { if (f.endsWith('storage.json') && !bot().fleetDb) throw new Error('EROFS'); };
     await pasted();
     await settled();
     expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, pinsUnretired: ['DATA_BACKEND_URL'] });
+    h.onWrite = null;
+    if (joined) await runFleetCopyTick();
+    const list = env().DATA_BACKEND_URL;
+    expect(list.includes('@main.invalid:15432/')).toBe(joined);
     change({ sourceUrl: 'https://example.invalid/other/app' });
-    const writes: string[] = [];
-    h.onWrite = f => { if (f.endsWith('storage.json')) writes.push(f); };
-    await fleetReplica.finishPinsRetire(bot());
-    expect(writes).toEqual([]);
-    expect(env().DATA_BACKEND_URL).toBe(OLD_URL);
+    expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+    expect(env().DATA_BACKEND_URL).toBe(joined ? list : undefined);
+    expect(env()).toMatchObject({ DATA_BACKEND: 'postgres', OTHER: 'kept' });
+    expect(YAML.parse(fs.readFileSync(COMPOSE, 'utf-8')).services.bot.environment).toEqual({ DATA_BACKEND: 'postgres' });
+    expect(bot().fleetDbReplicaSeed?.pinsUnretired).toBeUndefined();
+  });
+
+  describe('Finish retire of an app that declares no database any more, by what the stored URL names', () => {
+    const LOGIN = 'postgresql://smdb:app%2Cpa%25ss@';
+    const MAIN_URL = `${LOGIN}main.invalid:15432/smdb?sslmode=verify-full&sslrootcert=/data/db-certs/x.crt`;
+    const COPY_ROW = { machine: 'copy', host: 'copy.invalid', port: 15432, cert: COPY_PEM, fallback: true };
+    const seed = (keys: string[]) => ({
+      purpose: 'reseed-stale-primary', phase: 'preparing', startedAt: 1, updatedAt: 1, publicHost: 'old.invalid', hostPort: 15433, primaryHost: 'main.invalid',
+      primaryPort: 15432, slot: 'fleet_standby_a', committed: true, parked: true, lastError: 'x', pinsUnretired: keys,
+    });
+    const joined = (join: Record<string, unknown>, vars: Record<string, string>) => writeState(main({
+      fleetDb: undefined, laneStoppedAt: undefined, fleetJoin: fakeJoinRecord(join), fleetDbReplica: REPLICA, fleetDbReplicaSeed: seed(Object.keys(vars).filter(k => k.endsWith('_URL'))),
+    }), { DATA_BACKEND: 'postgres', ...vars });
+    const undeclared = { sourceUrl: 'https://example.invalid/other/app' };
+    const unsure = (keys: string) => `he manager can't confirm whether the stored ${keys} names the retired database or the ones this bot joined, so nothing was removed there. Read the value in this instance's environment variables: when it names the retired database, remove it there and Finish retire again; otherwise Dismiss this`;
+
+    it('keeps the list of a main on the same manager', async () => {
+      joined({}, { DATA_BACKEND_URL: OLD_URL });
+      const reg = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+      reg.instances.m = main({ id: 'm', sanitizedName: 'm', displayName: 'M', titleName: 'M' }, {
+        containerName: 'm-fleet-postgres', handover: undefined, replication: { role: 'smdb_join', password: 'x', hostPort: 15432, publicHost: 'main.invalid', certHost: 'main.invalid' },
+      });
+      fs.writeFileSync(REGISTRY, JSON.stringify(reg, null, 2));
+      expect(await writeEnvList(ID)).toMatchObject({ changed: true });
+      const list = env().DATA_BACKEND_URL;
+      expect(list).toContain('@m-fleet-postgres:5432/');
+      reg.instances.a.sourceUrl = undeclared.sourceUrl;
+      fs.writeFileSync(REGISTRY, JSON.stringify(reg, null, 2));
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+      expect(env().DATA_BACKEND_URL).toBe(list);
+    });
+
+    it.each([
+      { name: 'came', before: [], after: [COPY_ROW] },
+      { name: 'went', before: [COPY_ROW], after: [] },
+    ])('keeps the list when a copy $name after it was written', async ({ before, after }) => {
+      joined({ addresses: before }, { DATA_BACKEND_URL: OLD_URL });
+      await writeEnvList(ID);
+      const list = env().DATA_BACKEND_URL;
+      expect(list.includes('@copy.invalid:15432/')).toBe(before.length > 0);
+      change({ ...undeclared, fleetJoin: { ...rawReg().fleetJoin, addresses: after } });
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+      expect(env().DATA_BACKEND_URL).toBe(list);
+      expect(bot().fleetDbReplicaSeed?.pinsUnretired).toBeUndefined();
+    });
+
+    it("keeps the list that names only this machine's copy while the join names the copy's own address", async () => {
+      const own = { host: 'old.invalid', port: 15433 };
+      joined({ ...own, code: fakeJoinCode(own) }, { DATA_BACKEND_URL: OLD_URL });
+      await writeEnvList(ID);
+      const list = `${LOGIN}a-fleet-postgres-replica:5432/smdb?sslmode=no-verify`;
+      expect(env().DATA_BACKEND_URL).toBe(list);
+      change(undeclared);
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+      expect(env().DATA_BACKEND_URL).toBe(list);
+    });
+
+    it.each([
+      { name: 'the taken-over copy the old main ran in', join: {}, url: `${LOGIN}a-fleet-postgres-replica:5432/smdb?sslmode=no-verify` },
+      { name: 'a container of another name before the join is done', join: { pending: { since: MARK } }, url: `${LOGIN}older-name-fleet-postgres:5432/smdb` },
+    ])('removes the URL of $name', async ({ join, url }) => {
+      joined(join, { DATA_BACKEND_URL: url });
+      change(undeclared);
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+      expect(env()).toEqual({ DATA_BACKEND: 'postgres' });
+    });
+
+    it.each([
+      { name: 'names neither database', join: {}, url: `${LOGIN}elsewhere.invalid:5432/smdb` },
+      { name: 'names the main and the retired database', join: {}, url: `${MAIN_URL},${LOGIN}a-fleet-postgres:5432/smdb` },
+      { name: 'names the main with another login', join: {}, url: MAIN_URL.replace('smdb:app', 'other:app') },
+      { name: 'names another database on the main', join: {}, url: MAIN_URL.replace('/smdb?', '/other?') },
+      { name: 'names the main while the join code does not decode', join: { code: 'x' }, url: MAIN_URL },
+    ])('keeps a value that $name, says so, and finishes once the operator removed it', async ({ join, url }) => {
+      joined(join, { DATA_BACKEND_URL: url });
+      change(undeclared);
+      const deployed = fs.readFileSync(COMPOSE, 'utf-8');
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: false, error: `T${unsure('DATA_BACKEND_URL')}` });
+      expect(env().DATA_BACKEND_URL).toBe(url);
+      expect(fs.readFileSync(COMPOSE, 'utf-8')).toBe(deployed);
+      expect(bot().fleetDbReplicaSeed).toMatchObject({ pinsUnretired: ['DATA_BACKEND_URL'], lastError: `the stale database was retired, but t${unsure('DATA_BACKEND_URL')}` });
+      containerManager.removeEnvKeyEverywhere(ID, 'DATA_BACKEND_URL');
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+    });
+
+    it('keeps the saved compose warning while it cannot tell what the value names, and clears it once the key is gone', async () => {
+      joined({}, { DATA_BACKEND_URL: OLD_URL });
+      change(undeclared);
+      const composeUrl = () => YAML.parse(fs.readFileSync(COMPOSE, 'utf-8')).services.bot.environment.DATA_BACKEND_URL;
+      const deployedUrl = composeUrl();
+      expect(deployedUrl).toBeTruthy();
+      fs.mkdirSync(`${COMPOSE}.tmp`);
+      try {
+        expect(await fleetReplica.finishPinsRetire(bot())).toMatchObject({ success: false });
+      } finally {
+        fs.rmdirSync(`${COMPOSE}.tmp`);
+      }
+      const saved = bot().fleetDbPinsWarning;
+      expect(saved).toContain(`could not be removed from ${COMPOSE}`);
+      envManager.setEnvVars(ID, { DATA_BACKEND_URL: `${LOGIN}elsewhere.invalid:5432/smdb` });
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: false, error: `T${unsure('DATA_BACKEND_URL')}` });
+      expect(composeUrl()).toBe(deployedUrl);
+      expect(bot().fleetDbPinsWarning).toBe(saved);
+      envManager.deleteEnvVar(ID, 'DATA_BACKEND_URL');
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+      expect(composeUrl()).toBeUndefined();
+      expect(bot().fleetDbPinsWarning).toBeUndefined();
+    });
+
+    it('names a key it kept beside one the store did not let go', async () => {
+      joined({}, { DATA_BACKEND_URL: OLD_URL, READ_URL: `${LOGIN}elsewhere.invalid:5432/smdb` });
+      change(undeclared);
+      h.onWrite = f => { if (f.endsWith('storage.json')) throw new Error('EROFS'); };
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({
+        success: false, error: `DATA_BACKEND_URL could still not be removed (EROFS). Finish retire again once the store can be written. Also, t${unsure('READ_URL')}`,
+      });
+      expect(bot().fleetDbReplicaSeed?.pinsUnretired).toEqual(['DATA_BACKEND_URL', 'READ_URL']);
+      expect(bot().fleetDbReplicaSeed?.lastError).toContain(`. Also, t${unsure('READ_URL')}`);
+    });
   });
 
   it('a join code pasted with line breaks still joins on a retry', async () => {

@@ -15,6 +15,8 @@ const h = vi.hoisted(() => {
     readdirThrows: false,
     readdirAfterDump: false,
     failOpen: null as null | ((p: string, flags: string) => boolean),
+    onSync: null as null | ((p: string) => void | Promise<void>),
+    folderStandIn: false,
     failWrite: null as null | ((p: string) => boolean),
     writes: [] as Array<{ p: string; opts: any }>,
     holders: [] as any[],
@@ -26,6 +28,9 @@ const h = vi.hoisted(() => {
     throwDump: false,
     holdFirstClose: false,
     streams: [] as any[],
+    lastWriteFails: false,
+    dumpClosed: null as null | Promise<unknown>,
+    order: [] as string[],
   };
 });
 
@@ -46,7 +51,11 @@ vi.mock('child_process', async (importOriginal) => {
     }
     const child = inner(cmd, args, opts);
     if (cmd === 'docker' && isHolder(args)) { h.holders.push(child); h.onHolder?.(child); }
-    if (cmd === 'docker' && args.includes('pg_dump')) { h.dumps.push(child); if (h.readdirAfterDump) h.readdirThrows = true; }
+    if (cmd === 'docker' && args.includes('pg_dump')) {
+      h.dumps.push(child);
+      h.dumpClosed = new Promise(r => { child.once('close', (code: unknown) => { h.order.push(`pg_dump closed ${code}`); r(null); }); });
+      if (h.readdirAfterDump) h.readdirThrows = true;
+    }
     return child;
   };
   return { ...mod, spawn, default: { ...(mod.default as object), spawn } };
@@ -57,10 +66,11 @@ vi.mock('fs', async (importOriginal) => {
     if (h.statfsThrows) throw new Error('ENOSYS: statfs refused');
     return h.freeBytes !== null ? { bavail: h.freeBytes / 4096, bsize: 4096 } : (real.statfsSync as any)(p, o);
   };
-  const openSync = (p: any, flags: any, mode?: any) => {
-    if (h.failOpen?.(String(p), String(flags))) throw new Error('EIO: sync refused');
-    return real.openSync(p, flags, mode);
-  };
+  const promises = (await import('./flush-fake')).flushMock(real, {
+    open: (p, flags) => { if (h.failOpen?.(p, flags)) throw new Error('EIO: sync refused'); },
+    sync: p => h.onSync?.(p),
+    get standIn() { return h.folderStandIn ? `${h.dir}/dir-stand-in` : undefined; },
+  });
   const readdirSync = (p: any, o?: any) => {
     if (h.readdirThrows && String(p).endsWith('fleet-postgres')) throw new Error('EACCES: denied');
     return (real.readdirSync as any)(p, o);
@@ -73,6 +83,11 @@ vi.mock('fs', async (importOriginal) => {
   const createWriteStream = (p: any, o?: any) => {
     const s: any = (real.createWriteStream as any)(p, o);
     h.streams.push(s);
+    if (h.lastWriteFails) {
+      s._write = (_chunk: any, _enc: any, cb: (err: Error) => void) => {
+        void h.dumpClosed!.then(() => setImmediate(() => { h.order.push('write failed'); cb(new Error('EIO: i/o error, write')); }));
+      };
+    }
     if (h.holdFirstClose && h.streams.length === 1) {
       const destroy = s._destroy.bind(s);
       const gate = new Promise<void>(r => {
@@ -83,7 +98,7 @@ vi.mock('fs', async (importOriginal) => {
     }
     return s;
   };
-  const over = { statfsSync, openSync, readdirSync, writeFileSync, createWriteStream };
+  const over = { statfsSync, promises, readdirSync, writeFileSync, createWriteStream };
   return { ...real, ...over, default: { ...real, ...over } };
 });
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({
@@ -129,7 +144,7 @@ beforeEach(() => {
   setNow(NOW);
   resetDocker();
   fenceOwners.clear();
-  Object.assign(h, { freeBytes: null, statfsThrows: false, readdirThrows: false, readdirAfterDump: false, failOpen: null, failWrite: null, writes: [], holders: [], dumps: [], onHolder: null, bare: false, bareDump: false, throwHolder: false, throwDump: false, holdFirstClose: false, streams: [] });
+  Object.assign(h, { freeBytes: null, statfsThrows: false, readdirThrows: false, readdirAfterDump: false, failOpen: null, onSync: null, folderStandIn: false, failWrite: null, writes: [], holders: [], dumps: [], onHolder: null, bare: false, bareDump: false, throwHolder: false, throwDump: false, holdFirstClose: false, streams: [], lastWriteFails: false, dumpClosed: null, order: [] });
   fs.rmSync(path.join(h.dir, 'backups'), { recursive: true, force: true });
   clearRegistry();
 });
@@ -414,6 +429,86 @@ describe('NM2 L5 a: one dump', () => {
     h.holders[0].stdin.emit('error', new Error('EPIPE'));
     release();
     expect(await running).toStrictEqual({ success: true, file: NAME });
+  });
+});
+
+/** Holds the flush of the paths that end with `suffix` until release. */
+function holdSync(suffix: string): { reached: () => boolean; release: () => void } {
+  let release: () => void = () => {};
+  let reached = false;
+  const gate = new Promise<void>(r => { release = r; });
+  h.onSync = p => {
+    if (!p.endsWith(suffix)) return;
+    reached = true;
+    return gate;
+  };
+  return { reached: () => reached, release: () => release() };
+}
+
+describe('NM98: the manager answers while a backup is flushed to disk', () => {
+  it.each([
+    ['the dump', '.dump.tmp', []],
+    ['its counts file', '.dump.json.tmp', []],
+    ['the folder', 'fleet-postgres', [`daily-${stampText(NOW)}.dump`]],
+  ])('the flush of %s is held: other reads answer, the backup is not reported, and its slot stays held', async (_name, suffix, listed) => {
+    h.folderStandIn = true;
+    putDump('other-b.dump', { id: 'b' });
+    seedBot({ fleetDb: PRIMARY });
+    seedBot({}, 'b');
+    const held = holdSync(suffix);
+    const fb = await restartedManager();
+    const guards = await import('../../src/instance/fleetBackupGuards');
+    const cm = await import('../../src/docker/containerManager');
+    let answer: unknown = null;
+    const out = await logged(async () => {
+      const running = fb.backupNow('a').then(r => { answer = r; });
+      await vi.waitFor(() => expect(held.reached()).toBe(true), TEST_WAIT_MS);
+      expect(fb.listFleetBackups('b').map(e => e.file)).toEqual(['other-b.dump']);
+      expect(fb.listFleetBackups('a').map(e => e.file)).toEqual(listed);
+      h.holders[0].emit('error', new Error('late'));
+      await new Promise(r => setTimeout(r, 50));
+      expect(answer).toBeNull();
+      expect(guards.claimFleetBackupBusy('a')).toBe(false);
+      cm.beginShutdown();
+      expect(fb.inFlightLaneBlocker()).toBe('a database dump, restore or replication change is running on Bot a');
+      held.release();
+      await running;
+      expect(fb.inFlightLaneBlocker()).toBeNull();
+    });
+    expect(answer).toStrictEqual({ success: true, file: `daily-${stampText(NOW)}.dump` });
+    expect(files()).toEqual([`daily-${stampText(NOW)}.dump`, `daily-${stampText(NOW)}.dump.json`]);
+    expect(out.lines.filter(l => l.includes('Dumped'))).toHaveLength(1);
+  });
+
+  it.each([
+    ['the dump', '.dump.tmp', 'Failed to finalize dump file: Error: EIO: i/o error, fsync'],
+    ['its counts file', '.dump.json.tmp', 'the dump finished, but its counts file could not be written (EIO: i/o error, fsync), so the dump was not kept'],
+  ])('a flush of %s that fails keeps neither file and is told', async (_name, suffix, error) => {
+    h.onSync = p => { if (p.endsWith(suffix)) throw new Error('EIO: i/o error, fsync'); };
+    const { result } = await dumpNow();
+    expect(result).toStrictEqual({ success: false, error });
+    expect(files()).toEqual([]);
+  });
+
+  it('a last write that fails after pg_dump ended with code 0 fails the dump: nothing is flushed and no file is kept', async () => {
+    h.lastWriteFails = true;
+    h.onSync = p => { h.order.push(`flushed ${path.basename(p)}`); };
+    const { result } = await dumpNow();
+    expect(result).toStrictEqual({ success: false, error: 'Failed to write dump file: EIO: i/o error, write' });
+    expect(h.order).toEqual(['pg_dump closed 0', 'write failed']);
+    expect(files()).toEqual([]);
+  });
+
+  it('a flush of the folder that fails on Linux is told, and the files stay', async () => {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...real, value: 'linux' });
+    try {
+      h.folderStandIn = true;
+      h.onSync = p => { if (p.endsWith('fleet-postgres')) throw new Error('EIO: i/o error, fsync'); };
+      const { result } = await dumpNow();
+      expect(result).toStrictEqual({ success: false, error: `The dump ${NAME} was written, but its folder could not be synced to disk, so a crash could still lose it: Error: EIO: i/o error, fsync` });
+      expect(files()).toEqual([NAME, `${NAME}.json`]);
+    } finally { Object.defineProperty(process, 'platform', real); }
   });
 });
 

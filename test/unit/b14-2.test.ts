@@ -25,29 +25,15 @@ const pg = vi.hoisted(() => ({
 // fsync of a folder cannot run on Windows, so a folder is synced through a stand-in file and logged under its own path.
 vi.mock('fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('fs')>();
-  const opened = new Map<number, string>();
-  const openSync = (file: any, ...rest: any[]) => {
-    const target = String(file);
-    let fd: number;
-    if (real.existsSync(target) && real.statSync(target).isDirectory()) {
-      const standIn = `${tmp.dir}/dir-stand-in`;
-      real.writeFileSync(standIn, '');
-      fd = real.openSync(standIn, 'r+');
-    } else {
-      fd = (real.openSync as any)(file, ...rest);
-    }
-    opened.set(fd, target);
-    return fd;
-  };
-  const fsyncSync = (fd: number) => {
-    pg.events.push(`fsync:${opened.get(fd)}`);
-    return real.fsyncSync(fd);
-  };
+  const promises = (await import('./flush-fake')).flushMock(real, {
+    standIn: `${tmp.dir}/dir-stand-in`,
+    synced: target => { pg.events.push(`fsync:${target}`); },
+  });
   const renameSync = (from: any, to: any) => {
     pg.events.push(`rename:${String(to)}`);
     return real.renameSync(from, to);
   };
-  const patched = { openSync, fsyncSync, renameSync };
+  const patched = { promises, renameSync };
   return { ...real, ...patched, default: { ...real, ...patched } };
 });
 
@@ -188,6 +174,9 @@ describe('R1-J37: a safety dump is on disk before it is reported', () => {
     const final = path.join(DIR, r.file!);
     expect(pg.events).toContain(`fsync:${final}.tmp`);
     expect(at(`fsync:${final}.tmp`)).toBeLessThan(at(`rename:${final}`));
+    expect(at(`fsync:${final}.json.tmp`)).toBeGreaterThan(at(`fsync:${final}.tmp`));
+    expect(at(`fsync:${final}.json.tmp`)).toBeLessThan(at(`rename:${final}.json`));
+    expect(at(`rename:${final}.json`)).toBeLessThan(at(`rename:${final}`));
     expect(at(`fsync:${DIR}`)).toBeGreaterThan(at(`rename:${final}`));
   });
 });

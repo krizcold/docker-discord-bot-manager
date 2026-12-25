@@ -13,6 +13,7 @@ import * as envManager from '../env/manager';
 import { getDataPath } from '../git/repoManager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { readDatabaseUrl } from '../config/databaseUrl';
+import { flushPath } from '../config/storeFile';
 import * as maintenance from './maintenance';
 import * as fleetBackup from './fleetBackup';
 import * as fleetReplica from './fleetReplica';
@@ -1980,11 +1981,6 @@ function treeDifference(folder: string, extracted: string): string | null {
   return null;
 }
 
-function fsyncFile(file: string): void {
-  const fd = fs.openSync(file, 'r+');
-  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-}
-
 /** X1: the kept volume copied through a read-only mount into the scratch volume, after the size read; the failure text, or null. */
 async function scratchCopy(botId: string, volume: string, n: ReturnType<typeof keptScratchNames>): Promise<string | null> {
   const left = await removeScratch(n, true);
@@ -2162,9 +2158,9 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
       let failed = tar.ok ? null : toolLine(tar.stderr);
       if (!failed) {
         try {
-          fsyncFile(tmp);
+          await flushPath(tmp, 'r+');
           fs.renameSync(tmp, archive);
-          fsyncDir(keptBackups);
+          if (process.platform !== 'win32') await flushPath(keptBackups, 'r');
         } catch (err) {
           failed = errText(err);
         }

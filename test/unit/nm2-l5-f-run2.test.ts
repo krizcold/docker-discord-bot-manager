@@ -39,11 +39,10 @@ vi.mock('fs', async (importOriginal) => {
     if (h.readThrowsNull) throw null;
     return (real.createReadStream as any)(p, o);
   };
-  const openSync = (p: any, flags: any, mode?: any) => {
-    if (h.failDirSync && flags === 'r' && String(p).endsWith('fleet-postgres')) throw new Error('EIO: folder sync refused');
-    return real.openSync(p, flags, mode);
-  };
-  const over = { createReadStream, openSync };
+  const promises = (await import('./flush-fake')).flushMock(real, {
+    open: (p, flags) => { if (h.failDirSync && flags === 'r' && p.endsWith('fleet-postgres')) throw new Error('EIO: folder sync refused'); },
+  });
+  const over = { createReadStream, promises };
   return { ...real, ...over, default: { ...real, ...over } };
 });
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({

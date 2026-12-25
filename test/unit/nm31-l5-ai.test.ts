@@ -11,7 +11,7 @@ const h = vi.hoisted(() => {
     dir,
     /** removeVolume: the names it was called with; `fail` answers false once; `throws` marks the volume gone and throws once. */
     remove: { calls: [] as string[], fail: false, throws: false },
-    /** Every path fs.openSync was called with. */
+    /** Every path fs.promises.open was called with. */
     opens: [] as string[],
     /** Every execFile call with its options. */
     execOpts: [] as { cmd: string; args: string[]; opts?: { timeout?: number } }[],
@@ -29,11 +29,8 @@ vi.mock('child_process', async (importOriginal) => {
 vi.mock('fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('fs')>();
   const base = (await import('./nm31-run')).fsMock(real) as { default: object };
-  const openSync = ((p: import('fs').PathLike, ...r: unknown[]) => {
-    h.opens.push(String(p));
-    return (real.openSync as (...x: unknown[]) => number)(p, ...r);
-  }) as typeof real.openSync;
-  return { ...base, openSync, default: { ...base.default, openSync } };
+  const promises = (await import('./flush-fake')).flushMock(real, { open: p => { h.opens.push(p); } });
+  return { ...base, promises, default: { ...base.default, promises } };
 });
 vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
   const { run } = await import('./nm31-run');

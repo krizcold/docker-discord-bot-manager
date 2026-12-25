@@ -90,6 +90,19 @@ export function corruptCopyNote(filePath: string): string {
 }
 
 /**
+ * Flush a file ('r+') or a folder ('r') to disk without holding the manager's thread while the disk takes it. A file
+ * opens 'r+': Windows refuses to flush a handle opened read-only.
+ */
+export async function flushPath(target: string, flags: 'r' | 'r+'): Promise<void> {
+  const handle = await fs.promises.open(target, flags);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
  * Run the steps that write tmp and rename it over its target. When a step
  * throws, tmp is removed (it may hold a second copy of secrets) and the step's
  * error is rethrown; a failed removal is logged, never thrown over it.

@@ -473,7 +473,7 @@ describe('NM52 the restore of a placed file counts it and compares', { timeout: 
 
   it('S6 a file with a counts file beside it is not counted again', async () => {
     place();
-    fleetBackup.writeCountsFile(path.join(DIR, `${FILE}.json`), uploadedDumpMeta(FILE, AT, CLAIM_COUNTS));
+    await fleetBackup.writeCountsFile(path.join(DIR, `${FILE}.json`), uploadedDumpMeta(FILE, AT, CLAIM_COUNTS));
     const r = await restore();
     expect(r.steps.counts).toEqual({ result: 'matched', tables: 2, rows: 3, text: null, fromFile: true });
     expect(pg.countArgs).toHaveLength(0);

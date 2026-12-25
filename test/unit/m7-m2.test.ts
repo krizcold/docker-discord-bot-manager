@@ -18,6 +18,9 @@ const h = vi.hoisted(() => ({
   calls: [] as Array<{ args: string[]; stdin: Buffer }>,
   scripts: [] as Script[],
   writeFault: null as string | null,
+  onSync: null as null | ((p: string) => void | Promise<void>),
+  standIn: undefined as string | undefined,
+  synced: [] as string[],
 }));
 
 vi.mock('fs', async importOriginal => {
@@ -32,7 +35,12 @@ vi.mock('fs', async importOriginal => {
     }
     return ws;
   }) as typeof real.createWriteStream;
-  return { ...real, createWriteStream, default: { ...real, createWriteStream } };
+  const promises = (await import('./flush-fake')).flushMock(real, {
+    get standIn() { return h.standIn; },
+    sync: p => h.onSync?.(p),
+    synced: p => { h.synced.push(p); },
+  });
+  return { ...real, createWriteStream, promises, default: { ...real, createWriteStream, promises } };
 });
 
 vi.mock('../../src/docker/containerManager', () => ({
@@ -124,6 +132,9 @@ beforeEach(() => {
   h.calls = [];
   h.scripts = [];
   h.writeFault = null;
+  h.onSync = null;
+  h.standIn = path.join(root, 'dir-stand-in');
+  h.synced = [];
   vi.spyOn(freeSpace, 'of').mockResolvedValue(100 * 1024 * 1024 * 1024);
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -278,6 +289,65 @@ describe('row 22: a download keeps an archive only when it is whole and its sha 
     expect(h.calls.every(c => c.args.includes('list'))).toBe(true);
     expect((await call('post', '/:id/settings/backups/download', { body: { name: '--all' } })).status).toBe(400);
     expect(h.calls).toHaveLength(3);
+  });
+});
+
+describe('NM98: the flush of a downloaded archive is awaited', () => {
+  const FILE = `${NAME}.tar.gz`;
+  const whole = () => h.scripts.push(listScript([snapshot()]), exportScript({ bytes: ARCHIVE, code: 0, stderr: `${JSON.stringify({ sha256: shaOf(ARCHIVE), bytes: ARCHIVE.length })}\n` }));
+  const failSync = (match: (p: string) => boolean) => {
+    h.onSync = p => { if (match(p)) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' }); };
+  };
+
+  it.each([
+    ['the archive', () => path.join(folder(), `${FILE}.part`), [`${FILE}.part`]],
+    ['the folder', () => folder(), [FILE]],
+    ['the sha256 file', () => path.join(folder(), `${FILE}.sha256.part`), [FILE, `${FILE}.sha256.part`]],
+  ])('while the flush of %s is held, requests are answered and the job still runs', async (_name, target, there) => {
+    let release: () => void = () => {};
+    let reached = false;
+    const gate = new Promise<void>(r => { release = r; });
+    h.onSync = p => { if (p === target()) { reached = true; return gate; } };
+    whole();
+    expect((await call('post', '/:id/settings/backups/download', { body: { name: NAME } })).status).toBe(200);
+    await vi.waitFor(() => expect(reached).toBe(true), TEST_WAIT_MS);
+    expect((await call('get', '/:id/settings/backups/download')).body.job.state).toBe('running');
+    expect((await call('post', '/:id/settings/backups/restore-file', { body: { file: FILE } })).status).toBe(409);
+    expect(files()).toEqual(there);
+    release();
+    await jobSettled('b1');
+    expect((await call('get', '/:id/settings/backups/download')).body.job.state).toBe('done');
+    expect(files()).toEqual([FILE, `${FILE}.sha256`]);
+  });
+
+  it('the archive, its folder, the sha256 file and the folder again are flushed in that order', async () => {
+    whole();
+    expect((await download()).job.state).toBe('done');
+    expect(h.synced).toEqual([path.join(folder(), `${FILE}.part`), folder(), path.join(folder(), `${FILE}.sha256.part`), folder()]);
+  });
+
+  it('a flush of the archive that fails keeps nothing and says so', async () => {
+    failSync(p => p.endsWith(`${FILE}.part`));
+    whole();
+    const { job } = await download();
+    expect(job).toMatchObject({ state: 'failed', text: `The download of ${NAME} failed: the file could not be synced to disk (EIO). Nothing was kept.` });
+    expect(files()).toEqual([]);
+  });
+
+  it('a flush of the sha256 file that fails keeps the archive and names the sha', async () => {
+    failSync(p => p.endsWith('.sha256.part'));
+    whole();
+    const { job } = await download();
+    expect(job.state).toBe('done');
+    expect(job.text).toContain(`${FILE}.sha256 could not be written (EIO). The sha256 is ${shaOf(ARCHIVE)}.`);
+    expect(files()).toEqual([FILE]);
+  });
+
+  it('a folder that cannot be flushed does not fail the download', async () => {
+    failSync(p => p === folder());
+    whole();
+    expect((await download()).job.state).toBe('done');
+    expect(files()).toEqual([FILE, `${FILE}.sha256`]);
   });
 });
 

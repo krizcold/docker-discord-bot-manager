@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -195,6 +196,7 @@ const fsHook = vi.hoisted(() => ({
   readThrow: undefined as { v: unknown } | undefined,
   rmThrow: undefined as { v: unknown } | undefined,
   writes: [] as Array<{ file: string; opts: unknown }>,
+  onSync: undefined as undefined | ((p: string) => void | Promise<void>),
 }));
 
 vi.mock('fs', async (importOriginal) => {
@@ -212,7 +214,8 @@ vi.mock('fs', async (importOriginal) => {
     if (String(p).endsWith('claim-floor.json.tmp')) fsHook.writes.push({ file: String(p), opts });
     return real.writeFileSync(p, data, opts);
   }) as typeof real.writeFileSync;
-  const over = { readFileSync, rmSync, writeFileSync };
+  const promises = (await import('./flush-fake')).flushMock(real, { standIn: `${tmp.dir}/dir-stand-in`, sync: p => fsHook.onSync?.(p) });
+  const over = { readFileSync, rmSync, writeFileSync, promises };
   return { ...real, ...over, default: { ...real, ...over } };
 });
 import * as fs from 'fs';
@@ -275,6 +278,7 @@ afterEach(() => {
   fsHook.readThrow = undefined;
   fsHook.rmThrow = undefined;
   fsHook.writes.length = 0;
+  fsHook.onSync = undefined;
   vi.restoreAllMocks();
 });
 
@@ -335,42 +339,102 @@ describe('L5b the claim floor', () => {
     expect(fleetBackup.readClaimFloor('a')).toEqual({ ok: false, error: 'EIO: i/o error' });
   });
 
-  it('a disk floor above the held one wins', () => {
-    expect(fleetBackup.writeClaimFloor('a', 5)).toBeNull();
+  it('a disk floor above the held one wins', async () => {
+    expect(await fleetBackup.writeClaimFloor('a', 5)).toBeNull();
     fs.writeFileSync(FLOOR, JSON.stringify({ claim: 9 }));
     expect(fleetBackup.readClaimFloor('a')).toEqual({ ok: true, claim: 9, disk: 9 });
   });
 
-  it('a lower write keeps the higher held floor', () => {
-    expect(fleetBackup.writeClaimFloor('a', 9)).toBeNull();
-    expect(fleetBackup.writeClaimFloor('a', 3)).toBeNull();
+  it('a lower write keeps the higher held floor', async () => {
+    expect(await fleetBackup.writeClaimFloor('a', 9)).toBeNull();
+    expect(await fleetBackup.writeClaimFloor('a', 3)).toBeNull();
     fs.rmSync(FLOOR);
     expect(fleetBackup.readClaimFloor('a')).toEqual({ ok: true, claim: 9, disk: null });
   });
 
-  it('a higher write raises the held floor', () => {
-    expect(fleetBackup.writeClaimFloor('a', 3)).toBeNull();
-    expect(fleetBackup.writeClaimFloor('a', 9)).toBeNull();
+  it('a higher write raises the held floor', async () => {
+    expect(await fleetBackup.writeClaimFloor('a', 3)).toBeNull();
+    expect(await fleetBackup.writeClaimFloor('a', 9)).toBeNull();
     fs.rmSync(FLOOR);
     expect(fleetBackup.readClaimFloor('a')).toEqual({ ok: true, claim: 9, disk: null });
   });
 
-  it('a write equal to the disk floor does not rewrite it', () => {
+  it('a write equal to the disk floor does not rewrite it', async () => {
     fs.writeFileSync(FLOOR, JSON.stringify({ claim: 4 }));
     fs.mkdirSync(`${FLOOR}.tmp`);
-    expect(fleetBackup.writeClaimFloor('a', 4)).toBeNull();
+    expect(await fleetBackup.writeClaimFloor('a', 4)).toBeNull();
     fs.rmSync(`${FLOOR}.tmp`, { recursive: true, force: true });
   });
 
-  it('the floor file is written private, and a failed write is logged with its error', () => {
+  it('the floor file is written private, and a failed write is logged with its error', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
-    expect(fleetBackup.writeClaimFloor('a', 6)).toBeNull();
+    expect(await fleetBackup.writeClaimFloor('a', 6)).toBeNull();
     expect(fsHook.writes).toEqual([{ file: `${FLOOR}.tmp`, opts: { mode: PRIVATE_FILE_MODE } }]);
     fs.mkdirSync(`${FLOOR}.tmp`);
-    const text = fleetBackup.writeClaimFloor('a', 7);
+    const text = await fleetBackup.writeClaimFloor('a', 7);
     fs.rmSync(`${FLOOR}.tmp`, { recursive: true, force: true });
     expect(typeof text).toBe('string');
     expect(errorLines(err)).toEqual([`[FleetBackup] Could not keep the claim floor for a on disk: ${text}`]);
+  });
+
+  it.each([[[5, 9]], [[9, 5]], [[5, 9, 7]]])('NM98 floors %j written at the same time: no error, and the file holds the highest', async (claims) => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const texts = await Promise.all(claims.map(c => fleetBackup.writeClaimFloor('a', c)));
+    expect(texts).toEqual(claims.map(() => null));
+    expect(floorFile()).toEqual({ claim: 9 });
+    expect(fs.existsSync(`${FLOOR}.tmp`)).toBe(false);
+    expect(errorLines(err)).toEqual([]);
+  });
+
+  it('NM98 a floor counts at once, while its flush is held, and is not answered before the flush ends', async () => {
+    let release: () => void = () => {};
+    let reached = false;
+    const gate = new Promise<void>(r => { release = r; });
+    fsHook.onSync = p => { if (p.endsWith('.tmp')) { reached = true; return gate; } };
+    let answer: unknown = 'none';
+    const writing = fleetBackup.writeClaimFloor('a', 9).then(r => { answer = r; });
+    expect(fleetBackup.readClaimFloor('a')).toEqual({ ok: true, claim: 9, disk: null });
+    await vi.waitFor(() => expect(reached).toBe(true), TEST_WAIT_MS);
+    expect(answer).toBe('none');
+    expect(floorFile()).toBeNull();
+    release();
+    await writing;
+    expect(answer).toBeNull();
+    expect(floorFile()).toEqual({ claim: 9 });
+  });
+
+  it('NM98 a flush of the floor file that fails is told and logged, and the next write goes on', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    fsHook.onSync = p => { if (p.endsWith('.tmp')) throw new Error('EIO: i/o error, fsync'); };
+    expect(await fleetBackup.writeClaimFloor('a', 9)).toBe('EIO: i/o error, fsync');
+    expect(errorLines(err)).toEqual(['[FleetBackup] Could not keep the claim floor for a on disk: EIO: i/o error, fsync']);
+    expect(fs.existsSync(`${FLOOR}.tmp`)).toBe(false);
+    expect(fleetBackup.readClaimFloor('a')).toEqual({ ok: true, claim: 9, disk: null });
+    fsHook.onSync = undefined;
+    expect(await fleetBackup.writeClaimFloor('a', 9)).toBeNull();
+    expect(floorFile()).toEqual({ claim: 9 });
+  });
+
+  it.each([
+    ['linux', 'the floor was written, but its folder could not be synced to disk: EIO: i/o error, fsync'],
+    ['win32', null],
+  ])('NM98 a flush of the folder that fails on %s answers %s', async (platform, want) => {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...real, value: platform });
+    try {
+      fsHook.onSync = p => { if (p.endsWith('fleet-postgres')) throw new Error('EIO: i/o error, fsync'); };
+      expect(await fleetBackup.writeClaimFloor('a', 9)).toBe(want);
+      expect(floorFile()).toEqual({ claim: 9 });
+    } finally { Object.defineProperty(process, 'platform', real); }
+  });
+
+  it('NM98 a restore whose claim floor cannot be flushed is refused before the drop', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    fsHook.onSync = p => { if (p.endsWith('claim-floor.json.tmp')) throw new Error('EIO: i/o error, fsync'); };
+    const r = await restore();
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^The claim floor \d+ could not be kept on disk, so the restore was refused.*EIO: i\/o error, fsync; free space under /);
+    expect(dropped()).toBe(false);
   });
 
   it('clearing a floor that has no file logs nothing', () => {

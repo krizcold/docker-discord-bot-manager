@@ -106,15 +106,15 @@ describe('K5 the claim floor file', () => {
     fs.rmSync(path.dirname(FLOOR), { recursive: true, force: true });
   });
 
-  it('round trip', () => {
-    expect(fb.writeClaimFloor('a', 9)).toBeNull();
+  it('round trip', async () => {
+    expect(await fb.writeClaimFloor('a', 9)).toBeNull();
     expect(JSON.parse(fs.readFileSync(FLOOR, 'utf-8'))).toEqual({ claim: 9 });
     expect(fb.readClaimFloor('a')).toEqual({ ok: true, claim: 9, disk: 9 });
   });
 
-  it('a lower value never replaces a higher one', () => {
-    fb.writeClaimFloor('a', 9);
-    expect(fb.writeClaimFloor('a', 4)).toBeNull();
+  it('a lower value never replaces a higher one', async () => {
+    await fb.writeClaimFloor('a', 9);
+    expect(await fb.writeClaimFloor('a', 4)).toBeNull();
     expect(JSON.parse(fs.readFileSync(FLOOR, 'utf-8'))).toEqual({ claim: 9 });
     expect(fb.readClaimFloor('a')).toEqual({ ok: true, claim: 9, disk: 9 });
   });

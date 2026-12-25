@@ -10,6 +10,7 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import { startProcess } from '../docker/processStart';
 import * as containerManager from '../docker/containerManager';
+import { flushPath } from '../config/storeFile';
 import { CONSOLE_STDOUT_MAX, ConsoleExit, consoleArgv, readBody, readEnvelope, runConsoleVerb, verbWordRefusal } from './botConsole';
 
 export const BOT_BACKUPS_FOLDER = 'bot-backups';
@@ -174,10 +175,9 @@ function launch(t: BotTarget, job: FileJob, work: () => Promise<void>): StartAns
   return { status: 200, body: { success: true, job: { ...job } } };
 }
 
-function syncDir(dir: string): void {
+async function syncDir(dir: string): Promise<void> {
   try {
-    const fd = fs.openSync(dir, 'r');
-    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    await flushPath(dir, 'r');
   } catch { /* a folder sync is not supported on every platform */ }
 }
 
@@ -374,8 +374,7 @@ async function runDownload(t: BotTarget, job: FileJob, dir: string): Promise<voi
   const bytes = said && typeof said.bytes === 'number' ? said.bytes : null;
   if (!sha || bytes === null) return discard('the bot named no sha256 for the archive, so it cannot be checked');
   try {
-    const fd = fs.openSync(part, 'r+');
-    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    await flushPath(part, 'r+');
   } catch (err) {
     return discard(`the file could not be synced to disk (${errCode(err)})`);
   }
@@ -390,22 +389,17 @@ async function runDownload(t: BotTarget, job: FileJob, dir: string): Promise<voi
   try {
     fs.rmSync(shaFile, { force: true });
     fs.renameSync(part, final);
-    syncDir(dir);
+    await syncDir(dir);
   } catch (err) {
     return discard(`the file could not be put in place (${errCode(err)})`);
   }
   const placed = `Downloaded ${job.name} as ${job.file} (${sizeText(size)}) in the manager's ${botBackupsFolderText(t.botId)} folder`;
   const shaPart = `${shaFile}${PART_SUFFIX}`;
   try {
-    const fd = fs.openSync(shaPart, 'w', 0o600);
-    try {
-      fs.writeSync(fd, `${ours}  ${job.file}\n`);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
+    fs.writeFileSync(shaPart, `${ours}  ${job.file}\n`, { mode: 0o600 });
+    await flushPath(shaPart, 'r+');
     fs.renameSync(shaPart, shaFile);
-    syncDir(dir);
+    await syncDir(dir);
   } catch (err) {
     try { fs.rmSync(shaPart, { force: true }); } catch { /* the next download removes it */ }
     end(t, job, 'done', `${placed}; its sha256 matched the bot's, but ${path.basename(shaFile)} could not be written (${errCode(err)}). The sha256 is ${ours}.`);

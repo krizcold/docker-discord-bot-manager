@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEST_WAIT_MS } from './wait';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -15,10 +16,8 @@ const h = vi.hoisted(() => {
       readdir: null as null | ((p: string, names: string[]) => string[]),
       lstat: null as null | ((p: string) => 'link' | 'other' | null),
       readlink: null as null | ((p: string) => string | undefined),
-      open: [] as Array<[string, unknown, number]>,
-      fsync: [] as number[],
-      close: [] as number[],
-      fsyncFail: null as null | string,
+      open: [] as Array<[string, string]>,
+      onSync: null as null | ((p: string) => void | Promise<void>),
       events: [] as string[],
     },
   };
@@ -41,23 +40,13 @@ vi.mock('fs', async (importOriginal) => {
       return k ? fakeStat(k) : base.lstatSync(p, o);
     },
     readlinkSync: (p: any, o?: any) => h.fsh.readlink?.(String(p)) ?? real.readlinkSync(p, o),
-    openSync: (p: any, flags?: any, mode?: any) => {
-      const fd = real.openSync(p, flags, mode);
-      h.fsh.open.push([String(p), flags, fd]);
-      h.fsh.events.push(`open ${fd}`);
-      return fd;
-    },
-    fsyncSync: (fd: number) => {
-      h.fsh.fsync.push(fd);
-      h.fsh.events.push(`fsync ${fd}`);
-      if (h.fsh.fsyncFail) throw new Error(h.fsh.fsyncFail);
-      real.fsyncSync(fd);
-    },
-    closeSync: (fd: number) => {
-      h.fsh.close.push(fd);
-      h.fsh.events.push(`close ${fd}`);
-      real.closeSync(fd);
-    },
+    promises: (await import('./flush-fake')).flushMock(real, {
+      standIn: `${h.dir}/dir-stand-in`,
+      open: (p, flags) => { h.fsh.open.push([p, flags]); h.fsh.events.push(`open ${p}`); },
+      sync: p => h.fsh.onSync?.(p),
+      synced: p => { h.fsh.events.push(`fsync ${p}`); },
+      closed: p => { h.fsh.events.push(`close ${p}`); },
+    }),
   };
   return { ...base, ...wrap, default: { ...base.default, ...wrap } };
 });
@@ -178,7 +167,7 @@ beforeEach(() => {
   resetBack();
   run.holderToBase = true;
   h.remove.calls = [];
-  Object.assign(h.fsh, { readdir: null, lstat: null, readlink: null, open: [], fsync: [], close: [], fsyncFail: null, events: [] });
+  Object.assign(h.fsh, { readdir: null, lstat: null, readlink: null, open: [], onSync: null, events: [] });
   afterExtract = null;
   delete tarFail.cf;
   tarFake();
@@ -247,24 +236,53 @@ describe('nm31 l5 ae: the archive is synced before it is named', () => {
     const tmp = path.join(backupsKept(), `${archiveName()}.tmp`);
     const opened = h.fsh.open.filter(([p]) => path.resolve(p) === path.resolve(tmp));
     expect(opened.map(([, f]) => f)).toEqual(['r+']);
-    const fd = opened[0][2];
-    expect(h.fsh.fsync).toContain(fd);
-    expect(h.fsh.close).toContain(fd);
-    const ev = h.fsh.events;
-    const opened2 = ev.lastIndexOf(`open ${fd}`, ev.indexOf('rename'));
-    const synced = ev.indexOf(`fsync ${fd}`, opened2);
-    const closed = ev.indexOf(`close ${fd}`, opened2);
-    expect([opened2 >= 0, synced > opened2, closed > synced, ev.indexOf('rename') > closed]).toEqual([true, true, true, true]);
+    expect(h.fsh.events.slice(0, 4)).toEqual([`open ${tmp}`, `fsync ${tmp}`, `close ${tmp}`, 'rename']);
   });
 
   it('a sync that fails stops the Delete with T-X-ARCHIVE and no archive', async () => {
     await kept('folder');
-    h.fsh.fsyncFail = 'EIO: i/o error, fsync';
+    h.fsh.onSync = () => { throw new Error('EIO: i/o error, fsync'); };
     const answer = await deleteKept('a', set());
     const error = KEPT_TEXT.xArchive('EIO: i/o error, fsync');
     expect(answer).toEqual({ success: false, status: 409, open: true, error });
     expect(stored().keptOp).toMatchObject({ step: 'recorded', lastError: error });
     expect(fs.readdirSync(backupsKept())).toEqual([]);
+  });
+
+  it('NM98 while the flush of the archive is held, the Delete is not answered and the archive has no name yet', async () => {
+    await kept('folder');
+    let release: () => void = () => {};
+    let reached = false;
+    const gate = new Promise<void>(r => { release = r; });
+    h.fsh.onSync = p => { if (p.endsWith('.tar.tmp')) { reached = true; return gate; } };
+    let answer: unknown = null;
+    const running = deleteKept('a', set()).then(r => { answer = r; });
+    await vi.waitFor(() => expect(reached).toBe(true), TEST_WAIT_MS);
+    expect(await deleteKept('a', set())).toEqual({ success: false, status: 409, error: KEPT_TEXT.xRunning });
+    expect(fs.readdirSync(backupsKept())).toEqual([`${archiveName()}.tmp`]);
+    expect(stored().keptOp).toMatchObject({ step: 'recorded' });
+    expect(answer).toBeNull();
+    release();
+    await running;
+    expect(answer).toMatchObject({ success: true });
+  });
+
+  it.each(['linux', 'win32'])('NM98 the kept backups folder on %s: flushed after the rename on Linux, and a flush that fails stops the Delete', async (platform) => {
+    await kept('folder');
+    const folder = backupsKept();
+    run.beforeRename = (from) => { if (from.endsWith('.tar.tmp')) h.fsh.events.push('rename'); };
+    h.fsh.onSync = p => { if (p === folder) { h.fsh.events.push('folder'); throw new Error('EIO: i/o error, fsync'); } };
+    const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...real, value: platform });
+    let answer: unknown;
+    try { answer = await deleteKept('a', set()); } finally { Object.defineProperty(process, 'platform', real); }
+    if (platform === 'linux') {
+      expect(answer).toEqual({ success: false, status: 409, open: true, error: KEPT_TEXT.xArchive('EIO: i/o error, fsync') });
+      expect(h.fsh.events.indexOf('folder')).toBeGreaterThan(h.fsh.events.indexOf('rename'));
+    } else {
+      expect(answer).toMatchObject({ success: true });
+      expect(h.fsh.events).not.toContain('folder');
+    }
   });
 });
 

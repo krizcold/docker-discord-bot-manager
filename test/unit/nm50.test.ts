@@ -46,16 +46,8 @@ const st = vi.hoisted(() => ({
 
 vi.mock('fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('fs')>();
-  const openSync = (file: any, ...rest: any[]) => {
-    const target = String(file);
-    if (real.existsSync(target) && real.statSync(target).isDirectory()) {
-      const standIn = `${tmp.dir}/dir-stand-in`;
-      real.writeFileSync(standIn, '');
-      return real.openSync(standIn, 'r+');
-    }
-    return (real.openSync as any)(file, ...rest);
-  };
-  return { ...real, openSync, default: { ...real, openSync } };
+  const promises = (await import('./flush-fake')).flushMock(real, { standIn: `${tmp.dir}/dir-stand-in` });
+  return { ...real, promises, default: { ...real, promises } };
 });
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/config/appCapabilities')>()),

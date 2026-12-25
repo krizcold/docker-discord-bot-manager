@@ -21,6 +21,7 @@ import * as containerManager from '../docker/containerManager';
 import * as envManager from '../env/manager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
+import { flushPath } from '../config/storeFile';
 import { ContainerInfo, InstanceConfig, FleetBackupConfig, BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetDbHandover, FleetFenceStuckEntry, FleetRestoreNotice, JoinAddress } from '../types';
 import {
   ALERT_AFTER_MS, ArchiveCountReader, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, isRecoveryConflict, STDERR_KEEP, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
@@ -441,10 +442,26 @@ export function readClaimFloor(botId: string): { ok: true; claim: number | null;
   return { ok: true, claim, disk: disk.claim };
 }
 
-/** Write the floor through a synced temp file and a rename, never below the value on disk; the error text when it was not kept on disk. */
-export function writeClaimFloor(botId: string, claim: number): string | null {
+// The last floor write under way per bot: two share one temp file, so the next one starts when it ends.
+const claimFloorWrites: Map<string, Promise<string | null>> = new Map();
+
+/**
+ * Hold the floor in memory at once, then write it through a synced temp file and a rename, never below the value on
+ * disk; the error text when it was not kept on disk. Writes of one bot's floor run one after the other.
+ */
+export async function writeClaimFloor(botId: string, claim: number): Promise<string | null> {
   const held = heldClaimFloors.get(botId);
   if (held === undefined || claim > held) heldClaimFloors.set(botId, claim);
+  const write = (claimFloorWrites.get(botId) ?? Promise.resolve(null)).then(() => storeClaimFloor(botId, claim));
+  claimFloorWrites.set(botId, write);
+  try {
+    return await write;
+  } finally {
+    if (claimFloorWrites.get(botId) === write) claimFloorWrites.delete(botId);
+  }
+}
+
+async function storeClaimFloor(botId: string, claim: number): Promise<string | null> {
   const disk = readClaimFloorDisk(botId);
   if (disk.ok && disk.claim !== null && disk.claim >= claim) return null;
   const target = claimFloorPath(botId);
@@ -452,7 +469,7 @@ export function writeClaimFloor(botId: string, claim: number): string | null {
   try {
     ensurePrivateDir(backupDir(botId));
     fs.writeFileSync(tmp, JSON.stringify({ claim }), { mode: PRIVATE_FILE_MODE });
-    syncPath(tmp, 'r+');
+    await flushPath(tmp, 'r+');
     fs.renameSync(tmp, target);
   } catch (err: any) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
@@ -461,7 +478,7 @@ export function writeClaimFloor(botId: string, claim: number): string | null {
     return text;
   }
   try {
-    syncPath(backupDir(botId), 'r');
+    await flushPath(backupDir(botId), 'r');
   } catch (err: any) {
     // Windows cannot open a folder to sync it; NTFS journals the rename itself.
     if (process.platform !== 'win32') return `the floor was written, but its folder could not be synced to disk: ${err?.message || err}`;
@@ -1418,21 +1435,11 @@ function trimStrayFamily(instance: InstanceConfig): void {
   if (deleted.length > 0) console.log(`[FleetBackup] Deleted backups of ${label}, which this machine does not back up now, each past its keep: ${deleted.join(', ')}`);
 }
 
-// A file opens 'r+': Windows refuses to flush a handle opened read-only.
-function syncPath(target: string, flags: 'r' | 'r+'): void {
-  const fd = fs.openSync(target, flags);
-  try {
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-/** A counts file written through `<file>.tmp`, synced and renamed into place; throws when a step fails. */
-export function writeCountsFile(metaPath: string, meta: DumpMeta): void {
+/** A counts file written through `<file>.tmp`, synced and renamed into place; rejects when a step fails. */
+export async function writeCountsFile(metaPath: string, meta: DumpMeta): Promise<void> {
   const metaTmp = `${metaPath}.tmp`;
   fs.writeFileSync(metaTmp, JSON.stringify(meta), { mode: PRIVATE_FILE_MODE });
-  syncPath(metaTmp, 'r+');
+  await flushPath(metaTmp, 'r+');
   fs.renameSync(metaTmp, metaPath);
 }
 
@@ -1566,6 +1573,9 @@ function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { fa
     const fail = (error: string) => {
       if (settled) return;
       settled = true;
+      abandon(error);
+    };
+    const abandon = (error: string) => {
       clearTimeout(snapTimer);
       if (dumpTimer) clearTimeout(dumpTimer);
       holder.kill('SIGKILL');
@@ -1588,8 +1598,10 @@ ${dumpErr}`);
     const snapTimer = setTimeout(() => fail('the database did not return its table counts within 5 minutes, so no dump was taken'), dumpTiming.snapshotTimeoutMs);
     const snapFailed = (detail: string) => fail(`the dump's snapshot and table counts could not be taken (${detail})`);
 
-    const finish = () => {
+    const finish = async () => {
       if (settled) return;
+      // Set before the first flush: from here only finish answers, whatever a child reports while the disk is busy.
+      settled = true;
       if (dumpTimer) clearTimeout(dumpTimer);
       holder.stdin?.end('COMMIT;\n');
       const snap = snapshot!;
@@ -1599,25 +1611,24 @@ ${dumpErr}`);
         dbBytes: snap.dbBytes, tables: Object.keys(snap.counts).length, rows, counts: snap.counts,
       };
       try {
-        syncPath(tmpPath, 'r+');
+        await flushPath(tmpPath, 'r+');
       } catch (err) {
-        return fail(`Failed to finalize dump file: ${err}`);
+        return abandon(`Failed to finalize dump file: ${err}`);
       }
       try {
-        writeCountsFile(metaPath, meta);
+        await writeCountsFile(metaPath, meta);
       } catch (err: any) {
-        return fail(`the dump finished, but its counts file could not be written (${err?.message || err}), so the dump was not kept`);
+        return abandon(`the dump finished, but its counts file could not be written (${err?.message || err}), so the dump was not kept`);
       }
       try {
         fs.renameSync(tmpPath, finalPath);
       } catch (err) {
         try { fs.unlinkSync(metaPath); } catch { /* best effort */ }
-        return fail(`Failed to finalize dump file: ${err}`);
+        return abandon(`Failed to finalize dump file: ${err}`);
       }
-      settled = true;
       let result: DumpResult = { success: true, file: fileName, meta };
       try {
-        syncPath(dir, 'r');
+        await flushPath(dir, 'r');
       } catch (err) {
         // Windows cannot open a folder to sync it; NTFS journals the rename itself.
         if (process.platform !== 'win32') result = { success: false, error: `The dump ${fileName} was written, but its folder could not be synced to disk, so a crash could still lose it: ${err}` };
@@ -1649,7 +1660,11 @@ ${dumpErr}`);
         if (settled) return;
         if (killed) return fail(`Dump timed out after ${DUMP_TIMEOUT_MS / 60000} minutes`);
         if (code !== 0) return fail(`pg_dump exited with code ${code}: ${dumpErr.trim().slice(0, 500)}`);
-        out!.end(finish);
+        // Node calls back here before it emits a failed last write; the callback's own argument can be set on a good dump too.
+        out!.end(() => {
+          if (out!.errored) return fail(`Failed to write dump file: ${out!.errored.message}`);
+          void finish();
+        });
       });
     };
 
@@ -3432,7 +3447,7 @@ async function restoreLocked(
     // A floor held only in memory (an earlier attempt could not write it) is written now too: past the drop, the
     // probe of a missing or partial database cannot recover it after a manager restart.
     if (floor !== null && (floorRead.disk === null || floor > floorRead.disk)) {
-      const kept = writeClaimFloor(botId, floor);
+      const kept = await writeClaimFloor(botId, floor);
       if (kept) {
         return await refuse(`The claim floor ${floor} could not be kept on disk, so the restore was refused`,
           `${kept}; free space under ${DATA_DIR} and retry (this manager holds the number in memory until it restarts)`);

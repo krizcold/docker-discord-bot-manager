@@ -20,11 +20,10 @@ vi.mock('child_process', async (importOriginal) => (await import('./nm2-docker')
 vi.mock('fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('fs')>();
   const statfsSync = (p: any, o?: any) => (h.freeBytes !== null ? { bavail: h.freeBytes / 4096, bsize: 4096 } : (real.statfsSync as any)(p, o));
-  const openSync = (p: any, flags: any, mode?: any) => {
-    if (h.failDirSync && flags === 'r' && String(p).endsWith('fleet-postgres')) throw new Error('EIO: folder sync refused');
-    return real.openSync(p, flags, mode);
-  };
-  return { ...real, statfsSync, openSync, default: { ...real, statfsSync, openSync } };
+  const promises = (await import('./flush-fake')).flushMock(real, {
+    open: (p, flags) => { if (h.failDirSync && flags === 'r' && p.endsWith('fleet-postgres')) throw new Error('EIO: folder sync refused'); },
+  });
+  return { ...real, statfsSync, promises, default: { ...real, statfsSync, promises } };
 });
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/config/appCapabilities')>()),

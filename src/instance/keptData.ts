@@ -51,6 +51,9 @@ export type CopyNote = { streams: string } | { down: string } | { stopped: strin
 
 const UP_REMOVE = (c: string) => `; remove it in a shell with docker rm ${c}, then run it again, so that compose makes the container anew from the deployed compose`;
 
+/** The rejected archives of a kept set, or why the folder they stay in did not read. */
+interface Rejected { rejected: string[]; unread?: string }
+
 export const KEPT_TEXT = {
   // Admission
   aOff: `${NEW_START} needs the bot Off: choose Off on its State screen first${NOTHING}`,
@@ -176,6 +179,7 @@ export const KEPT_TEXT = {
   xCheck: (file: string, reason: string) => `The dump ${file} did not restore cleanly in a throwaway database (${reason}), so nothing was deleted; the dump stays with the backups`,
   xArchive: (err: string) => `The kept folder could not be archived (${err}), so nothing was deleted`,
   xArchCheck: (file: string, difference: string, dir: string) => `The archive ${file} does not match the kept folder (${difference}), so nothing was deleted; the archive stays in ${dir}`,
+  xChanged: (file: string, dir: string) => `The kept folder changed after the archive ${file} was compared with it, so nothing was deleted; the archive stays in ${dir}`,
   xPartial: (p: { volume?: string; folder?: string; err: string; dump?: string; archive?: string }) => {
     const stay = [p.dump ? `the dump ${p.dump}` : '', p.archive ? `the archive ${p.archive}` : ''].filter(Boolean);
     const what = p.volume ? `the volume ${p.volume}` : `the folder ${p.folder}`;
@@ -186,6 +190,22 @@ export const KEPT_TEXT = {
     const removed = [p.volume ? `the volume ${p.volume}` : '', p.folder ? `the folder ${p.folder}` : ''].filter(Boolean);
     const checks = [p.dump ? `the dump ${p.dump} of a copy of it restored cleanly` : '', p.archive ? `the archive ${p.archive} matched the folder` : ''].filter(Boolean);
     return `Deleted the kept data of ${p.date}: ${removed.join(' and ')} ${removed.length > 1 ? 'were' : 'was'} removed after ${checks.join(' and ')}; ${checks.length > 1 ? 'both stay' : 'it stays'} in this manager's backups folder.`;
+  },
+  /** The kept backups folder did not read, so whether rejected archives stay in it is not known. */
+  xRejectedUnread: (err: string) => ` The backups folder could not be read (${err}), so the manager can't confirm whether rejected archives stay in it.`,
+  xDonePart: (p: Rejected) => ' An earlier run may have removed part of the folder before that archive was made, so that archive may not hold all of it'
+    + (p.rejected.length ? `; keep ${listText(p.rejected.map(r => `the rejected archive ${r}`))} too, which ${p.rejected.length > 1 ? 'stay' : 'stays'} in the same backups folder.`
+      : p.unread ? `.${KEPT_TEXT.xRejectedUnread(p.unread)}` : '; the manager found no earlier archive.'),
+  /** The end of a Delete whose folder was gone before an archive matched it. `archive`: made, not compared. `part`: an earlier run began to remove the folder. */
+  xDoneGone: (p: { date: string; volume?: string; dump?: string; dropped?: string; folder: string; archive?: string; part?: boolean } & Rejected) => {
+    const stay = [p.archive ? `the archive ${p.archive}` : '', ...p.rejected.map(r => `the rejected archive ${r}`)].filter(Boolean);
+    const list = listText(stay);
+    return (p.volume ? KEPT_TEXT.xDone({ date: p.date, volume: p.volume, dump: p.dump }) : `The kept data of ${p.date} was taken off the list.`)
+      + (p.dropped ? ` The kept volume ${p.dropped} no longer existed (docker said no such volume).` : '')
+      + ` The folder ${p.folder} was already gone, so this run did not remove it, and no archive was compared with its last contents.`
+      + (stay.length ? ` ${list.charAt(0).toUpperCase()}${list.slice(1)} ${stay.length > 1 ? 'stay' : 'stays'} in this manager's backups folder.` : '')
+      + (p.part ? ` An earlier run may have removed part of the folder${p.rejected.length ? `, and ${p.rejected.length > 1 ? 'the rejected archives may hold the only copies of those files: keep them' : 'the rejected archive may hold the only copy of those files: keep it'}` : ''}.` : '')
+      + (p.unread ? KEPT_TEXT.xRejectedUnread(p.unread) : '');
   },
   xKept: (p: { date: string; dump?: string; archive?: string; rejected?: string[] }) => {
     const made = [p.dump ? `the dump ${p.dump}` : '', p.archive ? `the archive ${p.archive}` : '', ...(p.rejected ?? []).map(r => `the rejected archive ${r}`)].filter(Boolean);
@@ -1943,31 +1963,71 @@ function keptFolderGuard(folder: string, dataDir: string): string | null {
   return null;
 }
 
-type Entry = { kind: 'file' | 'folder' | 'link' | 'other'; size?: number; target?: string };
+type Entry = { kind: 'file' | 'folder' | 'link' | 'other'; size?: bigint; target?: string };
 
-/** Every path under `root`, relative with '/', without following links. */
-function treeEntries(root: string): Map<string, Entry> {
-  const out = new Map<string, Entry>();
-  const walk = (rel: string) => {
-    for (const name of fs.readdirSync(path.join(root, rel)).sort()) {
+/**
+ * Every path under `root`, relative with '/', without following links. `seen` is a hash of every path with its kind,
+ * mode, size, link target and change times: two reads give the same one only when nothing under `root` changed.
+ */
+async function treeEntries(root: string): Promise<{ entries: Map<string, Entry>; seen: string }> {
+  const entries = new Map<string, Entry>();
+  const hash = crypto.createHash('sha256');
+  const walk = async (rel: string): Promise<void> => {
+    for (const name of (await fs.promises.readdir(path.join(root, rel))).sort()) {
       const r = rel ? `${rel}/${name}` : name;
       const full = path.join(root, r);
-      const st = fs.lstatSync(full);
-      if (st.isSymbolicLink()) out.set(r, { kind: 'link', target: fs.readlinkSync(full) });
-      else if (st.isDirectory()) { out.set(r, { kind: 'folder' }); walk(r); } else if (st.isFile()) out.set(r, { kind: 'file', size: st.size });
-      else out.set(r, { kind: 'other' });
+      const st = await fs.promises.lstat(full, { bigint: true });
+      const entry: Entry = st.isSymbolicLink() ? { kind: 'link', target: await fs.promises.readlink(full) }
+        : st.isDirectory() ? { kind: 'folder' }
+          : st.isFile() ? { kind: 'file', size: st.size } : { kind: 'other' };
+      entries.set(r, entry);
+      hash.update(`${JSON.stringify([r, entry.kind, `${st.mode}`, `${st.size}`, entry.target ?? '', `${st.mtimeNs}`, `${st.ctimeNs}`])}\n`);
+      if (entry.kind === 'folder') await walk(r);
     }
   };
-  walk('');
-  return out;
+  await walk('');
+  return { entries, seen: hash.digest('hex') };
+}
+
+const READ_PIECE = 256 * 1024;
+
+/** The sha256 of a file of any size, read in pieces so the manager goes on answering. */
+async function fileHash(file: string): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  const handle = await fs.promises.open(file, 'r');
+  try {
+    const piece = Buffer.allocUnsafe(READ_PIECE);
+    for (;;) {
+      const { bytesRead } = await handle.read(piece, 0, READ_PIECE, null);
+      if (bytesRead === 0) break;
+      hash.update(piece.subarray(0, bytesRead));
+    }
+  } finally {
+    await handle.close();
+  }
+  return hash.digest('hex');
+}
+
+/** The kept folder now: 'changed' when it no longer reads as `seen`; with null only its presence is read. */
+async function folderNow(folder: string, seen: string | null | undefined): Promise<'gone' | 'same' | 'changed'> {
+  try {
+    await fs.promises.lstat(folder);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'gone';
+    throw err;
+  }
+  if (seen === null) return 'same';
+  return (await treeEntries(folder)).seen === seen ? 'same' : 'changed';
 }
 
 const KIND_WORDS: Record<Entry['kind'], string> = { file: 'a file', folder: 'a folder', link: 'a link', other: 'another kind of entry' };
 
-/** X6: the first difference between the kept folder and its extracted archive, or null when they match. */
-function treeDifference(folder: string, extracted: string): string | null {
-  const kept = treeEntries(folder);
-  const back = treeEntries(extracted);
+/**
+ * X6: the first difference between the kept folder, as `kept` lists it, and its extracted archive, or null when they
+ * match. `rest`: the folder's removal began, so a path that only the archive holds is no difference.
+ */
+async function treeDifference(folder: string, kept: Map<string, Entry>, extracted: string, rest: boolean): Promise<string | null> {
+  const back = (await treeEntries(extracted)).entries;
   for (const [rel, a] of kept) {
     if (a.kind === 'other') return `${rel} is neither a file, a folder nor a link`;
     const b = back.get(rel);
@@ -1975,11 +2035,11 @@ function treeDifference(folder: string, extracted: string): string | null {
     if (a.kind !== b.kind) return `${rel} is ${KIND_WORDS[a.kind]} in the folder and ${KIND_WORDS[b.kind]} in the archive`;
     if (a.kind === 'file') {
       if (a.size !== b.size) return `${rel} differs in size (${a.size} bytes in the folder, ${b.size} in the archive)`;
-      if (sha256Of(path.join(folder, rel)) !== sha256Of(path.join(extracted, rel))) return `${rel} differs in content`;
+      if (await fileHash(path.join(folder, rel)) !== await fileHash(path.join(extracted, rel))) return `${rel} differs in content`;
     }
     if (a.kind === 'link' && a.target !== b.target) return `${rel} points to ${a.target} in the folder and to ${b.target} in the archive`;
   }
-  for (const rel of back.keys()) if (!kept.has(rel)) return `${rel} is in the archive but not in the folder`;
+  if (!rest) for (const rel of back.keys()) if (!kept.has(rel)) return `${rel} is in the archive but not in the folder`;
   return null;
 }
 
@@ -2147,74 +2207,102 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
   const keptBackups = keptBackupsDir(botId);
   const archiveName = `${start.set}.tar`;
   const archive = path.join(keptBackups, archiveName);
-  if (folder && !deleteReached(s.rec.step, 'archived')) {
-    if (s.rec.archive !== archiveName || !fs.existsSync(archive)) {
-      const tmp = `${archive}.tmp`;
+  const removing = () => s.rec.step === 'removing';
+  const forward = (step: KeptStep): KeptStep => (deleteReached(s.rec.step, step) ? s.rec.step : step);
+  const partial = (what: { volume?: string; folder?: string }, err: string, o: { archive?: string; patch?: Partial<KeptOpRecord> } = {}) => {
+    const kept = o.archive ?? s.rec.archive;
+    return s.open(KEPT_TEXT.xPartial({ ...what, err, ...(s.rec.dump ? { dump: s.rec.dump } : {}), ...(kept ? { archive: kept } : {}) }), { whole: true, patch: o.patch });
+  };
+  const notArchived = (err: string) => (removing() ? partial({ folder: folder! }, `it could not be archived again: ${err}`) : s.open(KEPT_TEXT.xArchive(err), { whole: true }));
+  /** Sets the archive aside as rejected and stops; the next run archives the folder again. Once a removal began, the step stays. */
+  const rejectArchive = (text: (file: string) => string, reason: string): KeptAnswer => {
+    const rejected = `${archiveName}.rejected-${stampOf(Date.now())}`;
+    let file = rejected;
+    try {
+      fs.renameSync(archive, path.join(keptBackups, rejected));
+    } catch (err) {
+      // Once the folder's removal began, this archive may hold the only copy of what is gone, so no run may build over it.
+      if (s.rec.folderGoing && (err as NodeJS.ErrnoException).code !== 'ENOENT') return partial({ folder: folder! }, `${reason}; its archive could not be set aside: ${errText(err)}`);
+      file = s.rec.folderGoing ? '' : archiveName;
+      console.warn(`[KeptData] ${label}: the rejected archive ${archive} could not be set aside (${errText(err)}); the next run builds over it`);
+    }
+    const patch: Partial<KeptOpRecord> = { archive: undefined, folderSeen: undefined, ...(s.rec.folderGoing ? { folderGoing: undefined, folderPart: true } : {}) };
+    if (removing()) return partial({ folder: folder! }, reason, { archive: file, patch });
+    return s.open(text(file), { whole: true, patch: { step: store ? 'checked' : 'recorded', ...patch } });
+  };
+  let folderHere = false;
+  let seen = s.rec.folderSeen;
+  /** Reads the folder again: a change since the compare stops the run. Nothing may be awaited between its last call and the folder's removal. */
+  const lookAgain = async (): Promise<KeptAnswer | null> => {
+    let now: 'gone' | 'same' | 'changed';
+    try {
+      now = await folderNow(folder!, seen);
+    } catch (err) {
+      return s.open(`the kept folder ${folder} could not be read (${errText(err)})`);
+    }
+    folderHere = now !== 'gone';
+    return now === 'changed' ? rejectArchive(file => KEPT_TEXT.xChanged(file, keptBackups), 'it changed after its archive was compared with it') : null;
+  };
+  const folderToCheck = !!folder && !(removing() && await folderNow(folder, null) === 'gone');
+  const rest = !!s.rec.folderGoing;
+  if (folder && folderToCheck && !s.rec.archive) {
+    const tmp = `${archive}.tmp`;
+    try {
+      fs.mkdirSync(keptBackups, { recursive: true, mode: 0o700 });
+      fs.rmSync(tmp, { force: true });
+    } catch (err) {
+      return notArchived(errText(err));
+    }
+    const tar = await runTool('tar', ['-cf', tmp, '-C', path.dirname(folder), path.basename(folder)], KEPT_TIMING.tarMs);
+    let failed = tar.ok ? null : toolLine(tar.stderr);
+    if (!failed) {
       try {
-        fs.mkdirSync(keptBackups, { recursive: true, mode: 0o700 });
-        fs.rmSync(tmp, { force: true });
+        await flushPath(tmp, 'r+');
+        fs.renameSync(tmp, archive);
+        if (process.platform !== 'win32') await flushPath(keptBackups, 'r');
       } catch (err) {
-        return s.open(KEPT_TEXT.xArchive(errText(err)), { whole: true });
-      }
-      const tar = await runTool('tar', ['-cf', tmp, '-C', path.dirname(folder), path.basename(folder)], KEPT_TIMING.tarMs);
-      let failed = tar.ok ? null : toolLine(tar.stderr);
-      if (!failed) {
-        try {
-          await flushPath(tmp, 'r+');
-          fs.renameSync(tmp, archive);
-          if (process.platform !== 'win32') await flushPath(keptBackups, 'r');
-        } catch (err) {
-          failed = errText(err);
-        }
-      }
-      if (failed) {
-        try { fs.rmSync(tmp, { force: true }); } catch { /* the next run removes it first */ }
-        return s.open(KEPT_TEXT.xArchive(failed), { whole: true });
+        failed = errText(err);
       }
     }
-    const saved = s.save('archived', { archive: archiveName });
+    if (failed) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* the next run removes it first */ }
+      return notArchived(failed);
+    }
+    const saved = s.save(forward('archived'), { archive: archiveName });
     if (saved) return saved;
   }
-  if (folder && !deleteReached(s.rec.step, 'archive-checked')) {
+  if (folder && folderToCheck && (rest || !s.rec.folderSeen)) {
     const check = path.join(keptBackups, `${start.set}.check`);
     let difference: string | null;
     try {
-      fs.rmSync(check, { recursive: true, force: true });
+      await fs.promises.rm(check, { recursive: true, force: true });
       fs.mkdirSync(check, { recursive: true, mode: 0o700 });
       const x = await runTool('tar', ['-xf', archive, '-C', check], KEPT_TIMING.tarMs);
-      difference = x.ok ? treeDifference(folder, path.join(check, path.basename(folder))) : `the archive could not be extracted (${toolLine(x.stderr)})`;
+      if (x.ok) {
+        const kept = await treeEntries(folder);
+        seen = kept.seen;
+        difference = await treeDifference(folder, kept.entries, path.join(check, path.basename(folder)), rest);
+      } else {
+        difference = `the archive could not be extracted (${toolLine(x.stderr)})`;
+      }
     } catch (err) {
       difference = `the folders could not be read (${errText(err)})`;
     }
-    try { fs.rmSync(check, { recursive: true, force: true }); } catch (err) { console.warn(`[KeptData] ${label}: ${check} could not be removed (${errText(err)})`); }
+    try { await fs.promises.rm(check, { recursive: true, force: true }); } catch (err) { console.warn(`[KeptData] ${label}: ${check} could not be removed (${errText(err)})`); }
     if (difference) {
-      const rejected = `${archiveName}.rejected-${stampOf(Date.now())}`;
-      let file = rejected;
-      try {
-        fs.renameSync(archive, path.join(keptBackups, rejected));
-      } catch (err) {
-        file = archiveName;
-        console.warn(`[KeptData] ${label}: the rejected archive ${archive} could not be set aside (${errText(err)}); the next run builds over it`);
-      }
-      return s.open(KEPT_TEXT.xArchCheck(file, difference, keptBackups), { whole: true, patch: { step: store ? 'checked' : 'recorded', archive: undefined } });
+      const reason = difference;
+      return rejectArchive(file => KEPT_TEXT.xArchCheck(file, reason, keptBackups), `${rest ? 'what is left of it does not match its archive' : 'its new archive does not match it'}: ${reason}`);
     }
-    const saved = s.save('archive-checked');
-    if (saved) return saved;
+    if (!rest) {
+      const saved = s.save(forward('archive-checked'), { folderSeen: seen });
+      if (saved) return saved;
+    }
   }
 
   // X7: the guards again, then 'removing'; the dump and archive are written by now
   const stays = KEPT_TEXT.xStays({ ...(s.rec.dump ? { dump: s.rec.dump } : {}), ...(s.rec.archive ? { archive: s.rec.archive } : {}) });
   const inst = containerManager.getBot(botId);
   if (!inst) return refuse(404, 'Bot not found');
-  let volumeState: 'exists' | 'absent' | 'unknown' = 'absent';
-  if (store) {
-    volumeState = dockerClient.volumeState(store.volume);
-    if (volumeState === 'unknown') return s.open(KEPT_TEXT.aDocker(store.volume, stays), { whole: true });
-    if (volumeState === 'exists') {
-      const guard = await keptVolumeGuard(botId, inst, start.set, store.volume);
-      if (guard) return s.open(guard, { whole: true });
-    }
-  }
   if (folder) {
     let dataDir: string;
     try {
@@ -2225,43 +2313,65 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
     const now = (inst.keptSets || []).find(x => x.id === start.set);
     const guard = now?.folder !== folder ? KEPT_TEXT.xPath(folder) : keptFolderGuard(folder, dataDir);
     if (guard) return s.open(guard, { whole: true });
+    const stopped = await lookAgain();
+    if (stopped) return stopped;
   }
-  if (s.rec.step !== 'removing') {
+  let volumeState: 'exists' | 'absent' | 'unknown' = 'absent';
+  if (store) {
+    volumeState = dockerClient.volumeState(store.volume);
+    if (volumeState === 'unknown') return s.open(KEPT_TEXT.aDocker(store.volume, stays), { whole: true });
+    if (volumeState === 'exists') {
+      const guard = await keptVolumeGuard(botId, inst, start.set, store.volume);
+      if (guard) return s.open(guard, { whole: true });
+    }
+  }
+  if (!removing()) {
     const saved = s.save('removing');
     if (saved) return saved;
   }
-  const partial = (what: { volume?: string; folder?: string }, err: string) =>
-    s.open(KEPT_TEXT.xPartial({ ...what, err, ...(s.rec.dump ? { dump: s.rec.dump } : {}), ...(s.rec.archive ? { archive: s.rec.archive } : {}) }), { whole: true });
 
   // X8
   if (store && volumeState === 'exists') {
     console.log(`[KeptData] ${label}: ${DELETE} removes the kept volume ${store.volume}`);
     if (!dockerClient.removeVolume(store.volume)) return partial({ volume: store.volume }, 'docker did not remove it');
     if (dockerClient.volumeState(store.volume) !== 'absent') return partial({ volume: store.volume }, 'docker still lists it');
+    if (folder) {
+      const stopped = await lookAgain();
+      if (stopped) return stopped;
+    }
   }
 
   // X9
-  if (folder) {
-    if (folderData(folder) !== 'absent') {
-      console.log(`[KeptData] ${label}: ${DELETE} removes the kept folder ${folder}`);
-      try {
-        fs.rmSync(folder, { recursive: true });
-      } catch (err) {
-        return partial({ folder }, errText(err));
-      }
-      if (folderData(folder) !== 'absent') return partial({ folder }, 'it is still there');
+  if (folder && folderHere) {
+    if (!s.rec.folderGoing) {
+      const saved = s.save('removing', { folderGoing: true });
+      if (saved) return saved;
+    }
+    console.log(`[KeptData] ${label}: ${DELETE} removes the kept folder ${folder}`);
+    try {
+      await fs.promises.rm(folder, { recursive: true });
+      if (await folderNow(folder, null) !== 'gone') return partial({ folder }, 'it is still there');
+    } catch (err) {
+      return partial({ folder }, errText(err));
     }
   }
 
   // X10
   const date = keptDate(start.set);
-  const text = (store || folder
+  const rejected: Rejected = folder ? rejectedArchives(botId, start.set) : { rejected: [] };
+  const text = folder && !s.rec.folderSeen ? KEPT_TEXT.xDoneGone({
+    date, folder, ...rejected,
+    ...(s.rec.folderPart ? { part: true } : {}),
+    ...(store ? { volume: store.volume, dump: s.rec.dump } : {}),
+    ...(start.dropped ? { dropped: start.dropped } : {}),
+    ...(s.rec.archive ? { archive: s.rec.archive } : {}),
+  }) : (store || folder
     ? KEPT_TEXT.xDone({
       date,
       ...(store ? { volume: store.volume, ...(s.rec.dump ? { dump: s.rec.dump } : {}) } : {}),
       ...(folder ? { folder, ...(s.rec.archive ? { archive: s.rec.archive } : {}) } : {}),
     })
-    : KEPT_TEXT.xDoneEmpty(date)) + (start.dropped && folder ? KEPT_TEXT.xDroppedDone(start.dropped) : '');
+    : KEPT_TEXT.xDoneEmpty(date)) + (s.rec.folderPart ? KEPT_TEXT.xDonePart(rejected) : '') + (start.dropped && folder ? KEPT_TEXT.xDroppedDone(start.dropped) : '');
   let r: string | null;
   try {
     r = containerManager.closeKeptOp(botId, s.key, { last: { op: 'delete', set: start.set, outcome: 'done', text }, sets: all => all.filter(x => x.id !== start.set) });
@@ -2385,12 +2495,12 @@ export async function deleteKept(botId: string, setId: string, opts: { again?: b
   }
 }
 
-/** The archives of `set` that X6 rejected and set aside in the kept backups folder; none when it cannot be read. */
-function rejectedArchives(botId: string, set: string): string[] {
+/** The archives of `set` that X6 rejected and set aside in the kept backups folder; `unread`: why the folder did not read. */
+function rejectedArchives(botId: string, set: string): Rejected {
   try {
-    return fs.readdirSync(keptBackupsDir(botId)).filter(n => n.startsWith(`${set}.tar.rejected-`)).sort();
-  } catch {
-    return [];
+    return { rejected: fs.readdirSync(keptBackupsDir(botId)).filter(n => n.startsWith(`${set}.tar.rejected-`)).sort() };
+  } catch (err) {
+    return { rejected: [], ...((err as NodeJS.ErrnoException)?.code === 'ENOENT' ? {} : { unread: errText(err) }) };
   }
 }
 
@@ -2405,8 +2515,9 @@ export async function keepKept(botId: string): Promise<KeptAnswer> {
     const rec = inst?.keptOp;
     if (!inst || !rec || rec.op !== 'delete') return refuse(409, KEPT_TEXT.xNoKeep);
     if (rec.step === 'removing') return refuse(409, KEPT_TEXT.xNoAbandon);
-    const rejected = rejectedArchives(botId, rec.set);
-    const text = KEPT_TEXT.xKept({ date: keptDate(rec.set), ...(rec.dump ? { dump: rec.dump } : {}), ...(rec.archive ? { archive: rec.archive } : {}), ...(rejected.length ? { rejected } : {}) });
+    const { rejected, unread } = rejectedArchives(botId, rec.set);
+    const text = KEPT_TEXT.xKept({ date: keptDate(rec.set), ...(rec.dump ? { dump: rec.dump } : {}), ...(rec.archive ? { archive: rec.archive } : {}), ...(rejected.length ? { rejected } : {}) })
+      + (unread ? KEPT_TEXT.xRejectedUnread(unread) : '');
     let r: string | null;
     try {
       r = containerManager.closeKeptDeleteIf(botId, { op: rec.op, set: rec.set, stamp: rec.stamp }, { op: 'abandoned', set: rec.set, outcome: 'done', text });

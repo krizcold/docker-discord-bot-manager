@@ -25,12 +25,13 @@ export interface RunState {
   execOverrides: Array<{ match: (command: string) => boolean; answer: ExecAnswer | (() => ExecAnswer | Promise<ExecAnswer>) }>;
   /** Runs before each renameSync with its paths; a throw is the rename's error. */
   beforeRename: null | ((from: string, to: string) => void);
+  beforeReaddir: null | ((dir: string) => void);
   /** Runs after each renameSync that succeeded. */
   afterRename: null | ((from: string, to: string) => void);
   /** The dump's snapshot holder (a psql spawn) goes to nm2-docker's holder fake instead of `psql`. */
   holderToBase: boolean;
-  /** Runs before each rmSync with its path; a throw is the removal's error. */
-  beforeRm: null | ((target: string) => void);
+  /** Runs before each rmSync and promises.rm with its path; a throw is the removal's error, and a pending promise holds promises.rm. */
+  beforeRm: null | ((target: string) => void | Promise<void>);
   /** When a list: lstatSync answers uid 0 (a file the root manager delivered) and chownSync and lchownSync record their path here instead of acting. */
   rootOwned: null | string[];
   /** Set by every compose up command (with or without --no-start), cleared by the next mount read. */
@@ -43,7 +44,7 @@ export interface RunState {
 
 function fresh(): RunState {
   return {
-    volumes: {}, psql: null, psqlCalls: [], execCalls: [], execOverrides: [], beforeRename: null, afterRename: null, holderToBase: false, beforeRm: null, rootOwned: null,
+    volumes: {}, psql: null, psqlCalls: [], execCalls: [], execOverrides: [], beforeRename: null, beforeReaddir: null, afterRename: null, holderToBase: false, beforeRm: null, rootOwned: null,
     upRead: false, upFile: null, mounts: {},
   };
 }
@@ -182,7 +183,16 @@ export function fsMock(real: typeof import('fs')): Record<string, unknown> {
   };
   const chownSync = chown(real.chownSync);
   const lchownSync = chown(real.lchownSync);
-  const wrap = { renameSync, rmSync, lstatSync, chownSync, lchownSync };
+  const rm = async (target: import('fs').PathLike, opts?: import('fs').RmOptions) => {
+    await run.beforeRm?.(String(target));
+    await real.promises.rm(target, opts);
+  };
+  const promises = { ...real.promises, rm };
+  const readdirSync = ((p: import('fs').PathLike, o?: any) => {
+    run.beforeReaddir?.(String(p));
+    return real.readdirSync(p, o);
+  }) as typeof real.readdirSync;
+  const wrap = { renameSync, rmSync, lstatSync, chownSync, lchownSync, readdirSync, promises };
   return { ...real, ...wrap, default: { ...real, ...wrap } };
 }
 

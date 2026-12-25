@@ -623,6 +623,9 @@ export interface KeptOpRecord {
   undo?: true;                        // new-start or put-back: the operator chose Put back before it finished
   dump?: string;                      // delete: the dump file, once written
   archive?: string;                   // delete: the archive file, once written
+  folderSeen?: string;                // delete: treeEntries' hash of the kept folder, read before the archive compare that passed
+  folderGoing?: true;                 // delete: the removal of the kept folder began, so it no longer matches folderSeen
+  folderPart?: true;                  // delete: an archive was set aside after that removal began, so a later one may hold only the rest of the folder
   dropped?: string;                   // delete: the kept volume X0 dropped from the set (docker said it no longer exists)
   folderMissing?: true;               // a reverse: its folder step found the data folder missing and left it so
   folderGone?: true;                  // new-start: it last stopped because the data folder was missing (T-N-GONE)

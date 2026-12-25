@@ -28,8 +28,8 @@ vi.mock('child_process', async (importOriginal) => {
 });
 vi.mock('fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('fs')>();
-  const base = (await import('./nm31-run')).fsMock(real) as { default: object };
-  const promises = (await import('./flush-fake')).flushMock(real, { open: p => { h.opens.push(p); } });
+  const base = (await import('./nm31-run')).fsMock(real) as { default: object; promises: typeof real.promises };
+  const promises = { ...(await import('./flush-fake')).flushMock(real, { open: p => { h.opens.push(p); } }), rm: base.promises.rm };
   return { ...base, promises, default: { ...base.default, promises } };
 });
 vi.mock('../../src/docker/dockerClient', async (importOriginal) => {

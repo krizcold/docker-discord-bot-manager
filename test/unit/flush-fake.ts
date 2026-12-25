@@ -9,6 +9,8 @@ export interface FlushHooks {
   /** After the flush ended. */
   synced?: (target: string) => void;
   closed?: (target: string) => void;
+  /** Before a piece of at most `length` bytes is read; a throw fails the read, a pending promise holds it. */
+  read?: (target: string, length: number) => void | Promise<void>;
   /** A file that is flushed in a folder's place, because Windows cannot open a folder. */
   standIn?: string;
 }
@@ -22,6 +24,13 @@ export function flushMock(real: Fs, hooks: FlushHooks): Fs['promises'] {
     const handle = await (folder ? real.promises.open(hooks.standIn!, 'r+') : real.promises.open(file, flags, mode));
     const sync = handle.sync.bind(handle);
     const close = handle.close.bind(handle);
+    if (hooks.read) {
+      const read = handle.read.bind(handle) as (...a: any[]) => Promise<any>;
+      handle.read = (async (...a: any[]) => {
+        await hooks.read!(target, a[2]);
+        return read(...a);
+      }) as typeof handle.read;
+    }
     handle.sync = async () => {
       await hooks.sync?.(target);
       await sync();

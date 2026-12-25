@@ -19,6 +19,9 @@ const h = vi.hoisted(() => {
       open: [] as Array<[string, string]>,
       onSync: null as null | ((p: string) => void | Promise<void>),
       events: [] as string[],
+      /** Each piece asked of a file that was opened, with its length. */
+      reads: [] as Array<[string, number]>,
+      onRead: null as null | ((p: string) => void | Promise<void>),
     },
   };
 });
@@ -31,22 +34,26 @@ vi.mock('fs', async (importOriginal) => {
     isSymbolicLink: () => kind === 'link', isDirectory: () => false, isFile: () => false, size: 0, uid: 1000,
   });
   const wrap = {
-    readdirSync: (p: any, o?: any) => {
-      const names = real.readdirSync(p, o) as any;
-      return h.fsh.readdir && !o ? h.fsh.readdir(String(p), names) : names;
+    promises: {
+      ...(await import('./flush-fake')).flushMock(real, {
+        standIn: `${h.dir}/dir-stand-in`,
+        open: (p, flags) => { h.fsh.open.push([p, flags]); h.fsh.events.push(`open ${p}`); },
+        sync: p => h.fsh.onSync?.(p),
+        synced: p => { h.fsh.events.push(`fsync ${p}`); },
+        closed: p => { h.fsh.events.push(`close ${p}`); },
+        read: (p, length) => { h.fsh.reads.push([p, length]); return h.fsh.onRead?.(p); },
+      }),
+      rm: base.promises.rm,
+      readdir: async (p: any, o?: any) => {
+        const names = await real.promises.readdir(p, o) as any;
+        return h.fsh.readdir && !o ? h.fsh.readdir(String(p), names) : names;
+      },
+      lstat: async (p: any, o?: any) => {
+        const k = h.fsh.lstat?.(String(p));
+        return k ? fakeStat(k) : real.promises.lstat(p, o);
+      },
+      readlink: async (p: any, o?: any) => h.fsh.readlink?.(String(p)) ?? real.promises.readlink(p, o),
     },
-    lstatSync: (p: any, o?: any) => {
-      const k = h.fsh.lstat?.(String(p));
-      return k ? fakeStat(k) : base.lstatSync(p, o);
-    },
-    readlinkSync: (p: any, o?: any) => h.fsh.readlink?.(String(p)) ?? real.readlinkSync(p, o),
-    promises: (await import('./flush-fake')).flushMock(real, {
-      standIn: `${h.dir}/dir-stand-in`,
-      open: (p, flags) => { h.fsh.open.push([p, flags]); h.fsh.events.push(`open ${p}`); },
-      sync: p => h.fsh.onSync?.(p),
-      synced: p => { h.fsh.events.push(`fsync ${p}`); },
-      closed: p => { h.fsh.events.push(`close ${p}`); },
-    }),
   };
   return { ...base, ...wrap, default: { ...base.default, ...wrap } };
 });
@@ -74,7 +81,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
-import { deleteDone, deleteKept, KEPT_TEXT } from '../../src/instance/keptData';
+import { deleteDone, deleteKept, keepKept, KEPT_TEXT, putBack } from '../../src/instance/keptData';
 import { stampOf } from '../../src/instance/backupFiles';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry } from './nm2-harness';
@@ -167,7 +174,7 @@ beforeEach(() => {
   resetBack();
   run.holderToBase = true;
   h.remove.calls = [];
-  Object.assign(h.fsh, { readdir: null, lstat: null, readlink: null, open: [], onSync: null, events: [] });
+  Object.assign(h.fsh, { readdir: null, lstat: null, readlink: null, open: [], onSync: null, events: [], reads: [], onRead: null });
   afterExtract = null;
   delete tarFail.cf;
   tarFake();
@@ -224,6 +231,107 @@ describe('nm31 l5 ae: the archive compare', () => {
     const answer = await folderDelete(null);
     expect(answer).toMatchObject({ success: true });
     expect(stored().keptSets).toBeUndefined();
+  });
+});
+
+describe('nm31 l5 ae: NM158 the compare reads in pieces', () => {
+  const MIB = 1024 * 1024;
+  const big = (last = 'a') => Buffer.concat([Buffer.alloc(MIB - 1, 'a'), Buffer.from(last)]);
+  const withBig = (k: string) => fs.writeFileSync(path.join(k, 'big.bin'), big());
+  const compared = () => h.fsh.events.filter(e => /^(open|close) /.test(e) && !e.includes('.tar') && !e.endsWith('kept'));
+
+  it('a large file is read in pieces of at most 256 KB, and while a piece is held the other operations are answered', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>(r => { release = r; });
+    let held = false;
+    await kept('folder');
+    withBig(keptDir());
+    h.fsh.onRead = p => { if (p.endsWith('big.bin') && h.fsh.reads.filter(([f]) => f === p).length === 2) { held = true; return gate; } };
+    let answer: unknown = null;
+    const running = deleteKept('a', set()).then(r => { answer = r; });
+    await vi.waitFor(() => expect(held).toBe(true), TEST_WAIT_MS);
+    expect(await deleteKept('a', set(), { again: true })).toEqual({ success: false, status: 409, error: KEPT_TEXT.xRunning });
+    expect(await keepKept('a')).toEqual({ success: false, status: 409, error: KEPT_TEXT.xRunning });
+    expect(await putBack('a', set())).toMatchObject({ success: false, status: 409 });
+    expect(answer).toBeNull();
+    expect(stored().keptOp).toMatchObject({ op: 'delete', step: 'archived' });
+    expect(fs.existsSync(path.join(keptDir(), 'big.bin'))).toBe(true);
+    release();
+    await running;
+    expect(answer).toMatchObject({ success: true });
+    const pieces = h.fsh.reads.filter(([p]) => p.endsWith('big.bin'));
+    expect(pieces.length).toBeGreaterThanOrEqual(2 * 4);
+    expect(Math.max(...pieces.map(([, n]) => n))).toBeLessThanOrEqual(256 * 1024);
+  });
+
+  it('a difference in the last byte of a large file is found', async () => {
+    const answer = await folderDelete(d => fs.writeFileSync(path.join(d, 'big.bin'), big('b')), withBig);
+    archCheckOpen(answer, 'big.bin differs in content');
+  });
+
+  it.each([['the folder', false], ['the archive', true]])('a read that fails part way through a file of %s stops the Delete, closes what it opened, and Run it again ends', async (_where, archived) => {
+    let n = 0;
+    const answer = await folderDelete(null, k => {
+      withBig(k);
+      h.fsh.onRead = p => { if (p.endsWith('big.bin') && inCheck(p) === archived && ++n === 2) throw new Error('EIO: i/o error, read'); };
+    });
+    archCheckOpen(answer, 'the folders could not be read (EIO: i/o error, read)');
+    const events = compared();
+    expect(events.filter(e => e.startsWith('open '))).not.toEqual([]);
+    expect(events.filter(e => e.startsWith('close ')).length).toBe(events.filter(e => e.startsWith('open ')).length);
+    expect(await deleteKept('a', set(), { again: true })).toMatchObject({ success: true });
+    expect(fs.existsSync(keptDir())).toBe(false);
+  });
+
+  it('a file that changes after it was compared, while a later one is read, stops the Delete', async () => {
+    let done = false;
+    const answer = await folderDelete(null, k => {
+      fs.writeFileSync(path.join(k, 'a.txt'), 'old');
+      withBig(k);
+      h.fsh.onRead = p => {
+        if (done || !p.endsWith('big.bin')) return;
+        done = true;
+        fs.writeFileSync(path.join(k, 'a.txt'), 'new');
+      };
+    });
+    const error = KEPT_TEXT.xChanged(rejected(), backupsKept());
+    expect(answer).toEqual({ success: false, status: 409, open: true, error });
+    expect(fs.readFileSync(path.join(keptDir(), 'a.txt'), 'utf-8')).toBe('new');
+  });
+
+  it('a folder that cannot be read again before the removal stops the Delete with nothing removed, and Run it again ends', async () => {
+    let reads = 0;
+    h.fsh.readdir = (p, names) => {
+      if (path.resolve(p) === path.resolve(keptDir()) && ++reads === 2) throw new Error('EACCES: permission denied, scandir');
+      return names;
+    };
+    const answer = await folderDelete(null);
+    const rec = stored().keptOp;
+    expect(rec.step).toBe('archive-checked');
+    expect(answer).toEqual({ success: false, status: 409, open: true, error: KEPT_TEXT.xOpen(`the kept folder ${keptDir()} could not be read (EACCES: permission denied, scandir)`, deleteDone(rec), true) });
+    expect(fs.readdirSync(backupsKept())).toEqual([archiveName()]);
+    expect(fs.existsSync(keptDir())).toBe(true);
+    expect(await deleteKept('a', set(), { again: true })).toMatchObject({ success: true });
+  });
+
+  it.each(['the check folder', 'the kept folder'])('the removal of %s does not hold the manager', async (what) => {
+    await kept('folder');
+    const target = what === 'the kept folder' ? keptDir() : path.join(backupsKept(), `${set()}.check`);
+    let release: () => void = () => {};
+    const gate = new Promise<void>(r => { release = r; });
+    let held = false;
+    run.beforeRm = p => { if (p === target) { held = true; return gate; } };
+    let answer: unknown = null;
+    const running = deleteKept('a', set()).then(r => { answer = r; });
+    await vi.waitFor(() => expect(held).toBe(true), TEST_WAIT_MS);
+    expect(await keepKept('a')).toEqual({ success: false, status: 409, error: KEPT_TEXT.xRunning });
+    await new Promise(r => setTimeout(r, 50));
+    expect(answer).toBeNull();
+    expect(fs.existsSync(keptDir())).toBe(true);
+    release();
+    await running;
+    expect(answer).toMatchObject({ success: true });
+    expect(fs.existsSync(keptDir())).toBe(false);
   });
 });
 

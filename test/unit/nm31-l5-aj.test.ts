@@ -11,7 +11,7 @@ const h = vi.hoisted(() => {
     dir,
     /** removeVolume: the names it was called with; `throws` marks the volume gone and throws once; `listed` answers true and leaves it listed. */
     remove: { calls: [] as string[], throws: false, listed: false },
-    /** rmSync of this path answers as done and leaves the folder in place. */
+    /** promises.rm of this path answers as done and leaves the folder in place. */
     rmKeeps: null as string | null,
   };
 });
@@ -19,12 +19,12 @@ const h = vi.hoisted(() => {
 vi.mock('child_process', async (importOriginal) => (await import('./nm31-run')).childProcessMock(await importOriginal(), require('fs')));
 vi.mock('fs', async (importOriginal) => {
   const m = (await import('./nm31-run')).fsMock(await importOriginal()) as Record<string, any>;
-  const rm = m.rmSync;
-  const rmSync = (target: unknown, opts?: unknown) => {
+  const rm = async (target: unknown, opts?: unknown) => {
     if (h.rmKeeps && String(target) === h.rmKeeps) return;
-    rm(target, opts);
+    await m.promises.rm(target, opts);
   };
-  return { ...m, rmSync, default: { ...m.default, rmSync } };
+  const promises = { ...m.promises, rm };
+  return { ...m, promises, default: { ...m.default, promises } };
 });
 vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
   const { run } = await import('./nm31-run');
@@ -240,17 +240,32 @@ describe('nm31 l5 aj: X7 checks the guards again', () => {
     expect(stored().keptOp).toBeUndefined();
   });
 
-  it('Run again on a record at removing does not save removing again', async () => {
+  it('Run again on a record at removing does not save removing again, only that the folder\'s removal begins', async () => {
     await kept('main');
     h.remove.throws = true;
     expect(await deleteKept('a', set())).toMatchObject({ success: false, status: 500 });
     expect(stored().keptOp.step).toBe('removing');
     vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => {
-      if (patch.step === 'removing') throw new Error('ENOSPC: no space left on device');
+      if (patch.step === 'removing' && !patch.folderGoing) throw new Error('ENOSPC: no space left on device');
       return realSave(id, key, patch);
     });
     const again = await deleteKept('a', set(), { again: true });
     expect(again).toEqual({ success: true, text: doneText() });
+  });
+
+  it('NM158 the start of the folder\'s removal cannot be recorded: the folder stays, and Run it again ends', async () => {
+    await kept('folder');
+    let done = false;
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => {
+      if (!done && patch.folderGoing) { done = true; throw new Error('ENOSPC: no space left on device'); }
+      return realSave(id, key, patch);
+    });
+    const answer = await deleteKept('a', set());
+    const rec = stored().keptOp;
+    expect(rec.folderGoing).toBeUndefined();
+    expect(answer).toEqual({ success: false, status: 500, open: true, error: KEPT_TEXT.xOpen('the record could not be saved (ENOSPC: no space left on device)', deleteDone(rec), false) });
+    expect(fs.existsSync(keptDir())).toBe(true);
+    expect(await deleteKept('a', set(), { again: true })).toEqual({ success: true, text: doneText({ folder: true }) });
   });
 });
 

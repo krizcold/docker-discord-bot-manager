@@ -12,6 +12,8 @@ const h = vi.hoisted(() => {
     dir,
     /** removeVolume: the names it was called with; `fail` answers false once; `throws` marks the volume gone and throws once. */
     remove: { calls: [] as string[], fail: false, throws: false },
+    /** Runs once inside the next removeVolume. */
+    onRemove: null as null | (() => void),
   };
 });
 
@@ -24,6 +26,9 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
     volumeState: (name: string) => run.volumes[name] ?? 'absent',
     removeVolume: (name: string) => {
       h.remove.calls.push(name);
+      const then = h.onRemove;
+      h.onRemove = null;
+      then?.();
       if (h.remove.fail) {
         h.remove.fail = false;
         return false;
@@ -239,6 +244,7 @@ beforeEach(() => {
   resetBack();
   run.holderToBase = true;
   Object.assign(h.remove, { calls: [], fail: false, throws: false });
+  h.onRemove = null;
   Object.assign(size, { kb: 1000, freeKb: 50 * 1024 * 1024 });
   afterExtract = null;
   delete tarFail.cf;
@@ -654,6 +660,317 @@ describe('nm31 delete: the archive compare (X6) refuses each kind of mismatch, a
       () => 'pipe is neither a file, a folder nor a link',
       k => execFileSync('mkfifo', [path.join(k, 'pipe')]),
     );
+  });
+});
+
+describe('nm31 delete: NM158 a kept folder that changes between the compare and the removal is not removed', () => {
+  const rejected = () => `${archiveName()}.rejected-${stampOf(LATER)}`;
+  const state = () => path.join(keptDir(), 'state.json');
+  const added = () => path.join(keptDir(), 'added.txt');
+  const add = () => fs.writeFileSync(added(), 'x');
+  const changes158: Array<[string, () => void]> = [
+    ['a file is added', add],
+    ['a file is removed', () => fs.rmSync(state())],
+    ['a folder is added', () => fs.mkdirSync(path.join(keptDir(), 'empty'))],
+    ['a file gets other content of the same size and its old times back', () => {
+      const st = fs.statSync(state());
+      fs.writeFileSync(state(), '[]');
+      fs.utimesSync(state(), st.atime, st.mtime);
+    }],
+  ];
+
+  /** Runs `change` once, right after the compare is recorded. */
+  function afterCompare(change: () => void): void {
+    let done = false;
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => {
+      const r = realSave(id, key, patch);
+      if (!done && patch.step === 'archive-checked') { done = true; change(); }
+      return r;
+    });
+  }
+
+  for (const [what, change] of changes158) {
+    it(`${what}: the Delete stops with nothing removed, and Run it again archives the folder as it is now`, async () => {
+      await kept('main');
+      afterCompare(change);
+      const now = () => treeOf(keptDir());
+      const answer = await deleteKept('a', set());
+      openWith(answer, KEPT_TEXT.xChanged(rejected(), backupsKept()), 'checked');
+      expect(stored().keptOp.archive).toBeUndefined();
+      expect(stored().keptOp.folderSeen).toBeUndefined();
+      nothingRemoved();
+      expect(fs.readdirSync(backupsKept())).toEqual([rejected()]);
+      const folder = now();
+      docker.calls.length = 0;
+      let archived: unknown = null;
+      afterExtract = dir => { archived = treeOf(path.join(dir, path.basename(keptDir()))); };
+      expect(await deleteKept('a', set(), { again: true })).toMatchObject({ success: true });
+      expect(changes()).toEqual(['tar -cf', 'tar -xf']);
+      expect(archived).toEqual(folder);
+      expect(fs.existsSync(keptDir())).toBe(false);
+      expect(fs.readdirSync(backupsKept()).sort()).toEqual([archiveName(), rejected()].sort());
+    });
+  }
+
+  it('the manager restarts after the compare and the folder changes meanwhile: Run it again stops', async () => {
+    await kept('folder');
+    crashOnStep('removing');
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    expect(stored().keptOp).toMatchObject({ step: 'archive-checked', folderSeen: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    add();
+    openWith(await deleteKept('a', set(), { again: true }), KEPT_TEXT.xChanged(rejected(), backupsKept()), 'recorded');
+    expect(fs.existsSync(added())).toBe(true);
+  });
+
+  it('the manager restarts after the compare and nothing changes: Run it again removes without a second archive', async () => {
+    await kept('folder');
+    crashOnStep('removing');
+    await deleteKept('a', set());
+    docker.calls.length = 0;
+    expectDeleted(await deleteKept('a', set(), { again: true }), { folder: true });
+    expect(changes()).toEqual([]);
+  });
+
+  it('a container that mounts the volume while the folder is read again stops the Delete', async () => {
+    await kept('main');
+    let n = 0;
+    vi.spyOn(fleetReplica, 'instanceDataDir').mockImplementation(async () => {
+      if (stored().keptOp?.step === 'archive-checked' && ++n === 1) {
+        docker.overrides.unshift({ match: a => a[0] === 'ps' && a.includes(`volume=${OLD}`), answer: { ok: true, stdout: 'old-db\n' } });
+      }
+      return dataDirOf('a');
+    });
+    openWith(await deleteKept('a', set()), KEPT_TEXT.xInUse(OLD, 'old-db'), 'archive-checked');
+    expect(n).toBe(1);
+    nothingRemoved();
+  });
+
+  it('docker refuses the volume and the folder changes before Run it again: the volume and the folder stay, and the next run archives again and ends', async () => {
+    await kept('main');
+    h.remove.fail = true;
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    add();
+    openWith(await deleteKept('a', set(), { again: true }),
+      KEPT_TEXT.xPartial({ folder: keptDir(), err: 'it changed after its archive was compared with it', dump: dumpName(), archive: rejected() }), 'removing');
+    expect(run.volumes[OLD]).toBe('exists');
+    expect(fs.existsSync(added())).toBe(true);
+    expect(await deleteKept('a', set(), { again: true })).toMatchObject({ success: true });
+    expect(run.volumes[OLD]).toBe('absent');
+    expect(fs.existsSync(keptDir())).toBe(false);
+  });
+
+  /** The volume removed and the folder changed meanwhile: the record is at 'removing' with no archive. */
+  async function changedInVolumeRemoval(): Promise<void> {
+    await kept('main');
+    h.onRemove = add;
+    openWith(await deleteKept('a', set()),
+      KEPT_TEXT.xPartial({ folder: keptDir(), err: 'it changed after its archive was compared with it', dump: dumpName(), archive: rejected() }), 'removing');
+    expect(run.volumes[OLD]).toBe('absent');
+    expect(fs.existsSync(added())).toBe(true);
+    expect(stored().keptOp.archive).toBeUndefined();
+    docker.calls.length = 0;
+  }
+
+  it('the folder changes while the volume is removed: the folder stays, and Run it again archives, compares and removes it', async () => {
+    await changedInVolumeRemoval();
+    expect(await keepKept('a')).toEqual({ success: false, status: 409, error: KEPT_TEXT.xNoAbandon });
+    expect(await deleteKept('a', set(), { again: true })).toMatchObject({ success: true });
+    expect(changes()).toEqual(['tar -cf', 'tar -xf']);
+    expect(h.remove.calls).toEqual([OLD]);
+    expect(fs.existsSync(keptDir())).toBe(false);
+  });
+
+  it('once the volume is gone, a second archive that cannot be made or does not match never answers that nothing was deleted', async () => {
+    await changedInVolumeRemoval();
+    tarFail.cf = 'tar: write error';
+    openWith(await deleteKept('a', set(), { again: true }),
+      KEPT_TEXT.xPartial({ folder: keptDir(), err: 'it could not be archived again: tar: write error', dump: dumpName() }), 'removing');
+    afterExtract = dir => fs.rmSync(path.join(dir, path.basename(keptDir()), 'added.txt'));
+    openWith(await deleteKept('a', set(), { again: true }),
+      KEPT_TEXT.xPartial({ folder: keptDir(), err: 'its new archive does not match it: added.txt is missing from the archive', dump: dumpName(), archive: rejected() }), 'removing');
+    expect(fs.existsSync(added())).toBe(true);
+    afterExtract = null;
+    expect(await deleteKept('a', set(), { again: true })).toMatchObject({ success: true });
+    expect(fs.existsSync(keptDir())).toBe(false);
+  });
+
+  it('once the volume is gone and the folder was removed by hand, Run it again closes the Delete', async () => {
+    await changedInVolumeRemoval();
+    fs.rmSync(keptDir(), { recursive: true });
+    const text = `Deleted the kept data of ${keptDate(set())}: the volume ${OLD} was removed after the dump ${dumpName()} of a copy of it restored cleanly; it stays in this manager's backups folder.`
+      + ` The folder ${keptDir()} was already gone, so this run did not remove it, and no archive was compared with its last contents. The rejected archive ${rejected()} stays in this manager's backups folder.`;
+    expect(await deleteKept('a', set(), { again: true })).toEqual({ success: true, text });
+    expect(stored().keptOp).toBeUndefined();
+    expect(stored().keptLast.text).toBe(text);
+    expect(changes()).toEqual([]);
+  });
+
+  /** Throws once from the save `match` picks. */
+  function failSave(match: (patch: Record<string, unknown>) => boolean): void {
+    let done = false;
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => {
+      if (!done && match(patch)) { done = true; throw new Error('ENOSPC: no space left on device'); }
+      return realSave(id, key, patch);
+    });
+  }
+
+  for (const dropped of [false, true]) it(`a ${dropped ? 'set whose volume no longer exists and' : 'folder set'} whose folder was removed by hand after its archive was rejected: the end says the folder was already gone`, async () => {
+    await kept(dropped ? 'main' : 'folder');
+    if (dropped) run.volumes[OLD] = 'absent';
+    failSave(p => p.folderGoing === true);
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    add();
+    const stopped = await deleteKept('a', set(), { again: true });
+    expect(stopped).toMatchObject({ success: false, open: true });
+    expect((stopped as { error: string }).error).toContain(KEPT_TEXT.xPartial({ folder: keptDir(), err: 'it changed after its archive was compared with it', archive: rejected() }));
+    fs.rmSync(keptDir(), { recursive: true });
+    expect(await deleteKept('a', set(), { again: true })).toEqual({
+      success: true,
+      text: `The kept data of ${keptDate(set())} was taken off the list.${dropped ? ` The kept volume ${OLD} no longer existed (docker said no such volume).` : ''} The folder ${keptDir()} was already gone, so this run did not remove it, and no archive was compared with its last contents. The rejected archive ${rejected()} stays in this manager's backups folder.`,
+    });
+  });
+
+  it('a second archive that was made but not compared before the folder was removed by hand is not said to match', async () => {
+    await changedInVolumeRemoval();
+    failSave(p => typeof p.folderSeen === 'string');
+    expect(await deleteKept('a', set(), { again: true })).toMatchObject({ success: false, open: true });
+    expect(stored().keptOp).toMatchObject({ step: 'removing', archive: archiveName() });
+    fs.rmSync(keptDir(), { recursive: true });
+    expect(await deleteKept('a', set(), { again: true })).toEqual({
+      success: true,
+      text: `${KEPT_TEXT.xDone({ date: keptDate(set()), volume: OLD, dump: dumpName() })} The folder ${keptDir()} was already gone, so this run did not remove it, and no archive was compared with its last contents. The archive ${archiveName()} and the rejected archive ${rejected()} stay in this manager's backups folder.`,
+    });
+  });
+
+  /** The removal of the folder fails once, after `gone` of its files were removed. */
+  async function removalFails(gone: string[] = []): Promise<void> {
+    run.beforeRm = (target) => {
+      if (target !== keptDir()) return;
+      run.beforeRm = null;
+      for (const f of gone) fs.rmSync(f);
+      throw new Error('EBUSY: resource busy or locked');
+    };
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    expect(stored().keptOp).toMatchObject({ step: 'removing', folderGoing: true, archive: archiveName() });
+    docker.calls.length = 0;
+  }
+  const restPartial = (difference: string, archive?: string) => KEPT_TEXT.xPartial({ folder: keptDir(), err: `what is left of it does not match its archive: ${difference}`, archive });
+  const doneRest = (rest: string) => `${KEPT_TEXT.xDone({ date: keptDate(set()), folder: keptDir(), archive: archiveName() })} An earlier run may have removed part of the folder before that archive was made, so that archive may not hold all of it; ${rest}`;
+
+  const restChanges: Array<[string, () => void, string]> = [
+    ['a file is added', add, 'added.txt is missing from the archive'],
+    ['a file gets other content of the same size', () => fs.writeFileSync(state(), '[]'), 'state.json differs in content'],
+    ['a file grows', () => fs.appendFileSync(state(), 'more'), 'state.json differs in size (6 bytes in the folder, 2 in the archive)'],
+    ['a folder takes the place of a file', () => { fs.rmSync(state()); fs.mkdirSync(state()); }, 'state.json is a folder in the folder and a file in the archive'],
+  ];
+  for (const [what, change, difference] of restChanges) {
+    it(`the removal of the folder fails and ${what} before Run it again: the folder stays, and the run after that archives it`, async () => {
+      await kept('folder');
+      await removalFails();
+      change();
+      const folder = treeOf(keptDir());
+      openWith(await deleteKept('a', set(), { again: true }), restPartial(difference, rejected()), 'removing');
+      expect(treeOf(keptDir())).toEqual(folder);
+      expect(stored().keptOp).toMatchObject({ folderPart: true });
+      for (const field of ['archive', 'folderSeen', 'folderGoing']) expect(stored().keptOp[field]).toBeUndefined();
+      docker.calls.length = 0;
+      let archived: unknown = null;
+      afterExtract = dir => { archived = treeOf(path.join(dir, path.basename(keptDir()))); };
+      expect(await deleteKept('a', set(), { again: true })).toEqual({ success: true, text: doneRest(`keep the rejected archive ${rejected()} too, which stays in the same backups folder.`) });
+      expect(changes()).toEqual(['tar -cf', 'tar -xf']);
+      expect(archived).toEqual(folder);
+      expect(fs.existsSync(keptDir())).toBe(false);
+      expect(fs.readdirSync(backupsKept()).sort()).toEqual([archiveName(), rejected()].sort());
+    });
+  }
+
+  it('a file added while Run it again goes on with the rest of the folder, after the compare of that rest: the folder stays', async () => {
+    await kept('folder');
+    await removalFails([state()]);
+    vi.spyOn(fleetReplica, 'instanceDataDir').mockImplementation(async () => { add(); return dataDirOf('a'); });
+    openWith(await deleteKept('a', set(), { again: true }),
+      KEPT_TEXT.xPartial({ folder: keptDir(), err: 'it changed after its archive was compared with it', archive: rejected() }), 'removing');
+    expect(changes()).toEqual(['tar -xf']);
+    expect(fs.existsSync(added())).toBe(true);
+  });
+
+  it('once the removal of the folder began, an archive that cannot be set aside is not built over', async () => {
+    await kept('folder');
+    await removalFails([state()]);
+    add();
+    run.beforeRename = (from) => {
+      if (from !== path.join(backupsKept(), archiveName())) return;
+      run.beforeRename = null;
+      throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    };
+    openWith(await deleteKept('a', set(), { again: true }),
+      restPartial('added.txt is missing from the archive; its archive could not be set aside: EBUSY: resource busy or locked', archiveName()), 'removing');
+    expect(stored().keptOp).toMatchObject({ folderGoing: true, archive: archiveName() });
+    openWith(await deleteKept('a', set(), { again: true }), restPartial('added.txt is missing from the archive', rejected()), 'removing');
+    expect(changes()).toEqual(['tar -xf', 'tar -xf']);
+    expect(fs.existsSync(added())).toBe(true);
+  });
+
+  it('once the removal of the folder began, an archive deleted by hand stops the removal of the rest, which is archived anew', async () => {
+    await kept('folder');
+    await removalFails([state()]);
+    fs.rmSync(path.join(backupsKept(), archiveName()));
+    tarFail.xf = 'tar: Cannot open: No such file or directory';
+    openWith(await deleteKept('a', set(), { again: true }),
+      restPartial('the archive could not be extracted (tar: Cannot open: No such file or directory)'), 'removing');
+    expect(fs.existsSync(keptDir())).toBe(true);
+    expect(await deleteKept('a', set(), { again: true })).toEqual({ success: true, text: doneRest('the manager found no earlier archive.') });
+    expect(fs.readdirSync(backupsKept())).toEqual([archiveName()]);
+  });
+
+  const unreadBackups = () => { run.beforeReaddir = (dir) => { if (dir === backupsKept()) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); }; };
+  const UNREAD = " The backups folder could not be read (EACCES: permission denied), so the manager can't confirm whether rejected archives stay in it.";
+
+  it('a backups folder that cannot be read at the end is not taken for one with no earlier archive', async () => {
+    await kept('folder');
+    await removalFails([state()]);
+    add();
+    openWith(await deleteKept('a', set(), { again: true }), restPartial('added.txt is missing from the archive', rejected()), 'removing');
+    unreadBackups();
+    expect(await deleteKept('a', set(), { again: true })).toEqual({
+      success: true,
+      text: `${KEPT_TEXT.xDone({ date: keptDate(set()), folder: keptDir(), archive: archiveName() })} An earlier run may have removed part of the folder before that archive was made, so that archive may not hold all of it.${UNREAD}`,
+    });
+  });
+
+  for (const unread of [false, true]) {
+    it(`the rest of the folder is removed by hand after a removal that failed part way: the answer says what an earlier run may have removed${unread ? ', and that the backups folder did not read' : ''}`, async () => {
+      await kept('folder');
+      await removalFails([state()]);
+      add();
+      openWith(await deleteKept('a', set(), { again: true }), restPartial('added.txt is missing from the archive', rejected()), 'removing');
+      fs.rmSync(keptDir(), { recursive: true });
+      if (unread) unreadBackups();
+      const gone = `The kept data of ${keptDate(set())} was taken off the list. The folder ${keptDir()} was already gone, so this run did not remove it, and no archive was compared with its last contents.`;
+      expect(await deleteKept('a', set(), { again: true })).toEqual({
+        success: true,
+        text: gone + (unread ? ` An earlier run may have removed part of the folder.${UNREAD}`
+          : ` The rejected archive ${rejected()} stays in this manager's backups folder. An earlier run may have removed part of the folder, and the rejected archive may hold the only copy of those files: keep it.`),
+      });
+    });
+  }
+
+  it('Keep it says so when the backups folder cannot be read', async () => {
+    await kept('folder');
+    tarFail.xf = 'tar: Unexpected EOF in archive';
+    expect(await deleteKept('a', set())).toMatchObject({ success: false });
+    unreadBackups();
+    const answer = await keepKept('a');
+    expect(answer.success).toBe(true);
+    expect((answer as { text: string }).text.endsWith(UNREAD)).toBe(true);
+  });
+
+  it('a removal that stops part way through the folder: Run it again compares the rest with the archive, removes it and keeps the archive', async () => {
+    await kept('folder');
+    add();
+    await removalFails([added()]);
+    expectDeleted(await deleteKept('a', set(), { again: true }), { folder: true });
+    expect(changes()).toEqual(['tar -xf']);
   });
 });
 

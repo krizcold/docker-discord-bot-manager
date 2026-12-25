@@ -11,7 +11,7 @@ import { fsWriteBody } from '../fsWriteBody';
 import { pipeContainerLogs } from '../logStream';
 import * as dockerClient from '../../docker/dockerClient';
 import * as envManager from '../../env/manager';
-import { buildBotEnvList, buildBotConfigList } from '../../env/envList';
+import { buildBotEnvList, buildBotConfigList, repoConfigDefaults } from '../../env/envList';
 import * as configFileManager from '../../config/configFileManager';
 import { findManifest, sanitizeSeedRows } from '../../config/installManifests';
 import { parseConfig } from '../../config/configSerializer';
@@ -1411,7 +1411,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           const r = parseConfig(manifest.format, body);
           if (r.ok) parsed = r.data ?? {};
         }
-        return { ...f, body, format, manifest, parsed };
+        return { ...f, body, ...(f.fromTemplate ? { defaultHash: configFileManager.textHash(body) } : {}), format, manifest, parsed };
       });
       res.json({
         success: true,
@@ -1427,7 +1427,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
   /**
    * PUT /api/bots/:id/config - Replace config files for a bot
-   * Body: { files: [{ path, body, readOnly?, enabled? }] }
+   * Body: { files: [{ path, body, readOnly?, enabled?, defaultHash? }] }; defaultHash is the one GET (or the
+   * source's envs) gave the file, and without it the one stored, or that of the repository's text now, is used.
    */
   router.put('/:id/config', async (req: Request, res: Response) => {
     if (refusedWhileMigrating(res, req.params.id, 'files')) return;
@@ -1438,20 +1439,25 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const { files } = req.body as { files: Array<{ path: string; body: string; readOnly?: boolean; enabled?: boolean }> };
+      const { files } = req.body as { files: configFileManager.BotConfigFile[] };
       if (!Array.isArray(files)) {
         res.status(400).json({ success: false, error: 'files array is required' });
         return;
       }
 
-      configFileManager.setConfigFiles(req.params.id, files);
-      const after = configFileManager.getConfigFiles(req.params.id).filter(f => f.enabled !== false).map(configFileManager.mountKey).sort().join('\n');
+      const offered = new Map(configFileManager.getConfigFiles(req.params.id).map(f => [f.path, f.defaultHash]));
+      const unknown = (f: configFileManager.BotConfigFile) => !!f && typeof f.path === 'string' && !f.defaultHash && !offered.get(f.path.trim());
+      const defaults = files.some(unknown) && bot.sourceType !== 'docker-image' && bot.sourceId
+        ? repoConfigDefaults(sourceManager.getSourceRepoPath(bot.sourceId), sourceManager.getSource(bot.sourceId)?.url)
+        : new Map<string, string>();
+      configFileManager.setConfigFiles(req.params.id, files.map(f => (unknown(f) ? { ...f, defaultHash: defaults.get(f.path.trim()) } : f)));
+      const { files: after, undecryptable } = configFileManager.getConfigFilesWithStatus(req.params.id);
       let built: string[] | null = null;
       try { built = configFileManager.getBuiltMounts(req.params.id); } catch { /* unreadable: mounts unknown */ }
       broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
       // Start only rewrites the bodies of mounted files; a mount set unlike the last build's needs a build.
       const mountsUnknown = built === null;
-      res.json({ success: true, needsUpdate: !mountsUnknown && [...built!].sort().join('\n') !== after, mountsUnknown });
+      res.json({ success: true, needsUpdate: built !== null && !configFileManager.mountsMatch(built, after, undecryptable), mountsUnknown });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

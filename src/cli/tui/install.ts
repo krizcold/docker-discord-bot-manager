@@ -299,7 +299,7 @@ export class InstallWizard {
     // The wizard's cards start with no saved mode, on, and the repo's mode when the route knows it.
     this.cfg.set((Array.isArray(envs.configFiles) ? envs.configFiles : []).map((cf) => ({
       path: cf.inContainerPath, body: cf.rawBody || '', enabled: true, manifest: cf.manifest, format: cf.format, parsed: cf.parsed,
-      ...(cf.repoReadOnly !== undefined ? { repoReadOnly: cf.repoReadOnly } : {}),
+      defaultHash: cf.defaultHash, ...(cf.repoReadOnly !== undefined ? { repoReadOnly: cf.repoReadOnly } : {}),
     })));
     this.takesRepos = envs.moduleRepos === true;
     this.repos = [];

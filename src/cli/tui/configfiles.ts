@@ -19,6 +19,8 @@ export interface ConfigFile {
   inactive?: string;
   /** A repo default not saved yet, as loaded: Save sends it only when it differs. */
   template: { path: string; body: string; readOnly: boolean | undefined; enabled: boolean } | null;
+  /** The hash of the repo text the manager offered, for the path it was offered at. */
+  offered: { path: string; hash: string } | null;
   reuseOff: boolean;
 }
 
@@ -33,6 +35,7 @@ export interface FileSource {
   undecryptable?: boolean;
   inactive?: string;
   fromTemplate?: boolean;
+  defaultHash?: string;
   repoReadOnly?: boolean;
 }
 
@@ -111,6 +114,7 @@ export class ConfigFileList {
       undecryptable: !!src.undecryptable,
       ...(src.inactive ? { inactive: src.inactive } : {}),
       template: src.fromTemplate ? { path: (src.path || '').trim(), body: src.body || '', readOnly: chosen ? src.readOnly : undefined, enabled: src.enabled !== false } : null,
+      offered: src.defaultHash ? { path: (src.path || '').trim(), hash: src.defaultHash } : null,
       reuseOff: false,
     };
     if (src.manifest && typeof src.manifest === 'object') {
@@ -171,7 +175,11 @@ export class ConfigFileList {
       const readOnly = readOnlyOf(cf);
       const t = cf.template;
       if (t && t.path === path && t.body === cf.body && t.readOnly === readOnly && t.enabled === cf.enabled) continue;
-      if (path && (cf.body.trim() || !cf.enabled)) out.push({ path, body: cf.body, ...(readOnly === undefined ? {} : { readOnly }), enabled: cf.enabled });
+      if (!path || (!cf.body.trim() && cf.enabled)) continue;
+      out.push({
+        path, body: cf.body, ...(readOnly === undefined ? {} : { readOnly }), enabled: cf.enabled,
+        ...(cf.offered?.path === path ? { defaultHash: cf.offered.hash } : {}),
+      });
     }
     return out;
   }

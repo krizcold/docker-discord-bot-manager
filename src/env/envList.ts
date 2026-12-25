@@ -10,7 +10,7 @@ import { detectBotType } from '../detection';
 import { DetectionResult } from '../types';
 import * as configFileManager from '../config/configFileManager';
 import { applyTemplateModifiers } from '../config/templateModifiers';
-import { manifestDeclaredConfigFiles } from '../config/installManifests';
+import { findManifest, manifestDeclaredConfigFiles, sanitizeSeedRows } from '../config/installManifests';
 import {
   detectEnvVars,
   normalizeEnvLabel,
@@ -390,6 +390,20 @@ export interface EditorConfigFile {
   bodyUndecryptable?: boolean;
   inactive?: string;
   fromTemplate?: boolean;
+  defaultHash?: string;
+}
+
+/** The hash of the text the wizard and the editor offer for each config file of the repository, by path in the container. */
+export function repoConfigDefaults(repoPath: string | null, sourceUrl = ''): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!repoPath || !fs.existsSync(repoPath)) return out;
+  const detected = detectBotType(repoPath).configFiles || [];
+  for (const cf of [...detected, ...(sourceUrl ? manifestDeclaredConfigFiles(sourceUrl, repoPath, detected) : [])]) {
+    const body = applyTemplateModifiers(sourceUrl, cf.targetName, cf.format, cf.rawBody);
+    const manifest = findManifest(sourceUrl, cf.targetName);
+    out.set(cf.inContainerPath, configFileManager.textHash(manifest ? sanitizeSeedRows(manifest, body) : body));
+  }
+  return out;
 }
 
 /**
@@ -425,6 +439,7 @@ export function buildBotConfigList(
       enabled: s ? s.enabled !== false : true,
       ...(s && undecryptable.includes(s.path) ? { bodyUndecryptable: true } : {}),
       ...(s ? {} : { fromTemplate: true }),
+      ...(s?.defaultHash ? { defaultHash: s.defaultHash } : {}),
     });
   }
 
@@ -433,6 +448,7 @@ export function buildBotConfigList(
     seen.add(s.path);
     result.push({
       path: s.path, body: s.body, ...(typeof s.readOnly === 'boolean' ? { readOnly: s.readOnly } : {}), enabled: s.enabled !== false,
+      ...(s.defaultHash ? { defaultHash: s.defaultHash } : {}),
       ...(undecryptable.includes(s.path) ? { bodyUndecryptable: true } : {}),
       ...(gatewayPaths.has(s.path) ? { inactive: gatewayFileNote(gateway!) } : {}),
     });

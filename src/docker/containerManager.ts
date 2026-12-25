@@ -73,6 +73,9 @@ import {
   newDeliveryReport,
   DeliveryReport,
   setDeclaredBindModes,
+  casaosBotDir,
+  outsideConfigBinds,
+  otherConfigReaders,
   fixDockerBotOwnership,
   getAppServiceName,
   extractAppName,
@@ -5722,7 +5725,7 @@ function noteUndelivered(report: DeliveryReport, emit: EmitFn, notApplied: strin
 
 /** A start never edits the compose: a mount added, removed or flipped since the last build waits for Update. */
 function noteMountsChanged(botId: string, notApplied: string[]): void {
-  const { files, corrupt } = configFileManager.getConfigFilesWithStatus(botId);
+  const { files, undecryptable, corrupt } = configFileManager.getConfigFilesWithStatus(botId);
   if (corrupt) return;
   let built: string[] | null;
   try { built = configFileManager.getBuiltMounts(botId); } catch (err) {
@@ -5734,13 +5737,12 @@ function noteMountsChanged(botId: string, notApplied: string[]): void {
     notApplied.push('config file mounts (no record of the mounts the last build authored; press Build, then Restart, to be sure)');
     return;
   }
-  const now = files.filter(f => f.enabled !== false).map(configFileManager.mountKey).sort();
-  if (now.join('\n') !== [...built].sort().join('\n')) notApplied.push('config file mounts changed since the last build (press Build, then Restart)');
+  if (!configFileManager.mountsMatch(built, files, undecryptable)) notApplied.push('config file mounts changed since the last build (press Build, then Restart)');
 }
 
-/** Store the config file mounts of the compose just deployed, for noteMountsChanged at the next start. */
-function recordBuiltMounts(botId: string, configFiles: configFileManager.BotConfigFile[], emit: EmitFn): void {
-  try { configFileManager.setBuiltMounts(botId, configFiles.map(configFileManager.mountKey)); }
+/** Store the config file mounts of the compose just deployed, for noteMountsChanged at the next start; outside as mountKeys takes it. */
+function recordBuiltMounts(botId: string, configFiles: configFileManager.BotConfigFile[], emit: EmitFn, outside: Iterable<string> = []): void {
+  try { configFileManager.setBuiltMounts(botId, configFileManager.mountKeys(configFiles, outside)); }
   catch (err) {
     emit(`[Config] Warning: could not record the config file mounts of this build (${err}); the next start can't confirm they are current`, 'warning');
     // The record on disk describes the compose this build replaced.
@@ -5750,14 +5752,29 @@ function recordBuiltMounts(botId: string, configFiles: configFileManager.BotConf
   }
 }
 
+/** True for a file that holds the repository's own text at a path the bot's service binds from outside its folder, from a source not known to be missing: that bind stays. */
+function leftToRepoBind(f: configFileManager.BotConfigFile, outside: Map<string, boolean>): boolean {
+  return outside.get(f.path) === true && configFileManager.isRepoText(f);
+}
+
+/** The stored files a start writes again, the ones the last build left to the repository's bind marked. */
+function redeliverableFiles(composeContent: string, files: configFileManager.BotConfigFile[], botFolder: string, localBotDir: string, emit: EmitFn): Array<configFileManager.BotConfigFile & { leftToRepo: boolean }> {
+  const outside = outsideConfigBinds(composeContent, files.map(f => f.path), botFolder, localBotDir);
+  const marked = files.map(f => ({ ...f, leftToRepo: leftToRepoBind(f, outside) }));
+  const count = marked.filter(f => !f.leftToRepo).length;
+  if (count > 0) emit(`[Config] Re-applying ${count} config file(s)`, 'info');
+  return marked;
+}
+
 async function reapplyConfigFilesCasaOS(botId: string, appName: string, composePath: string, emit: EmitFn, notApplied: string[]): Promise<void> {
   noteMountsChanged(botId, notApplied);
   const cfgFiles = reapplyableConfigFiles(botId, emit, notApplied);
   if (cfgFiles.length === 0) return;
   const report = newDeliveryReport();
   try {
-    emit(`[Config] Re-applying ${cfgFiles.length} config file(s)`, 'info');
-    await redeliverConfigFiles(fs.readFileSync(composePath, 'utf-8'), appName, cfgFiles, (msg) => emit(msg, 'info'), report, configFileManager.getDeliveredOverrides(botId));
+    const compose = fs.readFileSync(composePath, 'utf-8');
+    const files = redeliverableFiles(compose, cfgFiles, casaosBotDir(appName), casaosBotDir(appName), emit);
+    await redeliverConfigFiles(compose, appName, files, (msg) => emit(msg, 'info'), report, configFileManager.getDeliveredOverrides(botId));
   } catch (err) {
     emit(`[Config] Warning: could not re-apply config files: ${err}`, 'warning');
     notApplied.push(`config files (${err})`);
@@ -5772,8 +5789,10 @@ function reapplyConfigFilesDocker(botId: string, botDir: string, composePath: st
   if (cfgFiles.length === 0 || !fs.existsSync(composePath)) return;
   const report = newDeliveryReport();
   try {
-    emit(`[Config] Re-applying ${cfgFiles.length} config file(s)`, 'info');
-    redeliverDockerConfigFiles(fs.readFileSync(composePath, 'utf-8'), botDir, hostBotDirFor(botId), cfgFiles, report, configFileManager.getDeliveredOverrides(botId), (msg) => emit(msg, 'info'));
+    const compose = fs.readFileSync(composePath, 'utf-8');
+    const hostBotDir = hostBotDirFor(botId);
+    const files = redeliverableFiles(compose, cfgFiles, hostBotDir, botDir, emit);
+    redeliverDockerConfigFiles(compose, botDir, hostBotDir, files, report, configFileManager.getDeliveredOverrides(botId), (msg) => emit(msg, 'info'));
   } catch (err) {
     emit(`[Config] Warning: could not re-apply config files: ${err}`, 'warning');
     notApplied.push(`config files (${err})`);
@@ -7389,19 +7408,30 @@ async function buildGitInstanceHeld(
   }
 
   // Deliver volume dirs + user-edited config files (mode-aware).
-  const configFiles = configFileManager.getConfigFilesStrict(botId).filter(c => c.enabled !== false);
-  let bindOnlyConfigs: typeof configFiles = [];
+  const storedFiles = configFileManager.getConfigFilesStrict(botId);
+  const configFiles = storedFiles.filter(c => c.enabled !== false);
+  const botFolder = isCasaOS ? casaosBotDir(appName) : hostBotDirFor(botId);
+  const outsideBinds = outsideConfigBinds(composeContent, configFiles.map(c => c.path), botFolder, isCasaOS ? botFolder : getBotDir(botId));
+  const files = configFiles.map(c => ({ ...c, repoText: configFileManager.isRepoText(c), leftToRepo: leftToRepoBind(c, outsideBinds) }));
+  const leftToRepo = files.filter(c => c.leftToRepo);
+  const ownFiles = files.filter(c => !c.leftToRepo);
+  if (leftToRepo.length > 0) {
+    emit(`[Config] Kept the mount of the compose for ${leftToRepo.map(c => c.path).join(', ')}: the stored text is the repository's own`, 'info');
+    composeContent = setDeclaredBindModes(composeContent, leftToRepo);
+  }
+  let bindOnlyConfigs: typeof ownFiles = [];
   const delivery = newDeliveryReport();
   // Overrides an earlier build wrote: one disabled or removed since gets the repo template back.
   const restore = configFileManager.getDeliveredOverrides(botId);
   if (isCasaOS) {
     emit('[PCS] Creating volume directories...', 'info');
-    await createVolumeDirectories(composeContent, appName, repoPath, (msg) => emit(msg, 'info'), delivery, restore);
+    const filePaths = [...storedFiles.map(c => c.path), ...(detection.configFiles || []).map(c => c.inContainerPath)];
+    await createVolumeDirectories(composeContent, appName, repoPath, (msg) => emit(msg, 'info'), delivery, restore, [...new Set(filePaths)]);
     // A config whose path matches a bind the compose already declares is delivered
     // over that existing bind (no second bind). The rest fall through to a fresh bind.
-    const handled = await applyUserConfigOverrides(composeContent, appName, configFiles, (msg) => emit(msg, 'info'), delivery, restore);
-    bindOnlyConfigs = configFiles.filter(c => !handled.has(c.path));
-    const declared = configFiles.filter(c => handled.has(c.path));
+    const handled = await applyUserConfigOverrides(composeContent, appName, files, (msg) => emit(msg, 'info'), delivery, restore);
+    bindOnlyConfigs = ownFiles.filter(c => !handled.has(c.path));
+    const declared = ownFiles.filter(c => handled.has(c.path));
     if (declared.length > 0) composeContent = setDeclaredBindModes(composeContent, declared);
     // Config files the compose does NOT already mount: bind them in. Injected AFTER
     // createVolumeDirectories so the file path is not created as a directory.
@@ -7413,10 +7443,11 @@ async function buildGitInstanceHeld(
     // Docker mode: create bind dirs, deliver repo files, and deliver/bind config
     // files directly to the bot's local data dir (no /DATA, no casaos container).
     emit('[Docker] Preparing volumes and config files...', 'info');
-    composeContent = prepareDockerBotFiles(composeContent, getBotDir(botId), hostBotDirFor(botId), repoPath, configFiles, (msg) => emit(msg, 'info'), delivery, restore, droppedGatewayBinds);
+    composeContent = prepareDockerBotFiles(composeContent, getBotDir(botId), botFolder, repoPath, files, (msg) => emit(msg, 'info'), delivery, restore, droppedGatewayBinds);
   }
   recordDeliveredOverrides(botId, delivery, true, emit, restore);
   refuseUndelivered(delivery);
+  for (const line of otherConfigReaders(composeContent, ownFiles.filter(c => !c.repoText).map(c => c.path), botFolder)) emit(`[Config] In the new compose, ${line}`, 'info');
 
   // Write .botmanager marker (CasaOS AppData folder, or the bot dir in docker mode)
   writeBotManagerMarker(instance, appName, isCasaOS);
@@ -7450,7 +7481,7 @@ async function buildGitInstanceHeld(
     }
   }
 
-  recordBuiltMounts(botId, configFiles, emit);
+  recordBuiltMounts(botId, configFiles, emit, outsideBinds.keys());
 
   // Record the commit this was built from so the manager's record and the bot's
   // baked badge agree. Prefer the value baked into the image; otherwise (no

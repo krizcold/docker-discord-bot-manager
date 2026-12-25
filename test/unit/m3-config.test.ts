@@ -194,7 +194,7 @@ describe('m3 config editor: fields and save', () => {
   });
 
   it('the path, Writable and on/off change what is sent; a changed repo default is sent', async () => {
-    const f = base().on('PUT', CONFIG, savedAnswer({ needsUpdate: true }));
+    const f = base([{ ...SAVED, defaultHash: 'h-saved' }, { ...TEMPLATE, defaultHash: 'h-template' }, GATEWAY]).on('PUT', CONFIG, savedAnswer({ needsUpdate: true }));
     const v = await openConfig(f);
     await v.press(TAB);
     await v.type('5');
@@ -205,10 +205,10 @@ describe('m3 config editor: fields and save', () => {
     await v.press(TAB, TAB, ' ');
     expect(flat(v.frame())).toContain('[ ] /app/gateway.conf');
     await v.press(...TO_SAVE, ENTER);
-    await v.until('Config files of mybot saved. Press Build, then Start (Install & Run if the bot was never started), to apply: files were added, removed, turned on or off, or changed mode.');
+    await v.until('Config files of mybot saved. Press Build, then Start (Install & Run if the bot was never started), to apply: files were added, removed, turned on or off or changed mode, or an edit changed which file is mounted.');
     expect(putFiles(f)).toEqual([[
       { path: '/app/config.json5', body: '{\n  "prefix": "!"\n}\n', readOnly: false, enabled: true },
-      { path: '/app/settings.yml', body: 'a: 1\n', readOnly: true, enabled: true },
+      { path: '/app/settings.yml', body: 'a: 1\n', readOnly: true, enabled: true, defaultHash: 'h-template' },
       { path: '/app/gateway.conf', body: 'x\n', enabled: false },
     ]]);
     v.unmount();

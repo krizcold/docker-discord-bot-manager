@@ -13,6 +13,7 @@ import { buildWizardEnvList, repoBindModes } from '../../env/envList';
 import { getDeploymentMode } from '../../casaos/detector';
 import { frontingGatewayDropped } from '../../templates/pcsProcessing';
 import { applyTemplateModifiers } from '../../config/templateModifiers';
+import { textHash } from '../../config/configFileManager';
 import { findAppCapabilities } from '../../config/appCapabilities';
 import { findManifest, sanitizeSeedRows, manifestHasInFileToken } from '../../config/installManifests';
 import { parseConfig } from '../../config/configSerializer';
@@ -238,7 +239,7 @@ export function createSourceRoutes(wss: WebSocketServer): Router {
           if (r.ok) parsed = r.data ?? {};
         }
         const repoReadOnly = repoModes.get(cf.inContainerPath);
-        return { ...cf, rawBody, manifest, parsed, ...(repoReadOnly !== undefined ? { repoReadOnly } : {}) };
+        return { ...cf, rawBody, defaultHash: textHash(rawBody), manifest, parsed, ...(repoReadOnly !== undefined ? { repoReadOnly } : {}) };
       });
 
       // When the token is configured via a guided in-file field, the bot's env

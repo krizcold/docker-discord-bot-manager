@@ -55,7 +55,7 @@ export class ConfigEditor {
       const files = Array.isArray(r.value.files) ? r.value.files : [];
       this.cfg.set(files.map((f) => ({
         path: f.path, body: f.body, readOnly: f.readOnly, enabled: f.enabled, manifest: f.manifest, format: f.format, parsed: f.parsed,
-        undecryptable: f.bodyUndecryptable, inactive: f.inactive, fromTemplate: f.fromTemplate, repoReadOnly: f.repoReadOnly,
+        undecryptable: f.bodyUndecryptable, inactive: f.inactive, fromTemplate: f.fromTemplate, defaultHash: f.defaultHash, repoReadOnly: f.repoReadOnly,
       })));
       this.state = 'form';
       this.focus = this.focusables()[0];
@@ -186,7 +186,7 @@ export class ConfigEditor {
     }
     const n = this.name;
     const text = res.needsUpdate
-      ? `Config files of ${n} saved. Press Build, then Start (Install & Run if the bot was never started), to apply: files were added, removed, turned on or off, or changed mode.`
+      ? `Config files of ${n} saved. Press Build, then Start (Install & Run if the bot was never started), to apply: files were added, removed, turned on or off or changed mode, or an edit changed which file is mounted.`
       : res.mountsUnknown
         ? `Config files of ${n} saved. The manager has no record of the mounts the last build made, so it can't tell whether Start is enough: press Build, then Start, to be sure (Install & Run if the bot was never started).`
         : `Config files of ${n} saved. Press Start (or Build, then Start; Install & Run if the bot was never started) to apply.`;

@@ -2153,14 +2153,25 @@ function hostSrcToLocal(src: string, prefix: string, containerBotDir: string): s
  * Split a compose volume string into source + dest. Tolerates a Windows
  * drive-letter source (`C:\path` / `C:/path`) whose drive colon is NOT the
  * source:dest separator - critical in docker mode on Windows, where bind sources
- * are absolute host paths.
+ * are absolute host paths. A colon inside ${...} separates nothing.
  */
 export function splitDockerVolume(vol: string): { source: string; dest: string } | null {
-  const drive = vol.match(/^([A-Za-z]:[\\/][^:]*):(.*)$/);
-  if (drive) return { source: drive[1], dest: drive[2].split(':')[0] };
-  const i = vol.indexOf(':');
+  const drive = /^[A-Za-z]:[\\/]/.test(vol) ? colonOutsideVariables(vol, 2) : -1;
+  const i = drive > 0 ? drive : colonOutsideVariables(vol, 0);
   if (i <= 0) return null;
-  return { source: vol.slice(0, i), dest: vol.slice(i + 1).split(':')[0] };
+  const end = colonOutsideVariables(vol, i + 1);
+  return { source: vol.slice(0, i), dest: vol.slice(i + 1, end < 0 ? undefined : end) };
+}
+
+function colonOutsideVariables(text: string, from: number): number {
+  let depth = 0;
+  for (let i = from; i < text.length; i++) {
+    if (text.startsWith('$$', i)) i++;
+    else if (text.startsWith('${', i)) { depth++; i++; }
+    else if (text[i] === '}' && depth > 0) depth--;
+    else if (text[i] === ':' && depth === 0) return i;
+  }
+  return -1;
 }
 
 const STATUS_PAGE_SERVICE = 'status-page';
@@ -2258,25 +2269,223 @@ function boundSourcesIn(services: Record<string, Record<string, unknown>>, dir: 
   return taken;
 }
 
-/** Collect declared bind {target -> hostSource} pairs whose source is under prefix. */
-function dockerDeclaredBinds(services: Record<string, Record<string, unknown>>, prefix: string): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const service of Object.values(services)) {
-    if (!Array.isArray(service.volumes)) continue;
-    for (const vol of service.volumes as unknown[]) {
-      let src: string | null = null;
-      let dest: string | null = null;
+/**
+ * A bind source with its . and .. segments resolved, so a comparison with a folder sees where it leads. One with .. after
+ * a variable stays as it is written: the value decides what the .. takes away.
+ */
+function resolvedSource(source: string): string {
+  if (/\$.*\/\.\.(\/|$)/.test(source.replace(/\$\$/g, ''))) return source;
+  return /\/\.\.?(\/|$)/.test(source) ? path.posix.normalize(source) : source;
+}
+
+/**
+ * One volume entry of a service. source is null when the entry is no bind (a named volume, an anonymous one, a tmpfs),
+ * else resolvedSource of what the entry says; written is the length of the source as the entry says it.
+ */
+interface ComposeMount { service: string; volumes: unknown[]; index: number; source: string | null; written: number; target: string }
+
+function composeMounts(services: Record<string, Record<string, unknown>>): ComposeMount[] {
+  const out: ComposeMount[] = [];
+  for (const [service, def] of Object.entries(services)) {
+    if (!def || !Array.isArray(def.volumes)) continue;
+    const volumes = def.volumes as unknown[];
+    volumes.forEach((vol, index) => {
       if (typeof vol === 'string') {
         const s = splitDockerVolume(vol);
-        if (s) { src = s.source; dest = s.dest; }
+        const bind = !!s && /^([/.~$]|[A-Za-z]:[\\/])/.test(s.source);
+        out.push({ service, volumes, index, source: bind ? resolvedSource(s!.source) : null, written: s?.source.length ?? 0, target: s ? s.dest : vol });
       } else if (vol && typeof vol === 'object') {
         const v = vol as Record<string, unknown>;
-        if (typeof v.source === 'string' && typeof v.target === 'string' && v.type !== 'volume') { src = v.source; dest = v.target; }
+        if (typeof v.target !== 'string') return;
+        const bind = typeof v.source === 'string' && (v.type === undefined || v.type === 'bind');
+        out.push({ service, volumes, index, source: bind ? resolvedSource(v.source as string) : null, written: 0, target: v.target });
       }
-      if (src && dest && src.startsWith(prefix)) map.set(dest, src);
-    }
+    });
+  }
+  return out;
+}
+
+/** The bot's own folder in CasaOS mode, as the compose names it. */
+export function casaosBotDir(appName: string): string {
+  return `${getPCSEnvironment().DATA_ROOT}/AppData/${appName}`;
+}
+
+function folderPrefix(botFolder: string): string {
+  return botFolder.replace(/\/+$/, '') + '/';
+}
+
+/** True for a source under folder with a variable left in it: only compose knows where that leads. */
+function leftToCompose(source: string, folder: string): boolean {
+  return source.slice(folder.length).includes('$');
+}
+
+/** True for the bot's folder itself and for everything in it, as far as the manager can tell. */
+function inBotFolder(source: string, prefix: string): boolean {
+  return `${source}/`.startsWith(prefix) && !leftToCompose(source, prefix);
+}
+
+function ownFile(source: string | null, prefix: string): source is string {
+  return source !== null && source.startsWith(prefix) && inBotFolder(source, prefix);
+}
+
+/**
+ * True when nothing is at a source the manager can see: one beside the bot's folder (prefix), which the manager itself
+ * reads at localBotDir. A source elsewhere on the host, or one with a variable, is never called missing.
+ */
+function missingSource(source: string, prefix: string, localBotDir: string): boolean {
+  const root = `${path.posix.dirname(prefix)}/`;
+  if (source.includes('$') || !source.startsWith(root)) return false;
+  try {
+    return !fs.lstatSync(path.join(path.dirname(localBotDir), source.slice(root.length)), { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+}
+
+/** The binds that mount a file from outside the bot's own folder (prefix) exactly at target. */
+function outsideFileBinds(mounts: ComposeMount[], target: string, prefix: string): ComposeMount[] {
+  return mounts.filter(m => m.target === target && m.source !== null && !inBotFolder(m.source, prefix) && !/[\\/]$/.test(m.source));
+}
+
+/**
+ * The binds from outside that a config file the operator edited replaces: the app service's own with every bind of
+ * that same source, or all of them when no service has the path from the bot's folder and the app service lacks it.
+ */
+function replaceableBinds(mounts: ComposeMount[], appService: string | null, target: string, prefix: string): ComposeMount[] {
+  const outside = outsideFileBinds(mounts, target, prefix);
+  const app = outside.filter(m => m.service === appService);
+  if (app.length > 0) return outside.filter(m => app.some(a => a.source === m.source));
+  return mounts.some(m => m.target === target && (m.service === appService || ownFile(m.source, prefix))) ? [] : outside;
+}
+
+/**
+ * The files in the bot's folder that other services mount at target while the app service has it from outside, or has
+ * the delivered file that took that bind's place. They get the stored text too.
+ */
+function siblingFiles(mounts: ComposeMount[], appService: string | null, target: string, prefix: string): string[] {
+  const at = mounts.filter(m => m.target === target);
+  const app = at.filter(m => m.service === appService);
+  const outside = outsideFileBinds(app, target, prefix).length > 0;
+  if (!outside && !app.some(m => m.source?.startsWith(`${prefix}${CONFIG_SOURCE_DIR}/`))) return [];
+  return [...new Set(at.flatMap(m => ownFile(m.source, prefix) && !app.some(a => a.source === m.source) ? [m.source] : []))];
+}
+
+function noteFailed(report: DeliveryReport, file: string): void {
+  if (!report.failed.includes(file)) report.failed.push(file);
+}
+
+function readMounts(composeContent: string, botFolder: string): { services: Record<string, Record<string, unknown>>; appService: string | null; mounts: ComposeMount[]; prefix: string } {
+  const compose = (parseDocument(composeContent).toJSON() || {}) as Record<string, unknown>;
+  const services = (compose.services || {}) as Record<string, Record<string, unknown>>;
+  return {
+    services, appService: getAppServiceName(compose), mounts: composeMounts(services),
+    prefix: folderPrefix(botFolder),
+  };
+}
+
+/**
+ * Of paths, the ones where the text of a config file decides whether a bind from outside is replaced, with whether the
+ * app service has that bind. A bind whose source is missing (missingSource) is replaced whatever the text is, unless the
+ * file cannot be mounted from the bot's folder.
+ */
+export function outsideConfigBinds(composeContent: string, paths: string[], botFolder: string, localBotDir: string = botFolder): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  if (paths.length === 0) return out;
+  const { services, appService, mounts, prefix } = readMounts(composeContent, botFolder);
+  const taken = boundSourcesIn(services, botFolder);
+  for (const p of paths) {
+    const refused = 'refused' in configFileSources([p], taken).get(p)!;
+    const binds = replaceableBinds(mounts, appService, p, prefix).filter(m => refused || !missingSource(m.source!, prefix, localBotDir));
+    if (binds.length > 0) out.set(p, binds.some(m => m.service === appService));
+  }
+  return out;
+}
+
+/** One line per service of a built compose that mounts another file at the path of a delivered config file. */
+export function otherConfigReaders(composeContent: string, paths: string[], botFolder: string): string[] {
+  if (paths.length === 0) return [];
+  const { services, appService, mounts, prefix } = readMounts(composeContent, botFolder);
+  const declared = declaredBinds(services, prefix, appService);
+  return paths.flatMap(p => mounts
+    .filter(m => m.target === p && m.source !== null && declared.has(p) && m.source !== declared.get(p) && !siblingFiles(mounts, appService, p, prefix).includes(m.source))
+    .map(m => `service ${m.service} still reads ${p} from ${m.source}`));
+}
+
+/**
+ * Collect declared bind {target -> hostSource} pairs whose source is under prefix.
+ * The app service's own bind wins. A target it binds from outside is left out: its file is mounted by bindConfigFile.
+ */
+function declaredBinds(services: Record<string, Record<string, unknown>>, prefix: string, appService: string | null): Map<string, string> {
+  const map = new Map<string, string>();
+  const mounts = composeMounts(services);
+  for (const m of [...mounts.filter(x => x.service !== appService), ...mounts.filter(x => x.service === appService)]) {
+    if (ownFile(m.source, prefix) && replaceableBinds(mounts, appService, m.target, prefix).length === 0) map.set(m.target, m.source);
   }
   return map;
+}
+
+/** Why no config file can be mounted at target on the app service, or null. */
+function configTargetTaken(services: Record<string, Record<string, unknown>>, appService: string, target: string, prefix: string): string | null {
+  const mounts = composeMounts(services);
+  if (outsideFileBinds(mounts, target, prefix).some(m => m.service === appService)) return null;
+  const norm = (p: string): string => path.posix.normalize(p).replace(/\/+$/, '');
+  const own = mounts.filter(m => m.service === appService);
+  const same = own.find(m => norm(m.target) === norm(target));
+  if (same) return `the compose already mounts ${same.source ?? 'a volume'} there`;
+  const below = own.find(m => norm(m.target).startsWith(norm(target) + '/'));
+  return below ? `the compose mounts ${below.target}, and a file cannot hold that path` : null;
+}
+
+/**
+ * Mount a delivered config file on the app service: its bind from outside is
+ * pointed at the file and keeps its form and mode, and without one it gets a
+ * bind. The binds of other services in replaceableBinds follow, unless the file
+ * holds the repository's text and their source is there. An explicit readOnly wins. The log names the
+ * binds replaced and the outside folders mounted over the path. Call
+ * configTargetTaken first.
+ */
+function bindConfigFile(
+  services: Record<string, Record<string, unknown>>,
+  appService: string,
+  file: { path: string; readOnly?: boolean; repoText?: boolean },
+  source: string,
+  prefix: string,
+  localBotDir: string,
+  log: (msg: string) => void,
+  tag: string,
+): void {
+  const mounts = composeMounts(services);
+  const replaced = replaceableBinds(mounts, appService, file.path, prefix)
+    .filter(m => !file.repoText || m.service === appService || missingSource(m.source!, prefix, localBotDir));
+  const on = [...new Set([appService, ...replaced.map(m => m.service)])];
+  for (const m of replaced) {
+    const vol = m.volumes[m.index];
+    if (typeof vol === 'string') m.volumes[m.index] = source + vol.slice(m.written);
+    else (vol as Record<string, unknown>).source = source;
+  }
+  if (typeof file.readOnly === 'boolean') setBindMode(services, file.path, file.readOnly);
+  if (replaced.length > 0) {
+    const from = [...new Set(replaced.map(m => m.source))].join(', ');
+    log(`${tag} Bound config ${file.path} on service ${[...new Set(replaced.map(m => m.service))].join(', ')} in place of ${from}`);
+  }
+  if (!replaced.some(m => m.service === appService)) {
+    const app = services[appService];
+    if (!Array.isArray(app.volumes)) app.volumes = app.volumes ? [app.volumes] : [];
+    (app.volumes as unknown[]).push({ type: 'bind', source, target: file.path, read_only: file.readOnly !== false });
+    log(`${tag} Bound config ${file.path} on service ${appService}`);
+  }
+
+  for (const service of Object.keys(services)) {
+    const own = mounts.filter(m => m.service === service);
+    if (own.some(m => m.target === file.path)) continue;
+    const folder = own
+      .filter(m => file.path.startsWith(m.target.replace(/\/+$/, '') + '/'))
+      .sort((a, b) => b.target.length - a.target.length)[0];
+    if (!folder?.source || inBotFolder(folder.source, prefix)) continue;
+    log(on.includes(service)
+      ? `${tag} Config ${file.path} is mounted inside ${folder.target}, which the compose mounts from ${folder.source}: a file of that name there is not read`
+      : `${tag} Warning: service ${service} does not get config ${file.path}: it has ${folder.source} mounted at ${folder.target}, and the file is mounted on service ${on.join(', ')}`);
+  }
 }
 
 /**
@@ -2293,7 +2502,7 @@ export function prepareDockerBotFiles(
   containerBotDir: string,
   hostBotDir: string,
   repoPath: string | null,
-  configFiles: Array<{ path: string; body: string; readOnly?: boolean }>,
+  configFiles: Array<{ path: string; body: string; readOnly?: boolean; repoText?: boolean; leftToRepo?: boolean }>,
   logFn?: (msg: string) => void,
   report: DeliveryReport = newDeliveryReport(),
   restore: Record<string, string> = {},
@@ -2322,7 +2531,8 @@ export function prepareDockerBotFiles(
       let src: string | null = null;
       if (typeof vol === 'string') { const s = splitDockerVolume(vol); if (s) src = s.source; }
       else if (vol && typeof vol === 'object') { const v = vol as Record<string, unknown>; if (typeof v.source === 'string' && v.type !== 'volume') src = v.source; }
-      if (!src || !src.startsWith(prefix) || seen.has(src)) continue;
+      if (src) src = resolvedSource(src);
+      if (!src || !src.startsWith(prefix) || leftToCompose(src, prefix) || seen.has(src)) continue;
       seen.add(src);
       const target = hostSrcToLocal(src, prefix, containerBotDir);
       try {
@@ -2347,7 +2557,7 @@ export function prepareDockerBotFiles(
           }
         }
         else if (repoSrc && fs.statSync(repoSrc).isDirectory()) log(`[Docker] ${seedSummary(target, dockerDeliverDir(repoSrc, target, log, noLink))}`);
-        else dockerEnsureDir(target);
+        else if (!fs.statSync(target, { throwIfNoEntry: false })?.isFile()) dockerEnsureDir(target);
       } catch (err) {
         log(`[Docker] Warning: could not prepare ${target}: ${err}`);
         report.failed.push(target);
@@ -2357,11 +2567,11 @@ export function prepareDockerBotFiles(
 
   // 2. Config files: overwrite an existing declared bind, else add a new bind.
   if (configFiles.length) {
-    const declared = dockerDeclaredBinds(services, prefix);
     const targetName = getAppServiceName(compose);
+    const declared = declaredBinds(services, prefix, targetName);
     const targetSvc = targetName && targetName !== STATUS_PAGE_SERVICE ? services[targetName] : undefined;
     const sources = configFileSources(
-      configFiles.filter(cf => !declared.has(cf.path) && !droppedGatewayBinds.includes(cf.path)).map(cf => cf.path),
+      configFiles.filter(cf => !cf.leftToRepo && !declared.has(cf.path) && !droppedGatewayBinds.includes(cf.path)).map(cf => cf.path),
       boundSourcesIn(services, hostBotDir),
     );
     for (const cf of configFiles) {
@@ -2370,34 +2580,43 @@ export function prepareDockerBotFiles(
         continue;
       }
       const existing = declared.get(cf.path);
-      if (existing) {
-        const local = hostSrcToLocal(existing, prefix, containerBotDir);
+      for (const own of [...(existing ? [existing] : []), ...siblingFiles(composeMounts(services), targetName, cf.path, prefix)]) {
+        const local = hostSrcToLocal(own, prefix, containerBotDir);
         try {
           const known = { ...restore, ...report.delivered };
           const keep = report.seeded?.includes(local) ? null : keepExistingConfig(local, cf.body, known);
-          if (keep?.failed) {
+          if (keep?.failed && !cf.leftToRepo) {
             log(`[Docker] Kept existing ${local} for config ${cf.path}: ${keep.why}. Move it away or copy it into the config editor, then build again`);
-            report.failed.push(cf.path);
+            noteFailed(report, cf.path);
             continue;
           }
           if (keep) {
             log(`[Docker] Kept existing ${local} for config ${cf.path}: ${keep.why}`);
-            report.delivered[local] = known[local];
+            if (!keep.failed) report.delivered[local] = known[local];
           } else {
             writeDockerConfig(local, cf.body, noLink);
             report.delivered[local] = bodyHash(cf.body);
             log(`[Docker] Applied config ${cf.path}`);
           }
-          if (typeof cf.readOnly === 'boolean') setBindMode(services, cf.path, cf.readOnly);
         } catch (err) {
           log(`[Docker] Warning: could not write config ${cf.path}: ${err}`);
-          report.failed.push(cf.path);
+          noteFailed(report, cf.path);
         }
-      } else if (targetSvc) {
+      }
+      if (cf.leftToRepo) continue;
+      if (existing) {
+        if (typeof cf.readOnly === 'boolean') setBindMode(services, cf.path, cf.readOnly);
+      } else if (targetName && targetSvc) {
+        const taken = configTargetTaken(services, targetName, cf.path, prefix);
+        if (taken) {
+          log(`[Docker] Warning: config ${cf.path} not bound: ${taken}`);
+          noteFailed(report, cf.path);
+          continue;
+        }
         const src = sources.get(cf.path);
         if (!src || 'refused' in src) {
           log(`[Docker] Warning: config ${cf.path} not bound: ${src && 'refused' in src ? src.refused : 'no host file for it'}`);
-          report.failed.push(cf.path);
+          noteFailed(report, cf.path);
           continue;
         }
         const hostSrc = `${prefix}${src.rel}`;
@@ -2406,7 +2625,7 @@ export function prepareDockerBotFiles(
           const keep = keepExistingConfig(local, cf.body, restore);
           if (keep?.failed) {
             log(`[Docker] Kept existing ${local} for config ${cf.path}: ${keep.why}. Move it away or copy it into the config editor, then build again`);
-            report.failed.push(cf.path);
+            noteFailed(report, cf.path);
             continue;
           }
           if (keep) {
@@ -2418,12 +2637,10 @@ export function prepareDockerBotFiles(
           }
         } catch (err) {
           log(`[Docker] Warning: could not write config ${cf.path}: ${err}`);
-          report.failed.push(cf.path);
+          noteFailed(report, cf.path);
           continue;
         }
-        if (!Array.isArray(targetSvc.volumes)) targetSvc.volumes = targetSvc.volumes ? [targetSvc.volumes] : [];
-        (targetSvc.volumes as unknown[]).push({ type: 'bind', source: hostSrc, target: cf.path, read_only: cf.readOnly !== false });
-        log(`[Docker] Bound config ${cf.path} on service ${targetName}`);
+        bindConfigFile(services, targetName, cf, hostSrc, prefix, containerBotDir, log, '[Docker]');
       } else {
         log(`[Docker] Warning: config ${cf.path} not bound: the compose has no app service to mount it on`);
         report.failed.push(cf.path);
@@ -2444,7 +2661,7 @@ export function redeliverDockerConfigFiles(
   composeContent: string,
   containerBotDir: string,
   hostBotDir: string,
-  configFiles: Array<{ path: string; body: string }>,
+  configFiles: Array<{ path: string; body: string; leftToRepo?: boolean }>,
   report: DeliveryReport = newDeliveryReport(),
   delivered: Record<string, string> = {},
   logFn?: (msg: string) => void,
@@ -2459,24 +2676,29 @@ export function redeliverDockerConfigFiles(
   }
   const services = (compose.services || {}) as Record<string, Record<string, unknown>>;
   const prefix = hostBotDir.replace(/\/+$/, '') + '/';
-  const declared = dockerDeclaredBinds(services, prefix);
+  const appService = getAppServiceName(compose);
+  const mounts = composeMounts(services);
+  const declared = declaredBinds(services, prefix, appService);
   for (const cf of configFiles) {
     const src = declared.get(cf.path);
-    if (!src) { report.unbound.push(cf.path); continue; }
-    const local = hostSrcToLocal(src, prefix, containerBotDir);
-    try {
-      const keep = keepExistingConfig(local, cf.body, delivered);
-      if (keep) {
-        log(`[Docker] Kept existing ${local} for config ${cf.path}: ${keep.why}${keep.failed ? '. Move it away or copy it into the config editor, then start again' : ''}`);
-        if (keep.failed) report.failed.push(cf.path);
-        else report.delivered[local] = delivered[local];
-        continue;
+    if (!src && !cf.leftToRepo) report.unbound.push(cf.path);
+    for (const own of [...(src ? [src] : []), ...siblingFiles(mounts, appService, cf.path, prefix)]) {
+      const local = hostSrcToLocal(own, prefix, containerBotDir);
+      try {
+        const keep = keepExistingConfig(local, cf.body, delivered);
+        if (keep) {
+          const failed = keep.failed && !cf.leftToRepo;
+          log(`[Docker] Kept existing ${local} for config ${cf.path}: ${keep.why}${failed ? '. Move it away or copy it into the config editor, then start again' : ''}`);
+          if (failed) noteFailed(report, cf.path);
+          else if (!keep.failed) report.delivered[local] = delivered[local];
+          continue;
+        }
+        writeDockerConfig(local, cf.body, noLink);
+        report.delivered[local] = bodyHash(cf.body);
+      } catch (err) {
+        log(`[Docker] Warning: could not write config ${cf.path}: ${err}`);
+        noteFailed(report, cf.path);
       }
-      writeDockerConfig(local, cf.body, noLink);
-      report.delivered[local] = bodyHash(cf.body);
-    } catch (err) {
-      log(`[Docker] Warning: could not write config ${cf.path}: ${err}`);
-      report.failed.push(cf.path);
     }
   }
   return report;
@@ -2695,7 +2917,9 @@ async function deliverRepoDir(repoSrc: string, target: string, log: (msg: string
  * Prepare every AppData bind-mount path a compose declares. A path that maps from
  * a file/dir present in the cloned repo is delivered (copied) so repo-provided
  * config is not lost and a file mount is not mkdir'd as a directory; a path with
- * no repo counterpart (e.g. a database data dir) is created empty.
+ * no repo counterpart (e.g. a database data dir) is created empty. A source
+ * outside the bot's folder mounted at one of filePaths is a file: no folder is
+ * made in its place.
  */
 export async function createVolumeDirectories(
   composeContent: string,
@@ -2704,6 +2928,7 @@ export async function createVolumeDirectories(
   logFn?: (msg: string) => void,
   report: DeliveryReport = newDeliveryReport(),
   restore: Record<string, string> = {},
+  filePaths: string[] = [],
 ): Promise<DeliveryReport> {
   const log = logFn || ((msg: string) => console.log(`[PCS] ${msg}`));
   const noLink = noteNoHardLinks(report, log, '[PCS]');
@@ -2736,7 +2961,14 @@ export async function createVolumeDirectories(
         const vol = volume as Record<string, unknown>;
         if (typeof vol.source === 'string' && vol.type !== 'volume') source = vol.source;
       }
-      if (source && source.startsWith(appDataPrefix)) sources.add(source);
+      if (source) source = resolvedSource(source);
+      if (source && source.startsWith(appDataPrefix) && !leftToCompose(source, appDataPrefix)) sources.add(source);
+    }
+  }
+  const mounts = composeMounts(services);
+  for (const m of filePaths.flatMap(p => outsideFileBinds(mounts, p, `${appDir}/`))) {
+    if (sources.delete(m.source!) && !fs.existsSync(m.source!)) {
+      log(`[PCS] No file is at ${m.source}, which the compose mounts as the config file ${m.target}; nothing was created there`);
     }
   }
 
@@ -2842,20 +3074,20 @@ export async function writeStatusPage(
 
 /**
  * Add bind mounts for user-supplied config files onto the build-target (or main)
- * service. Source is the host file written by writeConfigFiles under
- * /DATA/AppData/<app>/config; mounted read-only at the in-container path.
+ * service, or in place of a bind the compose has at that path from outside the bot's folder.
+ * Source is the host file written by writeConfigFiles under
+ * /DATA/AppData/<app>/.smdb-config; a bind added here is read-only unless the file is set writable.
  * Must run AFTER createVolumeDirectories so the file path is not mkdir'd as a dir.
  */
 export function addConfigFileBinds(
   composeContent: string,
   appName: string,
-  files: Array<{ path: string; readOnly?: boolean }>,
+  files: Array<{ path: string; readOnly?: boolean; repoText?: boolean }>,
   logFn?: (msg: string) => void,
   report: DeliveryReport = newDeliveryReport(),
 ): string {
   if (!files.length) return composeContent;
   const log = logFn || ((msg: string) => console.log(`[PCS] ${msg}`));
-  const pcs = getPCSEnvironment();
   const refuse = (why: string): string => {
     log(`[PCS] Warning: config files not bound (${files.map(f => f.path).join(', ')}): ${why}`);
     report.failed.push(...files.map(f => f.path));
@@ -2876,29 +3108,24 @@ export function addConfigFileBinds(
   if (!targetName || !services[targetName]) return refuse('the compose has no app service');
   if (targetName === STATUS_PAGE_SERVICE) return refuse('the only app service is the status page');
 
-  const service = services[targetName];
-  if (!Array.isArray(service.volumes)) {
-    service.volumes = service.volumes ? [service.volumes] : [];
-  }
-  const volumes = service.volumes as unknown[];
-
-  const appDir = `${pcs.DATA_ROOT}/AppData/${appName}`;
+  const appDir = casaosBotDir(appName);
+  const prefix = folderPrefix(appDir);
   const sources = configFileSources(files.map(f => f.path), boundSourcesIn(services, appDir));
 
   for (const f of files) {
-    const exists = volumes.some(
-      (v) => v && typeof v === 'object' && (v as Record<string, unknown>).target === f.path
-    );
-    if (exists) continue;
+    const taken = configTargetTaken(services, targetName, f.path, prefix);
+    if (taken) {
+      log(`[PCS] Warning: config ${f.path} not bound: ${taken}`);
+      noteFailed(report, f.path);
+      continue;
+    }
     const src = sources.get(f.path);
     if (!src || 'refused' in src) {
       log(`[PCS] Warning: config ${f.path} not bound: ${src && 'refused' in src ? src.refused : 'no host file for it'}`);
-      report.failed.push(f.path);
+      noteFailed(report, f.path);
       continue;
     }
-    const source = `${appDir}/${src.rel}`;
-    volumes.push({ type: 'bind', source, target: f.path, read_only: f.readOnly !== false });
-    log(`[PCS] Bound config ${f.path} on service ${targetName}`);
+    bindConfigFile(services, targetName, f, `${appDir}/${src.rel}`, prefix, appDir, log, '[PCS]');
   }
 
   return stringify(compose, { lineWidth: 0 });
@@ -2961,7 +3188,7 @@ export async function writeConfigFiles(
 export async function redeliverConfigFiles(
   composeContent: string,
   appName: string,
-  configFiles: Array<{ path: string; body: string }>,
+  configFiles: Array<{ path: string; body: string; leftToRepo?: boolean }>,
   logFn?: (msg: string) => void,
   report: DeliveryReport = newDeliveryReport(),
   delivered: Record<string, string> = {},
@@ -2969,7 +3196,7 @@ export async function redeliverConfigFiles(
   if (!configFiles.length) return report;
   const handled = await applyUserConfigOverrides(composeContent, appName, configFiles, logFn, report, delivered);
   // A file with no bind in the deployed compose was added after the build: only Update mounts it.
-  const unbound = configFiles.filter(c => !handled.has(c.path));
+  const unbound = configFiles.filter(c => !c.leftToRepo && !handled.has(c.path));
   if (unbound.length) {
     (logFn || console.log)(`[PCS] Warning: ${unbound.map(c => c.path).join(', ')} not mounted yet; press Build, then Start or Restart, to mount`);
     report.unbound.push(...unbound.map(c => c.path));
@@ -2983,11 +3210,12 @@ export async function redeliverConfigFiles(
  * so the user's content overrides the repo template on that existing bind - no
  * second bind. Returns the set of container paths it handled, so the caller skips
  * addConfigFileBinds for those (which would otherwise double-bind the same target).
+ * The files of siblingFiles are written too, and do not make a path handled.
  */
 export async function applyUserConfigOverrides(
   composeContent: string,
   appName: string,
-  configFiles: Array<{ path: string; body: string }>,
+  configFiles: Array<{ path: string; body: string; leftToRepo?: boolean }>,
   logFn?: (msg: string) => void,
   report: DeliveryReport = newDeliveryReport(),
   delivered: Record<string, string> = {},
@@ -2996,8 +3224,7 @@ export async function applyUserConfigOverrides(
   if (!configFiles.length) return handled;
   const log = logFn || ((msg: string) => console.log(`[PCS] ${msg}`));
   const noLink = noteNoHardLinks(report, log, '[PCS]');
-  const pcs = getPCSEnvironment();
-  const appDataPrefix = `${pcs.DATA_ROOT}/AppData`;
+  const prefix = folderPrefix(casaosBotDir(appName));
 
   let compose: Record<string, unknown>;
   try {
@@ -3010,45 +3237,33 @@ export async function applyUserConfigOverrides(
   const services = compose.services as Record<string, Record<string, unknown>> | undefined;
   if (!services) return handled;
 
-  // Map each container DEST to its AppData host source, for binds under AppData.
-  const destToSource = new Map<string, string>();
-  for (const service of Object.values(services)) {
-    if (!Array.isArray(service.volumes)) continue;
-    for (const vol of service.volumes) {
-      let src: string | null = null;
-      let dest: string | null = null;
-      if (typeof vol === 'string') {
-        const s = splitDockerVolume(vol);
-        if (s) { src = s.source; dest = s.dest; }
-      } else if (vol && typeof vol === 'object') {
-        const v = vol as Record<string, unknown>;
-        if (typeof v.source === 'string' && typeof v.target === 'string' && v.type !== 'volume') { src = v.source; dest = v.target; }
-      }
-      if (src && dest && src.startsWith(appDataPrefix)) destToSource.set(dest, src);
-    }
-  }
+  const appService = getAppServiceName(compose);
+  const mounts = composeMounts(services);
+  const destToSource = declaredBinds(services, prefix, appService);
 
   const known = { ...delivered, ...report.delivered };
   for (const cf of configFiles) {
-    const source = destToSource.get(cf.path);
-    if (!source) continue;   // not a compose-declared bind -> caller adds a bind instead
-    handled.add(cf.path);
-    try {
-      const keep = report.seeded?.includes(source) ? null : keepExistingConfig(source, cf.body, known);
-      if (keep) {
-        log(`[PCS] Kept existing ${source} for config ${cf.path}: ${keep.why}${keep.failed ? '. Move it away or copy it into the config editor, then build again' : ''}`);
-        if (keep.failed) report.failed.push(cf.path);
-        else report.delivered[source] = known[source];
-        continue;
+    const declared = destToSource.get(cf.path);
+    if (declared) handled.add(cf.path);   // without one the caller adds a bind instead
+    for (const source of [...(declared ? [declared] : []), ...siblingFiles(mounts, appService, cf.path, prefix)]) {
+      try {
+        const keep = report.seeded?.includes(source) ? null : keepExistingConfig(source, cf.body, known);
+        if (keep) {
+          const failed = keep.failed && !cf.leftToRepo;
+          log(`[PCS] Kept existing ${source} for config ${cf.path}: ${keep.why}${failed ? '. Move it away or copy it into the config editor, then build again' : ''}`);
+          if (failed) noteFailed(report, cf.path);
+          else if (!keep.failed) report.delivered[source] = known[source];
+          continue;
+        }
+        ensureVolumeDir(path.dirname(source), '755', true, log);
+        writeConfigBody(source, cf.body, noLink);
+        report.delivered[source] = bodyHash(cf.body);
+        grantToApp(source, { mode: '644', log });
+        log(`[PCS] Delivered user config to ${source} (bind ${cf.path})`);
+      } catch (err) {
+        log(`[PCS] Warning: could not deliver user config for ${cf.path}: ${err}`);
+        noteFailed(report, cf.path);
       }
-      ensureVolumeDir(path.dirname(source), '755', true, log);
-      writeConfigBody(source, cf.body, noLink);
-      report.delivered[source] = bodyHash(cf.body);
-      grantToApp(source, { mode: '644', log });
-      log(`[PCS] Delivered user config to ${source} (bind ${cf.path})`);
-    } catch (err) {
-      log(`[PCS] Warning: could not deliver user config for ${cf.path}: ${err}`);
-      report.failed.push(cf.path);
     }
   }
   return handled;

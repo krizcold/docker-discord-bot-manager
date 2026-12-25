@@ -8,6 +8,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { getEnvPath } from '../git/repoManager';
 import { encrypt, decryptOrNull } from '../env/manager';
 import { storeFileState, preserveCorruptCopy, writeFileAtomic } from './storeFile';
@@ -17,10 +18,24 @@ export interface BotConfigFile {
   body: string;       // verbatim file contents
   readOnly?: boolean; // true mounts the file read-only, false writable; unset keeps the mode of a bind the repo compose declares, and a bind the manager adds is read-only
   enabled?: boolean;  // default true; false = keep the user's choice but do not deliver/override (bot uses its baked-in copy)
+  defaultHash?: string; // textHash of the repository's text the wizard or editor offered for this path
 }
 
 interface ConfigFileStorage {
-  files: Array<{ path: string; body: string; readOnly?: boolean; enabled?: boolean }>;   // body encrypted
+  files: Array<{ path: string; body: string; readOnly?: boolean; enabled?: boolean; defaultHash?: string }>;   // body encrypted
+}
+
+export function textHash(body: string): string {
+  return createHash('sha256').update(body).digest('hex');
+}
+
+/** True while a stored file still holds the text the repository offered for it. */
+export function isRepoText(f: BotConfigFile): boolean {
+  return !!f.defaultHash && f.defaultHash === textHash(f.body);
+}
+
+function offeredHash(hash: unknown): { defaultHash?: string } {
+  return typeof hash === 'string' && hash ? { defaultHash: hash } : {};
 }
 
 /** The operator's Writable choice, kept only when it is one: anything else stays unset. */
@@ -82,7 +97,7 @@ export function getConfigFilesWithStatus(botId: string): { files: BotConfigFile[
   const files = storage.files.map(f => {
     const body = decryptOrNull(f.body);
     if (body === null) undecryptable.push(f.path);
-    return { path: f.path, body: body ?? '', ...writableChoice(f), enabled: f.enabled !== false };
+    return { path: f.path, body: body ?? '', ...writableChoice(f), enabled: f.enabled !== false, ...offeredHash(f.defaultHash) };
   });
   return { files, undecryptable, corrupt };
 }
@@ -118,7 +133,8 @@ export function getConfigFilesStrict(botId: string): BotConfigFile[] {
  * Refuses on a corrupt store: a save would atomically replace it with a valid
  * store, disarming the corrupt refusal and destroying the preserved ciphertext's
  * only healthy sibling. The remedy is deliberate: repair/replace the file, or
- * delete it to start empty on purpose.
+ * delete it to start empty on purpose. A file sent without a defaultHash keeps
+ * the one stored for its path.
  */
 export function setConfigFiles(botId: string, files: BotConfigFile[]): void {
   const { storage: current, corrupt } = load(botId);
@@ -137,16 +153,18 @@ export function setConfigFiles(botId: string, files: BotConfigFile[]): void {
   // operator file action (delete configFiles.json).
   const broken = new Map(current.files.filter(f => decryptOrNull(f.body) === null).map(f => [f.path, f]));
 
+  const offered = new Map(current.files.map(f => [f.path, f.defaultHash]));
+
   const nextFiles = (files || [])
     .filter(f => f && typeof f.path === 'string' && f.path.trim() && typeof f.body === 'string')
     .map(f => {
       const p = f.path.trim();
       const keep = f.body === '' ? broken.get(p) : undefined;
-      return { path: p, body: keep ? keep.body : encrypt(f.body), ...writableChoice(f), enabled: f.enabled !== false };
+      return { path: p, body: keep ? keep.body : encrypt(f.body), ...writableChoice(f), enabled: f.enabled !== false, ...offeredHash(f.defaultHash || offered.get(p)) };
     });
   const present = new Set(nextFiles.map(f => f.path));
   for (const [p, old] of broken) {
-    if (!present.has(p)) nextFiles.push({ path: p, body: old.body, ...writableChoice(old), enabled: old.enabled !== false });
+    if (!present.has(p)) nextFiles.push({ path: p, body: old.body, ...writableChoice(old), enabled: old.enabled !== false, ...offeredHash(old.defaultHash) });
   }
   const storage: ConfigFileStorage = { files: nextFiles };
 
@@ -163,6 +181,31 @@ function builtMountsFile(botId: string): string {
 /** A config file's mount as the build authors it: 'path:ro', 'path:rw', or 'path:default' when the Writable choice is unset. */
 export function mountKey(f: { path: string; readOnly?: boolean }): string {
   return `${f.path}:${f.readOnly === true ? 'ro' : f.readOnly === false ? 'rw' : 'default'}`;
+}
+
+const OUTSIDE_KEY = /^(.*:(?:ro|rw|default)) \((?:repo|own) text\)$/s;
+
+/**
+ * The mounts of a build. A path the repo compose binds from outside the bot's folder also says whose text the
+ * file held: an edit there changes which file is mounted.
+ */
+export function mountKeys(files: BotConfigFile[], outside: Iterable<string> = []): string[] {
+  const marked = new Set(outside);
+  return files.map(f => (marked.has(f.path) ? `${mountKey(f)} (${isRepoText(f) ? 'repo' : 'own'} text)` : mountKey(f)));
+}
+
+/** True when a build of these files would author the mounts recorded in built. unreadable names the paths whose body does not decrypt: only their mode is compared. */
+export function mountsMatch(built: string[], files: BotConfigFile[], unreadable: string[] = []): boolean {
+  const outside: string[] = [];
+  const recorded = built.map(k => {
+    const key = OUTSIDE_KEY.exec(k)?.[1];
+    if (key === undefined) return k;
+    const p = key.slice(0, key.lastIndexOf(':'));
+    if (unreadable.includes(p)) return key;
+    outside.push(p);
+    return k;
+  });
+  return mountKeys(files.filter(f => f.enabled !== false), outside).sort().join('\n') === recorded.sort().join('\n');
 }
 
 /** The config file mounts the last finished build authored; null when no build recorded them. Throws when the record is unreadable. */

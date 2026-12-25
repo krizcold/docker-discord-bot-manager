@@ -9,7 +9,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm86-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, keepFile: null as string | null };
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, keepFile: null as string | null, url: 'https://reader:s3cret-token@github.com/x/fully-modular-discord-bot' };
 });
 
 // The one file named by h.keepFile cannot be removed.
@@ -56,8 +56,8 @@ vi.mock('../../src/source/sourceManager', async (importOriginal) => {
   };
   return {
     ...real,
-    getSource: (id: string) => ({ id, url: 'https://reader:s3cret-token@github.com/x/fully-modular-discord-bot', branch: 'main', lastCommitHash: h.head, lastChecked: 1 }),
-    getSourceRepoPath: () => h.repo, readSourceHead: async () => h.head, fetchSourceHeld, fetchSource: (id: string) => real.withSourceLock(id, fetchSourceHeld),
+    getSource: (id: string) => ({ id, url: h.url, branch: 'main', lastCommitHash: h.head, lastChecked: 1 }),
+    isSourceCloned: () => true, getSourceRepoPath: () => h.repo, readSourceHead: async () => h.head, fetchSourceHeld, fetchSource: (id: string) => real.withSourceLock(id, fetchSourceHeld),
   };
 });
 vi.mock('../../src/config/appCapabilities', async (o) => (await import('./nx5-nosave')).capsWithoutSaveOrder(await o()));
@@ -73,6 +73,9 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
 import * as sourceManager from '../../src/source/sourceManager';
+import * as pcs from '../../src/templates/pcsProcessing';
+import { createBotRoutes } from '../../src/webui/routes/bots';
+import { createSourceRoutes } from '../../src/webui/routes/sources';
 import { FLEET_DB } from './migrate-fake';
 import { answer, composeCalls, fake } from './nm72-fake';
 import { DB } from './nm72-bot';
@@ -826,13 +829,14 @@ describe('NM131 the volumes and config files a build delivers', () => {
     expect(services().app.volumes).toEqual([`${appData()}/app.yml:/app/app.yml:ro`, `${appData()}/cache:/cache`]);
   }, 40_000);
 
-  it('casaos: a bind of the repository from outside the folder of the app keeps its mode', async () => {
+  it('casaos: the file of the user replaces a bind of the repository from outside the folder of the app, with the mode the user chose', async () => {
     h.mode = 'casaos';
     repoFile('docker-compose.yml', compose('    volumes:\n      - type: bind\n        source: /etc/shared/app.yml\n        target: /app/app.yml\n'));
     writeBot(false);
     configFileManager.setConfigFiles('b1', [{ path: '/app/app.yml', body: 'mine', readOnly: true }]);
     await built();
-    expect(services().app.volumes).toEqual([{ type: 'bind', source: '/etc/shared/app.yml', target: '/app/app.yml' }]);
+    expect(services().app.volumes).toEqual([{ type: 'bind', source: `${appData()}/.smdb-config/app/app.yml`, target: '/app/app.yml', read_only: true }]);
+    expect(fs.readFileSync(configHostFile('/app/app.yml'), 'utf-8')).toBe('mine');
   }, 40_000);
 
   it('casaos: a config file no bind takes is mounted on the bot', async () => {
@@ -912,6 +916,597 @@ describe('NM131 the volumes and config files a build delivers', () => {
     await built();
     expect(logged().filter(l => l.includes('pre-install'))).toEqual(['[PCS] Executing pre-install command...', '[PCS] pre-install stdout: hello', '[PCS] pre-install command completed']);
   }, 40_000);
+});
+
+describe.each(['docker', 'casaos'] as const)('NM135 a config file at a path the compose mounts from outside the folder of the bot (%s mode)', (mode) => {
+  const TAG = mode === 'casaos' ? '[PCS]' : '[Docker]';
+  const P = '/app/config/app.yml';
+  const OBJECT = `    volumes:\n      - type: bind\n        source: /etc/shared/app.yml\n        target: ${P}\n        read_only: true\n`;
+  const SHORT = `    volumes:\n      - /etc/shared/app.yml:${P}:ro\n`;
+  const FOLDER = '    volumes:\n      - /etc/shared:/app/config\n';
+  const worker = (volumes: string) => `  worker:\n    image: redis:7\n${volumes}`;
+  /** The source of the bind as the compose holds it, for the file configHostFile(P) names. */
+  const source = () => `${mode === 'casaos' ? `${process.env.DATA_ROOT}/AppData/b1` : containerManager.hostBotDirFor('b1')}/.smdb-config${P}`;
+  const own = { type: 'bind', get source() { return source(); }, target: P, read_only: true };
+  const store = (body: string, over: { readOnly?: boolean; offered?: string } = {}) => {
+    const { offered, ...rest } = over;
+    configFileManager.setConfigFiles('b1', [{ path: P, body, ...(offered === undefined ? {} : { defaultHash: configFileManager.textHash(offered) }), ...rest }]);
+  };
+  const call = async (router: unknown, method: 'get' | 'put', route: string, id: string, body: unknown = {}): Promise<any> => {
+    const layer = (router as any).stack.find((l: any) => l.route?.path === route && l.route.methods[method]);
+    const res: any = {};
+    res.status = () => res;
+    res.json = (b: unknown) => { res.body = b; return res; };
+    await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id }, query: {}, body }, res);
+    return res.body;
+  };
+  const put = (files: unknown[]) => call(createBotRoutes({ clients: new Set() } as any), 'put', '/:id/config', 'b1', { files });
+  /** The bot's own folder, as the compose names it and on disk. */
+  const base = () => source().slice(0, -`/.smdb-config${P}`.length);
+  const hostBase = () => configHostFile(P).slice(0, -`/.smdb-config${P}`.length);
+  const bot = (text: string, body = 'mine', over: { readOnly?: boolean; offered?: string } = {}) => {
+    h.mode = mode;
+    repoFile('docker-compose.yml', text);
+    writeBot(false);
+    store(body, over);
+  };
+  const build = () => containerManager.buildBot('b1');
+  const refused = async (reason: string) => {
+    const r = await build();
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(`1 file(s) not delivered: ${P}.`);
+    expect(logged()).toContain(`${TAG} Warning: config ${P} not bound: ${reason}`);
+    expect(fs.existsSync(configHostFile(P))).toBe(false);
+    expect(fs.existsSync(deployedCompose())).toBe(false);
+  };
+
+  it.each([
+    ['the object form', OBJECT, () => ({ ...own })],
+    ['the short form', SHORT, () => `${source()}:${P}:ro`],
+  ] as const)('%s: the file of the user takes the place of the bind and keeps its read-only mode', async (_form, volumes, want) => {
+    bot(compose(volumes));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([want()]);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+    expect(logged()).toContain(`${TAG} Bound config ${P} on service app in place of /etc/shared/app.yml`);
+  }, 40_000);
+
+  it.each([
+    ['the object form', OBJECT.replace('        read_only: true\n', ''), () => ({ type: 'bind', source: source(), target: P })],
+    ['the short form', SHORT.replace(':ro', ''), () => `${source()}:${P}`],
+  ] as const)('%s: a writable bind stays writable', async (_form, volumes, want) => {
+    bot(compose(volumes));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([want()]);
+  }, 40_000);
+
+  it('the mode the user chose wins over the one of the bind', async () => {
+    bot(compose(OBJECT), 'mine', { readOnly: false });
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([{ ...own, read_only: false }]);
+  }, 40_000);
+
+  it('a Start after the build delivers a later edit and has no warning', async () => {
+    bot(compose(SHORT));
+    expect(await build()).toMatchObject({ success: true });
+    store('edited');
+    const r = await containerManager.startBot('b1');
+    expect(r).toMatchObject({ success: true });
+    expect(r.warning).toBeUndefined();
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('edited');
+  }, 40_000);
+
+  it('a file that cannot be delivered refuses the build by name and leaves the compose as it was', async () => {
+    bot(compose(OBJECT));
+    fs.mkdirSync(path.dirname(configHostFile(P)), { recursive: true });
+    fs.writeFileSync(configHostFile(P), 'written by someone else');
+    const r = await build();
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(`1 file(s) not delivered: ${P}.`);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('written by someone else');
+    expect(fs.existsSync(deployedCompose())).toBe(false);
+  }, 40_000);
+
+  const KEPT = `[Config] Kept the mount of the compose for ${P}: the stored text is the repository's own`;
+  const template = (text: string) => {
+    fs.mkdirSync(path.join(h.repo, 'config'), { recursive: true });
+    repoFile('config/app.example.yml', text);
+  };
+
+  it('a file that holds the text the wizard offered leaves the bind, also after the template in the repository changed', async () => {
+    template('token: x\n');
+    bot(compose(SHORT), 'token: x\n', { offered: 'token: x\n' });
+    expect(await build()).toMatchObject({ success: true });
+    template('token: y\n');
+    for (let i = 0; i < 2; i++) {
+      expect(services().app.volumes).toEqual([`/etc/shared/app.yml:${P}:ro`]);
+      expect(fs.existsSync(configHostFile(P))).toBe(false);
+      expect(logged()).toContain(KEPT);
+      const r = await containerManager.startBot('b1');
+      expect(r).toMatchObject({ success: true });
+      expect(r.warning).toBeUndefined();
+      expect(await build()).toMatchObject({ success: true });
+    }
+    store('token: x\n', { readOnly: false });
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`/etc/shared/app.yml:${P}`]);
+  }, 60_000);
+
+  it('an edit of a file whose bind was left asks for a build, the build replaces the bind, and so does the way back', async () => {
+    template('token: x\n');
+    bot(compose(SHORT), 'token: x\n', { offered: 'token: x\n' });
+    expect(await build()).toMatchObject({ success: true });
+    expect(await put([{ path: P, body: 'token: x\n' }])).toMatchObject({ success: true, needsUpdate: false, mountsUnknown: false });
+    expect(await put([{ path: P, body: 'token: mine\n' }])).toMatchObject({ success: true, needsUpdate: true });
+    expect((await containerManager.startBot('b1')).warning).toContain(`config files not mounted yet (press Build, then Restart, to mount): ${P}`);
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`${source()}:${P}:ro`]);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('token: mine\n');
+    expect(await put([{ path: P, body: 'token: again\n' }])).toMatchObject({ success: true, needsUpdate: false });
+    expect(await put([{ path: P, body: 'token: x\n' }])).toMatchObject({ success: true, needsUpdate: true });
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`/etc/shared/app.yml:${P}:ro`]);
+  }, 60_000);
+
+  it.each([
+    ['a changed default', 'lavamusic', 'application.yml', 'application.example.yml', 'plugins:\n  lavasrc:\n    sources:\n      spotify: true\n'],
+    ['a dropped example row', 'open-ticket', 'general.jsonc', 'general.jsonc', '{\n  "token": "INSERT_BOT_TOKEN",\n  "globalAdmins": ["DISCORD_ROLE_ID"]\n}\n'],
+  ])('a file the wizard offers with %s and the operator leaves as offered keeps the bind', async (_what, repo, name, shipped, raw) => {
+    const url = h.url;
+    h.url = `https://github.com/x/${repo}`;
+    try {
+      const target = `/app/config/${name}`;
+      bot(compose(`    volumes:\n      - /etc/shared/own:${target}\n`));
+      fs.mkdirSync(path.join(h.repo, 'config'), { recursive: true });
+      repoFile(`config/${shipped}`, raw);
+      const offered = (await call(createSourceRoutes({ clients: new Set() } as any), 'get', '/:id/envs', 'src1')).configFiles.find((f: any) => f.inContainerPath === target);
+      expect(offered.rawBody).not.toBe(raw);
+      const shown = (await call(createBotRoutes({ clients: new Set() } as any), 'get', '/:id/config', 'b1')).files.find((f: any) => f.path === target);
+      expect(shown).toMatchObject({ body: offered.rawBody, defaultHash: offered.defaultHash });
+      for (const defaultHash of [offered.defaultHash, undefined]) {
+        configFileManager.setConfigFiles('b1', []);
+        expect(await put([{ path: target, body: offered.rawBody, enabled: true, ...(defaultHash ? { defaultHash } : {}) }])).toMatchObject({ success: true });
+        expect(await build()).toMatchObject({ success: true });
+        expect(services().app.volumes).toEqual([`/etc/shared/own:${target}`]);
+      }
+    } finally { h.url = url; }
+  }, 60_000);
+
+  it('a bind on another service only: the bot gets the file and that bind is replaced', async () => {
+    bot(compose(worker(SHORT)));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().worker.volumes).toEqual([`${source()}:${P}:ro`]);
+    expect(services().app.volumes).toEqual([{ ...own }]);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+    expect(logged()).toEqual(expect.arrayContaining([
+      `${TAG} Bound config ${P} on service app`, `${TAG} Bound config ${P} on service worker in place of /etc/shared/app.yml`,
+    ]));
+  }, 40_000);
+
+  it('a bind on another service only, and the text the wizard offered: the bot gets the file, the bind stays, and an edit asks for a build', async () => {
+    bot(compose(worker(SHORT)), 'token: x\n', { offered: 'token: x\n' });
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().worker.volumes).toEqual([`/etc/shared/app.yml:${P}:ro`]);
+    expect(services().app.volumes).toEqual([{ ...own }]);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('token: x\n');
+    expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+    expect(await put([{ path: P, body: 'mine' }])).toMatchObject({ needsUpdate: true });
+  }, 40_000);
+
+  it('the bot binds the path from its own folder: its file is written, and the bind of another service from outside stays', async () => {
+    bot(compose(`    volumes:\n      - ./app.yml:${P}\n${worker('    volumes:\n      - /etc/sidecar/app.yml:' + P + '\n')}`));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`${base()}/app.yml:${P}`]);
+    expect(services().worker.volumes).toEqual([`/etc/sidecar/app.yml:${P}`]);
+    expect(fs.readFileSync(path.join(hostBase(), 'app.yml'), 'utf-8')).toBe('mine');
+    expect(logged()).toContain(`[Config] In the new compose, service worker still reads ${P} from /etc/sidecar/app.yml`);
+    expect(await put([{ path: P, body: 'again' }])).toMatchObject({ needsUpdate: false });
+  }, 40_000);
+
+  it('the bot binds the path from outside and another service has another file from outside there: only the bind of the bot is replaced, and a Start writes the file of the bot', async () => {
+    bot(compose(`${SHORT}${worker('    volumes:\n      - /etc/sidecar/app.yml:' + P + '\n')}`));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`${source()}:${P}:ro`]);
+    expect(services().worker.volumes).toEqual([`/etc/sidecar/app.yml:${P}`]);
+    expect(logged()).toContain(`[Config] In the new compose, service worker still reads ${P} from /etc/sidecar/app.yml`);
+    store('edited');
+    const r = await containerManager.startBot('b1');
+    expect(r).toMatchObject({ success: true });
+    expect(r.warning).toBeUndefined();
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('edited');
+  }, 40_000);
+
+  const OWN_WORKER = worker(`    volumes:\n      - ./app.yml:${P}\n`);
+  const workerFile = () => path.join(hostBase(), 'app.yml');
+
+  it('the bot binds the path from outside and another service from the folder of the bot: a build and a Start write the text of the user for both', async () => {
+    bot(compose(`${SHORT}${OWN_WORKER}`));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`${source()}:${P}:ro`]);
+    expect(services().worker.volumes).toEqual([`${base()}/app.yml:${P}`]);
+    expect([configHostFile(P), workerFile()].map(p => fs.readFileSync(p, 'utf-8'))).toEqual(['mine', 'mine']);
+    expect(logged().filter(l => l.includes('still reads'))).toEqual([]);
+    store('edited');
+    const r = await containerManager.startBot('b1');
+    expect(r).toMatchObject({ success: true });
+    expect(r.warning).toBeUndefined();
+    expect([configHostFile(P), workerFile()].map(p => fs.readFileSync(p, 'utf-8'))).toEqual(['edited', 'edited']);
+  }, 40_000);
+
+  it('the same two services and the text the wizard offered: the bind of the bot stays, and the file of the other service follows the stored text', async () => {
+    bot(compose(`${SHORT}${OWN_WORKER}`), 'token: x\n', { offered: 'token: x\n' });
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`/etc/shared/app.yml:${P}:ro`]);
+    expect(fs.existsSync(configHostFile(P))).toBe(false);
+    expect(fs.readFileSync(workerFile(), 'utf-8')).toBe('token: x\n');
+    expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+    expect(await build()).toMatchObject({ success: true });
+    store('mine', { offered: 'token: x\n' });
+    expect((await containerManager.startBot('b1')).warning).toContain(`config files not mounted yet (press Build, then Restart, to mount): ${P}`);
+    expect(fs.readFileSync(workerFile(), 'utf-8')).toBe('mine');
+  }, 40_000);
+
+  it('the same two services and a file somebody else wrote for the other one: the build is refused by the name of the file', async () => {
+    bot(compose(`${SHORT}${OWN_WORKER}`));
+    repoFile('app.yml', 'template');
+    fs.mkdirSync(hostBase(), { recursive: true });
+    fs.writeFileSync(workerFile(), 'written by someone else');
+    const r = await build();
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(`1 file(s) not delivered: ${P}.`);
+    expect(fs.readFileSync(workerFile(), 'utf-8')).toBe('written by someone else');
+    expect(fs.existsSync(deployedCompose())).toBe(false);
+  }, 40_000);
+
+  it('the same two services, the text the wizard offered and a file somebody else wrote for the other one: the build and a Start keep that file and go on', async () => {
+    bot(compose(`${SHORT}${OWN_WORKER}`), 'token: x\n', { offered: 'token: x\n' });
+    fs.mkdirSync(hostBase(), { recursive: true });
+    fs.writeFileSync(workerFile(), 'written by someone else');
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`/etc/shared/app.yml:${P}:ro`]);
+    expect(services().worker.volumes).toEqual([`${base()}/app.yml:${P}`]);
+    expect(logged().filter(l => l.startsWith(`${TAG} Kept existing`) && l.endsWith(`for config ${P}: it holds content the manager has no record of delivering`))).toHaveLength(1);
+    const r = await containerManager.startBot('b1');
+    expect(r).toMatchObject({ success: true });
+    expect(r.warning).toBeUndefined();
+    expect(fs.readFileSync(workerFile(), 'utf-8')).toBe('written by someone else');
+  }, 40_000);
+
+  describe('a source with .. in the middle', () => {
+    const other = () => path.join(path.dirname(hostBase()), 'shared');
+    const FORMS = [
+      ['the object form', `    volumes:\n      - type: bind\n        source: $DATA_ROOT/AppData/b1/../shared/app.yml\n        target: ${P}\n`, (from: string) => ({ type: 'bind', source: from, target: P })],
+      ['the short form', `    volumes:\n      - $DATA_ROOT/AppData/b1/../shared/app.yml:${P}\n`, (from: string) => `${from}:${P}`],
+    ] as const;
+    const otherFile = (there = true) => {
+      fs.rmSync(other(), { recursive: true, force: true });
+      if (!there) return;
+      fs.mkdirSync(other(), { recursive: true });
+      fs.writeFileSync(path.join(other(), 'app.yml'), 'of the other app');
+    };
+    const otherText = () => fs.readFileSync(path.join(other(), 'app.yml'), 'utf-8');
+
+    it.each(FORMS)('%s: a source that leads to another folder is outside, an edited file replaces it, and the file there stays', async (_form, volumes, want) => {
+      bot(compose(volumes));
+      otherFile();
+      expect(await build()).toMatchObject({ success: true });
+      expect(services().app.volumes).toEqual([want(source())]);
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+      store('edited');
+      expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('edited');
+      expect(otherText()).toBe('of the other app');
+    }, 40_000);
+
+    it.each(FORMS)('%s: a file nobody edited keeps the bind while a file is there', async (_form, volumes, want) => {
+      bot(compose(volumes), 'token: x\n', { offered: 'token: x\n' });
+      otherFile();
+      expect(await build()).toMatchObject({ success: true });
+      expect(services().app.volumes).toEqual([want(`${base()}/../shared/app.yml`)]);
+      expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+      expect(otherText()).toBe('of the other app');
+      otherFile(false);
+      expect(await build()).toMatchObject({ success: true });
+      expect(services().app.volumes).toEqual([want(source())]);
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('token: x\n');
+      expect(fs.existsSync(other())).toBe(false);
+    }, 40_000);
+
+    if (mode === 'docker') it('the manager has its data under another path than the host: a file nobody edited keeps the bind while the manager sees a file there', async () => {
+      process.env.HOST_DATA_DIR = '/srv/smdb';
+      try {
+        bot(compose(`    volumes:\n      - ./conf/../../shared/app.yml:${P}\n`), 'token: x\n', { offered: 'token: x\n' });
+        otherFile();
+        expect(await build()).toMatchObject({ success: true });
+        expect(services().app.volumes).toEqual([`/srv/smdb/bots/b1/conf/../../shared/app.yml:${P}`]);
+        const r = await containerManager.startBot('b1');
+        expect(r).toMatchObject({ success: true });
+        expect(r.warning).toBeUndefined();
+        otherFile(false);
+        expect(await build()).toMatchObject({ success: true });
+        expect(services().app.volumes).toEqual([`/srv/smdb/bots/b1/.smdb-config${P}:${P}`]);
+        repoFile('docker-compose.yml', compose(worker(`    volumes:\n      - ./conf/../../shared/app.yml:${P}\n`)));
+        otherFile();
+        expect(await build()).toMatchObject({ success: true });
+        expect(services().worker.volumes).toEqual([`/srv/smdb/bots/b1/conf/../../shared/app.yml:${P}`]);
+      } finally { delete process.env.HOST_DATA_DIR; }
+    }, 40_000);
+
+    it('a source that leads back into the folder of the bot is its own, and the text is written there', async () => {
+      bot(compose(`    volumes:\n      - $DATA_ROOT/AppData/b1/conf/../app.yml:${P}\n`));
+      for (const body of ['mine', 'edited']) {
+        store(body);
+        expect(await build()).toMatchObject({ success: true });
+        expect(services().app.volumes).toEqual([`${base()}/conf/../app.yml:${P}`]);
+        expect(fs.readFileSync(path.join(hostBase(), 'app.yml'), 'utf-8')).toBe(body);
+      }
+    }, 40_000);
+  });
+
+  it.each([
+    ['the object form', OBJECT.replace('/etc/shared/', '${CONFIG_DIR:-/etc/shared}/'), () => ({ ...own })],
+    ['the short form', SHORT.replace('/etc/shared/', '${CONFIG_DIR:-/etc/shared}/'), () => `${source()}:${P}:ro`],
+  ] as const)('%s: a source with a default for a variable is replaced and gets no second mount', async (_form, volumes, want) => {
+    expect(volumes).toContain('${CONFIG_DIR:-/etc/shared}/app.yml');
+    bot(compose(volumes));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([want()]);
+    expect(logged()).toContain(`${TAG} Bound config ${P} on service app in place of \${CONFIG_DIR:-/etc/shared}/app.yml`);
+  }, 40_000);
+
+  it.each([
+    ['the object form', OBJECT.replace('/etc/shared/', './${CONF_DIR:-conf}/'), () => ({ ...own }), () => ({ ...own, source: `${base()}/${'${CONF_DIR:-conf}'}/app.yml` })],
+    ['the short form', SHORT.replace('/etc/shared/', './${CONF_DIR:-conf}/'), () => `${source()}:${P}:ro`, () => `${base()}/${'${CONF_DIR:-conf}'}/app.yml:${P}:ro`],
+  ] as const)('%s: a source in the folder of the bot with a variable in it is replaced by an edited file and kept for one nobody edited, and nothing is made in a folder of the name of the variable', async (_form, volumes, want, kept) => {
+    expect(volumes).toContain('./${CONF_DIR:-conf}/app.yml');
+    bot(compose(volumes));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([want()]);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+    expect(logged()).toContain(`${TAG} Bound config ${P} on service app in place of ${base()}/${'${CONF_DIR:-conf}'}/app.yml`);
+    const r = await containerManager.startBot('b1');
+    expect(r).toMatchObject({ success: true });
+    expect(r.warning).toBeUndefined();
+    store('token: x\n', { offered: 'token: x\n' });
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([kept()]);
+    expect(logged()).toContain(KEPT);
+    expect(logged().filter(l => l.includes('No file is at'))).toEqual([]);
+    expect(fs.readdirSync(hostBase()).filter(name => name.includes('$'))).toEqual([]);
+  }, 40_000);
+
+  it('a source with .. after a variable is one that only compose can tell: an edited file replaces it, and nothing is written where the text without the variable leads', async () => {
+    bot(compose(`    volumes:\n      - ./${'${SUB:-}'}/../app.yml:${P}\n`));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`${source()}:${P}`]);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+    expect(fs.existsSync(path.join(hostBase(), 'app.yml'))).toBe(false);
+  }, 40_000);
+
+  it('a folder of the bot itself that holds the path: the log has no line on a folder from outside', async () => {
+    bot(compose('    volumes:\n      - ./conf:/app/config\n'));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`${base()}/conf:/app/config`, { ...own }]);
+    expect(logged().filter(l => l.includes('is mounted inside'))).toEqual([]);
+  }, 40_000);
+
+  // In docker mode such a source is moved into the bot's own folder before anything is delivered.
+  if (mode === 'casaos') describe.each([['a file there', true], ['no file there', false]] as const)('the source is in the folder of another app, with %s', (_what, there) => {
+    const shared = () => `${process.env.DATA_ROOT}/AppData/shared`;
+    const VOLUMES = `    volumes:\n      - /DATA/AppData/shared/app.yml:${P}\n`;
+    const otherApp = () => {
+      fs.rmSync(shared(), { recursive: true, force: true });
+      if (!there) return;
+      fs.mkdirSync(shared(), { recursive: true });
+      fs.writeFileSync(`${shared()}/app.yml`, 'of the other app');
+    };
+    const untouched = () => {
+      expect(fs.existsSync(shared())).toBe(there);
+      if (there) expect(fs.readFileSync(`${shared()}/app.yml`, 'utf-8')).toBe('of the other app');
+    };
+    const buildNamesMissing = async () => {
+      expect(await build()).toMatchObject({ success: true });
+      const line = `[PCS] No file is at ${shared()}/app.yml, which the compose mounts as the config file ${P}; nothing was created there`;
+      expect(logged().includes(line)).toBe(!there);
+    };
+
+    it('an edited file replaces the bind, a Start delivers a later edit, and the other app keeps its folder', async () => {
+      bot(compose(VOLUMES));
+      otherApp();
+      await buildNamesMissing();
+      expect(services().app.volumes).toEqual([`${source()}:${P}`]);
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+      expect(logged()).toContain(`${TAG} Bound config ${P} on service app in place of ${shared()}/app.yml`);
+      store('edited');
+      const r = await containerManager.startBot('b1');
+      expect(r).toMatchObject({ success: true });
+      expect(r.warning).toBeUndefined();
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('edited');
+      untouched();
+    }, 40_000);
+
+    if (!there) it('a file nobody edited is mounted from the folder of the bot, a Start delivers a later edit, and the bind is back once the other app has the file', async () => {
+      bot(compose(VOLUMES), 'token: x\n', { offered: 'token: x\n' });
+      otherApp();
+      await buildNamesMissing();
+      expect(services().app.volumes).toEqual([`${source()}:${P}`]);
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('token: x\n');
+      expect(logged()).toContain(`${TAG} Bound config ${P} on service app in place of ${shared()}/app.yml`);
+      expect(logged()).not.toContain(KEPT);
+      expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+      expect(await put([{ path: P, body: 'mine' }])).toMatchObject({ success: true, needsUpdate: false });
+      expect((await containerManager.stopBot('b1')).success).toBe(true);
+      expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+      untouched();
+      store('token: x\n', { offered: 'token: x\n' });
+      fs.mkdirSync(shared(), { recursive: true });
+      fs.writeFileSync(`${shared()}/app.yml`, 'of the other app');
+      expect(await build()).toMatchObject({ success: true });
+      expect(services().app.volumes).toEqual([`${shared()}/app.yml:${P}`]);
+    }, 40_000);
+
+    it('a file nobody edited and a bind on another service only: that bind stays while a file is there', async () => {
+      bot(compose(worker(VOLUMES)), 'token: x\n', { offered: 'token: x\n' });
+      otherApp();
+      await buildNamesMissing();
+      expect(services().worker.volumes).toEqual([`${there ? `${shared()}/app.yml` : source()}:${P}`]);
+      expect(services().app.volumes).toEqual([{ ...own }]);
+      expect(await put([{ path: P, body: 'mine' }])).toMatchObject({ success: true, needsUpdate: there });
+      untouched();
+    }, 40_000);
+
+    it.each([
+      ['turned off', () => configFileManager.setConfigFiles('b1', [{ path: P, body: 'mine', enabled: false }])],
+      ['offered by the repository and never saved', () => { template('token: x\n'); configFileManager.setConfigFiles('b1', []); }],
+    ])('a config file that is %s keeps the bind, and no folder is made in its place', async (_state, change) => {
+      bot(compose(VOLUMES));
+      change();
+      otherApp();
+      await buildNamesMissing();
+      expect(services().app.volumes).toEqual([`${shared()}/app.yml:${P}`]);
+      untouched();
+    }, 40_000);
+
+    if (there) it('a file nobody edited keeps the bind at a build and at a Start, and an edit is not written into the other app', async () => {
+      bot(compose(VOLUMES), 'token: x\n', { offered: 'token: x\n' });
+      otherApp();
+      await buildNamesMissing();
+      expect(services().app.volumes).toEqual([`${shared()}/app.yml:${P}`]);
+      expect(fs.existsSync(configHostFile(P))).toBe(false);
+      expect(logged()).toContain(KEPT);
+      expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+      expect(await build()).toMatchObject({ success: true });
+      store('mine', { offered: 'token: x\n' });
+      expect((await containerManager.startBot('b1')).warning).toContain(`config files not mounted yet (press Build, then Restart, to mount): ${P}`);
+      untouched();
+    }, 40_000);
+
+    it('the bot binds its whole folder too: a file nobody edited keeps the bind at a build and at a Start, and an edited one refuses the build by its name', async () => {
+      bot(compose(`${VOLUMES}      - /DATA/AppData/$AppID:/app/data\n`), 'token: x\n', { offered: 'token: x\n' });
+      otherApp();
+      await buildNamesMissing();
+      expect(services().app.volumes[0]).toBe(`${shared()}/app.yml:${P}`);
+      expect(services().app.volumes).toHaveLength(2);
+      expect(logged()).toContain(KEPT);
+      expect((await containerManager.startBot('b1')).warning).toBeUndefined();
+      expect(await put([{ path: P, body: 'mine' }])).toMatchObject({ success: true, needsUpdate: true });
+      const r = await build();
+      expect(r.success).toBe(false);
+      expect(r.error).toContain(`1 file(s) not delivered: ${P}.`);
+      expect(logged()).toContain(`[PCS] Warning: config ${P} not bound: its host file would sit inside a directory the compose already binds (the whole bot folder)`);
+      untouched();
+    }, 40_000);
+
+    if (!there) it('a second stored file whose path holds the first one, on another service from the folder of the bot: the file nobody edited is still mounted from there', async () => {
+      const D = '/app/config';
+      bot(compose(`${VOLUMES}${worker(`    volumes:\n      - ./worker.yml:${D}\n`)}`));
+      configFileManager.setConfigFiles('b1', [
+        { path: P, body: 'token: x\n', defaultHash: configFileManager.textHash('token: x\n') },
+        { path: D, body: 'of the worker' },
+      ]);
+      otherApp();
+      await buildNamesMissing();
+      expect(services().app.volumes).toEqual([`${source()}:${P}`]);
+      expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('token: x\n');
+      expect(fs.readFileSync(path.join(hostBase(), 'worker.yml'), 'utf-8')).toBe('of the worker');
+      untouched();
+    }, 40_000);
+
+    it('a bind of another service is outside too: it stays, and the log names it', async () => {
+      bot(compose(`    volumes:\n      - ./app.yml:${P}\n${worker(VOLUMES)}`));
+      otherApp();
+      await buildNamesMissing();
+      expect(services().worker.volumes).toEqual([`${shared()}/app.yml:${P}`]);
+      expect(fs.readFileSync(path.join(hostBase(), 'app.yml'), 'utf-8')).toBe('mine');
+      expect(logged()).toContain(`[Config] In the new compose, service worker still reads ${P} from ${shared()}/app.yml`);
+      untouched();
+    }, 40_000);
+  });
+
+  it('two services with the same bind from outside: both get the file of the user', async () => {
+    bot(compose(`${SHORT}${worker(OBJECT)}`));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([`${source()}:${P}:ro`]);
+    expect(services().worker.volumes).toEqual([{ ...own }]);
+    expect(logged()).toContain(`${TAG} Bound config ${P} on service app, worker in place of /etc/shared/app.yml`);
+  }, 40_000);
+
+  it('a folder that holds the path stays, the file is mounted over it, and the log says so', async () => {
+    bot(compose(FOLDER));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual(['/etc/shared:/app/config', { ...own }]);
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('mine');
+    expect(logged()).toEqual(expect.arrayContaining([
+      `${TAG} Bound config ${P} on service app`,
+      `${TAG} Config ${P} is mounted inside /app/config, which the compose mounts from /etc/shared: a file of that name there is not read`,
+    ]));
+  }, 40_000);
+
+  it('a named volume nearer to the path than the folder: the log has no such line', async () => {
+    bot(compose('    volumes:\n      - /etc/shared:/app\n      - conf:/app/config\n').replace('x-casaos:', 'volumes:\n  conf: {}\nx-casaos:'));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual(['/etc/shared:/app', 'conf:/app/config', { ...own }]);
+    expect(logged().filter(l => l.includes('is mounted inside'))).toEqual([]);
+  }, 40_000);
+
+  it('a folder that holds the path on another service: the log says that the service does not get the file', async () => {
+    bot(compose(worker(FOLDER)));
+    expect(await build()).toMatchObject({ success: true });
+    expect(services().app.volumes).toEqual([{ ...own }]);
+    expect(services().worker.volumes).toEqual(['/etc/shared:/app/config']);
+    expect(logged()).toContain(`${TAG} Warning: service worker does not get config ${P}: it has /etc/shared mounted at /app/config, and the file is mounted on service app`);
+  }, 40_000);
+
+  it.each([
+    ['the object form', `    volumes:\n      - type: volume\n        source: conf\n        target: ${P}\n`],
+    ['the short form', `    volumes:\n      - conf:${P}\n`],
+  ])('%s: a volume at the path itself refuses the build by the name of the file', async (_form, volumes) => {
+    bot(compose(volumes).replace('x-casaos:', 'volumes:\n  conf: {}\nx-casaos:'));
+    await refused('the compose already mounts a volume there');
+  }, 40_000);
+
+  it('a volume at the path on the bot refuses the build also when another service binds the path from outside', async () => {
+    bot(compose(`    volumes:\n      - conf:${P}\n${worker(SHORT)}`).replace('x-casaos:', 'volumes:\n  conf: {}\nx-casaos:'));
+    await refused('the compose already mounts a volume there');
+  }, 40_000);
+
+  it.each([['/etc/shared/', P], ['/etc/shared', `${P}/`]])('a folder at the path itself (%s:%s) refuses the build by the name of the file', async (from, to) => {
+    bot(compose(`    volumes:\n      - ${from}:${to}\n`));
+    await refused(`the compose already mounts ${from} there`);
+  }, 40_000);
+
+  it('a mount below the path refuses the build by the name of the file', async () => {
+    bot(compose(`    volumes:\n      - /etc/shared:${P}/parts\n`));
+    await refused(`the compose mounts ${P}/parts, and a file cannot hold that path`);
+  }, 40_000);
+});
+
+describe('NM135 the source and the target of a volume in the short form', () => {
+  it.each([
+    ['/a:/b', '/a', '/b'], ['/a:/b:ro', '/a', '/b'], ['data:/b:rw,z', 'data', '/b'], ['C:/a:/b:ro', 'C:/a', '/b'], ['C:\\a:/b', 'C:\\a', '/b'], ['C:/a', 'C', '/a'],
+    ['/a$$:/b}:ro', '/a$$', '/b}'],
+    ['${A:-/x}/f:/b:ro', '${A:-/x}/f', '/b'], ['${A:-${B:-/x}}/f:/b', '${A:-${B:-/x}}/f', '/b'], ['/a:${T:-/b}/f:ro', '/a', '${T:-/b}/f'], ['C:/${A:-x}/f:/b', 'C:/${A:-x}/f', '/b'],
+  ])('%s', (volume, source, dest) => {
+    expect(pcs.splitDockerVolume(volume)).toEqual({ source, dest });
+  });
+
+  it.each(['/b', ':/b', '${A:-/b}'])('%s has no source', (volume) => {
+    expect(pcs.splitDockerVolume(volume)).toBeNull();
+  });
+});
+
+describe('NM135 the record of the mounts of a build', () => {
+  const file = (body: string, over = {}) => ({ path: '/app/a.yml', body, defaultHash: configFileManager.textHash('x'), ...over });
+  const built = configFileManager.mountKeys([file('x')], ['/app/a.yml']);
+
+  it('an edit at a path bound from outside changes it, and a body that no longer decrypts is compared by its mode', () => {
+    expect(configFileManager.mountsMatch(built, [file('x')])).toBe(true);
+    expect(configFileManager.mountsMatch(built, [file('y')])).toBe(false);
+    expect(configFileManager.mountsMatch(built, [file('')], ['/app/a.yml'])).toBe(true);
+    expect(configFileManager.mountsMatch(built, [file('', { readOnly: true })], ['/app/a.yml'])).toBe(false);
+    expect(configFileManager.mountsMatch(configFileManager.mountKeys([file('x')]), [file('y')])).toBe(true);
+  });
 });
 
 describe('NM86 the text of a build error', () => {

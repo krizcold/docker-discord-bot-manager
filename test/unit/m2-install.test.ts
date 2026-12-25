@@ -747,14 +747,14 @@ describe('NM93 an install tried again after something was taken out of the form'
 
   it('sends only the config file that is left when one of two was taken out', async () => {
     const file = (name: string) => ({ inContainerPath: `/app/${name}`, targetName: name, format: 'json', rawBody: '{}', keys: [], manifest: null, parsed: null });
-    const f = routes({ configFiles: [file('a.json'), file('b.json')] });
+    const f = routes({ configFiles: [{ ...file('a.json'), defaultHash: 'h-a' }, file('b.json')] });
     const v = await openForm(f);
     await v.press(...END, ENTER);
     await v.until('its config files were not saved');
     f.on('PUT', CONFIG, configSaved());
     await v.press(UP, UP, CTRL('d'), ...END, ENTER);
     await v.until(CREATED);
-    expect(bodies(f, CONFIG)[1]).toEqual({ files: [{ path: '/app/a.json', body: '{}', enabled: true }] });
+    expect(bodies(f, CONFIG)[1]).toEqual({ files: [{ path: '/app/a.json', body: '{}', enabled: true, defaultHash: 'h-a' }] });
     v.unmount();
   });
 });

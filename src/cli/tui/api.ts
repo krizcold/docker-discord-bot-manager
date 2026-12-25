@@ -983,6 +983,7 @@ export interface EnvHint {
 export interface ConfigHint {
   inContainerPath: string;
   rawBody?: string;
+  defaultHash?: string;
   manifest?: unknown;
   format?: string;
   parsed?: unknown;
@@ -1055,6 +1056,8 @@ export interface ConfigFileBody {
   body: string;
   readOnly?: boolean;
   enabled: boolean;
+  /** The hash of the repo text the manager offered for this path, sent back as it came. */
+  defaultHash?: string;
 }
 
 export interface InstallPlan {
@@ -1181,6 +1184,7 @@ export async function installBot(
     const others = stored.filter((f) => !paths.has(f.path) && !progress.configPaths.has(f.path));
     files = [...plan.configFiles, ...others.map((f) => ({
       path: f.path, body: f.body ?? '', ...(typeof f.readOnly === 'boolean' ? { readOnly: f.readOnly } : {}), enabled: f.enabled !== false,
+      ...(f.defaultHash ? { defaultHash: f.defaultHash } : {}),
     }))];
     sendsFiles = hasFiles || stored.length > others.length;
   }
@@ -1325,6 +1329,7 @@ export interface BotConfigFile {
   bodyUndecryptable?: boolean;
   inactive?: string;
   fromTemplate?: boolean;
+  defaultHash?: string;
   manifest?: unknown;
   format?: string;
   parsed?: unknown;

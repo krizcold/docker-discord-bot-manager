@@ -326,6 +326,68 @@ describe('readArchiveCounts: a count that runs too long', () => {
   });
 });
 
+describe('readArchiveScript: an exception of the reader is the error of that read', () => {
+  let c: any;
+  let input: fs.ReadStream | null;
+  const tick = () => new Promise(r => setTimeout(r, 5));
+  // The dump is larger than the child's undrained stdin takes, so its stream ends only when it is destroyed.
+  const start = <T>(read: () => Promise<T>): Promise<T> => {
+    fs.writeFileSync(DUMP, Buffer.alloc(1024 * 1024));
+    input = null;
+    c = child();
+    c.stdin.pause();
+    c.stdin.on('pipe', (s: fs.ReadStream) => { input = s; });
+    pg.override = args => (args.includes('pg_restore') && args.includes('-f') ? c : null);
+    return read();
+  };
+  const script = (reader: { push: (d: Buffer) => void; end: () => unknown }) => start(() => fb.readArchiveScript(C, DUMP, [], 'too slow', reader));
+
+  it('NM141 a push that throws ends the read: the child killed once, the dump closed, later output and the close not given to the reader', async () => {
+    const reader = { push: vi.fn(() => { throw new Error('bad piece'); }), end: vi.fn(() => ({ ok: true })) };
+    const p = script(reader);
+    const settled = vi.fn();
+    void p.then(settled);
+    c.stdout.write('one');
+    expect(await p).toEqual({ ok: false, error: 'Failed to read the output of pg_restore: bad piece' });
+    expect(input!.destroyed).toBe(true);
+    c.stdout.write('two');
+    await tick();
+    c.emit('close', 0);
+    await tick();
+    expect(reader.push).toHaveBeenCalledTimes(1);
+    expect(reader.end).not.toHaveBeenCalled();
+    expect(c.kill.mock.calls).toEqual([['SIGKILL']]);
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it('NM141 an end that throws ends the read the same way', async () => {
+    const reader = { push: vi.fn(), end: vi.fn(() => { throw new Error('bad end'); }) };
+    const p = script(reader);
+    const settled = vi.fn();
+    void p.then(settled);
+    c.stdout.write('one');
+    await tick();
+    c.emit('close', 0);
+    expect(await p).toEqual({ ok: false, error: 'Failed to read the output of pg_restore: bad end' });
+    expect(input!.destroyed).toBe(true);
+    c.stdout.write('two');
+    await tick();
+    expect(reader.push).toHaveBeenCalledTimes(1);
+    expect(reader.end).toHaveBeenCalledTimes(1);
+    expect(c.kill.mock.calls).toEqual([['SIGKILL']]);
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['inside the script', '\n'], ['on its last line, which no line break ends', '']])('NM141 a quoted name of 12 MB %s is the error of the count', async (_where, tail) => {
+    const p = start(() => fb.readArchiveCounts(C, DUMP));
+    c.stdout.write(`CREATE TABLE public."${'x'.repeat(12 * 1024 * 1024)}" (${tail}`);
+    await tick();
+    c.emit('close', 0);
+    expect(await p).toEqual({ ok: false, error: 'Failed to read the output of pg_restore: Maximum call stack size exceeded' });
+    expect(c.kill.mock.calls).toEqual([['SIGKILL']]);
+  });
+});
+
 describe('writeInContainer: the restore list write', () => {
   const realSetTimeout = globalThis.setTimeout;
   let listTimers: Array<ReturnType<typeof setTimeout>> = [];

@@ -2597,14 +2597,22 @@ export function readArchiveScript<R>(containerName: string, dumpPath: string, ar
       child.kill('SIGKILL');
       finish({ ok: false, error: slow });
     }, DUMP_TIMEOUT_MS + 30_000);
-    child.stdout?.on('data', (d: Buffer) => reader.push(d));
+    const readerFailed = (err: unknown) => {
+      finish({ ok: false, error: `Failed to read the output of pg_restore: ${err instanceof Error ? err.message : String(err)}` });
+      child.kill('SIGKILL');
+    };
+    child.stdout?.on('data', (d: Buffer) => {
+      if (settled) return;
+      try { reader.push(d); } catch (err) { readerFailed(err); }
+    });
     child.stderr?.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
     child.stdin?.on('error', () => { /* EPIPE when the child dies first; close answers */ });
     child.on('error', err => finish({ ok: false, error: `Failed to run docker exec: ${err.message}` }));
     child.on('close', code => {
+      if (settled) return;
       if (killed || (code === 137 && Date.now() - startedAt >= DUMP_TIMEOUT_MS)) return finish({ ok: false, error: slow });
       if (code !== 0) return finish({ ok: false, error: `pg_restore exited with code ${code}: ${stderr.trim().slice(0, 500)}` });
-      finish(reader.end());
+      try { finish(reader.end()); } catch (err) { readerFailed(err); }
     });
     if (child.stdin) {
       input = fs.createReadStream(dumpPath);

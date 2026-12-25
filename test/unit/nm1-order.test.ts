@@ -96,6 +96,8 @@ vi.mock('../../src/instance/fleetBackup', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetBackup')>()),
   fenceStartWarning: async () => null,
 }));
+// NM103: an Off that cannot reach the database asks docker why; nm103-off covers the answers.
+vi.mock('../../src/instance/setAside', () => ({ noStartCause: async () => null }));
 vi.mock('../../src/instance/dbLogin', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/dbLogin')>()),
   readWriteFence: async () => ({ ok: true, on: false }),

@@ -68,7 +68,7 @@ import * as fleetBackup from '../../src/instance/fleetBackup';
 import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as maintenance from '../../src/instance/maintenance';
 import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, putBack } from '../../src/instance/keptData';
-import { damageTiming, prepareNewDatabase, readDamage } from '../../src/instance/setAside';
+import { damageTiming, noStartCause, prepareNewDatabase, readDamage } from '../../src/instance/setAside';
 import { StoreIdReader } from '../../src/instance/storeIdentity';
 import { findAppCapabilities } from '../../src/config/appCapabilities';
 import { docker, resetDocker } from './nm2-docker';
@@ -585,6 +585,82 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     const line = `${PANIC} ${'x'.repeat(400)}`;
     logText = `LOG:  starting PostgreSQL 16.4\n${line}\n`;
     expect(await readNow()).toEqual({ damaged: true, reason: line.slice(0, 300) });
+  });
+
+  describe('the cause an Off order names (NM103)', () => {
+    const cause = () => noStartCause({ containerName: CONTAINER, volume: oldVolume });
+    const START = 'LOG:  starting PostgreSQL 16.4\n';
+    const lead = 'the database does not start. ';
+
+    it.each([
+      ['damaged data', `${START}${PANIC}\n`, '1|false|', `Its log says: ${PANIC}. Restore a backup on the Database screen`],
+      ['an error that is not of its data', `${START}FATAL:  could not load library "x.so"\n`, '1|false|', 'Its log says: FATAL:  could not load library "x.so". Correct that, then choose Off again'],
+      ['a full disk', `${START}PANIC:  could not write to file "pg_wal/xlogtemp.29": No space left on device\n`, '1|false|', 'The disk is full; free space on it, then choose Off again'],
+      ['a container docker cannot start', `${START}${PANIC}\n`, '128|false|OCI runtime create failed', 'Docker could not start its container (OCI runtime create failed). Correct that, then choose Off again'],
+      ['too little memory', START, '137|true|', 'The server ran out of memory for it; free memory, then choose Off again'],
+      ['a log without an error', START, '139|false|', `Its container ends at every start, and its log names no error of the database. Choose Off again to start it, then look in the log of the container ${CONTAINER} for what ends it`],
+    ])('names %s', async (_name, log, ended, text) => {
+      logText = log;
+      exit = ended;
+      expect(await cause()).toBe(lead + text);
+    });
+
+    it('names nothing after one end', async () => {
+      restarts = 1;
+      expect(await cause()).toBeNull();
+      restarts = 2;
+      expect(await cause()).toContain(PANIC);
+    });
+
+    it('names nothing after a clean stop, nor for a stopped container whose log holds no error', async () => {
+      docker.running[CONTAINER] = false;
+      exit = '0|false|';
+      expect(await cause()).toBeNull();
+      exit = '137|false|';
+      logText = `${START}LOG:  database system is ready to accept connections\n`;
+      expect(await cause()).toBeNull();
+    });
+
+    it('names nothing when docker does not say how the container is', async () => {
+      docker.overrides.unshift({ match: a => a[0] === 'inspect' && a.join(' ').includes('.State.Restarting'), answer: { ok: false, stderr: 'Cannot connect to the Docker daemon' } });
+      expect(await cause()).toBeNull();
+    });
+
+    it('a database that runs and has not restarted is read once', async () => {
+      replaying = true;
+      restarts = 0;
+      expect(await cause()).toBe('runs');
+      expect(readsOfDocker()).toBe(1);
+    });
+
+    it('a database that runs after restarts is read again, and its end is seen', async () => {
+      let states = 0;
+      docker.overrides.unshift({ match: a => a[0] === 'inspect' && a.join(' ').includes('.State.Restarting'), answer: () => ({ ok: true, stdout: `true ${++states > 1}\n` }) });
+      expect(await cause()).toContain(PANIC);
+    });
+
+    const underWay = (error: string) => `the database did not answer. An earlier start ended with: ${error}. When the manager last read its log, a new start was under way, which can take minutes. If the database does not come up, choose Off again`;
+    it.each([
+      ['damaged data', PANIC],
+      ['a full disk', 'PANIC:  could not write to file "pg_wal/xlogtemp.29": No space left on device'],
+    ])('a start still under way after two that ended with %s is told as under way, with that error as an earlier one', async (_name, error) => {
+      replaying = true;
+      logText = `${cycle}${error}\n${cycle}2026-12-20 04:00:05.123 UTC [1] ${error}\n${cycle}`;
+      expect(await cause()).toBe(underWay(error));
+      expect(readsOfDocker()).toBe(10);
+    });
+
+    it('a start under way that ends with the error during the wait is named as one that does not start', async () => {
+      replaying = true;
+      docker.overrides.unshift({ match: a => a[0] === 'logs', answer: () => ({ ok: true, stdout: `${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}${readsOfDocker() > 2 ? `${PANIC}\n` : ''}` }) });
+      expect(await cause()).toBe(`${lead}Its log says: ${PANIC}. Restore a backup on the Database screen`);
+      expect(readsOfDocker()).toBe(3);
+    });
+
+    it('a container between two starts is not told as a start under way', async () => {
+      logText = `${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}`;
+      expect(await cause()).toContain(`${lead}Its log says: ${PANIC}`);
+    });
   });
 
   const RETIRING = '2026-12-20T03:00:00.000Z';

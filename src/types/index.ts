@@ -541,6 +541,8 @@ export interface MaintenanceRecord {
   prior?: { state: BotRunState; message: string };
   lastError?: string;                 // why the order is not settled, or the warning a settled order carries
   hookError?: string;                 // why this order's hook was not confirmed
+  noStart?: string;                   // an Off not settled: why its database does not answer and what to do, kept once the stop removed its log
+  noAdmin?: boolean;                  // the database had no dbm_admin when last asked: the manager cannot block its login
   fleet?: MaintenanceSaveOrder;       // contract 11's save order of this record
 }
 

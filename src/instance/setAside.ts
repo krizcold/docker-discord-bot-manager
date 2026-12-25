@@ -51,33 +51,34 @@ const ENVIRONMENT: Array<[RegExp, (volume: string) => string]> = [
   [/incompatible with server/i, volume => `The volume ${volume} was made by another version of PostgreSQL; put the database image it was made with back, then try again`],
 ];
 
-type StartEnd = { started: boolean } & ({ stop: string } | { error: string });
+type StartEnd = { started: boolean; error: string; stop?: string };
 
-/** How the database ended after it last accepted connections and at each start since, from its log; a start with no error yet is left out. */
-function startEnds(log: string, volume: string): StartEnd[] {
+/** How the database ended after it last accepted connections and at each start since, from its log; a start with no error yet is left out, and `underWay` says that the newest is one. */
+function startEnds(log: string, volume: string): { ends: StartEnd[]; underWay: boolean } {
   const lines = log.split('\n').map(l => l.trim()).filter(Boolean);
   const starts: string[][] = [[]];
   for (const line of lines.slice(lines.map(l => READY.test(l)).lastIndexOf(true) + 1)) {
     if (START.test(line)) starts.push([]);
     starts[starts.length - 1].push(line);
   }
-  return starts.flatMap((own): StartEnd[] => {
+  const found = starts.map((own): StartEnd | null => {
     const started = START.test(own[0] ?? '');
     const cause = ENVIRONMENT.find(([re]) => own.some(l => re.test(l)));
-    if (cause) return [{ started, stop: cause[1](volume) }];
+    if (cause) return { started, error: own.filter(l => cause[0].test(l)).pop()!, stop: cause[1](volume) };
     const error = own.filter(l => FAILED.test(l) && !SESSION.test(l)).pop();
-    return error ? [{ started, error }] : [];
+    return error ? { started, error } : null;
   });
+  return { ends: found.filter((e): e is StartEnd => !!e), underWay: found[found.length - 1] === null };
 }
 
-type Ends = { restarts: number; exit: string; oom: boolean; dockerError: string; ends: StartEnd[] };
+type Ends = { restarts: number; exit: string; oom: boolean; dockerError: string; ends: StartEnd[]; underWay: boolean };
 
 async function readEnds(db: Pick<FleetDbRecord, 'containerName' | 'volume'>): Promise<Ends | null> {
   const inspect = await docker(['inspect', '-f', '{{.RestartCount}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.Error}}', db.containerName]);
   const m = /^(\d+)\|(\d+)\|(true|false)\|(.*)$/.exec(inspect.stdout.trim());
   if (!inspect.ok || !m) return null;
   const logs = await docker(['logs', '--tail', '2000', db.containerName]);
-  return logs.ok ? { restarts: Number(m[1]), exit: m[2], oom: m[3] === 'true', dockerError: m[4], ends: startEnds(`${logs.stdout}\n${logs.stderr}`, db.volume) } : null;
+  return logs.ok ? { restarts: Number(m[1]), exit: m[2], oom: m[3] === 'true', dockerError: m[4], ...startEnds(`${logs.stdout}\n${logs.stderr}`, db.volume) } : null;
 }
 
 /** Docker starts it again and two starts in a row ended with an error: it runs only until its next end. */
@@ -91,17 +92,49 @@ export async function endsAtEveryStart(db: Pick<FleetDbRecord, 'containerName' |
   return !!read && keepsEnding(read);
 }
 
-export type Damage = { damaged: true; reason: string } | { damaged: false; why?: string };
-
-/** Proof that the database server ends by itself on its volume, and that its own error says its data is damaged. */
-export async function readDamage(db: Pick<FleetDbRecord, 'containerName' | 'volume'>): Promise<Damage> {
+/** The container's state and its ends, read again while it runs with nothing failed yet; `enough` ends the wait early. */
+async function settledEnds(db: Pick<FleetDbRecord, 'containerName' | 'volume'>, enough: (read: Ends) => boolean): Promise<{ state: Awaited<ReturnType<typeof dbLogin.sidecarState>>; read: Ends | null }> {
   let state = await dbLogin.sidecarState(db.containerName);
   let read = await readEnds(db);
-  for (let i = 1; state === 'running' && !(read && keepsEnding(read)) && i < damageTiming.tries; i++) {
+  for (let i = 1; state === 'running' && !(read && enough(read)) && i < damageTiming.tries; i++) {
     await new Promise(resolve => setTimeout(resolve, damageTiming.gapMs));
     state = await dbLogin.sidecarState(db.containerName);
     read = await readEnds(db);
   }
+  return { state, read };
+}
+
+const reasonOf = (error: string): string => error.replace(/^.*?(?=\b(?:PANIC|FATAL):)/, '').slice(0, 300);
+
+/**
+ * Why the database does not answer and what to do, for an Off order that could not reach it: 'runs' while its container
+ * runs without failed starts, however late it answers; a start under way after failed ones is told as that; null when
+ * docker and its log do not show that it ends by itself.
+ */
+export async function noStartCause(db: Pick<FleetDbRecord, 'containerName' | 'volume'>): Promise<'runs' | string | null> {
+  const { state, read } = await settledEnds(db, r => r.restarts === 0 || keepsEnding(r) && !r.underWay);
+  if (state === null || !read) return null;
+  if (!keepsEnding(read)) {
+    if (state === 'running') return 'runs';
+    if (state === 'restarting' && read.restarts < 2) return null;
+    if (read.exit === '0' && !read.dockerError && !read.oom) return null;
+  }
+  const last = read.ends[read.ends.length - 1];
+  // Shown also after the stop removed the container, so it says only what was read.
+  if (state === 'running' && read.underWay) return `the database did not answer. An earlier start ended with: ${reasonOf(last.error)}. When the manager last read its log, a new start was under way, which can take minutes. ${maintenance.UNDER_WAY_NEXT}`;
+  const lead = 'the database does not start. ';
+  if (read.dockerError) return `${lead}Docker could not start its container (${read.dockerError}). Correct that, then choose Off again`;
+  if (read.oom) return `${lead}The server ran out of memory for it; free memory, then choose Off again`;
+  if (!last) return state === 'stopped' ? null : `${lead}Its container ends at every start, and its log names no error of the database. Choose Off again to start it, then look in the log of the container ${db.containerName} for what ends it`;
+  if (last.stop) return `${lead}${last.stop.replace(/try again$/, 'choose Off again')}`;
+  return `${lead}Its log says: ${reasonOf(last.error)}. ${DATA.test(last.error) ? 'Restore a backup on the Database screen' : 'Correct that, then choose Off again'}`;
+}
+
+export type Damage = { damaged: true; reason: string } | { damaged: false; why?: string };
+
+/** Proof that the database server ends by itself on its volume, and that its own error says its data is damaged. */
+export async function readDamage(db: Pick<FleetDbRecord, 'containerName' | 'volume'>): Promise<Damage> {
+  const { state, read } = await settledEnds(db, keepsEnding);
   if (state === null || !read) return { damaged: false };
   // Exit code 0 is a clean stop, or a start under way since the state was read.
   if (!keepsEnding(read)) {
@@ -113,8 +146,8 @@ export async function readDamage(db: Pick<FleetDbRecord, 'containerName' | 'volu
   if (read.oom) return { damaged: false, why: 'The server ran out of memory for it; free memory, then try again' };
   const last = read.ends[read.ends.length - 1];
   if (!last) return { damaged: false, why: 'Its log names no error of the database itself, so the manager can\'t confirm that its volume is damaged' };
-  if ('stop' in last) return { damaged: false, why: last.stop };
-  const reason = last.error.replace(/^.*?(?=\b(?:PANIC|FATAL):)/, '').slice(0, 300);
+  if (last.stop) return { damaged: false, why: last.stop };
+  const reason = reasonOf(last.error);
   if (!DATA.test(last.error)) return { damaged: false, why: `Its log says: ${reason}. That does not say that its data is damaged, so its volume is not set aside; correct what the log names, then try again` };
   return { damaged: true, reason };
 }

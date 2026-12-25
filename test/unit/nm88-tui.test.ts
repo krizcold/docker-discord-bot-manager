@@ -79,6 +79,20 @@ describe('NM88: the Bot says field', () => {
     expect(frame.split('\n').length).toBe(plain.frame.split('\n').length);
   });
 
+  it('4. a detail loses the spaces, line breaks and control characters at its ends, and one of nothing else is no detail', () => {
+    const esc = String.fromCharCode(27);
+    expect(says({ state: 'waiting', detail: ` ${esc} the database does not answer\r\n` })).toBe('waiting: the database does not answer');
+    expect(says({ state: 'held', detail: ' \n' })).toBe('held off. Fix the cause, then press R Restart.');
+  });
+
+  it('4. a detail as long as the room is whole, a longer one is cut with no space before the dots, and without room it is left out', () => {
+    const cut = (max: number) => reportText(bot({ report: { state: 'waiting', detail: 'one two', at: AT } }) as unknown as Bot, max);
+    expect(cut(7)).toBe('waiting: one two');
+    expect(cut(6)).toBe('waiting: one tw...');
+    expect(cut(4)).toBe('waiting: one...');
+    expect(cut(0)).toBe('waiting');
+  });
+
   it('4. a long detail is cut to the free lines, so the rest of the screen stays', async () => {
     columns(80);
     const base = { fleetDb: { containerName: 'c' }, lane: { op: 'update', interrupted: true, startedAt: '2026-12-22T11:00:00.000Z' }, statusCheckedAt: new Date(AT).toISOString() };

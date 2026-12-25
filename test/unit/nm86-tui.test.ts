@@ -3,6 +3,8 @@ import { createElement } from 'react';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
 import * as tui from '../../src/cli/tui/app';
+import { Bot } from '../../src/cli/tui/api';
+import { lastUpdateText } from '../../src/cli/tui/format';
 import { Session } from '../../src/cli/tui/session';
 import { bot, fakeClient, listBody, ok, refused, script } from './m1-fake';
 
@@ -49,6 +51,14 @@ describe('NM86: the Last update field', () => {
 
   it('is there for a stopped bot too', async () => {
     expect((await open({ status: 'stopped', ...update('failed', 'The update did not start: x.') })).flat).toContain('Last update 2026-12-22 10:05 UTC: The update did not start: x. Version');
+  });
+
+  it('says so when the time of the update cannot be read', async () => {
+    const text = 'The update did not start: x.';
+    for (const finishedAt of [undefined, 'no date']) {
+      expect(lastUpdateText(bot({ lastUpdate: { finishedAt, text } }) as unknown as Bot)).toBe(`at an unknown time: ${text}`);
+    }
+    expect((await open({ lastUpdate: { text } })).flat).toContain(`Last update at an unknown time: ${text} Version`);
   });
 
   it('a bot with no update yet has the screen it has today', async () => {

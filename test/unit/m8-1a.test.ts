@@ -112,13 +112,21 @@ describe('m8 1a: G5 and G6, Not applied, Apply and the lane notes', () => {
     });
     const v = await start(sc);
     await v.press('\r');
-    expect(v.frame()).toContain('Not applied');
+    expect(v.frame().split('\n')).toContain('Not applied');
     expect(v.flat()).toContain("Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed; the bot goes offline while its own container is replaced.");
     expect(v.frame().split('\n').slice(-3, -1).join('  ')).toMatch(/^A Apply {2}S Stop/);
     await v.press('a');
     await v.until('Applied the pending change to mybot.');
     expect(sc.requests).toContainEqual({ method: 'POST', path: '/api/bots/b1/start' });
     v.unmount();
+  });
+
+  it('a pending change is a note, not a problem', () => {
+    expect(botNoteBadges(bot({ pendingApply: true }) as unknown as Bot, UTC)).toEqual([{
+      text: 'Not applied',
+      title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed; the bot goes offline while its own container is replaced. Restart recreates everything.',
+      danger: false,
+    }]);
   });
 
   it('asks first when the bot holds changes it could not save', async () => {

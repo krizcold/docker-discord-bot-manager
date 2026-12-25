@@ -450,21 +450,37 @@ export function formerVerdict(own: number, peer: fleetJoin.PeerProbe | null, sys
   return g > own ? 'replaced' : g === own ? 'tie' : 'lower';
 }
 
+/** The pin, the copy or the tie notice is missing. No field names a missing tie notice: the copy is then 'failed', or without an owner messages channel only the note tells it. */
+function tieUnfinished(record: FleetDbSwitchNotice | undefined): boolean {
+  if (record?.state !== 'sent' || !record.tie) return false;
+  if (record.pinned === false || record.channel === 'failed') return true;
+  return record.channel !== 'posted' && record.channel !== 'already' && !!record.note;
+}
+
 export function noticeDue(row: GenRow | null, record: FleetDbSwitchNotice | undefined, now: number, appRunning: boolean): boolean {
   if (!row || row.generation < 2 || !appRunning) return false;
   if (!record || record.generation < row.generation) return true;
   if (record.generation > row.generation) return false;
-  return (record.state === 'pending' || record.state === 'unknown' || record.state === 'refused') && now - (record.triedAt ?? 0) >= DM_RETRY_MS;
+  return (record.state === 'pending' || record.state === 'unknown' || record.state === 'refused' || tieUnfinished(record)) && now - (record.again?.at ?? record.triedAt ?? 0) >= DM_RETRY_MS;
 }
 
-/** Contract 5's answer as the record keeps it (D30). */
-export function noticeState(r: { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown }): Pick<FleetDbSwitchNotice, 'state' | 'note' | 'channel' | 'error'> {
-  const body = (r.body ?? {}) as { posted?: unknown; note?: unknown; channel?: unknown };
+/** Contract 5's answer as the record keeps it (D30); `standing`: an earlier answer said that the notice is in the owner's DMs. */
+export function noticeState(r: { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown }, standing = false): Pick<FleetDbSwitchNotice, 'state' | 'note' | 'channel' | 'error' | 'tie' | 'present' | 'pinned'> {
+  const body = (r.body ?? {}) as { posted?: unknown; present?: unknown; pinned?: unknown; note?: unknown; channel?: unknown };
   const note = typeof body.note === 'string' && body.note ? { note: body.note } : {};
+  const channel = typeof body.channel === 'string' ? { channel: body.channel } : {};
   if (r.ok && body.posted === false) return { state: 'already', ...note };
-  if (r.ok) return { state: 'sent', ...note, ...(typeof body.channel === 'string' ? { channel: body.channel } : {}) };
+  if (r.ok) return { state: 'sent', ...note, ...channel };
   if (r.status === 404) return { state: 'unsupported' };
-  if (r.status === 409) return { state: 'refused', error: r.error || 'no reason given' };
+  if (r.status === 409) {
+    const error = r.error || 'no reason given';
+    const present = body.posted === true || body.present === true;
+    const tie = { tie: true, error, ...note, ...channel, ...(present ? { present } : {}), ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}) };
+    if (body.posted === true || (standing && present)) return { state: 'sent', ...tie };
+    if (body.posted === null) return { state: 'unknown', ...tie };
+    if (body.posted === false) return { state: 'refused', ...tie };
+    return { state: 'refused', error };
+  }
   if (r.unknown) return { state: 'unknown', error: r.error || 'no reason given' };
   return { state: 'pending', error: r.error || 'no reason given' };
 }
@@ -1954,7 +1970,7 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
     }
   }
   const notice = await stepNotice(botId);
-  const noticeText = notice ? noticeLine(notice) : '';
+  const noticeText = notice ? noticeLine(notice, containerManager.getBot(botId)?.fleetDb) : '';
   if (noticeText) text += ` ${noticeText}`;
   const host = containerManager.getBot(botId)?.fleetDb?.replication?.publicHost;
   if (notice?.state === 'unsupported' && host && net.isIP(host)) {
@@ -1965,17 +1981,29 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
 
 // ─── Switch notice ───
 
-/** The V-NOTICE line; '' when no notice is owed. */
-export function noticeLine(n: FleetDbSwitchNotice): string {
+/** The V-NOTICE line; '' when no notice is owed. `db`: stepNotice asks nothing while it is replaced or two mains are recorded. */
+export function noticeLine(n: FleetDbSwitchNotice, db?: InstanceConfig['fleetDb']): string {
   const date = n.triedAt ? utcText(n.triedAt) : 'an unknown date';
   if (n.state === 'not-owed') return '';
-  if (n.waiting) return 'The switch notice waits until the bot runs.';
-  if (n.state === 'sent') return `The owner was sent a switch notice for generation ${n.generation} on ${date}.${n.channel === 'posted' ? ' A copy is in the owner messages channel.' : ''}${n.note ? ` ${n.note}` : ''}`;
+  const paused = db?.replacedBy ? ' The manager requests no switch notice here, because another database replaced this one as the main.'
+    : db?.mainConflict ? ' The manager requests no switch notice here until you choose between the two mains.' : '';
+  if (n.waiting) return paused ? `The switch notice for generation ${n.generation} is not sent yet.${paused}` : 'The switch notice waits until the bot runs.';
+  const hourly = paused || ' The manager asks again every hour while this database holds that generation.';
+  const copy = n.channel === 'posted' ? ' A copy is in the owner messages channel.' : '';
+  const note = n.note ? ` ${n.note}` : '';
+  if (n.tie) {
+    // The bot's text says what happened to the notice and what the tie means, so this line adds neither.
+    const next = n.state !== 'sent' ? (n.present && !paused ? ' The manager asks again within an hour.' : hourly)
+      : tieUnfinished(n) ? hourly : ' The manager does not ask again for that generation.';
+    const last = n.again ? ` The manager's last request was on ${utcText(n.again.at)} (${n.again.error || 'no answer is recorded'}).` : '';
+    return `The bot answered the request for a switch notice for generation ${n.generation} on ${date}: ${(n.error || 'no reason given').replace(/\.$/, '')}.${copy}${next}${note}${last}`;
+  }
+  if (n.state === 'sent') return `The owner was sent a switch notice for generation ${n.generation} on ${date}.${copy}${note}`;
   if (n.state === 'already') return `The bot posted no new switch notice for generation ${n.generation} on ${date}: ${n.note || 'no reason given'}`;
-  if (n.state === 'refused') return `The bot did not post the switch notice for generation ${n.generation} (${n.error || 'no reason given'}). The manager asks again every hour while this database holds that generation.`;
+  if (n.state === 'refused') return `The bot did not post the switch notice for generation ${n.generation} (${n.error || 'no reason given'}).${hourly}`;
   if (n.state === 'unsupported') return "This bot's build has no switch-notice hook, so the owner got no message about this switch.";
-  if (n.state === 'unknown') return `Whether the switch notice for generation ${n.generation} was posted can't be confirmed (${n.error || 'no reason given'}); the manager asks again within an hour, and the bot posts it only if it finds no notice of that generation.`;
-  return `The switch notice for generation ${n.generation} is not sent yet (${n.error || 'not tried yet'}); the manager tries again every hour.`;
+  if (n.state === 'unknown') return `Whether the switch notice for generation ${n.generation} was posted can't be confirmed (${n.error || 'no reason given'})${paused ? `.${paused}` : '; the manager asks again within an hour, and the bot posts it only if it finds no notice of that generation.'}`;
+  return `The switch notice for generation ${n.generation} is not sent yet (${n.error || 'not tried yet'})${paused ? `.${paused}` : '; the manager tries again every hour.'}`;
 }
 
 /** N-b: the notice for the generation this main holds, sent at least once; null when none is owed. */
@@ -1997,16 +2025,20 @@ export async function stepNotice(botId: string, now = Date.now()): Promise<Fleet
   }
   if (!noticeDue(row, record?.waiting ? undefined : record, now, true)) return record ?? db.switchNotice ?? null;
   const pending: FleetDbSwitchNotice = { generation: row.generation, machine: row.machine, since: row.since, state: 'pending', triedAt: now };
-  const pre = saveSwitch(botId, { switchNotice: pending });
+  const standing = record?.present ? record : null;
+  const pre = saveSwitch(botId, { switchNotice: standing ? { ...standing, again: { at: now } } : pending });
   if (pre) {
     console.error(`[Switch] ${inst.displayName}: the switch notice was not sent, because the manager could not record it first (${pre})`);
     return record ?? null;
   }
-  const r = await callAppHook(inst, 'switch-notice', 'POST', { machine: row.machine, generation: row.generation, date: row.since ?? new Date(now).toISOString() }, SWITCH_TIMING.noticeMs);
-  const next: FleetDbSwitchNotice = { ...pending, ...noticeState(r) };
+  const r = await callAppHook(inst, 'switch-notice', 'POST', { machine: row.machine, generation: row.generation, date: row.since ?? new Date(now).toISOString(), ...(standing ? { repeat: true } : {}) }, SWITCH_TIMING.noticeMs);
+  const answer = noticeState(r, !!standing);
+  const next: FleetDbSwitchNotice = standing && !r.ok && !answer.tie
+    ? { ...standing, again: { at: now, error: r.error || 'no reason given' } }
+    : { ...pending, ...answer };
   const after = saveSwitch(botId, { switchNotice: next });
   if (after) console.error(`[Switch] ${inst.displayName}: the switch notice outcome could not be recorded (${after})`);
-  console.log(`[Switch] ${inst.displayName}: switch notice for generation ${row.generation}: ${next.state}${next.error ? ` (${next.error})` : ''}`);
+  console.log(`[Switch] ${inst.displayName}: switch notice for generation ${row.generation}: ${next.state}${next.error ? ` (${next.error})` : ''}${next.again?.error ? `; the request to finish it failed (${next.again.error})` : ''}`);
   return next;
 }
 
@@ -2939,7 +2971,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
     lines.push(text);
     badges.push({ text: 'Push not finished', title: text, danger: true });
   }
-  const noticeText = db?.switchNotice ? noticeLine(db.switchNotice) : '';
+  const noticeText = db?.switchNotice ? noticeLine(db.switchNotice, db) : '';
   if (noticeText) lines.push(noticeText);
   const offer = inst.addressesPush;
   if (offer?.state === 'pending') lines.push(`The manager can't confirm that the running bot took its new database list (${offer.error || 'no reason given'}); it sends the list again every minute until the bot answers.`);

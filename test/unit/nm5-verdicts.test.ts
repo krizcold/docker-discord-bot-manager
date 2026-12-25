@@ -221,6 +221,37 @@ describe('noticeState (D30)', () => {
   ])('%j', (r, want) => {
     expect(noticeState(r)).toEqual(want);
   });
+
+  const tie = { success: false, error: 'tie text', tie: { generation: 4, machines: ['a', 'b'], named: ['a', 'b'] }, present: true, pinned: true };
+  it.each([
+    ['posted true', { ...tie, posted: true, channel: 'posted' }, { state: 'sent', tie: true, error: 'tie text', channel: 'posted', present: true, pinned: true }, false],
+    ['posted true and the copy or the tie notice missing', { ...tie, posted: true, channel: 'failed', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'failed', note: 'n', present: true, pinned: true }, true],
+    ['posted true and the pin missing', { ...tie, posted: true, pinned: false, channel: 'posted', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'posted', note: 'n', present: true, pinned: false }, true],
+    ['posted true, no channel and a note', { ...tie, posted: true, channel: 'none', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'none', note: 'n', present: true, pinned: true }, true],
+    ['posted true and only a note on a copy the bot cannot see', { ...tie, posted: true, channel: 'already', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'already', note: 'n', present: true, pinned: true }, false],
+    ['posted null', { ...tie, posted: null, present: null, pinned: false, channel: 'failed', note: 'n' }, { state: 'unknown', tie: true, error: 'tie text', channel: 'failed', note: 'n', pinned: false }, true],
+    ['posted null, present', { ...tie, posted: null, channel: 'failed', note: 'n' }, { state: 'unknown', tie: true, error: 'tie text', channel: 'failed', note: 'n', present: true, pinned: true }, true],
+    ['posted false', { ...tie, posted: false, present: false, pinned: false, channel: 'none' }, { state: 'refused', tie: true, error: 'tie text', channel: 'none', pinned: false }, true],
+    ['posted false, present', { ...tie, posted: false, channel: 'none' }, { state: 'refused', tie: true, error: 'tie text', channel: 'none', present: true, pinned: true }, true],
+    ['no posted (an older bot)', { success: false, error: 'tie text' }, { state: 'refused', error: 'tie text' }, true],
+  ])('the 409 of a tie with %s: its state, and whether an hour later it is due again', (_name, body, want, due) => {
+    const got = noticeState({ ok: false, status: 409, error: 'tie text', body });
+    expect(got).toEqual(want);
+    const now = 10_000_000;
+    const row = { generation: 4, machine: 'b', since: null };
+    expect(noticeDue(row, { ...row, ...got, triedAt: now - 3600_000 }, now, true)).toBe(due);
+    expect(noticeDue(row, { ...row, ...got, triedAt: now - 60_000 }, now, true)).toBe(false);
+    expect(noticeDue(row, { ...row, ...got, triedAt: now - 3600_000, again: { at: now - 60_000 } }, now, true)).toBe(false);
+  });
+
+  it.each([
+    ['false, present', { posted: false, present: true }, 'sent'],
+    ['null, present', { posted: null, present: true }, 'sent'],
+    ['false, not present', { posted: false, present: false }, 'refused'],
+    ['null, not known to be present', { posted: null, present: null }, 'unknown'],
+  ])('a tie answered again for a notice that stood, posted %s', (_name, body, state) => {
+    expect(noticeState({ ok: false, status: 409, error: 'tie text', body: { ...tie, ...body } }, true).state).toBe(state);
+  });
 });
 
 describe('addressesState (D31)', () => {

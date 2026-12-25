@@ -389,8 +389,32 @@ describe('L5 c: the switch notice', () => {
     [{ ...N, state: 'unknown' }, "Whether the switch notice for generation 4 was posted can't be confirmed (no reason given); the manager asks again within an hour, and the bot posts it only if it finds no notice of that generation."],
     [{ ...N, state: 'pending' }, 'The switch notice for generation 4 is not sent yet (not tried yet); the manager tries again every hour.'],
     [{ ...N, state: 'pending', error: 'timeout' }, 'The switch notice for generation 4 is not sent yet (timeout); the manager tries again every hour.'],
+    [{ ...N, state: 'sent', tie: true, error: 'E' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager does not ask again for that generation.'],
+    [{ ...N, state: 'sent', tie: true, error: 'E.', channel: 'posted', pinned: false, note: 'N.' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. A copy is in the owner messages channel. The manager asks again every hour while this database holds that generation. N.'],
+    [{ ...N, state: 'sent', tie: true, error: 'E', channel: 'already', pinned: true, note: 'N.' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager does not ask again for that generation. N.'],
+    [{ ...N, state: 'sent', tie: true, error: 'E', note: 'N.', again: { at: 0 } }, "The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager asks again every hour while this database holds that generation. N. The manager's last request was on 1970-01-01 00:00 UTC (no answer is recorded)."],
+    [{ ...N, state: 'unknown', tie: true, error: 'E', channel: 'failed', note: 'N.' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager asks again every hour while this database holds that generation. N.'],
+    [{ ...N, state: 'refused', tie: true, error: 'E', channel: 'none' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager asks again every hour while this database holds that generation.'],
   ])('noticeLine %j', (n, text) => {
     expect(noticeLine(n as any)).toBe(text);
+  });
+
+  const TWO = ' The manager requests no switch notice here until you choose between the two mains.';
+  const REPLACED = ' The manager requests no switch notice here, because another database replaced this one as the main.';
+  const ASKED = 'The bot answered the request for a switch notice for generation 4 on an unknown date: E.';
+  it.each([
+    [{ mainConflict: {} }, TWO],
+    [{ replacedBy: {} }, REPLACED],
+  ])('noticeLine promises no request while %j is recorded', (db, end) => {
+    const line = (n: Record<string, unknown>) => noticeLine({ ...N, ...n } as any, db as any);
+    expect(line({ state: 'sent', tie: true, error: 'E', note: 'N.' })).toBe(`${ASKED}${end} N.`);
+    expect(line({ state: 'sent', tie: true, error: 'E' })).toBe(`${ASKED} The manager does not ask again for that generation.`);
+    expect(line({ state: 'unknown', tie: true, error: 'E' })).toBe(`${ASKED}${end}`);
+    expect(line({ state: 'refused', tie: true, error: 'E' })).toBe(`${ASKED}${end}`);
+    expect(line({ state: 'refused', error: 'E' })).toBe(`The bot did not post the switch notice for generation 4 (E).${end}`);
+    expect(line({ state: 'unknown', error: 'E' })).toBe(`Whether the switch notice for generation 4 was posted can't be confirmed (E).${end}`);
+    expect(line({ state: 'pending', error: 'E' })).toBe(`The switch notice for generation 4 is not sent yet (E).${end}`);
+    expect(line({ state: 'pending', waiting: true })).toBe(`The switch notice for generation 4 is not sent yet.${end}`);
   });
 
   const main = (gen: number, notice?: Record<string, unknown>) => {

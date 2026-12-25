@@ -262,6 +262,118 @@ describe('O10 the switch tick', () => {
     await stepNotice('a', now + 3600_000 + 10);
     expect(stored('a').fleetDb.switchNotice).toMatchObject({ generation: 6, state: 'sent' });
   });
+  const TIE = "copy.example and main.example announced main generation 5; can't confirm which is the main.";
+  const STOPS = "The bot stops on every machine that reads the switch notices, until the owner presses Keep this machine as the main in one machine's Bot Manager";
+  const ONLY = "The bot on main.example stops at its next read of the switch notices; the bot on copy.example stops only once a notice for main.example is in the owner's DMs, and the next switch-notice call for generation 5 tries again";
+  const HOURLY = 'The manager asks again every hour while this database holds that generation.';
+  it.each([
+    ['posted', true, true, `${TIE} The notice for main.example was posted. ${STOPS}`, 'sent', 1, 'The manager does not ask again for that generation.'],
+    ['of an unknown end', null, null, `${TIE} Whether the notice for main.example was posted can't be confirmed (no answer), so the bot on copy.example may still be writing. ${ONLY}`, 'unknown', 2, HOURLY],
+    ['not posted', false, false, `${TIE} The notice for main.example was not posted (no answer), so the bot on copy.example may still be writing. ${ONLY}`, 'refused', 2, HOURLY],
+    ['posted by an earlier request', false, true, `${TIE} The notice for main.example was already posted. ${STOPS}`, 'refused', 2, 'The manager asks again within an hour.'],
+  ])('a tie with the notice %s: the record, the line and the calls after an hour', async (_name, posted, present, error, state, callsAfter, again) => {
+    fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: null };
+    h.hook = () => ({ ok: false, status: 409, error, body: { success: false, error, posted, present, pinned: present === true, channel: 'none' } });
+    await stepNotice('a', now);
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ generation: 5, state, tie: true, error });
+    const lines = switchView(stored('a')).lines;
+    expect(lines).toEqual([`The bot answered the request for a switch notice for generation 5 on ${utcText(now)}: ${error}. ${again}`]);
+    await stepNotice('a', now + 30 * 60_000);
+    expect(h.hookCalls).toHaveLength(1);
+    await stepNotice('a', now + 3600_000);
+    expect(h.hookCalls).toHaveLength(callsAfter);
+  });
+  const MISSING = 'The notice saying that two machines announced generation 5 was not posted (Discord is limiting requests); the next switch-notice call for generation 5 tries again';
+  const tieHook = (clause: string, body: Record<string, unknown>) => () => {
+    const error = `${TIE} The notice for main.example was ${clause}. ${STOPS}`;
+    return { ok: false, status: 409, error, body: { success: false, error, present: true, pinned: true, channel: 'none', ...body } };
+  };
+  it('a tie whose own notice was posted but whose tie notice was not: asked again as a repeat until the bot has nothing left, and the notice stands all along', async () => {
+    fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: '2026-10-28T14:30:00Z' };
+    const line = () => switchView(stored('a')).lines.join('|');
+    const answered = (at: number, clause: string) => `The bot answered the request for a switch notice for generation 5 on ${utcText(at)}: ${TIE} The notice for main.example was ${clause}. ${STOPS}.`;
+    h.hook = tieHook('posted', { posted: true, note: MISSING });
+    await stepNotice('a', now);
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ state: 'sent', tie: true, note: MISSING });
+    expect(line()).toBe(`${answered(now, 'posted')} ${HOURLY} ${MISSING}`);
+    await stepNotice('a', now + 30 * 60_000);
+    expect(h.hookCalls).toHaveLength(1);
+
+    const second = now + 3600_000;
+    let during: any;
+    h.hook = () => { during = stored('a').fleetDb.switchNotice; return { ok: false, status: 503, error: 'The switch notices could not be read (x); nothing was posted' }; };
+    await stepNotice('a', second);
+    expect(h.hookCalls.map(c => c.body)).toEqual([
+      { machine: 'main.example', generation: 5, date: '2026-10-28T14:30:00Z' },
+      { machine: 'main.example', generation: 5, date: '2026-10-28T14:30:00Z', repeat: true },
+    ]);
+    expect(during).toMatchObject({ state: 'sent', tie: true, triedAt: now, again: { at: second } });
+    expect(line()).toBe(`${answered(now, 'posted')} ${HOURLY} ${MISSING} The manager's last request was on ${utcText(second)} (The switch notices could not be read (x); nothing was posted).`);
+    await stepNotice('a', second + 30 * 60_000);
+    expect(h.hookCalls).toHaveLength(2);
+
+    const third = second + 3600_000;
+    h.hook = tieHook('already posted', { posted: false, note: MISSING });
+    await stepNotice('a', third);
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ state: 'sent', note: MISSING, triedAt: third });
+    expect(line()).toBe(`${answered(third, 'already posted')} ${HOURLY} ${MISSING}`);
+
+    const fourth = third + 3600_000;
+    h.hook = tieHook('posted', { posted: true });
+    await stepNotice('a', fourth);
+    expect(h.hookCalls).toHaveLength(4);
+    expect(line()).toBe(`${answered(fourth, 'posted')} The manager does not ask again for that generation.`);
+    await stepNotice('a', fourth + 2 * 3600_000);
+    expect(h.hookCalls).toHaveLength(4);
+  });
+  it.each([
+    ['refused', false],
+    ['unknown', null],
+  ])("a tie first recorded as %s with the notice in the DMs: every later request is a repeat, until an answer says the notice is not there", async (state, posted) => {
+    fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: null };
+    const repeats = () => h.hookCalls.map(c => (c.body as any).repeat);
+    h.hook = tieHook('already posted', { posted, channel: 'failed', note: MISSING });
+    await stepNotice('a', now);
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ state, tie: true, present: true });
+
+    const second = now + 3600_000;
+    h.hook = () => ({ ok: false, status: 503, error: 'The switch notices could not be read (x); nothing was posted' });
+    await stepNotice('a', second);
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ state, tie: true, present: true, triedAt: now, again: { at: second } });
+    await stepNotice('a', second + 30 * 60_000);
+    expect(repeats()).toEqual([undefined, true]);
+
+    const third = second + 3600_000;
+    h.hook = tieHook('not posted (no answer)', { posted: false, present: false, pinned: false });
+    await stepNotice('a', third);
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ state: 'refused', tie: true, triedAt: third });
+    expect(stored('a').fleetDb.switchNotice.present).toBeUndefined();
+    await stepNotice('a', third + 3600_000);
+    expect(repeats()).toEqual([undefined, true, true, undefined]);
+  });
+  it('a tie whose notice was there before the first request: asked once more, and not after an answer with nothing left', async () => {
+    fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: null };
+    h.hook = tieHook('already posted', { posted: false, channel: 'already', note: "can't confirm that the copy is still there" });
+    await stepNotice('a', now);
+    await stepNotice('a', now + 3600_000);
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ state: 'sent', tie: true, channel: 'already' });
+    await stepNotice('a', now + 3 * 3600_000);
+    expect(h.hookCalls).toHaveLength(2);
+  });
+  it('a tie notice still open when the second main is recorded: the screen promises no request, and none is sent', async () => {
+    fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: null };
+    h.hook = tieHook('posted', { posted: true, note: MISSING });
+    h.peer = writable(5);
+    await switchTick(now);
+    expect(stored('a').fleetDb.mainConflict).toMatchObject({ generation: 5 });
+    expect(stored('a').fleetDb.switchNotice).toMatchObject({ state: 'sent', tie: true });
+    const lines = switchView(stored('a')).lines;
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain(`${STOPS}. The manager requests no switch notice here until you choose between the two mains. ${MISSING}`);
+    expect(lines.join(' ')).not.toContain('every hour');
+    await stepNotice('a', now + 2 * 3600_000);
+    expect(h.hookCalls.filter(c => c.action === 'switch-notice')).toHaveLength(1);
+  });
   it("N6's line: unknown names the bot's error and says the bot posts it only once", async () => {
     fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: null };
     h.hook = () => ({ ok: false, status: 502, unknown: true, error: 'Discord did not answer' });

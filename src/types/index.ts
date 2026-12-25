@@ -166,6 +166,13 @@ export interface FleetDbSwitchNotice {
   /** The bot's own note and where its copy went (contract 5's answer). */
   note?: string;
   channel?: string;
+  /** The bot found another machine's notice of the same generation; `error` is its whole answer, the notice's fate included. */
+  tie?: boolean;
+  /** A tie's answer: this machine's notice is in the owner's DMs, and whether it is pinned there. */
+  present?: boolean;
+  pinned?: boolean;
+  /** The last request after a tie whose notice is in the owner's DMs, when its answer says nothing about that notice. */
+  again?: { at: number; error?: string };
   /** The bot was not running, so nothing was sent yet. */
   waiting?: boolean;
   error?: string;

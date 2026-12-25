@@ -15,7 +15,7 @@ import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
 import type { WebAuthScreen } from './webauth';
 import {
-  ActionKind, ActionResult, applyFrameLine, Bot, botName, buildFrameLine, buildLogPath, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
+  ActionKind, ActionResult, applyFrameLine, Bot, botName, buildFrameLine, buildLogPath, endResult, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
   StreamLines, stopBot, VERSION_READ_MS,
 } from './api';
 
@@ -46,6 +46,8 @@ export interface ActionRun {
   name: string;
   result: ActionResult | null;
   progress: StreamLines | null;
+  /** The result this operation's own end frame in the log gives, once it came. */
+  logResult?: ActionResult;
 }
 
 /** What outlives one Ink instance: the bot list, its timer and the actions in flight (a hand-off remounts the frame). */
@@ -282,22 +284,39 @@ export class Session {
     if (kind === 'stop') {
       result = await stopBot(this.client, bot);
     } else {
-      result = await lifecycleAction(this.client, bot, kind, () => this.follow(run, bot));
+      result = await lifecycleAction(this.client, bot, kind, (opId) => this.follow(run, bot, kind, opId));
     }
     run.result = result;
     this.notice = result.text;
+    this.takeLogResult(run);
     this.changed();
     void this.refresh();
-    return result;
+    return run.result;
   }
 
-  private follow(run: ActionRun, bot: Bot): void {
+  private follow(run: ActionRun, bot: Bot, kind: Exclude<ActionKind, 'stop'>, opId: string): void {
     const progress: StreamLines = { lines: [], end: null };
     run.progress = progress;
     const abort = new AbortController();
     this.aborts.add(abort);
-    void followStream(this.client, buildLogPath(bot), run.kind === 'apply' ? applyFrameLine : buildFrameLine, progress, () => this.changed(), abort.signal)
+    const lineOf = kind === 'apply' ? applyFrameLine : buildFrameLine;
+    const parse: typeof buildFrameLine = (frame) => {
+      const said = endResult(kind, run.name, opId, frame);
+      if (said) {
+        run.logResult = said;
+        this.takeLogResult(run);
+      }
+      return lineOf(frame);
+    };
+    void followStream(this.client, buildLogPath(bot), parse, progress, () => this.changed(), abort.signal)
       .finally(() => this.aborts.delete(abort));
+  }
+
+  /** An outcome the event channel could not confirm is the one the operation's own log ended with. */
+  private takeLogResult(run: ActionRun): void {
+    if (!run.logResult || !run.result || run.result.ok !== null) return;
+    if (this.notice === run.result.text && this.runs.get(run.botId) === run) this.notice = run.logResult.text;
+    run.result = run.logResult;
   }
 
   /** Follows a stream for a view; the returned function stops it. */

@@ -3254,7 +3254,8 @@ type EmitFn = (msg: string, type?: BuildLogEntry['type'], key?: string) => void;
 async function withLoggedBotOp(
   botId: string,
   op: string,
-  fn: () => Promise<LaneResult>
+  fn: () => Promise<LaneResult>,
+  opId?: string
 ): Promise<LaneResult> {
   const current = activeOps.get(botId);
   if (current) {
@@ -3263,11 +3264,11 @@ async function withLoggedBotOp(
   activeOps.set(botId, op);
   recordOpBegin(botId, op);
   const log = logCollectors.get(botId);
-  log.beginOp(op);
+  log.beginOp(op, opId);
   const endStatus = () => { try { return getBot(botId)?.status; } catch { return undefined; } };
   try {
     const result = await fn();
-    if (result.success) log.endOp('done', undefined, endStatus());
+    if (result.success) log.endOp('done', undefined, endStatus(), result.warning);
     else log.endOp('failed', result.error || 'unknown error', endStatus());
     return result;
   } catch (err) {
@@ -5096,8 +5097,11 @@ function restoreWebUiReadiness(botId: string, snapshot: { webUiReady?: boolean; 
   if (broadcastFn) broadcastFn('bot:updated', withoutRecordSecrets(getBot(botId)));
 }
 
-export async function startBot(botId: string): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'start', () => startBotImpl(botId));
+/** `opId`: the id a route's answer named, which the operation's log gives with its end. */
+export interface OpIdOption { opId?: string }
+
+export async function startBot(botId: string, opts: OpIdOption = {}): Promise<LaneResult> {
+  return withLoggedBotOp(botId, 'start', () => startBotImpl(botId), opts.opId);
 }
 
 /** The synchronous refusal a start or restart answers before touching anything; null when it may proceed. */
@@ -5994,7 +5998,7 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
 /** `resume`: runs the lane that stands on the bot's record, which a restart of the manager cut, instead of a new one. */
 export interface ResumeOption { resume?: boolean }
 
-export async function restartBot(botId: string, opts: ResumeOption = {}): Promise<LaneResult> {
+export async function restartBot(botId: string, opts: ResumeOption & OpIdOption = {}): Promise<LaneResult> {
   return withLoggedBotOp(botId, 'restart', async () => {
     const preflight = startPreflightRefusal(botId);
     if (opts.resume) {
@@ -6018,7 +6022,7 @@ export async function restartBot(botId: string, opts: ResumeOption = {}): Promis
       if (!stopResult.success && stopResult.error !== NOT_RUNNING) return stopResult;
       return startBotImpl(botId);
     });
-  });
+  }, opts.opId);
 }
 
 // ─── Pull & Rebuild (Instance Update) ───
@@ -6026,13 +6030,13 @@ export async function restartBot(botId: string, opts: ResumeOption = {}): Promis
 /** How long an Update waits for the report of a version it started, and how long a waiting report may stand after the start. */
 export const UPDATE_CHECK = { boundMs: 10 * 60_000, waitingMs: 60_000 };
 
-export interface UpdateOptions extends ResumeOption {
+export interface UpdateOptions extends ResumeOption, OpIdOption {
   /** Called once the Update is admitted and its lane is written, with the lane's id; a refusal is the result alone. */
   onAdmitted?: (id: string) => void;
 }
 
 export async function pullAndRebuild(botId: string, opts: UpdateOptions = {}): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'update', () => pullAndRebuildImpl(botId, opts).finally(() => clearUpdatePhase(botId)));
+  return withLoggedBotOp(botId, 'update', () => pullAndRebuildImpl(botId, opts).finally(() => clearUpdatePhase(botId)), opts.opId);
 }
 
 async function pullAndRebuildImpl(botId: string, opts: UpdateOptions): Promise<LaneResult> {
@@ -6457,7 +6461,7 @@ export function buildPreflightRefusal(botId: string): { success: false; error: s
   return own ?? keptOpRefusal(botId, 'build') ?? joinOwedRefusal(botId) ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Build') ?? databaseHoldRefusal(botId, 'Build') ?? deleteLaneRefusal(botId, 'Build');
 }
 
-export async function buildBot(botId: string, opts: BuildOptions & ResumeOption = {}): Promise<BuildResult> {
+export async function buildBot(botId: string, opts: BuildOptions & ResumeOption & OpIdOption = {}): Promise<BuildResult> {
   return withLoggedBotOp(botId, 'build', async () => {
     const refusal = buildPreflightRefusal(botId);
     if (opts.resume) {
@@ -6473,7 +6477,7 @@ export async function buildBot(botId: string, opts: BuildOptions & ResumeOption 
       return laneRecordRefusal('build', err);
     }
     return endingLane(botId, () => buildBotImpl(botId, opts));
-  });
+  }, opts.opId);
 }
 
 /**

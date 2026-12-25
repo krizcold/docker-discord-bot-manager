@@ -311,6 +311,10 @@ function doneText(kind: ActionKind, name: string, warning?: unknown): string {
   return typeof warning === 'string' && warning ? `${base} Warning: ${warning}` : base;
 }
 
+function failText(kind: ActionKind, name: string, error: unknown): string {
+  return `Could not ${VERB[kind]} ${name}: ${typeof error === 'string' && error ? error : 'the manager gave no reason'}`;
+}
+
 function unknownText(kind: ActionKind, name: string): string {
   return {
     start: `whether ${name} started`,
@@ -365,7 +369,7 @@ export async function lifecycleAction(
     });
     const d = outcome.event.data as { error?: unknown; warning?: unknown } | null;
     if (outcome.ok) return { ok: true, text: doneText(kind, name, d?.warning) };
-    return { ok: false, text: `Could not ${VERB[kind]} ${name}: ${typeof d?.error === 'string' && d.error ? d.error : 'the manager gave no reason'}` };
+    return { ok: false, text: failText(kind, name, d?.error) };
   } catch (err) {
     const reason = why(err);
     if (phase === 'connecting') return { ok: false, text: `Could not reach the manager (${reason}), so ${kind === 'apply' ? `the pending change was not applied to ${name}` : `${name} was not asked to ${VERB[kind]}`}.` };
@@ -416,6 +420,13 @@ export function buildFrameLine(frame: Frame): { line?: string; key?: string; end
   if (typeof d.message !== 'string') return {};
   const prefix = type === 'error' ? 'Error: ' : type === 'warning' ? 'Warning: ' : '';
   return { line: prefix + d.message, ...(typeof d.key === 'string' ? { key: d.key } : {}) };
+}
+
+/** The result a build log's done or failed frame gives an action; null for any other frame, or the end of another operation than `opId`. */
+export function endResult(kind: Exclude<ActionKind, 'stop'>, name: string, opId: string, frame: Frame): ActionResult | null {
+  const d = frame.data as Record<string, unknown> | null;
+  if (!d || (d.type !== 'done' && d.type !== 'failed') || d.opId !== opId) return null;
+  return d.type === 'done' ? { ok: true, text: doneText(kind, name, d.warning) } : { ok: false, text: failText(kind, name, d.error) };
 }
 
 /** buildFrameLine for an Apply: the manager runs it as its start, so the end line names the apply. */

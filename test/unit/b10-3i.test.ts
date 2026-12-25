@@ -16,6 +16,7 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: (_w: unknown, typ
 
 import * as containerManager from '../../src/docker/containerManager';
 import { createBotRoutes } from '../../src/webui/routes/bots';
+import { pollUntil } from './wait';
 
 const recordFile = path.join(h.dir, 'active-ops.json');
 const stored = (): any => JSON.parse(fs.readFileSync(recordFile, 'utf-8'));
@@ -51,6 +52,12 @@ const stream = (id: string): any[] => {
   };
   routeHandler('/:id/build-logs', 'get')({ params: { id }, query: {}, on: () => {} }, res);
   return frames;
+};
+const post = async (route: string, id: string): Promise<any> => {
+  let body: any = null;
+  const res: any = { status: () => res, json: (b: unknown) => { body = b; return res; } };
+  await routeHandler(`/:id/${route}`, 'post')({ params: { id }, body: {}, query: {} }, res);
+  return body;
 };
 const dismiss = async (id: string): Promise<{ status: number; body: any }> => {
   const res: any = { statusCode: 200 };
@@ -163,6 +170,34 @@ describe('B10-3i a restart that cut an operation is reported, not called Idle', 
     expect(r.body.success).toBe(false);
     expect(r.body.error).toMatch(/not cleared/);
     expect((containerManager.cutOpOf('b1') as any).op).toBe('build');
+  });
+});
+
+describe('NM142 the end frame of a build log names its operation', () => {
+  it('carries the id the start, restart, build and update routes answered', async () => {
+    const cut = { ...bot('b1'), sourceType: 'git', sourceId: 's1', lane: { id: 'l1', op: 'delete', wasRunning: false, startedAt: '2026-10-25T00:00:00.000Z' } };
+    fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: { b1: cut } }));
+    const spies = (['startPreflightRefusal', 'buildPreflightRefusal', 'updatePreflightRefusal'] as const).map((n) => vi.spyOn(containerManager, n).mockReturnValue(null));
+    const ids = new Set<string>();
+    for (const op of ['start', 'restart', 'build', 'update']) {
+      const answer = await post(op, 'b1');
+      expect(answer).toMatchObject({ success: true, opId: expect.any(String) });
+      await pollUntil(() => containerManager.isBotBusy('b1') === null);
+      expect(stream('b1').at(-1)).toMatchObject({ type: 'failed', op, opId: answer.opId, error: expect.stringContaining('Delete') });
+      ids.add(answer.opId);
+    }
+    expect(ids.size).toBe(4);
+    for (const s of spies) s.mockRestore();
+  });
+
+  it('carries the warning of an operation that ended with one, and neither field for the next operation', async () => {
+    await containerManager.withLoggedExternalBotOp('b1', 'start', async () => ({ success: true, warning: 'config files not applied' }));
+    expect(stream('b1').at(-1)).toMatchObject({ type: 'done', op: 'start', warning: 'config files not applied' });
+    await containerManager.withLoggedExternalBotOp('b1', 'start', async () => ({ success: true }));
+    const next = stream('b1').at(-1);
+    expect(next.type).toBe('done');
+    expect(next).not.toHaveProperty('warning');
+    expect(next).not.toHaveProperty('opId');
   });
 });
 

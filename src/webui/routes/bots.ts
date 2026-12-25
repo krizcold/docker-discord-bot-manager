@@ -666,7 +666,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       res.json({ success: true, message: 'Starting bot', opId });
 
       const botId = req.params.id;
-      containerManager.startBot(botId).then((result) => {
+      containerManager.startBot(botId, { opId }).then((result) => {
         const updatedBot = withHealth(withActiveOp(publicBot(containerManager.getBot(botId))));
         if (result.success) {
           broadcastToClients(wss, 'bot:started', { ...updatedBot, opId, ...(result.warning ? { warning: result.warning } : {}) });
@@ -733,7 +733,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       res.json({ success: true, message: 'Restarting bot', opId });
 
       const botId = req.params.id;
-      containerManager.restartBot(botId).then((result) => {
+      containerManager.restartBot(botId, { opId }).then((result) => {
         const updatedBot = withHealth(withActiveOp(publicBot(containerManager.getBot(botId))));
         if (result.success) {
           broadcastToClients(wss, 'bot:restarted', { ...updatedBot, opId, warning: result.warning });
@@ -787,7 +787,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       // exist before the client's POST resolves (the frontend connects its SSE
       // stream only after this response). buildGitInstance re-fetches the
       // source itself, so no pre-fetch is needed here.
-      containerManager.pullAndRebuild(botId).then((result) => {
+      containerManager.pullAndRebuild(botId, { opId }).then((result) => {
         if (result.success) {
           broadcastToClients(wss, 'bot:rebuilt', { ...withActiveOp(publicBot(containerManager.getBot(botId))), opId, ...(result.warning ? { warning: result.warning } : {}) });
         } else {
@@ -828,7 +828,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       res.json({ success: true, message: 'Build started', opId });
 
       const botId = req.params.id;
-      containerManager.buildBot(botId).then((result) => {
+      containerManager.buildBot(botId, { opId }).then((result) => {
         const updatedBot = withHealth(withActiveOp(publicBot(containerManager.getBot(botId))));
         if (result.success) {
           broadcastToClients(wss, 'bot:built', { ...updatedBot, opId });
@@ -890,11 +890,11 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     const writeTerminalFrame = () => {
       const endedAt = collector.opEndedAt || Date.now();
       const ending = {
-        op: collector.opName, durationMs: endedAt - collector.opStartedAt,
+        op: collector.opName, ...(collector.opId ? { opId: collector.opId } : {}), durationMs: endedAt - collector.opStartedAt,
         finalStatus: collector.opEndStatus || 'unknown', currentStatus: currentStatus(), timestamp: endedAt
       };
       if (collector.opState === 'done') {
-        writeFrame({ type: 'done', ...ending });
+        writeFrame({ type: 'done', ...ending, ...(collector.opWarning ? { warning: collector.opWarning } : {}) });
       } else {
         writeFrame({ type: 'failed', ...ending, error: collector.opError || 'unknown error' });
       }

@@ -31,9 +31,11 @@ export class LogCollector extends EventEmitter {
 
   public opState: OpState = 'idle';
   public opName: string | null = null;
+  public opId: string | null = null;
   public opStartedAt = 0;
   public opEndedAt = 0;
   public opError: string | null = null;
+  public opWarning: string | null = null;
   public opEndStatus: string | null = null;
   public lastActivityAt = 0;
 
@@ -43,24 +45,27 @@ export class LogCollector extends EventEmitter {
     this.setMaxListeners(50);
   }
 
-  beginOp(op: string): void {
+  beginOp(op: string, opId?: string): void {
     this.logs = [];
     this.progressIndex.clear();
     this.opState = 'running';
     this.opName = op;
+    this.opId = opId || null;
     this.opStartedAt = Date.now();
     this.opEndedAt = 0;
     this.opError = null;
+    this.opWarning = null;
     this.opEndStatus = null;
     this.lastActivityAt = this.opStartedAt;
     this.emit('op');
   }
 
-  endOp(outcome: 'done' | 'failed', error?: string, endStatus?: string): void {
+  endOp(outcome: 'done' | 'failed', error?: string, endStatus?: string, warning?: string): void {
     this.opState = outcome;
     this.opEndStatus = endStatus || null;
     this.opEndedAt = Date.now();
     this.opError = error || null;
+    this.opWarning = warning || null;
     this.emit('op');
   }
 

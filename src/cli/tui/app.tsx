@@ -156,6 +156,14 @@ export function scrollWindow(lines: string[], room: number, scroll: number): str
   return lines.slice(Math.max(0, end - room), end);
 }
 
+/** A text wrapped at the width, with its own line breaks kept. */
+function textLines(text: string, width: number): string[] {
+  return text.split(/\r?\n/).flatMap((l) => wrap(l, width));
+}
+
+// The log lines that stay in sight above a long result; a longer one scrolls with the log.
+const ACTION_LOG_ROWS = 3;
+
 const SCROLL_KEYS = 'Up/Down Scroll  End Follow  Esc Back  Q Quit';
 // Offered only when DBM_TUI_CHECK_HANDOFF names a command (the terminal check).
 const HANDOFF_KEY = 'H Hand-off';
@@ -166,15 +174,10 @@ const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text
 
 const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', restart: 'Restart', build: 'Build', update: 'Update', apply: 'Apply' };
 
-// An Update starts a bot that runs or is owed a start, and never one whose state is Off.
+// Only a bot whose status is running is asked about (heldWarningText); it can be Off all the same, when Off could not stop it.
 function updateNote(bot: Bot): string {
-  const off = bot.maintenance?.state === 'off';
-  if (off) return 'The new version is built; the bot is not started.';
-  if (bot.status === 'running') return 'The bot stays online while the new version is built, then goes offline while it starts.';
-  if (bot.lane && bot.lane.op !== 'delete' && bot.lane.wasRunning) return 'The new version is built, then the bot is started.';
-  // containersLive does not say whether the app's own container is among them.
-  if (bot.containersLive?.length) return 'The new version is built first. If the bot runs, it stays online meanwhile, then goes offline while the new version starts. If only other containers of it run, the bot is not started.';
-  return 'The new version is built; the bot is not started.';
+  if (bot.maintenance?.state === 'off') return 'The new version is built; the bot is not started.';
+  return 'The bot stays online while the new version is built, then goes offline while it starts.';
 }
 
 // The held warning joins the question when the bot holds changes it could not save.
@@ -887,7 +890,7 @@ export function createApp(ink: InkApi) {
         exit();
         return;
       }
-      const scrolling = state.screen === 'logs' || state.screen === 'buildlogs' || (state.screen === 'action' && !!run?.progress);
+      const scrolling = state.screen === 'logs' || state.screen === 'buildlogs' || (state.screen === 'action' && (!!run?.progress || !!run?.result));
       if (scrolling) {
         if (key.upArrow) setScroll(scroll + 1);
         else if (key.downArrow) setScroll(Math.max(0, scroll - 1));
@@ -1181,11 +1184,13 @@ export function createApp(ink: InkApi) {
       if (state.screen === 'action') {
         if (!run) return { body: ['No action has run on this bot in this session.'], keys: 'Esc Back  Q Quit' };
         const head = [`${KIND_LABEL[run.kind]} ${run.name}`, ''];
-        const tail = ['', run.result ? run.result.text : waitingText(run.kind, run.name)];
-        if (!run.progress) return { body: [...head, tail[1]], keys: 'Esc Back  Q Quit' };
-        const lines = [...run.progress.lines, ...(run.progress.end ? ['', run.progress.end.text] : [])];
-        const win = scrollWindow(lines, room - head.length - tail.length, scroll);
-        return { body: [...head, ...win, ...tail], keys: SCROLL_KEYS };
+        const inner = innerWidth(size.columns);
+        const log = run.progress ? [...run.progress.lines, ...(run.progress.end ? ['', run.progress.end.text] : [])].flatMap((l) => textLines(l, inner)) : [];
+        const tail = [...(run.progress ? [''] : []), ...textLines(run.result ? run.result.text : waitingText(run.kind, run.name), inner)];
+        const space = room - head.length;
+        const pinned = space - tail.length >= Math.min(log.length, ACTION_LOG_ROWS);
+        const shown = pinned ? [...scrollWindow(log, space - tail.length, scroll), ...tail] : scrollWindow([...log, ...tail], space, scroll);
+        return { body: [...head, ...shown], keys: run.progress || !pinned ? SCROLL_KEYS : 'Esc Back  Q Quit' };
       }
       if (state.screen === 'containers') {
         if (containers.error) return { body: [`Could not list the containers of ${name}: ${containers.error}`], keys: 'Esc Back  Q Quit' };

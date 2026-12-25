@@ -80,22 +80,49 @@ describe('NM86: the Last update field', () => {
     expect((await open({ ...cut, activeOp: null })).flat).toContain('Update unfinished');
   });
 
-  it('the Update question says whether the bot stays online, goes offline or is started', () => {
-    const asks = (over: Record<string, unknown>) => tui.confirmText('update', bot(over) as unknown as Parameters<typeof tui.confirmText>[1]);
+  const pressU = async (over: Record<string, unknown>) => {
+    const sc = script({
+      reply: (method, path) => (method === 'POST' && path === '/api/bots/b1/update' ? ok({ success: true, opId: 'u1' })
+        : path === '/api/bots' ? ok(listBody([bot(over)])) : refused(404, { success: false, error: 'Bot not found' })),
+    });
+    const session = new Session(fakeClient(sc), () => AT);
+    await session.refresh();
+    const view = render(createElement(App, { machine: 'box1', session, onHandOff: vi.fn(), now: () => AT }));
+    await tick();
+    for (const k of ['\r', 'u']) {
+      view.stdin.write(k);
+      await tick();
+    }
+    const flat = (view.lastFrame() ?? '').split('\n').map((l) => l.replace(/^\| ?|\s*\|$/g, '')).join(' ').replace(/\s+/g, ' ');
+    view.unmount();
+    session.stop();
+    return { flat, posts: sc.requests.filter((r) => r.method === 'POST').map((r) => r.path) };
+  };
+  const held = { state: 'unknown' };
+
+  it('U asks on a running bot with changes it may still hold, and says whether the new version is started', async () => {
+    for (const [state, note] of [
+      ['maintenance', 'The bot stays online while the new version is built, then goes offline while it starts.'],
+      ['off', 'The new version is built; the bot is not started.'],
+    ]) {
+      const { flat, posts } = await pressU({ maintenance: { state, settled: false, held } });
+      expect(flat).toContain(`Update mybot? ${note} The manager can't confirm the bot saved the changes it holds.`);
+      expect(posts).toEqual([]);
+    }
+  });
+
+  it('U sends the Update without a question for a bot that does not run, whatever it is owed', async () => {
     const owed = { op: 'restart', ended: true, wasRunning: true, startedAt: ENDED };
-    const runs = 'The bot stays online while the new version is built, then goes offline while it starts.';
-    const down = 'The new version is built; the bot is not started.';
-    expect(asks({})).toEqual(['Update mybot?', '', runs]);
-    const either = "The new version is built first. If the bot runs, it stays online meanwhile, then goes offline while the new version starts. If only other containers of it run, the bot is not started.";
-    expect(asks({ status: 'error', containersLive: ['app'] })[2]).toBe(either);
-    expect(asks({ status: 'error', containersLive: ['redis'] })[2]).toBe(either);
-    expect(asks({ status: 'starting', containersLive: ['app'] })[2]).toBe(either);
-    expect(asks({ status: 'error', containersLive: ['redis'], lane: owed })[2]).toBe('The new version is built, then the bot is started.');
-    expect(asks({ status: 'error', containersLive: ['redis'], maintenance: { state: 'off', settled: true } })[2]).toBe(down);
-    expect(asks({ status: 'stopped' })[2]).toBe(down);
-    expect(asks({ status: 'error', lane: owed })[2]).toBe('The new version is built, then the bot is started.');
-    expect(asks({ status: 'stopped', lane: owed, maintenance: { state: 'off', settled: true } })[2]).toBe(down);
-    expect(asks({ status: 'stopped', lane: { op: 'delete', wasRunning: true, startedAt: ENDED } })[2]).toBe(down);
+    for (const over of [
+      { status: 'stopped', maintenance: { state: 'off', settled: true, held } },
+      { status: 'error', lane: owed, maintenance: { state: 'maintenance', settled: true, held } },
+      { status: 'error', containersLive: ['app'], maintenance: { state: 'maintenance', settled: true, held } },
+      { status: 'stopped', maintenance: { state: 'maintenance', settled: true, held } },
+    ]) {
+      const { flat, posts } = await pressU(over);
+      expect(posts).toEqual(['/api/bots/b1/update']);
+      expect(flat).not.toContain('Update mybot?');
+    }
   });
 
   it('the Apply question has an empty line between the question and what happens', () => {

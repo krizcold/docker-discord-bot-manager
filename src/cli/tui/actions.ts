@@ -20,7 +20,7 @@ export type ActionRow =
   | { kind: 'cancel'; label: string; mode: string; phase: string; machine: string; file: string; noAddress?: boolean }
   | { kind: 'runagain'; label: string; machine: string }
   | { kind: 'takeover'; label: string }
-  | { kind: 'keep'; label: string; machine: string }
+  | { kind: 'keep'; label: string }
   | { kind: 'rejoin'; label: string; machine: string; recorded: boolean }
   | { kind: 'stale'; label: string; host: string; port: string; running: boolean }
   | { kind: 'receive'; label: string; safetyDump: string | null; takeBack?: string; unfinished?: boolean }
@@ -54,7 +54,7 @@ export function actionRows(layout: DbLayout, reads: ActionReads, bot?: Bot): Act
   const kept = bot ? keptRows(bot) : [];
   if (layout === 'copy') return [...held, ...copyRows(reads, bot), ...copySwitchRows(reads), ...kept];
   if (layout !== 'main') return [...held, ...kept];
-  return [...held, ...mainRows(reads), ...mainSwitchRows(reads, bot), ...kept];
+  return [...held, ...mainRows(reads), ...mainSwitchRows(reads, bot), ...keepRows(bot), ...kept];
 }
 
 // The kept data's rows: the open record's Run it again, Put back and Keep it, each set's Put back and
@@ -135,8 +135,6 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
     rows.push({ kind: 'moveout', label: 'Make a backup for a move' });
     rows.push({ kind: 'push', label: 'Push the main' });
   }
-  // Keep this machine as the main while two mains are recorded.
-  if (db.mainConflict) rows.push({ kind: 'keep', label: 'Keep this machine as the main', machine: db.mainConflict.machine || 'the other machine' });
   // Rejoin as a copy of a recorded main: with its address on record no code is asked.
   const pushed = db.handover?.mode === 'push';
   const stoppedHandover = !!db.handover && db.handover.mode === 'stream' && db.handover.phase === 'stopped';
@@ -154,6 +152,9 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
   }
   return rows;
 }
+
+// Every main, from the bot's own record, so also when the switch read failed; the manager asks or refuses at the press.
+const keepRows = (bot: Bot | undefined): ActionRow[] => (bot?.fleetDb ? [{ kind: 'keep', label: 'Keep this machine as the main' }] : []);
 
 function mainRows(reads: ActionReads): ActionRow[] {
   const rows: ActionRow[] = [];
@@ -555,11 +556,6 @@ export const takeOverQuestion = (start: boolean) => [
   'Make this copy the main database?',
   'The manager checks the old main first; if it handed over to this copy, nothing is lost.',
   `[${start ? 'x' : ' '}] Start the bot here when done (Space changes it)`,
-];
-
-export const keepQuestion = (machine: string) => [
-  'Make this machine the main?',
-  `Its generation is raised above ${machine}'s; ${machine}'s manager blocks its bot's login when it next reads this machine (it checks every 5 minutes while it can reach it).`,
 ];
 
 // receiveFleet: the variant of a push that did not finish names the dump it keeps.

@@ -448,7 +448,7 @@ describe('m4 badge lines on the bot screen', () => {
     await v.until('Name mybot');
     for (const t of [
       'DB backup failed No backup for 3 hours.', 'DB test restore failed The test restore failed.', '! DB restore failed The restore failed',
-      '! Database fenced The fence on smdb-db-b1 could not be lifted.', '! Replaced by yundera yundera replaced this database as the main (generation 4). Rejoin this machine as a copy.',
+      '! Database fenced The fence on smdb-db-b1 could not be lifted.', '! Replaced by yundera yundera replaced this database as the main (generation 4). Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.',
       '! Push not finished A push replaced this database on or before 2026-11-13 22:15 UTC and did not finish',
       'Off Off since 2026-11-14 09:00 Europe/Madrid. Choose Running in State to start it.',
       '! Off, but running The state is Off, but the bot is running.', '! Migration waiting The migration waits for you.',

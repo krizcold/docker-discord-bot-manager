@@ -26,7 +26,7 @@ vi.mock('../../src/instance/fleetSwitch', async (o) => {
     handOverMain: (_id: string, _s: string, _c: boolean, admit: () => void) => lane(admit),
     cancelMove: () => lane(() => undefined),
     takeOver: (_id: string, o: unknown, admit: () => void) => { r.takeOpts.push(o); return lane(admit); },
-    keepMain: () => lane(() => undefined),
+    keepMain: (_id: string, _c: boolean, _read: string) => lane(() => undefined),
     streamingCopies: async () => [{ slot: 'slot_c', machine: 'copy.example', streaming: true }],
   };
 });
@@ -77,7 +77,9 @@ describe('W1: the synchronous shapes and statuses', () => {
   });
   it('a refusal before the admit is its status with the text; a question carries needsConfirm', async () => {
     r.lane = async () => ({ success: false, status: 409, text: 'refused here' });
-    expect(await call('post', '/:id/fleet-keep-main')).toEqual({ status: 409, body: { success: false, error: 'refused here' } });
+    expect(await call('post', '/:id/fleet-receive')).toEqual({ status: 409, body: { success: false, error: 'refused here' } });
+    // The recorded hand-over refuses Keep before its lane is asked.
+    expect(await call('post', '/:id/fleet-keep-main')).toEqual({ status: 409, body: { success: false, error: 'This machine was not kept as the main and nothing was changed: a hand-over to copy.example is recorded. Cancel the hand-over ends it; when copy.example took over, Cancel is refused and this machine rejoins copy.example as a copy; then press Keep this machine as the main.' } });
     r.lane = async () => ({ success: false, status: 409, needsConfirm: true, text: 'Take over now?' });
     expect(await call('post', '/:id/fleet-takeover')).toEqual({ status: 409, body: { success: false, error: 'Take over now?', needsConfirm: true } });
   });

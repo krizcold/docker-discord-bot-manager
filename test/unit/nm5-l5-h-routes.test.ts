@@ -25,7 +25,7 @@ vi.mock('../../src/instance/fleetSwitch', async (o) => {
     handOverMain: (_id: string, slot: string, c: boolean, admit: () => void) => { r.calls.push(['handover', slot, c]); return r.lane!(admit); },
     cancelMove: (_id: string, c: boolean, read: string) => { r.calls.push(read ? ['cancel', c, read] : ['cancel', c]); return r.lane!(() => undefined); },
     takeOver: (_id: string, o: unknown, admit: () => void) => { r.calls.push(['takeover', o]); return r.lane!(admit); },
-    keepMain: () => { r.calls.push(['keep']); return r.lane!(() => undefined); },
+    keepMain: (_id: string, c: boolean, read: string) => { r.calls.push(read ? ['keep', c, read] : ['keep', c]); return r.lane!(() => undefined); },
     rejoinComposed: () => ({ success: true, rejoined: true }),
   };
 });
@@ -154,6 +154,8 @@ describe('H5: each lane route passes its op name and its confirm', () => {
     await call('post', '/:id/fleet-push', { moveCode: 'm', confirm: 1 });
     await call('post', '/:id/fleet-move-out', { confirm: true });
     await call('post', '/:id/fleet-move-out', { confirm: 'true' });
+    await call('post', '/:id/fleet-keep-main', { confirm: true, confirmRead: 'the question' });
+    await call('post', '/:id/fleet-keep-main', { confirm: 'true', confirmRead: ['the question'] });
     expect(r.calls).toEqual([
       ['handover', 's1', true], ['handover', 's1', false],
       ['cancel', true], ['cancel', true, 'below'], ['cancel', true], ['cancel', false], ['cancel', false],
@@ -161,6 +163,7 @@ describe('H5: each lane route passes its op name and its confirm', () => {
       ['takeover', { confirm: true, start: false, confirmUnchecked: false }],
       ['push', 'm', true], ['push', 'm', false],
       ['moveout', true], ['moveout', false],
+      ['keep', true, 'the question'], ['keep', false],
     ]);
   });
   it('an error in the route answers 500 with its text', async () => {

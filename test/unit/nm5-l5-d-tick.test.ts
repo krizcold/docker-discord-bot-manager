@@ -116,7 +116,13 @@ describe('N-b: the switch notice log line', () => {
 describe('O11 Keep this machine as the main', () => {
   const CONFLICT = { machine: 'b.example', host: 'b.example', port: 5440, generation: 3, at: 'x', cert: COPY_PEM };
   const conflict = (c: Record<string, unknown>, inst: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => withDb({ mainConflict: c, ...extra }, inst);
-  const tail = ". The manager can't confirm when b.example's manager reads this generation: it checks every 5 minutes while it can reach this machine, then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rejoin b.example as a copy in its manager afterwards; that keeps a dump of its database first.";
+  const tail = " The manager can't confirm when b.example's manager reads this generation: it checks every 5 minutes while it can reach this machine, then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. To make b.example a copy of this database, press Rejoin as a copy in its manager, which keeps a dump of its database first. When that is refused because of the timelines of the two databases, decommission the database there, which also dumps it first, and add a live copy with this machine's join code.";
+  /** The press, which asks, then the yes with the question it answers. */
+  const keep = async () => {
+    const q = await keepMain('a');
+    expect(q, q.text).toMatchObject({ success: false, needsConfirm: true });
+    return keepMain('a', true, q.confirmRead);
+  };
   it('an unknown bot: Bot not found', async () => {
     expect(await keepMain('nobody')).toMatchObject({ success: false, text: 'Bot not found' });
   });
@@ -129,53 +135,66 @@ describe('O11 Keep this machine as the main', () => {
     const { cert: _c, ...noCert } = CONFLICT;
     conflict(noCert);
     h.peer = writable(5);
-    const r = await keepMain('a');
+    const r = await keep();
     expect(r.success).toBe(true);
-    expect(h.events.filter(e => e.startsWith('probe:'))).toEqual([]);
+    expect(h.events.filter(e => e === 'probe:b.example')).toEqual([]);
     expect(stored('a').fleetDb.replacedBy).toBeUndefined();
   });
   it('a peer below the recorded conflict: raised above the conflict, not above the peer', async () => {
     conflict(CONFLICT);
     h.peer = writable(2);
-    expect((await keepMain('a')).text).toBe(`This machine is the main now (generation 4); the bot's state here is Maintenance, so its login stays blocked until you choose Running${tail}`);
+    fake.dbs['a-pg'].addresses = [];
+    expect((await keep()).text).toBe(`This database holds generation 4 now; the bot's state here is Maintenance, so its login stays blocked until you choose Running.${tail}`);
   });
   it.each([
-    ['an unsettled Running', rec('running', { settled: false }), 'Running'],
-    ['Off', rec('off'), 'Off'],
-  ])('the state %s is named in the reply', async (_n, m, name) => {
+    ['an unsettled Running', rec('running', { settled: false }), ". The bot's change to Running is not confirmed yet, so this leaves its login as it is, and the manager can't confirm whether that login is open. Choose Running to open it.", ''],
+    ['Off', rec('off'), "; the bot's state here is Off, so its login stays blocked until you choose Running.", ' The manager could not check everything: the switch notices could not be read (the bot is Off here). What it could not read can hold a higher generation.'],
+  ])('the state %s is named in the reply', async (_n, m, login, unread) => {
     conflict(CONFLICT, { maintenance: m });
-    expect((await keepMain('a')).text).toBe(`This machine is the main now (generation 4); the bot's state here is ${name}, so its login stays blocked until you choose Running${tail}`);
+    fake.dbs['a-pg'].addresses = [];
+    expect((await keep()).text).toBe(`This database holds generation 4 now${login}${tail}${unread}`);
   });
-  it('replaced again at the generation already recorded: its Off state, message and date are kept, no new log line', async () => {
-    const prior = { machine: 'b.example', host: 'b.example', port: 5440, generation: 5, own: 3, since: null, at: '2026-10-20T08:00:00.000Z', off: { state: 'held', askedAt: 1, at: 'y' }, dm: { key: 'a:replaced:5', state: 'posted', place: 'dm', triedAt: 1 } };
-    conflict(CONFLICT, {}, { replacedBy: prior });
-    h.peer = writable(5);
-    const s = seen();
-    await keepMain('a');
-    s.restore();
-    const r = stored('a').fleetDb.replacedBy;
-    expect(r.off).toEqual(prior.off);
-    expect(r.dm).toEqual(prior.dm);
-    expect(r.at).toBe(prior.at);
-    expect(s.warn.filter(l => l.includes('replaced as the main'))).toEqual([]);
-    expect(h.notified).toEqual([]);
-  });
-  it('replaced at a new generation: the old Off state and message are dropped, the log line written, the owner told', async () => {
+  it('a recorded replacement beside a peer at a new generation: Keep names both numbers, and leaves the record, its Off state and its message', async () => {
     const prior = { machine: 'b.example', host: 'b.example', port: 5440, generation: 4, own: 3, since: null, at: '2026-10-20T08:00:00.000Z', off: { state: 'held', askedAt: 1, at: 'y' }, dm: { key: 'a:replaced:4', state: 'posted', place: 'dm', triedAt: 1 } };
     conflict(CONFLICT, {}, { replacedBy: prior });
     h.peer = writable(5);
     const s = seen();
-    await keepMain('a');
+    const q = await keepMain('a');
     s.restore();
-    const r = stored('a').fleetDb.replacedBy;
-    expect(r.off).toBeUndefined();
-    expect(r.dm.key).toBe('a:replaced:5');
-    expect(h.notified).toHaveLength(1);
-    expect(s.warn).toContain("[Switch] A: replaced as the main by b.example (generation 5); the bot's database login is blocked");
+    expect(q).toMatchObject({ success: false, needsConfirm: true });
+    expect(q.text).toContain('b.example (b.example:5440) accepts writes with generation 5. It was recorded here on 2026-10-20 08:00 UTC as the main that replaced this database, with generation 4.');
+    expect(stored('a').fleetDb.replacedBy).toEqual(prior);
+    expect(s.warn).toEqual([]);
+    expect(h.notified).toEqual([]);
   });
 });
 
 describe('N11: the replaced log line', () => {
+  const prior = (generation: number) => ({ machine: 'copy.example', host: 'copy.example', port: 5434, generation, own: 3, since: null, at: '2026-10-20T08:00:00.000Z', off: { state: 'held', askedAt: 1, at: 'y' }, dm: { key: `a:replaced:${generation}`, state: 'posted', place: 'dm', triedAt: 1 } });
+  /** An older replacement that is on record when the check marks this one: it is written while the check waits for the peer's answer. */
+  const checkOver = async (p: ReturnType<typeof prior>) => {
+    h.peer = () => { editRegistry(a => { a.fleetDb.replacedBy ??= p; }); return writable(5)(); };
+    const s = seen();
+    await switchTick(now);
+    s.restore();
+    return { s, r: stored('a').fleetDb.replacedBy };
+  };
+  it('replaced again at the generation already recorded: its message and date are kept, no new log line', async () => {
+    const p = prior(5);
+    const { s, r } = await checkOver(p);
+    expect(r.dm).toEqual(p.dm);
+    expect(r.at).toBe(p.at);
+    expect(r.off.askedAt).toBe(1);
+    expect(s.warn.filter(l => l.includes('replaced as the main'))).toEqual([]);
+    expect(h.notified).toEqual([]);
+  });
+  it('replaced at a new generation: the old Off state and message are dropped, the log line written, the owner told', async () => {
+    const { s, r } = await checkOver(prior(4));
+    expect(r.off?.askedAt).not.toBe(1);
+    expect(r.dm.key).toBe('a:replaced:5');
+    expect(h.notified).toHaveLength(1);
+    expect(s.warn).toContain("[Switch] A: replaced as the main by copy.example (generation 5); the bot's database login is blocked");
+  });
   it('the login blocked', async () => {
     h.peer = writable(4);
     const s = seen();

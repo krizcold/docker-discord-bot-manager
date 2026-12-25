@@ -37,6 +37,9 @@ export interface Harness {
   adopt: { success: boolean; error?: string; alone?: boolean; flipped?: boolean } | null;
   reseed: { success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string };
   hook: (action: string, body: unknown) => { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown };
+  /** GET switch-notice: the newest switch notice as the bot's managed route answers it. Counted in noticeReads, not in hookCalls. */
+  notice: () => { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown };
+  noticeReads: number;
   dump: { success: boolean; file?: string; error?: string };
   /** fleetBackup.readArchiveCounts: what the count of an uploaded file answers. */
   archiveCounts: { ok: true; counts: Record<string, number> } | { ok: false; error: string };
@@ -74,7 +77,7 @@ export function freshHarness(): Harness {
     copyFacts: { ok: true, facts: { inRecovery: true, streaming: false, systemId: '7001', timeline: 1, lsn: 1n } },
     owedCopy: null,
     adopt: null, reseed: { success: true, started: true },
-    hook: () => ({ ok: true, status: 200 }), dump: { success: true, file: 'pre-x-2026-10-28T12-00-00-000Z.dump' },
+    hook: () => ({ ok: true, status: 200 }), notice: () => ({ ok: true, status: 200, body: { success: true, notice: null } }), noticeReads: 0, dump: { success: true, file: 'pre-x-2026-10-28T12-00-00-000Z.dump' },
     archiveCounts: { ok: true, counts: { 'public.t': 2, 'smdb_data.meta': 1 } },
     notified: [], hookCalls: [], reseedCalls: [], adoptCalls: [], failSwitchWrite: null, failTakeoverWrite: null, endSessions: { ok: true }, onOrder: null,
     notifyOutcome: { dm: 'sent', posted: true, place: 'dm' },
@@ -248,7 +251,8 @@ export function appHookMock(real: typeof import('../../src/instance/appHookClien
   return {
     ...real,
     capabilityRefusal: () => null,
-    callAppHook: async (_inst: unknown, action: string, _m: string, body: unknown) => {
+    callAppHook: async (_inst: unknown, action: string, method: string, body: unknown) => {
+      if (action === 'switch-notice' && method === 'GET') { h.noticeReads += 1; h.events.push('notice-read'); return h.notice(); }
       h.hookCalls.push({ action, body });
       h.events.push(`hook:${action}`);
       return h.hook(action, body);

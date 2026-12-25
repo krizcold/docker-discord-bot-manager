@@ -9,7 +9,7 @@ import {
   ActionRow, actionRows, boundOutcome, SeedCancelAnswer, boundReadFailure, DISABLE_QUESTION, disableOutcome, dropOutcome, dropQuestion, EnableForm, enableOutcome,
   SEED_CHANGED_TEXT, SEED_ROUNDS, seedCancelOutcome, addQuestion, CHECKING_REFUSAL, CHECKING_TEXT, CopyAnswer, JoinForm, joinOutcome, joinQuestion,
   NO_SEED_TEXT, PROVISION_ROUNDS, provisionOutcome, provisionQuestion, removeOutcome, removeQuestion, RESEED_QUESTION, reseedOutcome, retireOutcome,
-  handOverQuestion, keepQuestion, LANE_LIMIT_MS, LANE_NOT_CONFIRMED, RUN_AGAIN_LIMIT_MS, LaneOp, laneOutcome, rejoinOutcome, rejoinQuestion, STALE_QUESTION, STALE_RUNNING,
+  handOverQuestion, LANE_LIMIT_MS, LANE_NOT_CONFIRMED, RUN_AGAIN_LIMIT_MS, LaneOp, laneOutcome, rejoinOutcome, rejoinQuestion, STALE_QUESTION, STALE_RUNNING,
   STALE_TIP, staleOutcome, takeOverQuestion, workingText, MOVE_CODE_SHOWN_TEXT, MOVE_OUT_QUESTION, moveCodeReadyText, newCodeQuestion, PUSH_LIMIT_MS,
   pushQuestion, receiveQuestion, joinedFirst, cancelQuestion, stopReceiveQuestion, LoginAnswer, removeLoginOutcome, RENEW_QUESTION, renewNoCodeText,
   renewOutcome,
@@ -861,7 +861,7 @@ export class DatabaseScreen {
       return;
     }
     if (row.kind === 'keep') {
-      this.ask(keepQuestion(row.machine), 'Y Keep', () => this.lane('keep', 'POST', 'fleet-keep-main', undefined, false, 'Keeping this machine as the main.'));
+      this.lane('keep', 'POST', 'fleet-keep-main', undefined, false, 'Keeping this machine as the main.');
       return;
     }
     if (row.kind === 'rejoin') {

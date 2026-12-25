@@ -6,7 +6,7 @@ import { noAnswer, ok, refused, Reply } from './m2-fake';
 import { mainBot, replicationOn, switchBody } from './m4-fake';
 import {
   CANCEL_FILE_Q, CANCEL_PROOF_Q, CANCEL_PUSH_Q, CANCEL_STREAM_Q, CANCELLED_HANDOVER, CANCELLED_MOVE, CATCH_UP_FAILED, copyOf, copyRecorded, HANDED_OVER,
-  HELD_QUESTION, KEPT, LANE_BUSY, laneAccepted, laneDone, laneQuestion, laneRefused, NO_SECOND_MAIN, NOT_STREAMING, switchFrame, TOOK_OVER_ALREADY,
+  HELD_QUESTION, KEEP_REFUSED, KEPT, LANE_BUSY, laneAccepted, laneAsks, laneDone, laneQuestion, laneRefused, NOT_STREAMING, switchFrame, TOOK_OVER_ALREADY,
   UNCHECKED_Q,
 } from './m5-fake';
 import {
@@ -149,6 +149,7 @@ describe('m5 laneCall', () => {
 });
 
 describe('m5 the Move rows', () => {
+  const KEEP_ROW = { kind: 'keep' as const, label: 'Keep this machine as the main' };
   const sw = (over: Record<string, unknown> = {}) => ({ ok: true as const, value: { lines: [], copies: [], ...over } });
   const repl = { ok: true as const, value: (replicationOn().body as { replication: never }) };
   // Part 5's Receive, Stop receiving, new move code, backup for a move and Push rows are m5-move's.
@@ -166,38 +167,38 @@ describe('m5 the Move rows', () => {
   });
 
   it('offers Cancel, Keep and the rejoins by the records (:3609 to :3634)', () => {
-    expect(labels({})).toEqual(['Rejoin as a copy (join code)']);
-    expect(labels({ replication: null })).toEqual([]);
-    expect(labels({ handover: { mode: 'stream', phase: 'waiting', machine: 'yundera' } })).toEqual(['Cancel the hand-over', 'Rejoin as a copy (join code)']);
-    expect(labels({ handover: { mode: 'file', phase: 'waiting' } })).toEqual(['Cancel the move', 'Rejoin as a copy (join code)']);
-    expect(labels({ handover: { mode: 'push', phase: 'waiting', machine: 'yundera' } })).toEqual(['Cancel the move', 'Rejoin as a copy']);
+    expect(labels({})).toEqual(['Rejoin as a copy (join code)', KEEP_ROW.label]);
+    expect(labels({ replication: null })).toEqual([KEEP_ROW.label]);
+    expect(labels({ handover: { mode: 'stream', phase: 'waiting', machine: 'yundera' } })).toEqual(['Cancel the hand-over', 'Rejoin as a copy (join code)', KEEP_ROW.label]);
+    expect(labels({ handover: { mode: 'file', phase: 'waiting' } })).toEqual(['Cancel the move', 'Rejoin as a copy (join code)', KEEP_ROW.label]);
+    expect(labels({ handover: { mode: 'push', phase: 'waiting', machine: 'yundera' } })).toEqual(['Cancel the move', 'Rejoin as a copy', KEEP_ROW.label]);
     const pushed = (hasCode?: boolean) => part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ handover: { mode: 'push', phase: 'pushing', machine: 'yundera', host: 'y.example.net', ...(hasCode === undefined ? {} : { hasCode }) } }) as Bot)).find((r) => r.kind === 'rejoin');
     expect(pushed(false)).toMatchObject({ recorded: false });
     expect(pushed(true)).toEqual({ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true });
     expect(pushed()).toMatchObject({ recorded: false });
     const stopped = actionRows('main', { switch: sw() as never }, mainLaneBot({ handover: { mode: 'stream', phase: 'stopped', machine: 'yundera', host: 'y.example.net' } }) as Bot);
-    expect(stopped.map((r) => r.label)).toEqual(['Cancel the hand-over', 'Rejoin as a copy']);
+    expect(stopped.map((r) => r.label)).toEqual(['Cancel the hand-over', 'Rejoin as a copy', KEEP_ROW.label]);
     expect(stopped[1]).toEqual({ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true });
     const noHost = actionRows('main', { switch: sw() as never }, mainLaneBot({ handover: { mode: 'stream', phase: 'stopped', machine: 'yundera' } }) as Bot);
     expect(noHost[1]).toEqual({ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: false });
     const conflict = part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ mainConflict: { machine: 'yundera' } }) as Bot));
     expect(conflict).toEqual([
-      { kind: 'keep', label: 'Keep this machine as the main', machine: 'yundera' },
       { kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: false },
+      KEEP_ROW,
     ]);
     const replaced = part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } }) as Bot));
-    expect(replaced).toEqual([{ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true }]);
+    expect(replaced).toEqual([{ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true }, KEEP_ROW]);
     expect(part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ replacedBy: {} }) as Bot))[0]).toMatchObject({ machine: 'the main' });
     const stale = part4(actionRows('main', { switch: sw() as never }, mainLaneBot({}, { status: 'running' }) as Bot));
-    expect(stale).toEqual([{ kind: 'stale', label: 'Rejoin as a copy (join code)', host: 'db.example.net', port: '15432', running: true }]);
+    expect(stale).toEqual([{ kind: 'stale', label: 'Rejoin as a copy (join code)', host: 'db.example.net', port: '15432', running: true }, KEEP_ROW]);
   });
 
-  it('a failed, unanswered or missing switch read offers no Move row', () => {
+  it('a failed, unanswered or missing switch read offers no Move row but Keep', () => {
     const fdb = { handover: { mode: 'stream', phase: 'stopped', machine: 'yundera', host: 'y' }, mainConflict: { machine: 'yundera' } };
-    expect(labels(fdb, { ok: false, text: 'Bot not found' })).toEqual([]);
-    expect(labels(fdb, { ok: null, text: 'the manager did not answer within 15 s' })).toEqual([]);
-    expect(actionRows('main', { replication: repl }, mainLaneBot(fdb) as Bot).map((r) => r.label)).toEqual(['New join code', 'Disable replication']);
-    expect(actionRows('main', { replication: repl }, mainBot() as Bot).map((r) => r.label)).toEqual(['New join code', 'Disable replication']);
+    expect(labels(fdb, { ok: false, text: 'Bot not found' })).toEqual([KEEP_ROW.label]);
+    expect(labels(fdb, { ok: null, text: 'the manager did not answer within 15 s' })).toEqual([KEEP_ROW.label]);
+    expect(actionRows('main', { replication: repl }, mainLaneBot(fdb) as Bot).map((r) => r.label)).toEqual(['New join code', 'Disable replication', KEEP_ROW.label]);
+    expect(actionRows('main', { replication: repl }, mainBot() as Bot).map((r) => r.label)).toEqual(['New join code', 'Disable replication', KEEP_ROW.label]);
   });
 
   it('the copy layout offers Take over from a switch read (:3596) or a promoted copy (:3207), once', () => {
@@ -461,32 +462,28 @@ describe('m5 Cancel the hand-over or the move', () => {
 });
 
 describe('m5 Keep this machine as the main', () => {
-  it('the dialog, Y once, done in the request; a refusal; another key', async () => {
-    let next: Reply = laneDone(KEPT);
-    const f = mainRoutes({ bot: mainLaneBot({ mainConflict: { machine: 'yundera' } }) }).on('POST', KEEP, () => next);
+  it("the manager's question, Y once, done in the request; a refusal; another key", async () => {
+    const QUESTION = 'Make this machine the main of mybot? This database has generation 5. The manager found no other main. Confirm to raise this database to generation 6.';
+    const answers: Reply[] = [laneAsks(QUESTION), laneAsks(QUESTION), laneDone(KEPT), laneRefused(KEEP_REFUSED), noAnswer()];
+    const f = mainRoutes({ bot: mainLaneBot({ mainConflict: { machine: 'yundera' } }) }).on('POST', KEEP, () => answers.shift()!);
     const v = await toDb(f);
     await take(v, 'Keep this machine as the main');
-    await v.until("Make this machine the main? Its generation is raised above yundera's; yundera's manager blocks its bot's login when it next reads this machine (it checks every 5 minutes while it can reach it).");
+    await v.until(QUESTION);
+    await v.until('Y Confirm');
     await v.press('x');
-    await v.until('Cancelled: nothing was sent.');
-    expect(calls(f, 'POST', KEEP)).toEqual([]);
+    await v.until('Cancelled: nothing was changed.');
+    expect(calls(f, 'POST', KEEP).map((c) => c.body)).toEqual([undefined]);
     await take(v, 'Keep this machine as the main');
-    await v.until('Y Keep');
+    await v.until('Y Confirm');
     await v.press('y', 'y');
     await v.until(KEPT);
-    expect(calls(f, 'POST', KEEP)).toEqual([{ method: 'POST', path: KEEP, body: undefined }]);
+    expect(calls(f, 'POST', KEEP).map((c) => c.body)).toEqual([undefined, undefined, { confirm: true, confirmRead: QUESTION }]);
     expect(v.session.notice).toBe(`mybot: ${KEPT}`);
-    next = laneRefused(NO_SECOND_MAIN);
     await take(v, 'Keep this machine as the main');
-    await v.until('Y Keep');
-    await v.press('y');
-    await v.until(NO_SECOND_MAIN);
-    next = noAnswer();
+    await v.until(KEEP_REFUSED);
     await take(v, 'Keep this machine as the main');
-    await v.until('Y Keep');
-    await v.press('y');
     await v.until('the keep may still be running');
-    expect(calls(f, 'POST', KEEP)).toHaveLength(3);
+    expect(calls(f, 'POST', KEEP)).toHaveLength(5);
   });
 });
 
@@ -495,13 +492,13 @@ describe('m5 a failed switch read', () => {
     let sw: Reply = noAnswer();
     const f = mainRoutes({ bot: mainLaneBot({ mainConflict: undefined }), switch: () => sw });
     const v = await toDb(f, { db: { everyMs: 200 } });
-    await v.until('the move controls are not shown');
-    expect(db(v).actionRows().map((r) => r.label)).toEqual(['New join code', 'Disable replication']);
+    await v.until('the move controls other than Keep this machine as the main are not shown');
+    expect(db(v).actionRows().map((r) => r.label)).toEqual(['New join code', 'Disable replication', 'Keep this machine as the main']);
     sw = switchBody({ generation: { error: 'connect ECONNREFUSED' }, copies: [copyOf('yundera')] });
     await v.until("Can't confirm this database's generation: connect ECONNREFUSED");
     await v.untilFn(() => db(v).actionRows().some((r) => r.kind === 'handover'));
     sw = { status: 404, ok: false, body: { success: false, error: 'Bot not found' } };
     await v.until('Could not read the move state (Bot not found); retrying.');
-    expect(db(v).actionRows().map((r) => r.label)).toEqual(['New join code', 'Disable replication']);
+    expect(db(v).actionRows().map((r) => r.label)).toEqual(['New join code', 'Disable replication', 'Keep this machine as the main']);
   });
 });

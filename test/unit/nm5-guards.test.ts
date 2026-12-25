@@ -113,8 +113,8 @@ const MAINT = { state: 'maintenance', message: '', orderedAt: '2026-10-30T00:00:
 const NOTICE = { file: 'old.dump', text: 'Restore of old.dump failed', at: '2026-10-30T09:00:00.000Z', doubt: true };
 const withMark = (mark: Record<string, unknown>, extra: Record<string, unknown> = {}) => seed({ fleetDb: { ...DB, ...mark }, maintenance: MAINT, ...extra });
 const R15H = 'This machine handed its main database to copy.example (a hand-over to copy.example), so its state cannot change until it rejoins as a copy or the move is cancelled; nothing was changed';
-const R15R = 'copy.example replaced this database as the main, so Running would start the bot on an old database. Rejoin this machine as a copy; nothing was changed';
-const SW_REPLACED = 'copy.example replaced this database as the main, so the bot does not start here; rejoin it as a copy';
+const R15R = 'copy.example replaced this database as the main, so Running would start the bot on an old database. Rejoin this machine as a copy, or press Keep this machine as the main; nothing was changed';
+const SW_REPLACED = 'copy.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main';
 const CONFLICT = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 4, at: '2026-10-30T10:00:00.000Z' };
 const PUSHBROKEN = { at: '2026-10-30T10:00:00.000Z', safetyDump: 'pre-receive-x.dump' };
 const SW_TWOMAINS = 'Two databases of this bot are mains with the same generation, so the bot does not start here; keep this machine as the main, or rejoin it as a copy';

@@ -236,7 +236,7 @@ describe('B: the restart into maintenance (M6)', () => {
     });
     await press('file');
     expect(m.events.filter(e => e.startsWith('stop:'))).toEqual([]);
-    closedBefore(/^The migration did not start: other.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, so the manager did not restart the bot into maintenance\./, 'postgres');
+    closedBefore(/^The migration did not start: other.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main, so the manager did not restart the bot into maintenance\./, 'postgres');
     expect(m.events).toContain('login-block');
     expect(m.login.canLogin).toBe(false);
   });

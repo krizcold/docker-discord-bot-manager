@@ -2283,10 +2283,16 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** POST /api/bots/:id/fleet-keep-main - Keep this machine as the main when two databases accept writes. */
+  /** POST /api/bots/:id/fleet-keep-main { confirm?, confirmRead? } - Keep this machine as the main: a press asks, the yes raises this database's generation. */
   router.post('/:id/fleet-keep-main', async (req: Request, res: Response) => {
     try {
-      await laneRoute(req, res, 'keep-main', () => fleetSwitch.keepMain(req.params.id));
+      const { confirm, confirmRead } = (req.body ?? {}) as { confirm?: unknown; confirmRead?: unknown };
+      const refused = fleetSwitch.keepRefusal(req.params.id);
+      if (refused) {
+        res.status(409).json({ success: false, error: refused });
+        return;
+      }
+      await laneRoute(req, res, 'keep-main', () => fleetSwitch.keepMain(req.params.id, confirm === true, typeof confirmRead === 'string' ? confirmRead : ''));
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

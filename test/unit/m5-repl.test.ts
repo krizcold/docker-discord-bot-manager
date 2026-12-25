@@ -8,7 +8,7 @@ import type { DatabaseOptions } from '../../src/cli/tui/database';
 import { Session } from '../../src/cli/tui/session';
 import { botList, fake, Fake, noAnswer, ok, refused, Reply } from './m2-fake';
 import {
-  backupsBody, backupStatus, connectionsBody, entry, failed500, mainBot, maintenanceBody, memoryBody, migrateBody, orphansBody, replicaBody,
+  backupsBody, backupStatus, connectionsBody, entry, failed500, hooksBot, mainBot, maintenanceBody, memoryBody, migrateBody, orphansBody, replicaBody,
   replicationOff, replicationOn, stateInfo, switchBody, T0,
 } from './m4-fake';
 import {
@@ -158,9 +158,17 @@ describe('m5 the Actions list on the Database screen', () => {
     await v.until('Replication');
     expect(flat(v.frame())).toContain('Database: mybot');
 
-    // With the switch read failing too, no Move row is offered (part 5's Receive and Push come from it).
-    const w = await toDb(routes({ replication: failed500('the database container is not running') }).on('GET', `${B}/fleet-switch`, failed500('the switch records could not be read')));
-    await w.until('Failed to load replication status');
+    // With the switch read failing too, a main has Keep this machine as the main and no other row (part 5's Receive and Push come from it).
+    const failing = () => routes({ replication: failed500('the database container is not running') }).on('GET', `${B}/fleet-switch`, failed500('the switch records could not be read'));
+    const m = await toDb(failing());
+    await m.until('Failed to load replication status');
+    await m.press('a');
+    await m.until('Actions: mybot');
+    expect(flat(m.frame())).toContain('> Keep this machine as the main');
+    expect(flat(m.frame())).not.toMatch(/Receive a main|Push the main|New join code/);
+
+    const w = await toDb(failing().on('GET', '/api/bots', botList([hooksBot()])));
+    await w.until('This bot keeps its data in JSON files.');
     await tick(100);
     expect(bars(w.frame())).not.toContain('A Actions');
     await w.press('a');

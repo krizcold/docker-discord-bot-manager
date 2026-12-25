@@ -188,9 +188,10 @@ export const TAKEN_OVER = "This machine is the main now (generation 5, 2026-11-1
 // :1002 raises the cap with the generation and has no such text.
 export const SHARD_CAP = "The copy is promoted, but its shard claims could not be capped: row-level security is forced on smdb_data.guild_shards, so Take over fails the same way until it is lifted. The generation was not raised, so bots may not choose this copy over the old main, and the bot's login to it stays blocked. The manager has no SQL console; on this machine, run docker exec -it smdb-replica-b1 psql -U dbm_work -d bot_b1 -c 'SET ROLE \"bot_b1\"; ALTER TABLE smdb_data.guild_shards NO FORCE ROW LEVEL SECURITY'. Then press Take over again.";
 
-// Keep main (keepMain, fleetSwitch.ts:1137): done in the request (:1180), and a refusal (:1142).
-export const KEPT = "This machine is the main now (generation 6), and the bot's login is open here again. The manager can't confirm when yundera's manager reads this generation: it checks every 5 minutes while it can reach this machine, then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rejoin yundera as a copy in its manager afterwards; that keeps a dump of its database first.";
-export const NO_SECOND_MAIN = 'No second main is recorded';
+// Keep this machine as the main (keepMain, keepRefusal): its question, the reply of the yes, and a refusal.
+export const KEPT = "This database holds generation 6 now, and the bot's login is open here.";
+export const KEEP_REFUSED = 'This machine was not kept as the main and nothing was changed: this database is waiting to receive a main from another machine. Stop receiving ends it; then press Keep this machine as the main.';
+export const laneAsks = (text: string) => refused(409, { success: false, error: text, needsConfirm: true, confirmRead: text });
 
 // Rejoin (POST fleet-reseed, bots.ts:2010). rejoinComposed (fleetSwitch.ts:1498 to :1507) answers reseedStalePrimary's
 // start (fleetReplica.ts:1602) or its refusals; :1502.

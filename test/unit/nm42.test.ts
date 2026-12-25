@@ -279,7 +279,9 @@ describe('NM42 row 3: the copy that took over reads the old main as higher', () 
     await switchTick(now);
     expect(stored('c').fleetDb.mainConflict).toBeDefined();
     expect(stored('c').fleetDb.replacedBy).toBeUndefined();
-    expect((await keepThisMain('c')).success).toBe(true);
+    const q = await keepThisMain('c');
+    expect(q).toMatchObject({ success: false, needsConfirm: true });
+    expect((await keepThisMain('c', true, q.confirmRead)).success).toBe(true);
     expect(fake.dbs['c-pg'].generation?.generation).toBe(6);
     await switchTick(now + 6 * 60_000);
     expect(stored('c').fleetDb.replacedBy).toBeUndefined();

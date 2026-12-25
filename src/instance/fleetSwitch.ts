@@ -24,7 +24,7 @@ import { machineLoginsTickRuns, managedDbPassword } from './fleetReplication';
 import { certFingerprint, decodeJoinCode, encodeJoinCode, formatBackendUrlList, JoinCode, lsnToBigInt, machineText, sqlLiteral } from '../config/joinCode';
 import { backupDir, DM_RETRY_MS, utcText } from './backupFiles';
 import {
-  BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveModeText,
+  BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveBesideConflict, moveModeText, RecordedMove, recordedMoves,
   parseGenRow, parseReceiveMark, parseRestoreState, raiseSql, RECEIVE_MARK_READ_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkVerdict, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, RestoreState, TAKEOVER_ROLE_RE,
   SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript, LIST_READS_ENSURE_SQL,
 } from './switchSql';
@@ -138,6 +138,8 @@ export function rowSecurityRefusal(stderr: string, copy: { container: string; db
 }
 
 const failText = (r: Guarded) => r.error || errorOf(r.stderr);
+/** psql stops a script at its first error with 3 (ON_ERROR_STOP) and docker exec with 125 to 127 when psql never ran; a null code without a timeout is a process that did not start. */
+const nothingCommitted = (r: Guarded) => r.code === 3 || (r.code !== null && r.code >= 125 && r.code <= 127) || (r.code === null && !r.timedOut);
 
 const HBA_REJECTS = 'pg_hba.conf rejects connection';
 
@@ -1501,9 +1503,7 @@ export async function runAgainMain(botId: string, confirm: boolean, admit: () =>
 
     const raised = await metaSql(t, db.db, raiseSql(machineNameOf(inst), target));
     if (!raised.ok) {
-      // psql stops a script at its first error with 3 (ON_ERROR_STOP) and docker exec with 125 to 127 when psql never ran; a null code without a timeout is a process that did not start.
-      const beforeCommit = raised.code === 3 || (raised.code !== null && raised.code >= 125 && raised.code <= 127) || (raised.code === null && !raised.timedOut);
-      if (beforeCommit) return await refuse(`Running the main here again was refused: this database's generation could not be raised to ${target} (${failText(raised)}), so the hand-over to ${c} stays recorded. ${END_AGAIN}`);
+      if (nothingCommitted(raised)) return await refuse(`Running the main here again was refused: this database's generation could not be raised to ${target} (${failText(raised)}), so the hand-over to ${c} stays recorded. ${END_AGAIN}`);
       pushedUp = true;
       return await refuse(`Running the main here again stopped: the manager can't confirm whether this database's generation was raised to ${target} (${failText(raised)}), so the hand-over to ${c} stays recorded. ${END_AGAIN}`);
     }
@@ -1586,7 +1586,10 @@ export async function takeOver(botId: string, opts: { confirm?: boolean; confirm
 export const handOver = (botId: string, slot: string, confirm = false) => runLane(botId, 'handover', admit => handOverMain(botId, slot, confirm, admit));
 export const cancelHandOver = (botId: string, confirm = false, confirmRead = '') => runLane(botId, 'handover', () => cancelMove(botId, confirm, confirmRead));
 export const takeOverMain = (botId: string, opts: { confirm?: boolean; confirmUnchecked?: boolean; start?: boolean; confirmRead?: string } = {}) => runLane(botId, 'takeover', admit => takeOver(botId, opts, admit));
-export const keepThisMain = (botId: string) => runLane(botId, 'keep-main', () => keepMain(botId));
+export async function keepThisMain(botId: string, confirm = false, confirmRead = ''): Promise<LaneOutcome> {
+  const refused = keepRefusal(botId);
+  return refused ? refusal(refused) : runLane(botId, 'keep-main', () => keepMain(botId, confirm, confirmRead));
+}
 export const runAgain = (botId: string, confirm = false, confirmDump = '') => runLane(botId, RUN_AGAIN_OP, admit => runAgainMain(botId, confirm, admit, confirmDump));
 
 const TK_PUSHED = "When this copy last received a change, the main still held the mark of a Receive, and its database had been replaced since that Receive (by a push or a restore) with no record that a push finished, so a take-over could run the bot on data no one checked; nothing was changed. If the main's machine still runs, its Database screen says what stands there: let the push finish, or restore the dump it names with the bot in Maintenance or Off. If that screen names no unfinished push and no receive, the mark was left over: start that database if it is stopped, and its manager removes the mark within a minute; then hand over from there. If that machine is gone, the machine that pushed keeps its own database until its push finishes or is cancelled: Cancel the push in its manager to keep that database as the main, then remove this copy and join that main. If no machine pushed, keep this copy, which may hold the bot's only database: when the manager cannot check the old main, Take over asks whether to take over anyway.";
@@ -2044,55 +2047,258 @@ export async function stepNotice(botId: string, now = Date.now()): Promise<Fleet
 
 // ─── O11 Keep this machine as the main ───
 
-export async function keepMain(botId: string): Promise<LaneOutcome> {
+const KEEP_REFUSED = 'this machine was not kept as the main';
+const KEEP = 'Keep this machine as the main';
+
+/** What the records alone refuse of Keep this machine as the main; null when it may read. */
+export function keepRefusal(botId: string): string | null {
+  const fault = containerManager.registryFault();
+  if (fault) return fault;
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return null;
   const db = inst.fleetDb;
-  const c = db?.mainConflict;
-  if (!db || !c) return refusal('No second main is recorded');
+  if (!db) return `This instance holds no main database, so there is nothing to keep as the main${inst.fleetDbReplica ? ': press Take over to make its live copy the main' : ''}${NOTHING}`;
+  if (db.retiringAt) return `${containerManager.unfinishedRetireRefusal(db.retiringAt)}${NOTHING}`;
+  const move = recordedMoves(db)[0];
+  if (move && !moveBesideConflict(db)) return `${ucFirst(KEEP_REFUSED)} and nothing was changed: ${move.what}. ${ucFirst(move.ends)}; then press ${KEEP}.`;
   const notice = fleetBackup.shownRestoreNoticeFile(botId);
-  if (notice) return refusal(`A restore of ${notice} has not finished cleanly here (its notice is on the Database screen), so this machine was not kept as the main and nothing was changed. Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of ${c.machine}.`);
-  const fence = await switchAdmissionNotice(botId, 'this machine was not kept as the main', { skipNotice: true });
-  if (fence) return refusal(fence);
+  if (!notice) return null;
+  const main = db.replacedBy ?? db.mainConflict;
+  const ways = `${restoreRefused(db) ? 'Dismiss' : 'Restore a dump again or dismiss'} the notice first${main ? `, or rejoin this machine as a copy of ${main.machine}` : ''}.`;
+  return `A restore of ${notice} has not finished cleanly here (its notice is on the Database screen), so ${KEEP_REFUSED} and nothing was changed. ${ways}`;
+}
+
+/** Whether the records refuse a restore of a dump, so that a text does not name one as the way out. */
+const restoreRefused = (db: NonNullable<InstanceConfig['fleetDb']>) => !!(db.replacedBy || db.handover || db.receive);
+
+/** Why Keep would be refused on the records now, for a line that names it; null when a press asks. */
+function keepRefusedNow(inst: InstanceConfig): string | null {
+  const db = inst.fleetDb!;
+  if (db.retiringAt) return `${KEEP} is refused now. ${containerManager.unfinishedRetireRefusal(db.retiringAt)}.`;
+  const move = recordedMoves(db)[0];
+  if (move && !moveBesideConflict(db)) return `${KEEP} is refused now, because ${move.what}: ${move.ends}.`;
+  const notice = fleetBackup.shownRestoreNoticeFile(inst.id);
+  return notice && `${KEEP} is refused now, because a restore of ${notice} has not finished cleanly here: ${restoreRefused(db) ? '' : 'restore a dump again or '}dismiss its notice.`;
+}
+
+interface KeepDb {
+  machine: string; host: string; port: number; cert?: string;
+  /** How a sentence about a failed read names it. */
+  who: string;
+  record?: { at: string; generation: number; as: string };
+  /** The generation it answered with; null when it was not read, for the reason in `unread`. */
+  read: { main: boolean; generation: number } | null;
+  unread: string;
+}
+interface SwitchNotice { generation: number; machines: string[]; date: string }
+interface KeepFacts { own: GenRow | null; dbs: KeepDb[]; notice: SwitchNotice | null; unread: string[] }
+
+/** The newest switch notice, read by the bot, or why it was not read. */
+async function readSwitchNotice(inst: InstanceConfig): Promise<{ ok: true; notice: SwitchNotice | null } | { ok: false; cause: string }> {
+  const rec = maintenance.maintenanceOf(inst);
+  if (rec.state === 'off' && rec.settled) return { ok: false, cause: 'the bot is Off here' };
+  const app = await containerManager.appContainerRunning(inst.id);
+  if (app !== true) {
+    return { ok: false, cause: rec.state === 'off' ? 'the bot is Off here' : app === false ? 'the bot does not run here' : 'docker did not say whether the bot runs' };
+  }
+  const r = await callAppHook(inst, 'switch-notice', 'GET', undefined, SWITCH_TIMING.noticeMs);
+  if (!r.ok) return { ok: false, cause: r.error || 'no reason given' };
+  const n = (r.body as { notice?: unknown } | undefined)?.notice;
+  if (n === null) return { ok: true, notice: null };
+  const { generation, machines, date } = (n ?? {}) as { generation?: unknown; machines?: unknown; date?: unknown };
+  if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || !Array.isArray(machines) || !machines.length || !machines.every(m => typeof m === 'string')) {
+    return { ok: false, cause: 'the bot answered no notice the manager can read' };
+  }
+  return { ok: true, notice: { generation, machines: machines.map(machineText), date: typeof date === 'string' ? date : '' } };
+}
+
+/** Everything Keep's question and its target rest on; it writes nothing, blocks no login and sends no message. */
+async function keepRead(inst: InstanceConfig): Promise<{ ok: true; facts: KeepFacts } | { ok: false; error: string }> {
+  const db = inst.fleetDb!;
   const t = { container: db.containerName, user: db.user };
   const own = await ownGeneration(t, db.db);
-  if (!own.ok) return refusal(`The generation could not be raised (${own.error}); nothing was changed`);
-  const mine = own.row?.generation ?? 0;
-  let peerGen = c.generation;
-  if (c.cert) {
-    const probe = await probeTarget(inst, { host: c.host, port: c.port, cert: c.cert, machine: c.machine });
-    const p = probe.verdict;
-    if (p && p.kind === 'writable') {
-      const g = p.gen?.generation ?? 0;
-      if (g > mine) {
-        await markReplaced(inst, { machine: c.machine, host: c.host, port: c.port, generation: g, own: mine, since: p.gen?.since ?? null, cert: c.cert });
-        const blockError = containerManager.getBot(botId)?.fleetDb?.replacedBy?.blockError;
-        return refusal(blockError
-          ? `${c.machine} has a higher generation now, so it is the main; this database's login could not be blocked (${blockError}), and the manager tries again every 5 minutes. Rejoin this machine as a copy.`
-          : `${c.machine} has a higher generation now, so it is the main; this database's login is blocked. Rejoin this machine as a copy.`);
-      }
-      peerGen = Math.max(peerGen, g);
+  if (!own.ok) return own;
+  const notice = await readSwitchNotice(inst);
+  const dbs: KeepDb[] = [];
+  const add = (d: Pick<KeepDb, 'machine' | 'host' | 'port' | 'cert' | 'record'>, who = d.machine) => {
+    const known = dbs.find(k => fleetJoin.sameAddress(k, d));
+    if (!known) dbs.push({ ...d, who, read: null, unread: '' });
+    else if (!known.cert) known.cert = d.cert;
+  };
+  const recorded = (r: FleetDbReplaced | FleetDbConflict, as: string) => add({ machine: r.machine, host: r.host, port: r.port, cert: r.cert, record: { at: r.at, generation: r.generation, as } });
+  if (db.replacedBy) recorded(db.replacedBy, 'the main that replaced this database');
+  if (db.mainConflict) recorded(db.mainConflict, 'a second main');
+  const listErrors: string[] = [];
+  if (db.replication) {
+    const list = await readOwnPeers(inst);
+    if (list.ok) list.rows.forEach(p => add(p));
+    else listErrors.push(list.error);
+  }
+  const fm = db.formerMain;
+  if (fm) add({ machine: fm.machine, host: fm.host, port: fm.port }, `the old main ${fm.machine}`);
+  const nameless: string[] = [];
+  if (db.replication) {
+    const copies = await metaSql(t, db.db, COPIES_READ_SQL(copySlot(inst.id)));
+    if (copies.ok) nameless.push(...copyNames(lastLineOrEmpty(copies.stdout)).filter(name => !dbs.some(d => machineText(d.machine) === name)));
+    else listErrors.push(failText(copies));
+  }
+  const h = db.handover;
+  const receiver = h?.mode === 'push' && h.host && h.port ? { host: h.host, port: h.port } : null;
+  for (const d of dbs) {
+    if (receiver && fleetJoin.sameAddress(d, receiver)) {
+      d.unread = `${KEEP} does not read the machine of a recorded push`;
+      continue;
     }
+    const probe = await probeTarget(inst, d);
+    const p = probe.verdict;
+    if (p && (p.kind === 'writable' || p.kind === 'in-recovery')) d.read = { main: p.kind === 'writable', generation: p.gen?.generation ?? 0 };
+    else d.unread = peerUnchecked(d.who, probe);
   }
-  // K10: a Keep pressed again after a failed open finds this database above the conflict and skips the raise.
-  let target = mine;
-  if (mine <= peerGen) {
-    target = peerGen + 1;
-    const raised = await metaSql(t, db.db, raiseSql(machineNameOf(inst), target));
-    if (!raised.ok) return refusal(`The generation could not be raised (${failText(raised)}); nothing was changed`);
+  // The question's own sentence about the push names a receiver that has no record of its own.
+  const shown = dbs.filter(d => d.record || !receiver || !fleetJoin.sameAddress(d, receiver));
+  return { ok: true, facts: {
+    own: own.row, dbs: shown, notice: notice.ok ? notice.notice : null,
+    unread: [
+      ...(notice.ok ? [] : [`the switch notices could not be read (${notice.cause})`]),
+      ...shown.filter(d => !d.read && !d.record).map(d => d.unread),
+      ...[...new Set(listErrors)].map(e => `the list of this database's copies could not be read (${e})`),
+      ...nameless.map(name => `a copy on ${name} has no address this manager can read, so whether it took over is not known`),
+    ],
+  } };
+}
+
+/** The recorded move Keep leaves standing: its name, and what the question says of its machine. */
+function keepMoveTexts(db: NonNullable<InstanceConfig['fleetDb']>, kind: RecordedMove['kind']): { name: string; asks: string; push: string } {
+  const h = db.handover;
+  const m = h?.machine || 'another machine';
+  const g = h?.generation === undefined ? 'a generation that is not on record here' : `generation ${h.generation}`;
+  const push = (from: string) => ` A push from ${from} into this database is refused while this database's generation is the higher one. Before that push, press ${KEEP} in that machine's manager, and again if the push is still refused for the generation.`;
+  if (kind === 'no-address') {
+    return {
+      name: `The hand-over to ${m}`, push: push(m),
+      asks: `${m} has no address for other machines, so the manager cannot read it and can't confirm whether it took over. A take-over there writes ${g}, and what ${m} saved after it is not here. If ${m} is a main with a lower generation than this database's new one, its manager stops the bot there once it reads this database.`,
+    };
   }
-  const rec = maintenance.maintenanceOf(containerManager.getBot(botId) ?? inst);
-  const running = rec.state === 'running' && rec.settled;
-  if (running) {
+  if (kind === 'push') {
+    return {
+      name: `The push to ${m}`, push: '',
+      asks: h?.phase === 'done' ? `${m} took over as the main with ${g} and was not read now.` : `${m} was not read now; if the push finished there, ${m} is the main with ${g} or higher.`,
+    };
+  }
+  return {
+    name: 'The push into this database that did not finish', push: push('the machine that pushed'),
+    asks: 'The machine that pushed is not on record here and was not read; it ran as the main, so it can hold changes this database lacks.',
+  };
+}
+
+const unsettledLogin = (rec: MaintenanceRecord) => `The bot's change to ${STATE_NAME[rec.state]} is not confirmed yet, so this leaves its login as it is, and the manager can't confirm whether that login is open. Choose Running to open it.`;
+
+/** The target, the question and the sentences of the reply, all from one read, so the press and the yes cannot differ. */
+function keepPlan(inst: InstanceConfig, facts: KeepFacts): { target: number; question: string; move: { still: string } | null; tail: string } {
+  const db = inst.fleetDb!;
+  const { own, dbs, notice, unread } = facts;
+  const rec = maintenance.maintenanceOf(inst);
+  const mine = own?.generation ?? 0;
+  const numbers = [1, mine, ...dbs.flatMap(d => [d.read?.generation, d.record?.generation]), notice?.generation, db.switchNotice?.generation, db.handover?.generation, db.handover?.runAgainGeneration];
+  const target = Math.max(...numbers.filter((n): n is number => n !== undefined)) + 1;
+
+  const at = (d: KeepDb) => `${d.machine} (${d.host}:${d.port})`;
+  const recordText = (r: NonNullable<KeepDb['record']>) => `recorded here on ${whenText(r.at)} as ${r.as}, with generation ${r.generation}`;
+  const mains = dbs.filter(d => d.read?.main);
+  const copies = dbs.filter(d => d.read && !d.read.main && (d.record || d.read.generation > mine));
+  const lost = dbs.filter(d => !d.read && d.record);
+  const found = [
+    ...[...mains, ...copies].flatMap(d => [
+      `${at(d)} ${d.read!.main ? 'accepts writes' : 'is a live copy'} with generation ${d.read!.generation}.`,
+      ...(d.record ? [`It was ${recordText(d.record)}.`] : []),
+    ]),
+    ...lost.map(d => `${at(d)} was ${recordText(d.record!)}, and could not be read now: ${d.unread}.`),
+  ];
+  // This database's own notice carries the name in its row, which can differ from the machine's present one.
+  const noticeShown = !!notice && (notice.generation > mine || (notice.generation === mine && notice.machines.some(m => m !== own?.machine)));
+  if (noticeShown) found.push(`The newest switch notice, dated ${whenText(notice.date)}, names ${notice.machines.join(' and ')} as the main with generation ${notice.generation}.`);
+  if (!found.length) found.push(unread.length ? 'The manager found no other main in what it could read.' : 'The manager found no other main.');
+  const unreadText = unread.length ? [`The manager could not check everything: ${unread.join('; ')}. What it could not read can hold a higher generation.`] : [];
+
+  const others = noticeShown ? notice.machines.filter(m => m !== own?.machine && m !== machineNameOf(inst)) : [];
+  const beside = moveBesideConflict(db);
+  const texts = beside && keepMoveTexts(db, beside.kind);
+  const moved = beside && db.handover?.machine ? machineText(db.handover.machine) : null;
+  const notMoved = (names: string[]) => [...new Set(names)].filter(m => machineText(m) !== moved);
+  const named = notMoved([...mains, ...copies, ...lost].map(d => d.machine).concat(others));
+  const login = !rec.settled ? unsettledLogin(rec)
+    : rec.state === 'running' ? 'The bots that reach it then use it, and no database with a lower generation.'
+      : `The bot's state here is ${STATE_NAME[rec.state]}, so its login stays blocked until you choose Running; the bots that reach this database use it after that.`;
+  const question = [
+    `Make this machine the main of ${inst.displayName}? This database has generation ${mine}.`,
+    ...found, ...unreadText,
+    ...(texts ? [`${texts.name} stays recorded, and the bot does not start here until that is ended.`, texts.asks] : []),
+    `Confirm to raise this database to generation ${target}.`,
+    ...(texts ? [] : [login]),
+    'Nothing is copied from another database: what was saved only there stays there.',
+    ...(named.length ? [`To go on with ${named.join(' or ')} instead, answer no, make it the main in its own Bot Manager, and rejoin this machine as its copy.`] : []),
+  ].join(' ');
+
+  const told = notMoved([...mains, ...copies.filter(d => d.record), ...lost].map(d => d.machine).concat(others));
+  const tail = [
+    ...told.flatMap(w => (db.replication
+      ? [
+        `The manager can't confirm when ${w}'s manager reads this generation: it checks every 5 minutes while it can reach this machine, then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save.`,
+        `To make ${w} a copy of this database, press Rejoin as a copy in its manager, which keeps a dump of its database first. When that is refused because of the timelines of the two databases, decommission the database there, which also dumps it first, and add a live copy with this machine's join code.`,
+      ]
+      : [`This machine has no address for other machines, so ${w}'s manager cannot learn of this choice: choose Off for the bot in that machine's manager.`])),
+    ...unreadText,
+  ].join(' ');
+  const receiving = db.receive ? ' This database still waits to receive a main: for every way but the move back, press Stop receiving first.' : '';
+  return { target, question, move: beside && texts && { still: `${texts.name} is still recorded: ${beside.ends}.${receiving}${texts.push}` }, tail };
+}
+
+/**
+ * A press reads, asks and changes nothing. The yes carries the question it answers (`confirmRead`): it reads again, and
+ * raises this database above everything read or on record only when the question is still the same.
+ */
+export async function keepMain(botId: string, confirm = false, confirmRead = ''): Promise<LaneOutcome> {
+  // A check that read this database before the raise would record a replacement after it, and its probes use the same container name.
+  while (switchTickOn(botId)) await pause(100);
+  const refused = keepRefusal(botId);
+  if (refused) return refusal(refused);
+  const inst = containerManager.getBot(botId);
+  if (!inst) return refusal('Bot not found', 404);
+  const fence = await switchAdmissionNotice(botId, KEEP_REFUSED, { skipNotice: true });
+  if (fence) return refusal(fence);
+  const read = await keepRead(inst);
+  if (!read.ok) return refusal(`The generation could not be raised (${read.error})${NOTHING}`);
+  const changed = keepRefusal(botId);
+  if (changed) return refusal(changed);
+  const plan = keepPlan(containerManager.getBot(botId) ?? inst, read.facts);
+  if (!confirm || confirmRead !== plan.question) return { success: false, needsConfirm: true, status: 409, text: plan.question, confirmRead: plan.question };
+
+  const db = inst.fleetDb!;
+  const t = { container: db.containerName, user: db.user };
+  const raised = await metaSql(t, db.db, raiseSql(machineNameOf(inst), plan.target));
+  if (!raised.ok && nothingCommitted(raised)) return refusal(`The generation could not be raised (${failText(raised)})${NOTHING}`);
+  const row = raised.ok ? parseGenRow(raised.stdout) : null;
+  if (!row) {
+    const why = raised.ok ? `the raise answered '${lastLine(raised.stdout)}'` : failText(raised);
+    return refusal(`The manager can't confirm whether this database's generation was raised to ${plan.target} (${why}); the bot's login and the records here were not changed. Press ${KEEP} again: it reads the generation and asks again.`);
+  }
+  const holds = `This database holds generation ${row.generation} now`;
+  console.log(`[Switch] ${inst.displayName}: kept as the main on the owner's choice (generation ${row.generation})`);
+
+  const now = containerManager.getBot(botId) ?? inst;
+  const rec = maintenance.maintenanceOf(now);
+  const record = now.fleetDb?.replacedBy ?? now.fleetDb?.mainConflict;
+  let login: string;
+  if (plan.move) login = `. ${plan.move.still}`;
+  else if (!rec.settled) login = `. ${unsettledLogin(rec)}`;
+  else if (rec.state !== 'running') login = `; the bot's state here is ${STATE_NAME[rec.state]}, so its login stays blocked until you choose Running.`;
+  else {
     const opened = await dbLogin.openBotLogin(t);
-    if (!opened.ok) return refusal(`This machine is the main now (generation ${target}), but the bot's login here could not be opened (${opened.error}), so two mains are still recorded here; press Keep this machine as the main again to open it.`);
+    if (!opened.ok) return refusal(`${holds}, but the bot's login here could not be opened (${opened.error})${record ? `, so ${record.machine} stays recorded here` : ''}. Press ${KEEP} again: it asks again and raises once more.`);
+    login = ", and the bot's login is open here.";
   }
-  const clear = saveSwitch(botId, { mainConflict: null });
-  const login = running ? ", and the bot's login is open here again" : `; the bot's state here is ${STATE_NAME[rec.state]}, so its login stays blocked until you choose Running`;
-  const text = db.replication
-    ? `This machine is the main now (generation ${target})${login}. The manager can't confirm when ${c.machine}'s manager reads this generation: it checks every 5 minutes while it can reach this machine, then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rejoin ${c.machine} as a copy in its manager afterwards; that keeps a dump of its database first.`
-    : `This machine is the main now (generation ${target})${login}. This machine has no address for other machines, so ${c.machine}'s manager cannot learn of this choice: choose Off for the bot in that machine's manager.`;
-  return { success: true, text: `${text}${clear ? NOTREC_TAIL(clear) : ''}` };
+  const clear = record ? saveSwitch(botId, { mainConflict: null, replacedBy: null }) : null;
+  return { success: true, text: `${holds}${login}${plan.tail ? ` ${plan.tail}` : ''}${clear ? NOTREC_TAIL(clear) : ''}` };
 }
 
 const STATE_NAME: Record<string, string> = { running: 'Running', maintenance: 'Maintenance', off: 'Off' };
@@ -2119,13 +2325,21 @@ WHERE a.slot ~ '^fleet_standby_[0-9a-f]{32}$' AND a.slot <> '${ownSlot}'
 ORDER BY a.host, a.port;`;
 }
 
-/** This main's own copies, as its address list holds them, for the peer check: rows of member logins with LOGIN, the own slot left out (R5). */
-async function ownPeers(inst: InstanceConfig): Promise<Array<{ host: string; port: number; machine: string; cert: string }>> {
+type OwnPeer = NonNullable<ReturnType<typeof parseAddress>>;
+
+/** This main's own copies, as its address list holds them: rows of member logins with LOGIN, the own slot left out (R5). */
+async function readOwnPeers(inst: InstanceConfig): Promise<{ ok: true; rows: OwnPeer[] } | { ok: false; error: string }> {
   const db = inst.fleetDb!;
   const r = await metaSql({ container: db.containerName, user: db.user }, db.db, ownPeersSql(copySlot(inst.id)));
-  peerStep(inst, 'peers', 'unread', r.ok ? '' : `the list of its copies could not be read (${failText(r)})`);
-  if (!r.ok) return [];
-  return r.stdout.split('\n').map(l => parseAddress(l.trim())).filter((a): a is NonNullable<ReturnType<typeof parseAddress>> => a !== null);
+  if (!r.ok) return { ok: false, error: failText(r) };
+  return { ok: true, rows: r.stdout.split('\n').map(l => parseAddress(l.trim())).filter((a): a is OwnPeer => a !== null) };
+}
+
+/** Those rows for the peer check, which keeps a failed read for the view. */
+async function ownPeers(inst: InstanceConfig): Promise<OwnPeer[]> {
+  const read = await readOwnPeers(inst);
+  peerStep(inst, 'peers', 'unread', read.ok ? '' : `the list of its copies could not be read (${read.error})`);
+  return read.ok ? read.rows : [];
 }
 
 /** R3's failures and unread lines, logged once per distinct text; keyed by bot and step. */
@@ -3007,7 +3221,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
   }
   if (db?.replacedBy) {
     const r = db.replacedBy;
-    lines.push(`${r.machine} replaced this database as the main on ${whenText(r.since ?? r.at)} (generation ${r.generation}, this one ${r.own}). The manager blocked the bot's database login here so nothing writes to it. Rejoin this machine as a copy.${r.blockError ? ` The login could not be blocked (${r.blockError}); the manager tries again every 5 minutes.` : ''}${offClause(r)}${dmClause(r.dm)}`);
+    lines.push(`${r.machine} replaced this database as the main on ${whenText(r.since ?? r.at)} (generation ${r.generation}, this one ${r.own}). The manager blocked the bot's database login here so nothing writes to it. Rejoin this machine as a copy. ${keepRefusedNow(inst) ?? `To keep this database instead, press ${KEEP}; it says what it found before it acts.`}${r.blockError ? ` The login could not be blocked (${r.blockError}); the manager tries again every 5 minutes.` : ''}${offClause(r)}${dmClause(r.dm)}`);
     badges.push({ text: `Replaced by ${r.machine}`, title: lines[lines.length - 1], danger: true });
   }
   if (db?.mainConflict) {
@@ -3015,7 +3229,8 @@ export function switchView(inst: InstanceConfig): SwitchView {
     const blocked = c.blockError
       ? `The manager could not block the bot's database login here (${c.blockError}) and tries again every 5 minutes, so bots may still write to this database.`
       : `The manager blocked the bot's database login here, so no bot writes to this database until you choose; ${c.machine}'s manager does the same when it finds this one (it checks every 5 minutes while it can reach it).`;
-    lines.push(`Two databases of ${inst.displayName} are mains with the same generation ${c.generation}: this one and ${c.machine} (${c.host}:${c.port}). ${blocked} Keep this machine as the main raises this one's generation and opens the login here; or rejoin this machine as a copy of ${c.machine}, which replaces this database after a dump of it.${dmClause(c.dm)}`);
+    const keep = keepRefusedNow(inst) ?? `${KEEP} says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running.`;
+    lines.push(`Two databases of ${inst.displayName} are mains with the same generation ${c.generation}: this one and ${c.machine} (${c.host}:${c.port}). ${blocked} ${keep} Or rejoin this machine as a copy of ${c.machine}, which replaces this database after a dump of it.${dmClause(c.dm)}`);
     badges.push({ text: 'Two mains', title: lines[lines.length - 1], danger: true });
   }
   const fmError = db?.formerMain?.checkError;

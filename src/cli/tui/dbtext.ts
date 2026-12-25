@@ -109,7 +109,7 @@ export function switchBadges(bot: Bot): Badge[] {
     else b('Hand-over not finished', 'Press Cancel the move; to push again, press Push the main after it', true);
   }
   if (db.receive) b('Receiving', `Waiting for a push until ${switchDate(db.receive.expiresAt)}`, false);
-  if (db.replacedBy) b(`Replaced by ${db.replacedBy.machine}`, `${db.replacedBy.machine} replaced this database as the main (generation ${db.replacedBy.generation}). Rejoin this machine as a copy.`, true);
+  if (db.replacedBy) b(`Replaced by ${db.replacedBy.machine}`, `${db.replacedBy.machine} replaced this database as the main (generation ${db.replacedBy.generation}). Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.`, true);
   if (db.mainConflict) {
     b('Two mains', db.mainConflict.blockError
       ? `This database and ${db.mainConflict.machine} are both mains with the same generation; the bot's login here could not be blocked (${db.mainConflict.blockError}), so bots may still write to this database. Choose one on the Database screen.`
@@ -749,7 +749,7 @@ export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }>
 // The Move lines; the move actions are rows of A Actions.
 export function switchLines(bot: Bot, r: Outcome<SwitchAnswer> | null): DbLine[] {
   if (!r) return [];
-  if (r.ok === null) return [err(`No answer from the manager (${r.text}); the move controls are not shown. Retrying.`)];
+  if (r.ok === null) return [err(`No answer from the manager (${r.text}); the move controls${bot.fleetDb ? ' other than Keep this machine as the main' : ''} are not shown. Retrying.`)];
   if (r.ok === false) return [err(retryingText('Could not read the move state', r))];
   const view = r.value;
   const lines = (view.lines || []).map(tip);

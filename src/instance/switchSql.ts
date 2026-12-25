@@ -1090,6 +1090,41 @@ export function moveModeText(h: Handover): string {
   return h.mode === 'stream' ? `a hand-over to ${handoverMachine(h)}` : h.mode === 'push' ? `a push to ${handoverMachine(h)}` : 'a backup made for a move';
 }
 
+export interface RecordedMove { kind: 'receive' | 'no-address' | 'hand-over' | 'push' | 'backup' | 'push-here'; what: string; ends: string }
+
+/** What each recorded move of this database is and what ends it, in the order Keep this machine as the main names them. */
+export function recordedMoves(db: NonNullable<InstanceConfig['fleetDb']>): RecordedMove[] {
+  const moves: RecordedMove[] = [];
+  const h = db.handover;
+  const w = db.replacedBy ? `${db.replacedBy.machine}, which is recorded here as the main that replaced this database` : null;
+  const rejoin = w && `Rejoin as a copy ends it: it follows ${w}`;
+  if (db.receive) moves.push({ kind: 'receive', what: 'this database is waiting to receive a main from another machine', ends: 'Stop receiving ends it' });
+  if (h) {
+    const m = handoverMachine(h);
+    if (handoverNoAddress(h)) {
+      const open = unfinishedNoAddress(h);
+      moves.push({ kind: 'no-address', what: `a hand-over to ${m}, which has no address for other machines, is recorded${open ? ' as not finished' : ''}`, ends: rejoin ?? (open ? UNFINISHED_ENDS(h) : ENDS(h, db)) });
+    } else if (h.mode === 'stream') {
+      moves.push({ kind: 'hand-over', what: `a hand-over to ${m} is recorded${h.phase === 'waiting' ? ' as not finished' : ''}`, ends: `Cancel the hand-over ends it; when ${m} took over, Cancel is refused and this machine rejoins ${m} as a copy` });
+    } else if (h.mode === 'push') {
+      moves.push(h.phase === 'done'
+        ? { kind: 'push', what: `a push to ${m} is recorded as finished`, ends: rejoin ?? `Rejoin as a copy ends it: ${m} is the main` }
+        : { kind: 'push', what: `a push to ${m} is recorded as not finished`, ends: `Cancel the move ends it; when ${m} took over, Cancel is refused and Rejoin as a copy follows ${w ?? m}` });
+    } else moves.push({ kind: 'backup', what: 'a backup made for a move is recorded', ends: 'Cancel the move ends it' });
+  }
+  if (db.pushBroken) moves.push({ kind: 'push-here', what: 'a push into this database did not finish', ends: rejoin ?? `a restore of the dump ${db.pushBroken.safetyDump}, or another push after Receive a main, ends it` });
+  return moves;
+}
+
+/** The recorded move whose way out a recorded second main blocks: Keep is admitted beside it, and leaves it recorded. */
+export function moveBesideConflict(db: NonNullable<InstanceConfig['fleetDb']>): RecordedMove | null {
+  if (!db.mainConflict || db.replacedBy) return null;
+  const moves = recordedMoves(db);
+  const noAddress = moves.find(m => m.kind === 'no-address');
+  if (noAddress) return noAddress;
+  return moves.length === 1 && (moves[0].kind === 'push' || moves[0].kind === 'push-here') ? moves[0] : null;
+}
+
 /** A database list the bot is owed: 'pending' after a rebuild that has not joined, 'none' for a live copy with no join code at all. */
 export function joinOwed(instance: InstanceConfig): 'pending' | 'none' | null {
   if (instance.fleetDb) return null;
@@ -1140,7 +1175,7 @@ export function switchStateRefusal(instance: InstanceConfig, to: 'running' | 'ma
     return `This machine handed its main database to ${handoverMachine(db.handover)} (${moveModeText(db.handover)}), so its state cannot change until it rejoins as a copy or the move is cancelled; nothing was changed`;
   }
   if (to !== 'running') return null;
-  if (db.replacedBy) return `${db.replacedBy.machine} replaced this database as the main, so Running would start the bot on an old database. Rejoin this machine as a copy; nothing was changed`;
+  if (db.replacedBy) return `${db.replacedBy.machine} replaced this database as the main, so Running would start the bot on an old database. Rejoin this machine as a copy, or press Keep this machine as the main; nothing was changed`;
   if (db.receive) return 'This database is waiting to receive a main from another machine; choose Running after the push, or Stop receiving first; nothing was changed';
   if (db.mainConflict) return 'Two databases of this bot are mains with the same generation, so Running would let the bot write to one of them before you choose. Keep this machine as the main, or rejoin it as a copy; nothing was changed';
   if (db.pushBroken) return `A push replaced this database and did not finish, so Running would start the bot on an empty or unchecked database. Restore the dump ${db.pushBroken.safetyDump}, or receive a push again; nothing was changed`;
@@ -1156,7 +1191,7 @@ export function switchStartRefusal(instance: InstanceConfig): string | null {
   }
   if (unfinishedNoAddress(db?.handover)) return `${UNFINISHED(db!.handover!)}, so the bot does not start here while the hand-over is recorded: ${UNFINISHED_ENDS(db!.handover!)}`;
   if (db?.handover) return `This machine handed its main database to ${handoverMachine(db.handover)}, so the bot does not start here; rejoin it as a copy, or cancel the move`;
-  if (db?.replacedBy) return `${db.replacedBy.machine} replaced this database as the main, so the bot does not start here; rejoin it as a copy`;
+  if (db?.replacedBy) return `${db.replacedBy.machine} replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main`;
   if (db?.mainConflict) return 'Two databases of this bot are mains with the same generation, so the bot does not start here; keep this machine as the main, or rejoin it as a copy';
   if (db?.pushBroken) return `A push replaced this database and did not finish, so the bot does not start here; restore the dump ${db.pushBroken.safetyDump}, or receive a push again`;
   return joinOwedText(instance);

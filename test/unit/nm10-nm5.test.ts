@@ -224,7 +224,7 @@ describe('N: NM10 against NM5', () => {
     expect(stored('a').migrate).toBeUndefined();
     const last = stored('a').migrateLast;
     expect(last).toMatchObject({ to: 'file', outcome: 'failed', jobId: null });
-    expect(last.text).toMatch(/^The migration did not start: other\.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, so the manager did not restart the bot into maintenance\. Nothing was copied, and the bot stays in Maintenance\./);
+    expect(last.text).toMatch(/^The migration did not start: other\.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main, so the manager did not restart the bot into maintenance\. Nothing was copied, and the bot stays in Maintenance\./);
     expect(events.at(-1)).toEqual({ text: last.text, final: true });
     expect(stored('a').fleetDb.replacedBy).toMatchObject({ machine: 'other.example' });
   });

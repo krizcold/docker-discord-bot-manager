@@ -20,9 +20,9 @@ const AT = '2026-10-30T09:00:00.000Z';
 const WHEN = '2026-10-30 09:00 UTC';
 const base = (fleetDb: Record<string, unknown> | undefined, extra: Record<string, unknown> = {}) => ({ id: 'a', displayName: 'A', fleetDb: fleetDb && { containerName: 'a-pg', user: 'app', db: 'app', ...fleetDb }, ...extra }) as any;
 const REPLACED = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: '2026-10-29T08:00:00.000Z', at: AT, cert: 'x' };
-const REPLACED_LINE = "copy.example replaced this database as the main on 2026-10-29 08:00 UTC (generation 5, this one 4). The manager blocked the bot's database login here so nothing writes to it. Rejoin this machine as a copy.";
+const REPLACED_LINE = "copy.example replaced this database as the main on 2026-10-29 08:00 UTC (generation 5, this one 4). The manager blocked the bot's database login here so nothing writes to it. Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.";
 const CONFLICT = { machine: 'b.example', host: 'b.example', port: 5440, generation: 3, at: AT, cert: 'x' };
-const CONFLICT_LINE = "Two databases of A are mains with the same generation 3: this one and b.example (b.example:5440). The manager blocked the bot's database login here, so no bot writes to this database until you choose; b.example's manager does the same when it finds this one (it checks every 5 minutes while it can reach it). Keep this machine as the main raises this one's generation and opens the login here; or rejoin this machine as a copy of b.example, which replaces this database after a dump of it.";
+const CONFLICT_LINE = "Two databases of A are mains with the same generation 3: this one and b.example (b.example:5440). The manager blocked the bot's database login here, so no bot writes to this database until you choose; b.example's manager does the same when it finds this one (it checks every 5 minutes while it can reach it). Keep this machine as the main says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running. Or rejoin this machine as a copy of b.example, which replaces this database after a dump of it.";
 
 describe('L5 e: the switch view texts', () => {
   it('a stream hand-over waiting: the not-finished line and badge only', () => {
@@ -79,6 +79,16 @@ describe('L5 e: the switch view texts', () => {
     const v = switchView(base({ mainConflict: CONFLICT }));
     expect(v.lines).toEqual([CONFLICT_LINE]);
     expect(v.badges).toEqual([{ text: 'Two mains', title: CONFLICT_LINE, danger: true }]);
+  });
+  const KEEP_CLAUSE = "Keep this machine as the main says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running.";
+  const PUSH = { mode: 'push', machine: 'srv', host: 'srv.example', port: 5440, phase: 'done', generation: 4, at: AT };
+  it.each([
+    ['a backup made for a move', { handover: { mode: 'file', file: 'x.dump', phase: 'done', at: AT } }, 'Keep this machine as the main is refused now, because a backup made for a move is recorded: Cancel the move ends it.'],
+    ['a receive', { receive: { expiresAt: AT } }, 'Keep this machine as the main is refused now, because this database is waiting to receive a main from another machine: Stop receiving ends it.'],
+    ['a finished push, which does not refuse Keep', { handover: PUSH }, KEEP_CLAUSE],
+  ])('two mains beside %s: the line says what Keep does there', (_n, move, clause) => {
+    expect(CONFLICT_LINE).toContain(KEEP_CLAUSE);
+    expect(switchView(base({ mainConflict: CONFLICT, ...move })).lines).toContain(CONFLICT_LINE.replace(KEEP_CLAUSE, clause));
   });
   it('a list offer pending or refused with no error reads no reason given', () => {
     expect(switchView(base({}, { addressesPush: { state: 'pending' } })).lines).toEqual(["The manager can't confirm that the running bot took its new database list (no reason given); it sends the list again every minute until the bot answers."]);

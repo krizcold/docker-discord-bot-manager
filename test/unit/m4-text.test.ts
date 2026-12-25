@@ -186,6 +186,8 @@ describe('m4 dbtext: the top lines, seed, replication and move', () => {
     expect(texts(switchLines(main, good({ lines: ['x'], generation: { error: 'docker did not answer' } })))).toEqual(["Can't confirm this database's generation: docker did not answer", 'x']);
     expect(texts(switchLines(main, good({ lines: [], generation: { machine: '', generation: 2, since: null } })))).toEqual(['This database is the main, generation 2.']);
     expect(texts(switchLines({ id: 'b1', fleetDb: { receive: { expiresAt: '2026-11-14T12:00:00.000Z' } } }, good({ lines: ['Waiting for a push.'], generation: { machine: 'a', generation: 1 } })))).toEqual(['Waiting for a push.']);
+    expect(texts(switchLines({ id: 'b1' }, { ok: null, text: 'timeout' }))).toEqual(['No answer from the manager (timeout); the move controls are not shown. Retrying.']);
+    expect(texts(switchLines(main, { ok: null, text: 'timeout' }))).toEqual(['No answer from the manager (timeout); the move controls other than Keep this machine as the main are not shown. Retrying.']);
     expect(texts(switchLines({ id: 'b1' }, good({ lines: ['Take over is open.'], generation: { machine: 'a', generation: 1 } })))).toEqual(['Take over is open.']);
   });
 

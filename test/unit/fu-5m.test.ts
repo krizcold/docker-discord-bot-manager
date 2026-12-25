@@ -44,7 +44,6 @@ vi.mock('../../src/source/sourceManager', async (importOriginal) => ({
     return { hasUpdates: false, behindBy: 0 };
   },
   getCommitsBehind: async () => 3,
-  getSourceRepoInfo: async () => null,
 }));
 
 import * as fs from 'fs';

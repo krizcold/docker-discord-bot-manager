@@ -338,14 +338,12 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
       // Source info
       let source = null;
-      let repoInfo = null;
       let updateAvailable = false;
       let updateCantConfirm: string | undefined;
 
       if (bot.sourceId) {
         source = sourceManager.getSource(bot.sourceId);
         if (source) {
-          repoInfo = await sourceManager.getSourceRepoInfo(bot.sourceId);
           if (bot.lastBuiltCommit) {
             const head = await sourceManager.readSourceHead(bot.sourceId, 'origin');
             if (head === null) updateCantConfirm = UPDATE_HEAD_UNREAD;
@@ -357,7 +355,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       }
       if (!source && bot.lastBuiltCommit) updateCantConfirm = UPDATE_SOURCE_MISSING;
 
-      res.json({ success: true, bot: { ...withActiveOp(publicBot(bot)), ...reportField(bot.id) }, source, repoInfo, updateAvailable, ...(updateCantConfirm ? { updateCantConfirm } : {}) });
+      res.json({ success: true, bot: { ...withActiveOp(publicBot(bot)), ...reportField(bot.id) }, source, updateAvailable, ...(updateCantConfirm ? { updateCantConfirm } : {}) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

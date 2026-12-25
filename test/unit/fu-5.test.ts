@@ -44,7 +44,6 @@ vi.mock('../../src/source/sourceManager', async (importOriginal) => ({
     return { hasUpdates: false, behindBy: 0 };
   },
   getCommitsBehind: async () => 3,
-  getSourceRepoInfo: async () => null,
 }));
 
 import * as fs from 'fs';
@@ -102,6 +101,7 @@ describe('an update check compares the built commit with the checkout HEAD', () 
   it('the bot detail says an update is available when HEAD moved past the built commit', async () => {
     const res = await call('get', '/:id', { params: { id: 'b1' } });
     expect(res.body.updateAvailable).toBe(true);
+    expect(Object.keys(res.body).sort()).toEqual(['bot', 'source', 'success', 'updateAvailable']);
   });
 
   it('the bot list says an update is available when HEAD moved past the built commit', async () => {

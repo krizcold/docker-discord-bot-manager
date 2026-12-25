@@ -84,8 +84,7 @@ export function createSourceRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const repoInfo = await sourceManager.getSourceRepoInfo(req.params.id);
-      res.json({ success: true, source, repoInfo });
+      res.json({ success: true, source });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

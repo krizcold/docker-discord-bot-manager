@@ -645,36 +645,6 @@ export async function getCommitsBehind(sourceId: string, fromCommit: string): Pr
   }
 }
 
-/**
- * Get repo info for a source.
- */
-export async function getSourceRepoInfo(sourceId: string): Promise<{
-  branch: string;
-  lastCommit: string;
-  lastCommitMessage: string;
-  lastCommitDate: string;
-} | null> {
-  const repoPath = getSourceRepoPath(sourceId);
-  if (!fs.existsSync(repoPath) || !fs.existsSync(path.join(repoPath, '.git'))) {
-    return null;
-  }
-
-  const git: SimpleGit = simpleGit(repoPath);
-  try {
-    const branch = await git.revparse(['--abbrev-ref', 'HEAD']);
-    const log = await git.log({ maxCount: 1 });
-    const latest = log.latest;
-    return {
-      branch: branch.trim(),
-      lastCommit: latest?.hash.substring(0, 7) || 'unknown',
-      lastCommitMessage: latest?.message || 'unknown',
-      lastCommitDate: latest?.date || 'unknown',
-    };
-  } catch {
-    return null;
-  }
-}
-
 // ─── Re-association ───
 
 /**

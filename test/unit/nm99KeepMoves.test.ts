@@ -514,12 +514,55 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
 
     // Read through the manager: the file's secrets are encrypted anew at every save.
     const { mainConflict: _gone, ...rest } = structuredClone(containerManager.getBot('a')!.fleetDb!);
+    if (rest.handover?.mode === 'push') {
+      delete rest.handover.rejoinOwed;
+      delete rest.handover.rejoinTriedAt;
+    }
     expect(await keepThisMain('a', true, q.confirmRead)).toEqual({ success: true, text: reply(target, still, pushSentence, missing) });
     expect(gen()).toBe(target);
     expect(h.events).not.toContain('open');
     expect(h.events).not.toContain('block');
     expect(containerManager.getBot('a')!.fleetDb).toEqual(rest);
     await then();
+  });
+
+  it.each([
+    ['is owed', { rejoinOwed: true as const }],
+    ['did not start', { rejoinError: 'Rejoining srv as a copy did not start: the volume is busy. The manager tries again in 30 minutes, or press Rejoin as a copy.' }],
+  ])('NM168: a finished push whose rebuild here %s: after the yes the check leaves this database alone, and Rejoin as a copy still ends the push', async (_what, marks) => {
+    await pushed(true);
+    const { rejoinOwed: _o, rejoinError: _e, rejoinTriedAt: _t, ...push } = containerManager.getBot('a')!.fleetDb!.handover!;
+    mark({ mainConflict: CONFLICT, handover: { ...push, ...marks, rejoinTriedAt: 1 } });
+    peers = { 'srv.example': accepts(4, 'srv', true), 'b.example': accepts(3, 'b.example') };
+    const q = await keepThisMain('a');
+    expect(await keepThisMain('a', true, q.confirmRead)).toMatchObject({ success: true });
+    expect(containerManager.getBot('a')!.fleetDb!.handover).toEqual(push);
+    const lines = switchView(containerManager.getBot('a')!).lines;
+    expect(lines).toContain('A move is recorded: a push to srv.');
+    expect(lines.filter(l => l.includes('The manager tries'))).toEqual([]);
+    h.reseedCalls.length = 0;
+    await switchTick(Date.now() + 60 * 60_000);
+    expect(h.reseedCalls).toEqual([]);
+    expect(gen()).toBe(5);
+    await rejoinsTo('srv.example')[1]();
+  });
+
+  it('NM168: the raise of Keep stands and its record could not be saved: once the second main is gone the check still leaves this database alone', async () => {
+    await pushed(true);
+    const { rejoinOwed: _o, rejoinError: _e, rejoinTriedAt: _t, ...push } = containerManager.getBot('a')!.fleetDb!.handover!;
+    mark({ mainConflict: CONFLICT, handover: { ...push, rejoinOwed: true, rejoinTriedAt: 1 } });
+    peers = { 'srv.example': accepts(4, 'srv', true), 'b.example': accepts(3, 'b.example') };
+    const q = await keepThisMain('a');
+    h.failSwitchWrite = 'ENOSPC';
+    expect((await keepThisMain('a', true, q.confirmRead)).text).toContain('ENOSPC');
+    h.failSwitchWrite = null;
+    expect(gen()).toBe(5);
+    mark({ mainConflict: null });
+    h.reseedCalls.length = 0;
+    await switchTick(Date.now() + 60 * 60_000);
+    expect(h.reseedCalls).toEqual([]);
+    expect(containerManager.getBot('a')!.fleetDb!.handover).toEqual(push);
+    await rejoinsTo('srv.example')[1]();
   });
 
   it("a push at 'pushing' whose machine the newest notice names: the notice is told, and srv is no other main to go on with or to make a copy", async () => {

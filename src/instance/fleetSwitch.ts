@@ -2301,8 +2301,15 @@ export async function keepMain(botId: string, confirm = false, confirmRead = '')
     if (!opened.ok) return refusal(`${holds}, but the bot's login here could not be opened (${opened.error})${record ? `, so ${record.machine} stays recorded here` : ''}. Press ${KEEP} again: it asks again and raises once more.`);
     login = ", and the bot's login is open here.";
   }
-  const clear = record ? saveSwitch(botId, { mainConflict: null, replacedBy: null }) : null;
+  const clear = record ? saveSwitch(botId, { mainConflict: null, replacedBy: null, ...withoutOwedRebuild(now.fleetDb?.handover) }) : null;
   return { success: true, text: `${holds}${login}${plan.tail ? ` ${plan.tail}` : ''}${clear ? NOTREC_TAIL(clear) : ''}` };
+}
+
+/** The record of a finished push once Keep was confirmed beside it: the check starts the rebuild it owed no more, only Rejoin as a copy does. */
+function withoutOwedRebuild(h: FleetDbHandover | undefined): { handover?: FleetDbHandover } {
+  if (h?.mode !== 'push' || !(h.rejoinOwed || h.rejoinError)) return {};
+  const { rejoinOwed: _owed, rejoinError: _reason, rejoinTriedAt: _at, ...kept } = h;
+  return { handover: kept };
 }
 
 const STATE_NAME: Record<string, string> = { running: 'Running', maintenance: 'Maintenance', off: 'Off' };
@@ -2872,6 +2879,15 @@ async function pushRejoinCheck(inst: InstanceConfig, h: FleetDbHandover, now: nu
     if (!record || record.handover.rejoinError === rejoinError) return;
     saveSwitch(inst.id, { handover: { ...record.handover, rejoinError } });
     console.warn(`[Switch] ${inst.displayName}: ${rejoinError}`);
+    return;
+  }
+  // Above the push's generation this database was raised after it, by Keep: the owner's choice stands also when its record could not be saved.
+  const db = inst.fleetDb!;
+  const own = await readGeneration({ container: db.containerName, user: db.user }, db.db);
+  if (own.ok && own.row && h.generation && own.row.generation > h.generation) {
+    const record = rejoinRecord(inst.id, h);
+    if (record) saveSwitch(inst.id, withoutOwedRebuild(record.handover));
+    console.log(`[Switch] ${inst.displayName}: this database holds generation ${own.row.generation}, above the push to ${machine}, so the manager does not rebuild it by itself; Rejoin as a copy does`);
     return;
   }
   const r: Awaited<ReturnType<typeof rejoinComposed>> = await rejoinComposed(inst.id).catch(err => ({ success: false, error: errText(err) }));

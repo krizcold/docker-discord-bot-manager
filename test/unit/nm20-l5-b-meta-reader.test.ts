@@ -11,7 +11,7 @@ vi.hoisted(() => {
 });
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
-import { entryHeader, MetaRowsReader, parseMetaRows } from '../../src/instance/switchSql';
+import { entryHeader, MetaRowsReader, metaRowsSql, parseMetaRows } from '../../src/instance/switchSql';
 import { parseAddressRows } from '../../src/instance/fleetJoin';
 import { FIXTURE_PEM } from './join-fake';
 
@@ -163,6 +163,194 @@ describe('the COPY line and the rows', () => {
   it('a line counted after a skipped address line keeps its number', () => {
     expect(problemOf(lines(COPY.addresses, 'x'.repeat(70000), '\\.', 'COPY smdb_manager.other (a) FROM stdin;')))
       .toBe("line 4: a COPY line that is not for one of the manager's five tables in smdb_manager");
+  });
+});
+
+describe('NM161 a long row or COPY line is judged before it is decoded', () => {
+  /** What the reader asks of the runtime while it reads: the calls, the bytes given to a decoder, and the trims. */
+  function workOf(run: () => void) {
+    const work = { buffers: 0, decodes: 0, decoded: 0, trims: 0 };
+    const real = { from: Buffer.from, concat: Buffer.concat, decode: TextDecoder.prototype.decode, trim: String.prototype.trim };
+    (Buffer as any).from = function (...a: any[]) { work.buffers++; return (real.from as any).apply(this, a); };
+    (Buffer as any).concat = function (...a: any[]) { work.buffers++; return (real.concat as any).apply(this, a); };
+    TextDecoder.prototype.decode = function (this: unknown, ...a: any[]) { work.decodes++; work.decoded += a[0].byteLength; return (real.decode as any).apply(this, a); };
+    String.prototype.trim = function (this: string) { work.trims++; return real.trim.call(this); };
+    try { run(); } finally {
+      Buffer.from = real.from;
+      Buffer.concat = real.concat;
+      TextDecoder.prototype.decode = real.decode;
+      String.prototype.trim = real.trim;
+    }
+    return work;
+  }
+  const workOfLine = (before: string[], line: string) => {
+    const reader = new MetaRowsReader(check);
+    reader.push(Buffer.from(lines(...before)));
+    const bytes = Buffer.from(`${line}\n`);
+    return { reader, work: workOf(() => reader.push(bytes)), size: bytes.length - 1 };
+  };
+  const N = 200_000;
+
+  it('a row of 200,000 tabs is refused by its count with none of its values decoded, as a row that is read past', () => {
+    const past = workOfLine(['COPY smdb_manager.save_order (a) FROM stdin;'], '\t'.repeat(N));
+    for (const table of ['generation', 'copies']) {
+      const { reader, work } = workOfLine([COPY[table]], '\t'.repeat(N));
+      expect(reader.end()).toEqual({ ok: false, problem: `line 2: a row of smdb_manager.${table} has 200001 values for 4 columns` });
+      expect(work).toEqual(past.work);
+    }
+    expect(past.work).toMatchObject({ decodes: 1, decoded: N });
+  });
+
+  it('an addresses row of 60,000 tabs is skipped with none of its values decoded', () => {
+    const { reader, work } = workOfLine([COPY.addresses], '\t'.repeat(60_000));
+    expect(work).toMatchObject({ decodes: 1, decoded: 60_000 });
+    reader.push(Buffer.from('\\.\n'));
+    expect(reader.end()).toMatchObject({ ok: true, counts: { addresses: 0 }, skipped: { check: 1, cap: 0 } });
+  });
+
+  it('a value of 200,000 escapes is decoded in one piece', () => {
+    const { reader, work } = workOfLine([COPY.copies], `s\t${'\\n\\101\\x42'.repeat(N / 4)}\t\\N\t${T}`);
+    expect(work.buffers).toBeLessThan(10);
+    expect(work.decodes).toBeLessThan(10);
+    reader.push(Buffer.from('\\.\n'));
+    const r = reader.end() as { ok: true; script: string };
+    expect(r.ok).toBe(true);
+    expect(r.script).toBe(metaRowsSql({ generation: [], handover: [], received: [], addresses: [], copies: [{ slot: 's', machine: '\nAB'.repeat(N / 4), client: null, seen_at: T }] }));
+  });
+
+  it('the values after the first wrong one are not decoded', () => {
+    const { reader, work, size } = workOfLine([COPY.generation], `x\t${'m'.repeat(N)}\t3\t${T}`);
+    expect(reader.end()).toEqual({ ok: false, problem: 'line 2: column one_row of smdb_manager.generation is not t or f' });
+    expect(work.decoded).toBe(size + 1);
+  });
+
+  it('a COPY line of 200,000 commas is refused with its first ten names and the count of the rest', () => {
+    const { reader, work } = workOfLine([], `COPY smdb_manager.generation (${'c, '.repeat(N)}c) FROM stdin;`);
+    expect(reader.end()).toEqual({ ok: false, problem: 'line 1: the COPY line of smdb_manager.generation names the columns (c, c, c, c, c, c, c, c, c, c and 199991 more), not (one_row, machine, generation, since)' });
+    expect(work.trims).toBeLessThan(20);
+  });
+
+  it('ten columns are all named, and a long name is cut to 64 characters', () => {
+    const named = (list: string) => problemOf(lines(`COPY smdb_manager.generation (${list}) FROM stdin;`));
+    expect(named('a, b, c, d, e, f, g, h, i, j')).toBe('line 1: the COPY line of smdb_manager.generation names the columns (a, b, c, d, e, f, g, h, i, j), not (one_row, machine, generation, since)');
+    expect(named('a, b, c, d, e, f, g, h, i, j, k')).toMatch(/names the columns \(a, b, c, d, e, f, g, h, i, j and 1 more\), not/);
+    expect(named(`one_row, machine, generation, ${'s'.repeat(100_000)}`)).toBe(`line 1: the COPY line of smdb_manager.generation names the columns (one_row, machine, generation, ${'s'.repeat(64)}), not (one_row, machine, generation, since)`);
+  });
+
+  // The pattern COPY lines were read with before: the same lines are taken now.
+  it('takes the COPY lines the pattern took, for every line made of up to four of these pieces', () => {
+    const COPY_RE = /^COPY smdb_manager\.(generation|save_order) \(([a-z_, ]+)\) FROM stdin;$/;
+    let tails = [''];
+    let taken = 0;
+    const wrong: string[] = [];
+    for (let n = 0; n <= 4; n++) {
+      for (const tail of tails) {
+        const line = `COPY smdb_manager.save_order${tail}`;
+        const r = parse(`${line}\n`) as { ok: false; problem: string };
+        const took = r.problem === 'the dump ends inside the rows of smdb_manager.save_order';
+        if (took) taken++;
+        if (took !== COPY_RE.test(line)) wrong.push(line);
+      }
+      tails = tails.flatMap(t => [' (', 'a', ',', ' ', ')', 'A', '\r', '\u2028', ') FROM stdin;', ';'].map(p => t + p));
+    }
+    expect(wrong.slice(0, 5)).toEqual([]);
+    expect(taken).toBeGreaterThan(10);
+  });
+
+  // The function the reader split and decoded a row with before: every value is read as it read it.
+  type CopyField = { value: string | null } | { problem: string };
+  const COPY_ESCAPES: Record<string, number> = { b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
+  function decodedField(bytes: Buffer): CopyField {
+    if (bytes.includes(0)) return { problem: 'holds a NUL character' };
+    try {
+      return { value: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+    } catch {
+      return { problem: 'is not valid UTF-8' };
+    }
+  }
+
+  function copyFieldsBefore(line: string): CopyField[] {
+    const out: CopyField[] = [];
+    const special = /[\t\\\r]/g;
+    let parts: Buffer[] = [];
+    let problem: string | null = null;
+    let start = 0;
+    const close = (end: number) => {
+      const isNull = end - start === 2 && line.startsWith('\\N', start);
+      out.push(problem ? { problem } : isNull ? { value: null } : decodedField(Buffer.concat(parts)));
+      parts = [];
+      problem = null;
+      start = end + 1;
+    };
+    let i = 0;
+    for (;;) {
+      special.lastIndex = i;
+      const j = special.exec(line)?.index ?? line.length;
+      if (j > i) parts.push(Buffer.from(line.slice(i, j), 'utf-8'));
+      if (j === line.length) break;
+      const ch = line[j];
+      if (ch === '\t') {
+        close(j);
+        i = j + 1;
+        continue;
+      }
+      if (ch === '\r') {
+        problem ??= 'holds a carriage return that is not escaped';
+        i = j + 1;
+        continue;
+      }
+      if (j + 1 >= line.length) {
+        problem ??= 'ends with a lone backslash';
+        i = j + 1;
+        continue;
+      }
+      const next = String.fromCodePoint(line.codePointAt(j + 1)!);
+      const oct = /^[0-7]{1,3}/.exec(line.slice(j + 1, j + 4));
+      const hex = next === 'x' ? /^[0-9A-Fa-f]{1,2}/.exec(line.slice(j + 2, j + 4)) : null;
+      if (oct) {
+        parts.push(Buffer.from([parseInt(oct[0], 8) & 0xff]));
+        i = j + 1 + oct[0].length;
+      } else if (hex) {
+        parts.push(Buffer.from([parseInt(hex[0], 16)]));
+        i = j + 2 + hex[0].length;
+      } else {
+        parts.push(next in COPY_ESCAPES ? Buffer.from([COPY_ESCAPES[next]]) : Buffer.from(next, 'utf-8'));
+        i = j + 1 + next.length;
+      }
+    }
+    close(line.length);
+    return out;
+  }
+
+  it('reads a value as before, for every value made of up to four of these pieces', () => {
+    let tails = [''];
+    const seen = { kept: 0, refused: 0 };
+    const wrong: unknown[] = [];
+    for (let n = 0; n <= 4; n++) {
+      for (const tail of tails) {
+        const row = `s\t${tail}\t\\N\t${T}`;
+        const fields = copyFieldsBefore(row);
+        const names = ['slot', 'machine', 'client', 'seen_at'];
+        const bad = fields.findIndex((f, i) => 'problem' in f || (f.value === null && (i === 0 || i === 3)));
+        const want = fields.length !== 4 ? `line 2: a row of smdb_manager.copies has ${fields.length} values for 4 columns`
+          : bad >= 0 ? `line 2: column ${names[bad]} of smdb_manager.copies ${(fields[bad] as { problem?: string }).problem ?? 'is NULL'}`
+            : metaRowsSql({ generation: [], handover: [], received: [], addresses: [], copies: [Object.fromEntries(fields.map((f, i) => [names[i], (f as { value: string }).value])) as any] });
+        const r = parse(lines(COPY.copies, row, '\\.'));
+        const got = r.ok ? r.script : r.problem;
+        seen[r.ok ? 'kept' : 'refused']++;
+        if (got !== want) wrong.push([row, got, want]);
+      }
+      tails = tails.flatMap(t => ['\\', 'N', 'x', '4', '0', 'a', '\r', '\u00e9', '\u{1F600}', '\t', 'n', '\ufeff'].map(p => t + p));
+    }
+    expect(wrong.slice(0, 5)).toEqual([]);
+    expect(seen.kept).toBeGreaterThan(1000);
+    expect(seen.refused).toBeGreaterThan(1000);
+  }, 60000);
+
+  it('bytes written as octal escapes past 255 and in both digit cases of hex are read as before', () => {
+    const r = parse(lines(COPY.copies, `s\t\\303\\251\\xc3\\xA9\\501\\x4\\1018\\xg\t\\N\t${T}`, '\\.')) as { ok: true; script: string };
+    expect(r.ok).toBe(true);
+    expect(r.script).toContain("'\u00e9\u00e9A\u0004A8xg'");
   });
 });
 

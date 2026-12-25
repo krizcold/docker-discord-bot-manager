@@ -84,11 +84,12 @@ describe('runGuarded', () => {
     expect(r).toEqual({ ok: false, code: null, stdout: '', stderr: '', error: 'no answer within 2 seconds', timedOut: true });
     expect(sp.calls[0].kills).toEqual(['SIGKILL']);
   });
-  it('keeps stdout at the first chunk that reaches 1,000,000 characters and stderr at 8000', async () => {
-    sp.queue = [{ stdout: ['a'.repeat(1_000_000), 'b'], stderr: ['e'.repeat(8000), 'f'] }];
+  it('keeps stdout at the first chunk that reaches 1,000,000 characters, and of stderr the first and the last lines', async () => {
+    sp.queue = [{ stdout: ['a'.repeat(1_000_000), 'b'], stderr: ['first\n', 'NOTICE:  n\n'.repeat(2000), 'ERROR:  the last\n'], code: 3 }];
     const r = await runGuarded('docker', ['ps']);
     expect(r.stdout.length).toBe(1_000_000);
-    expect(r.stderr.length).toBe(8000);
+    expect(r.stderr).toMatch(/^first\n(NOTICE: {2}n\n)+NOTICE: the manager left out \d+ characters of this output here\n(NOTICE: {2}n\n)+ERROR: {2}the last\n$/);
+    expect(r.error).toBe('ERROR:  the last');
   });
   it('an EPIPE on stdin is swallowed and close answers', async () => {
     sp.queue = [{ stdinError: true, stdout: ['x'] }];

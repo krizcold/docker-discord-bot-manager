@@ -128,7 +128,7 @@ describe('runCall', () => {
     expect(r).toEqual({ ok: true, stdout: 'a|b\n', stderr: '' });
   });
 
-  it('keeps a script call\'s stdout up to the chunk that reaches 1,000,000 characters, and its stderr up to 8000', async () => {
+  it('keeps a script call\'s stdout up to the chunk that reaches 1,000,000 characters, and of its stderr the first and the last lines', async () => {
     h.start = () => {
       const child: any = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -137,15 +137,15 @@ describe('runCall', () => {
       child.kill = () => true;
       setImmediate(() => {
         for (const d of ['a'.repeat(999_999), 'bc', 'd']) child.stdout.emit('data', d);
-        for (const d of ['e'.repeat(7999), 'fg', 'h']) child.stderr.emit('data', d);
-        child.emit('close', 0);
+        for (const d of ['first\n', 'NOTICE:  n\n'.repeat(2000), 'ERROR:  the last\n']) child.stderr.emit('data', d);
+        child.emit('close', 3);
       });
       return { child };
     };
     const r = await runCall(C, clusterPsql(C, 'SELECT 1', { stdin: true }));
-    expect(r.ok).toBe(true);
+    expect(r).toMatchObject({ ok: false, error: 'ERROR:  the last' });
     expect([r.stdout.length, r.stdout.slice(-3)]).toEqual([1_000_001, 'abc']);
-    expect([r.stderr.length, r.stderr.slice(-3)]).toEqual([8001, 'efg']);
+    expect(r.stderr).toMatch(/^first\n(NOTICE: {2}n\n)+NOTICE: the manager left out \d+ characters of this output here\n(NOTICE: {2}n\n)+ERROR: {2}the last\n$/);
   });
 
   it('a script call that fails with no message says docker exec failed', async () => {

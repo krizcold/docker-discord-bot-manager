@@ -378,12 +378,13 @@ describe('the seed run', () => {
     expect(docker.events).not.toContain('basebackup');
   });
 
-  it('of a wipe that prints without end, stderr is kept up to the piece that reaches 8000 characters (volExec)', async () => {
-    docker.wipeFail = 'x'.repeat(5 * 65536);
+  it('of a wipe that prints without end, the first and the last lines of stderr are kept (volExec)', async () => {
+    docker.wipeFail = `first\n${'rm: busy\n'.repeat(40_000)}last\n`;
     fleetReplica.startAutoRebuild(bot(), 'absent', async () => true);
     const after = await settled();
     await idle();
-    expect(after.fleetDbReplicaSeed?.lastError).toBe(`could not clear the replica volume: ${'x'.repeat(65536)}`);
+    expect(after.fleetDbReplicaSeed?.lastError).toMatch(/^could not clear the replica volume: first\n(rm: busy\n)+NOTICE: the manager left out \d+ characters of this output here\n(rm: busy\n)+last$/);
+    expect(after.fleetDbReplicaSeed!.lastError!.length).toBeLessThan(12_200);
   });
 
   it('a wipe that fails parks with its error and the copy marked cleared', async () => {

@@ -1260,7 +1260,9 @@ export const SAVE_ORDER_TABLES = ['save_order', 'save_acks'] as const;
 /** NM68's list read record: a dump's rows of it are read past, and the restore and the push start it again empty. */
 export const LIST_READ_TABLES = ['list_reads', 'list_reads_since'] as const;
 const PASSED_TABLES: readonly string[] = [...SAVE_ORDER_TABLES, ...LIST_READ_TABLES];
-const COPY_RE = /^COPY smdb_manager\.(generation|handover|received|copies|addresses|save_order|save_acks|list_reads|list_reads_since) \(([a-z_, ]+)\) FROM stdin;$/;
+const COPY_HEAD_RE = /^COPY smdb_manager\.(generation|handover|received|copies|addresses|save_order|save_acks|list_reads|list_reads_since) \(/;
+const COPY_END = ') FROM stdin;';
+const COLUMNS_NAMED = 10;
 const TIME_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?[+-](\d{2})(?::(\d{2})(?::(\d{2}))?)?$/;
 const COPY_ESCAPES: Record<string, number> = { b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
 
@@ -1280,6 +1282,20 @@ export function entryHeader(line: string): { name: string; type: string; schema:
   if (schemaAt < 0 || schemaStart === line.length || /[\r\u2028\u2029]/.test(line.slice(0, schemaAt))) return null;
   const end = line.indexOf(';', schemaStart);
   return { name: line.slice(lead.length, typeAt), type: line.slice(typeStart, schemaAt), schema: line.slice(schemaStart, end < 0 ? line.length : end) };
+}
+
+/** The table and the column list of a COPY line of smdb_manager, the list not split; null for any other line. */
+function copyLine(line: string): { table: string; list: string } | null {
+  const head = COPY_HEAD_RE.exec(line);
+  if (!head || !line.endsWith(COPY_END)) return null;
+  const list = line.slice(head[0].length, -COPY_END.length);
+  return list === '' || /[^a-z_, ]/.test(list) ? null : { table: head[1], list };
+}
+
+/** The first columns of a COPY line's list, long names cut, and how many more it names. */
+function columnsText(list: string, count: number): string {
+  const first = list.split(',', COLUMNS_NAMED).map(name => name.trim().slice(0, 64)).join(', ');
+  return count > COLUMNS_NAMED ? `${first} and ${count - COLUMNS_NAMED} more` : first;
 }
 
 /** Why a timestamp is refused; null for pg_dump's ISO form of a real calendar time with an offset within 15 hours. */
@@ -1305,58 +1321,59 @@ function decodedField(bytes: Buffer): CopyField {
   }
 }
 
-/** One data line in COPY's text format: fields split at unescaped tabs, `\N` as NULL, the backslash escapes decoded. */
-function copyFields(line: string): CopyField[] {
-  const out: CopyField[] = [];
-  const special = /[\t\\\r]/g;
-  let parts: Buffer[] = [];
-  let problem: string | null = null;
-  let start = 0;
-  const close = (end: number) => {
-    const isNull = end - start === 2 && line.startsWith('\\N', start);
-    out.push(problem ? { problem } : isNull ? { value: null } : decodedField(Buffer.concat(parts)));
-    parts = [];
-    problem = null;
-    start = end + 1;
-  };
-  let i = 0;
-  for (;;) {
-    special.lastIndex = i;
-    const j = special.exec(line)?.index ?? line.length;
-    if (j > i) parts.push(Buffer.from(line.slice(i, j), 'utf-8'));
-    if (j === line.length) break;
-    const ch = line[j];
-    if (ch === '\t') {
-      close(j);
-      i = j + 1;
+const TAB = 0x09;
+const BACKSLASH = 0x5c;
+
+/** The end of the field of a COPY data line that starts at `from`: its first unescaped tab, or the line's end. */
+function fieldEnd(line: string, from: number): number {
+  let i = from;
+  for (; i < line.length; i++) {
+    const ch = line.charCodeAt(i);
+    if (ch === BACKSLASH) i++;
+    else if (ch === TAB) return i;
+  }
+  return line.length;
+}
+
+/** How many fields a COPY data line has; none of them is decoded. */
+function fieldCount(line: string): number {
+  let n = 1;
+  for (let end = fieldEnd(line, 0); end < line.length; end = fieldEnd(line, end + 1)) n++;
+  return n;
+}
+
+/** The value of a digit of base 8 or 16 at a byte; -1 for any other byte and past the end. */
+function digitOf(b: number | undefined, base: number): number {
+  const v = b === undefined ? -1 : b >= 0x30 && b <= 0x39 ? b - 0x30 : b >= 0x41 && b <= 0x46 ? b - 0x37 : b >= 0x61 && b <= 0x66 ? b - 0x57 : -1;
+  return v < base ? v : -1;
+}
+
+/** One field in COPY's text format: `\N` as NULL, the backslash escapes decoded in place. */
+function copyField(raw: string): CopyField {
+  if (raw === '\\N') return { value: null };
+  const b = Buffer.from(raw, 'utf-8');
+  let to = 0;
+  for (let i = 0; i < b.length;) {
+    if (b[i] === 0x0d) return { problem: 'holds a carriage return that is not escaped' };
+    if (b[i] !== BACKSLASH) {
+      b[to++] = b[i++];
       continue;
     }
-    if (ch === '\r') {
-      problem ??= 'holds a carriage return that is not escaped';
-      i = j + 1;
-      continue;
-    }
-    if (j + 1 >= line.length) {
-      problem ??= 'ends with a lone backslash';
-      i = j + 1;
-      continue;
-    }
-    const next = String.fromCodePoint(line.codePointAt(j + 1)!);
-    const oct = /^[0-7]{1,3}/.exec(line.slice(j + 1, j + 4));
-    const hex = next === 'x' ? /^[0-9A-Fa-f]{1,2}/.exec(line.slice(j + 2, j + 4)) : null;
-    if (oct) {
-      parts.push(Buffer.from([parseInt(oct[0], 8) & 0xff]));
-      i = j + 1 + oct[0].length;
-    } else if (hex) {
-      parts.push(Buffer.from([parseInt(hex[0], 16)]));
-      i = j + 2 + hex[0].length;
+    if (++i === b.length) return { problem: 'ends with a lone backslash' };
+    const hex = b[i] === 0x78 && digitOf(b[i + 1], 16) >= 0;
+    if (hex || digitOf(b[i], 8) >= 0) {
+      const base = hex ? 16 : 8;
+      if (hex) i++;
+      const last = i + (hex ? 2 : 3);
+      let value = 0;
+      for (; i < last && digitOf(b[i], base) >= 0; i++) value = value * base + digitOf(b[i], base);
+      b[to++] = value & 0xff;
     } else {
-      parts.push(next in COPY_ESCAPES ? Buffer.from([COPY_ESCAPES[next]]) : Buffer.from(next, 'utf-8'));
-      i = j + 1 + next.length;
+      b[to++] = COPY_ESCAPES[String.fromCharCode(b[i])] ?? b[i];
+      i++;
     }
   }
-  close(line.length);
-  return out;
+  return decodedField(b.subarray(0, to));
 }
 
 function columnValue(c: MetaColumn, v: string | null): { value: MetaValue } | { problem: string } {
@@ -1372,6 +1389,21 @@ function columnValue(c: MetaColumn, v: string | null): { value: MetaValue } | { 
     return why ? { problem: why } : { value: v };
   }
   return { value: v };
+}
+
+/** A data line's values by column, each field decoded when its column is reached; the first field that is wrong ends it. */
+function rowOf(line: string, order: MetaColumn[]): { row: MetaRow } | { column: MetaColumn; problem: string } {
+  const row: MetaRow = {};
+  let from = 0;
+  for (const column of order) {
+    const end = fieldEnd(line, from);
+    const f = copyField(line.slice(from, end));
+    const v = 'problem' in f ? f : columnValue(column, f.value);
+    if ('problem' in v) return { column, problem: v.problem };
+    row[column.name] = v.value;
+    from = end + 1;
+  }
+  return { row };
 }
 
 function metaLiteral(t: MetaTable, c: MetaColumn, v: MetaValue | undefined): string {
@@ -1525,24 +1557,26 @@ export class MetaRowsReader {
       if (this.entry !== null) this.notFollowed();
       return;
     }
-    const m = COPY_RE.exec(text);
-    if (!m || (this.entry !== null && this.entry !== m[1])) {
+    const copy = copyLine(text);
+    if (!copy || (this.entry !== null && this.entry !== copy.table)) {
       if (this.entry !== null) return this.notFollowed();
       return this.fail(`line ${n}: a COPY line that is not for one of the manager's five tables in smdb_manager`);
     }
     this.entry = null;
-    if (this.seen.has(m[1])) return this.fail(`line ${n}: smdb_manager.${m[1]} has a second block of rows`);
-    this.seen.add(m[1]);
-    if (PASSED_TABLES.includes(m[1])) {
-      this.passing = m[1];
+    if (this.seen.has(copy.table)) return this.fail(`line ${n}: smdb_manager.${copy.table} has a second block of rows`);
+    this.seen.add(copy.table);
+    if (PASSED_TABLES.includes(copy.table)) {
+      this.passing = copy.table;
       return;
     }
-    const table = m[1] as MetaTable;
+    const table = copy.table as MetaTable;
     const want = META_TABLES[table];
-    const names = m[2].split(',').map(s => s.trim());
+    let count = 1;
+    for (let at = copy.list.indexOf(','); at >= 0; at = copy.list.indexOf(',', at + 1)) count++;
+    const names = count === want.length ? copy.list.split(',').map(s => s.trim()) : [];
     const order = names.map(name => want.find(c => c.name === name));
     if (names.length !== want.length || new Set(names).size !== names.length || order.some(c => !c)) {
-      return this.fail(`line ${n}: the COPY line of smdb_manager.${table} names the columns (${names.join(', ')}), not (${want.map(c => c.name).join(', ')})`);
+      return this.fail(`line ${n}: the COPY line of smdb_manager.${table} names the columns (${columnsText(copy.list, count)}), not (${want.map(c => c.name).join(', ')})`);
     }
     this.block = { table, order: order as MetaColumn[] };
     this.keep(size);
@@ -1554,19 +1588,14 @@ export class MetaRowsReader {
       this.block = null;
       return;
     }
-    const fields = copyFields(text);
-    if (table === 'addresses') return this.addressLine(fields, order, size);
+    if (table === 'addresses') return this.addressLine(text, order, size);
     const n = this.lineNo;
     const at = (c: MetaColumn, why: string) => `line ${n}: column ${c.name} of smdb_manager.${table} ${why}`;
-    if (fields.length !== order.length) return this.fail(`line ${n}: a row of smdb_manager.${table} has ${fields.length} values for ${order.length} columns`);
-    const row: MetaRow = {};
-    for (let i = 0; i < order.length; i++) {
-      const f = fields[i];
-      if ('problem' in f) return this.fail(at(order[i], f.problem));
-      const v = columnValue(order[i], f.value);
-      if ('problem' in v) return this.fail(at(order[i], v.problem));
-      row[order[i].name] = v.value;
-    }
+    const count = fieldCount(text);
+    if (count !== order.length) return this.fail(`line ${n}: a row of smdb_manager.${table} has ${count} values for ${order.length} columns`);
+    const read = rowOf(text, order);
+    if ('problem' in read) return this.fail(at(read.column, read.problem));
+    const row = read.row;
     const col = (name: string) => order.find(c => c.name === name)!;
     if ((table === 'generation' || table === 'handover') && row.one_row !== true) return this.fail(at(col('one_row'), 'is not t'));
     if (table === 'generation' && (row.generation as number) < 1) return this.fail(at(col('generation'), 'is below 1'));
@@ -1583,21 +1612,13 @@ export class MetaRowsReader {
   }
 
   /** Y1, B1: a row that fails a check, repeats a host and port, or comes past the 1000 kept or the 4 MiB kept is skipped, never refused. */
-  private addressLine(fields: CopyField[], order: MetaColumn[], size: number): void {
-    if (fields.length !== order.length) {
+  private addressLine(text: string, order: MetaColumn[], size: number): void {
+    const read = fieldCount(text) === order.length ? rowOf(text, order) : null;
+    if (!read || 'problem' in read) {
       this.skipped.check++;
       return;
     }
-    const row: MetaRow = {};
-    for (let i = 0; i < order.length; i++) {
-      const f = fields[i];
-      const v = 'problem' in f ? f : columnValue(order[i], f.value);
-      if ('problem' in v) {
-        this.skipped.check++;
-        return;
-      }
-      row[order[i].name] = v.value;
-    }
+    const row = read.row;
     const checked = this.checkAddress({ host: row.host, port: row.port, slot: row.slot, cert: row.cert, machine: row.machine });
     const key = checked ? JSON.stringify([checked.host, checked.port]) : '';
     if (!checked || this.keys.addresses.has(key)) {

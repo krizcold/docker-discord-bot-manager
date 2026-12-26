@@ -220,7 +220,7 @@ On Yundera/CasaOS the platform updates the manager. On a standalone (Windows or 
   ./update.ps1              # Windows (set $env:HOST_DATA_DIR first for the standalone stack)
   ```
 
-Both keep your local password hashes and `.env` and recreate the whole stack (the manager image is rebuilt; Caddy/Authelia are pinned images that `compose up -d` recreates only when their image or compose config changed). Both pick the remote stack when `.env` holds `AUTHELIA_HOST`, else the standalone stack. When Authelia's `configuration.yml` or `users_database.yml` changed after Authelia started, in this update, an earlier one that failed, or by hand, the update also restarts Authelia so the new settings apply; that restart logs everyone out. Managed bots are separate compose projects, so they keep running.
+Both keep your local password hashes and `.env` and recreate the whole stack (the manager image is rebuilt; Caddy/Authelia are pinned images that `compose up -d` recreates only when their image or compose config changed, or once when another version of compose made them). Both pick the remote stack when `.env` holds `AUTHELIA_HOST`, else the standalone stack. When Authelia's `configuration.yml` or `users_database.yml` changed after Authelia started, in this update, an earlier one that failed, or by hand, the update also restarts Authelia so the new settings apply; that restart logs everyone out. Managed bots are separate compose projects, so they keep running.
 
 ---
 

@@ -7,7 +7,7 @@
  * build` (streamed live) -> a detached one-shot container (the manager's OWN image,
  * which bundles docker-cli-compose) runs `docker compose up -d` to recreate the
  * whole stack (manager + Caddy/Authelia). compose recreates Caddy/Authelia only when
- * their image or compose config changed; when Authelia started before its bind-mounted
+ * their image or compose config changed or another version of compose made them; when Authelia started before its bind-mounted
  * configuration.yml or users_database.yml last changed, the helper also restarts Authelia.
  * Authelia secrets (*_FILE / gitignored) and its named data volume survive the
  * recreate untouched, so users and MFA seeds are preserved. Sessions are not: they
@@ -23,6 +23,7 @@ import * as path from 'path';
 import { getDeploymentMode } from '../casaos/detector';
 import { LOG_CAP_RUN_ARGS } from '../templates/logCaps';
 import { redactSecrets } from '../config/secretText';
+import { writeFileAtomic } from '../config/storeFile';
 import { databaseLaneBlocker } from '../instance/fleetBackup';
 
 const REPO = '/repo';
@@ -455,13 +456,122 @@ export async function updateBlocker(): Promise<string | null> {
   return null;
 }
 
+interface StackContainer { id: string; hash: string; imageId: string; imageRef: string; running: string; composeVersion: string }
+interface Stack { want: Map<string, string>; have: Map<string, StackContainer>; changed: Set<string> }
+
+let ownVersion = '';
+/** This image's compose version as compose writes it into its label, without a suffix; '' when it could not be read. */
+async function ownComposeVersion(): Promise<string> {
+  if (!ownVersion) {
+    try {
+      const printed = await dockerOut(['compose', 'version', '--short']);
+      ownVersion = /\d+\.\d+\.\d+/.exec(printed)?.[0] ?? printed;
+    } catch { /* read again at the next look */ }
+  }
+  return ownVersion;
+}
+
+/** The config hash that this image's compose computed for each container whose label it cannot compare. */
+interface SeenStack { composeVersion: string; containers: Map<string, string> }
+let seenStack: SeenStack | null = null;
+let seenUnsaved = false;
+
+function seenFile(): string {
+  return path.join(process.env.DATA_DIR || '/data/data', 'manager-stack.json');
+}
+
+function loadSeen(): SeenStack {
+  try {
+    const { composeVersion, containers } = JSON.parse(fs.readFileSync(seenFile(), 'utf-8')) ?? {};
+    if (typeof composeVersion !== 'string' || !containers || typeof containers !== 'object' || Object.values(containers).some((hash) => typeof hash !== 'string')) {
+      throw new Error('it does not hold the hashes of containers');
+    }
+    return { composeVersion, containers: new Map(Object.entries(containers as Record<string, string>)) };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      console.warn(`[ManagerUpdate] Could not read ${seenFile()}: ${err}. A change of .env or the compose file made before this read may not show as "stack not applied".`);
+    }
+    return { composeVersion: '', containers: new Map() };
+  }
+}
+
+function saveSeen(next: SeenStack): void {
+  seenStack = next;
+  try {
+    writeFileAtomic(seenFile(), JSON.stringify({ composeVersion: next.composeVersion, containers: Object.fromEntries(next.containers) }));
+    seenUnsaved = false;
+  } catch (err) {
+    if (!seenUnsaved) console.warn(`[ManagerUpdate] Could not write ${seenFile()}: ${err}. After a restart of the manager, a change of .env or the compose file made before it may not show as "stack not applied".`);
+    seenUnsaved = true;
+  }
+}
+
+/** Compose versions hash the same files differently, and a Windows project folder does not resolve here: such a container is compared with the hash of the first look at it. */
+function changedServices(self: SelfInfo, want: Map<string, string>, have: Map<string, StackContainer>, version: string): Set<string> {
+  const changed = new Set<string>();
+  if (!version) {
+    for (const [svc, hash] of want) if (have.has(svc) && have.get(svc)?.hash !== hash) changed.add(svc);
+    return changed;
+  }
+  seenStack ??= loadSeen();
+  const before = seenStack.composeVersion === version ? seenStack.containers : new Map<string, string>();
+  const containers = new Map<string, string>();
+  for (const [svc, c] of have) {
+    const hash = want.get(svc);
+    const comparable = c.composeVersion === version && self.hostRepoDir.startsWith('/');
+    const first = c.hash === hash ? hash : before.get(c.id) ?? hash;
+    if (!comparable && first !== undefined) containers.set(c.id, first);
+    if (hash !== undefined && c.hash !== hash && (comparable || first !== hash)) changed.add(svc);
+  }
+  saveSeen({ composeVersion: version, containers });
+  return changed;
+}
+
+let lastLook: Promise<unknown> = Promise.resolve();
+/** One look at a time: each reads and replaces what the one before it remembered. */
+function lookAtStack(self: SelfInfo): Promise<Stack | string> {
+  const look = lastLook.then(() => readStack(self));
+  lastLook = look.catch(() => undefined);
+  return look;
+}
+
+/** Taken at the start, so a change made before somebody first asks for the version still shows. */
+export async function firstStackLook(): Promise<void> {
+  let failed: string | null = null;
+  try {
+    if (await getDeploymentMode() !== 'docker' || !isGitRepo()) return;
+    const self = await inspectSelf();
+    const stack = self ? await lookAtStack(self) : "the compose labels of the manager's container could not be read";
+    if (typeof stack === 'string') failed = stack;
+  } catch (err) {
+    failed = String(err);
+  }
+  if (failed) console.warn(`[ManagerUpdate] The manager could not compare its stack with .env and the compose file when it started: ${failed}. A change of either made before the next version check may not show as "stack not applied".`);
+}
+
 /**
- * Why `compose up -d` would change the stack, or null when it would not: every
- * declared service needs a running container with the current config hash and
- * the current id of its image, and Authelia its settings files as they stand.
- * Anything that cannot be compared counts as a change.
+ * Why `compose up -d` would change the stack, or null when the manager found
+ * nothing: every declared service needs a running container whose config did not
+ * change and the current id of its image, and Authelia its settings files as
+ * they stand. A read that fails counts as a change.
  */
 export async function stackNeedsApply(self: SelfInfo): Promise<string | null> {
+  const stack = await lookAtStack(self);
+  if (typeof stack === 'string') return stack;
+  const { want, have, changed } = stack;
+  for (const svc of want.keys()) {
+    const c = have.get(svc);
+    if (!c) return `service ${svc} has no container`;
+    if (changed.has(svc)) return `service ${svc} runs an older compose config`;
+    if (c.running !== 'true') return `service ${svc} is not running`;
+    let current = '';
+    try { current = await dockerOut(['image', 'inspect', c.imageRef, '--format', '{{.Id}}']); } catch { return `the image of service ${svc} could not be read`; }
+    if (current !== c.imageId) return `service ${svc} runs an older image`;
+  }
+  return want.has('authelia') ? autheliaBehind() : null;
+}
+
+async function readStack(self: SelfInfo): Promise<Stack | string> {
   // The running labels were hashed on the host, where relative binds resolve
   // against hostRepoDir; resolve them the same way here.
   const compose = ['compose', '-p', self.project, '--project-directory', self.hostRepoDir, '-f', `${REPO}/${self.composeFile}`];
@@ -479,25 +589,15 @@ export async function stackNeedsApply(self: SelfInfo): Promise<string | null> {
   try {
     ids = (await dockerOut([...compose, 'ps', '-a', '-q'], env)).split('\n').map((l) => l.trim()).filter(Boolean);
   } catch { return 'the stack containers could not be listed'; }
-  const have = new Map<string, string[]>();
+  const have = new Map<string, StackContainer>();
   for (const id of ids) {
     try {
-      const parts = (await dockerOut(['inspect', id, '--format',
-        '{{index .Config.Labels "com.docker.compose.service"}} {{index .Config.Labels "com.docker.compose.config-hash"}} {{.Image}} {{.Config.Image}} {{.State.Running}}'])).split(' ');
-      have.set(parts[0], parts.slice(1));
+      const [svc, hash, imageId, imageRef, running, composeVersion = ''] = (await dockerOut(['inspect', id, '--format',
+        '{{index .Config.Labels "com.docker.compose.service"}} {{index .Config.Labels "com.docker.compose.config-hash"}} {{.Image}} {{.Config.Image}} {{.State.Running}} {{index .Config.Labels "com.docker.compose.version"}}'])).split(' ');
+      have.set(svc, { id, hash, imageId, imageRef, running, composeVersion });
     } catch { return 'a stack container could not be inspected'; }
   }
-  for (const [svc, hash] of want) {
-    const c = have.get(svc);
-    if (!c) return `service ${svc} has no container`;
-    const [cHash, imageId, imageRef, running] = c;
-    if (cHash !== hash) return `service ${svc} runs an older compose config`;
-    if (running !== 'true') return `service ${svc} is not running`;
-    let current = '';
-    try { current = await dockerOut(['image', 'inspect', imageRef, '--format', '{{.Id}}']); } catch { return `the image of service ${svc} could not be read`; }
-    if (current !== imageId) return `service ${svc} runs an older image`;
-  }
-  return want.has('authelia') ? autheliaBehind() : null;
+  return { want, have, changed: changedServices(self, want, have, await ownComposeVersion()) };
 }
 
 const FETCH_WAIT_MS = 30000;
@@ -638,12 +738,12 @@ export async function runManagerUpdate(emit: Emit, onRestarting?: (target: strin
 function noopOutcome(newHead: string, self: SelfInfo): UpdateOutcome {
   const built = buildStamp();
   if (!built) {
-    return { state: 'noop', message: `[Update] Every service in the stack already runs its current image and config (HEAD ${newHead.slice(0, 7)}), but this build carries no commit stamp, so whether it runs HEAD is unknown; run update.sh on the host.` };
+    return { state: 'noop', message: `[Update] Every service in the stack already runs its current image, and the manager found no config change to apply (HEAD ${newHead.slice(0, 7)}), but this build carries no commit stamp, so whether it runs HEAD is unknown; run update.sh on the host.` };
   }
   if (built !== newHead) {
     return { state: 'failed', message: `[Update] Nothing was rebuilt: this stack runs a pulled image (${self.image}) built from ${built.slice(0, 7)}, not HEAD ${newHead.slice(0, 7)}.` };
   }
-  return { state: 'noop', message: `[Update] Already up to date: HEAD ${newHead.slice(0, 7)}, and every service in the stack runs its current image and config.` };
+  return { state: 'noop', message: `[Update] Already up to date: HEAD ${newHead.slice(0, 7)}, every service in the stack runs its current image, and the manager found no config change to apply.` };
 }
 
 type Recreate = { composeFile: string; imageId: string };

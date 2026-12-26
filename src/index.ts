@@ -25,6 +25,7 @@ import { resumeMigrations } from './instance/migrate';
 import { startStateReconciler, stopStateReconciler } from './docker/stateReconciler';
 import { getDeploymentMode } from './casaos/detector';
 import { warnOnOpenDataRoot } from './config/fileModes';
+import { firstStackLook } from './manager/selfUpdate';
 
 /**
  * Tell git to trust repositories under the bot manager's bind-mounted data dirs.
@@ -115,6 +116,7 @@ async function main(): Promise<void> {
   // Resumes the state orders a restart cut, then keeps the database logins in line with each bot's state.
   startMaintenanceReconciler();
   resumeMigrations();
+  void firstStackLook();
 
   // Start source auto-update scheduler
   startSourceUpdater();

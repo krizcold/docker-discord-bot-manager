@@ -14,6 +14,8 @@ const h = vi.hoisted(() => ({
   helper: '' as string, helperExit: 0, build: true as boolean, hashArgs: [] as string[], runningImage: '', helperErr: '', helperLog: null as null | ((args: string[]) => string),
   authelia: 'true 2026-02-01T00:00:00.5Z', hashOf: null as null | ((value: (name: string) => string) => string), hashEnv: null as NodeJS.ProcessEnv | null,
   helperLogFails: false, configText: '', dotenvBase: null as string | null, spawned: [] as string[][],
+  // compose is this image's compose; made is the version that made the containers, ids their ids (c0, c1, ... when empty).
+  compose: '2.40.3', made: '2.40.3', ids: [] as string[], workingDir: '/srv/dbm', psFails: false, hashWait: null as null | Promise<void>,
   // What compose answers for a file that requires BOT_DOMAIN_BASE: its environment goes before .env, also when empty.
   refusal: (args: string[], opts: any): string => {
     if (h.dotenvBase === null || args[0] !== 'compose') return '';
@@ -40,8 +42,9 @@ vi.mock('child_process', async (importOriginal) => {
   const real2 = await vi.importActual<typeof import('fs')>('fs');
   const labels = {
     'com.docker.compose.project': 'dbm', 'com.docker.compose.service': 'manager',
-    'com.docker.compose.project.working_dir': '/srv/dbm', 'com.docker.compose.project.config_files': '/srv/dbm/docker-compose.remote.yml',
+    get 'com.docker.compose.project.working_dir'() { return h.workingDir; }, 'com.docker.compose.project.config_files': '/srv/dbm/docker-compose.remote.yml',
   };
+  const ids = () => h.stack.map((_, i) => h.ids[i] ?? `c${i}`);
   const execSync = (cmd: string) => {
     if (cmd.startsWith('docker inspect')) return JSON.stringify([{ Config: { Labels: labels, Image: 'dbm-manager' } }]);
     if (cmd.startsWith('docker logs')) return 'Container dbm-caddy Recreate';
@@ -55,7 +58,9 @@ vi.mock('child_process', async (importOriginal) => {
       const r = refused ? { status: 1, stdout: '', stderr: refused } : args[0] === 'logs' && h.helperLogFails ? { status: 1, stdout: '', stderr: 'error during connect: context deadline exceeded' }
         : args[0] === 'logs' && h.helperLog ?{ status: 0, stdout: h.helperLog(args), stderr: '' }
         : viaExec ? { status: 0, stdout: String(execSync(`docker ${args.join(' ')}`)), stderr: '' } : spawnSync(cmd, args, opts as any);
-      queueMicrotask(() => cb(r.status === 0 ? null : Object.assign(new Error(r.stderr), { stderr: r.stderr }), r.stdout, r.stderr));
+      const answer = () => cb(r.status === 0 ? null : Object.assign(new Error(r.stderr), { stderr: r.stderr }), r.stdout, r.stderr);
+      if (h.hashWait && args.includes('--hash')) void h.hashWait.then(answer);
+      else queueMicrotask(answer);
       return;
     }
     if (args.includes('fetch') && h.fetchFails) {
@@ -96,7 +101,7 @@ vi.mock('child_process', async (importOriginal) => {
     // the hashes the running containers carry.
     if (args[0] === 'compose' && args.includes('--hash')) {
       const at = (f: string) => args[args.indexOf(f) + 1];
-      const hostHash = at('--project-directory') === '/srv/dbm' && at('-f') === '/repo/docker-compose.remote.yml';
+      const hostHash = at('--project-directory') === h.workingDir &&at('-f') === '/repo/docker-compose.remote.yml';
       h.hashArgs = args;
       if (h.hashOf) return ok(`manager ${h.hashOf(composeValue(opts?.env ?? process.env))}\n`);
       return ok(hostHash ? h.want : h.want.replace(/ h/g, ' in-container-'));
@@ -107,7 +112,8 @@ vi.mock('child_process', async (importOriginal) => {
       const environment = { HOST_DATA_DIR: composeValue(opts?.env ?? process.env)('HOST_DATA_DIR').replace(/\$/g, () => '$$') };
       return ok(JSON.stringify({ services: { manager: { environment, ...(h.build ? { build: { context: '.' }, image: 'dbm-manager' } : { image: 'ghcr.io/x/dbm:latest' }) } } }));
     }
-    if (args[0] === 'compose' && args.includes('ps')) return ok(h.stack.map((_, i) => `c${i}`).join('\n'));
+    if (args[0] === 'compose' && args[1] === 'version') return h.compose ? ok(`${h.compose}\n`) : { status: 1, stdout: '', stderr: 'docker: unknown command: docker compose' };
+    if (args[0] === 'compose' && args.includes('ps')) return h.psFails ? { status: 1, stdout: '', stderr: 'error during connect' } : ok(ids().join('\n'));
     if (args[0] === 'container' && args[1] === 'inspect') {
       if (h.helperErr) return { status: 1, stdout: '', stderr: h.helperErr };
       if (!h.helper) return no;
@@ -115,7 +121,7 @@ vi.mock('child_process', async (importOriginal) => {
     }
     if (args[0] === 'image') return ok(h.imageIds[args[2]] || 'sha256:none');
     if (args[0] === 'inspect' && args[1] === 'dbm-self-update') return ok(`${h.helper || 'exited'} ${h.helperExit}`);
-    if (args[0] === 'inspect' && /^c\d+$/.test(args[1])) return ok(h.stack[Number(args[1].slice(1))]);
+    if (args[0] === 'inspect' && ids().includes(args[1])) return ok(`${h.stack[ids().indexOf(args[1])]} ${h.made}`);
     if (args[0] === 'inspect' && args[1] === 'authelia') return ok(h.authelia);
     if (args[0] === 'inspect') return ok(h.runningImage || h.imageIds['dbm-manager']);
     if (args[0] === 'run') return ok('id');
@@ -161,6 +167,12 @@ beforeEach(() => {
   h.hashOf = null;
   h.dotenvBase = null;
   h.spawned = [];
+  h.compose = '2.40.3';
+  h.made = '2.40.3';
+  h.ids = [];
+  h.workingDir = '/srv/dbm';
+  h.psFails = false;
+  h.hashWait = null;
 });
 
 afterEach(() => {
@@ -560,6 +572,234 @@ describe('the stack hashes are computed the way the host computes them', () => {
     await (await load()).getManagerVersion();
     const i = h.hashArgs.indexOf('--env-file');
     expect(h.hashArgs[i + 1]).toBe('/repo/.env');
+  });
+});
+
+describe('NM182 a stack that another compose version brought up', () => {
+  const file = () => path.join(process.env.DATA_DIR as string, 'manager-stack.json');
+  const stored = () => JSON.parse(fs.readFileSync(file(), 'utf8'));
+  // The host's compose wrote other hashes than this image's compose computes for the same files.
+  const broughtUp = () => {
+    h.made = '5.3.1';
+    h.stack = ['manager host1 sha256:m dbm-manager true', 'caddy host2 sha256:c caddy:2 true'];
+  };
+  const edited = () => { h.want = 'manager h1\ncaddy h3\n'; };
+  /** The answer of a manager that has just started and took its first look. */
+  const restart = async () => {
+    const mod = await load();
+    await mod.firstStackLook();
+    return mod;
+  };
+  const pending = async (mod?: Awaited<ReturnType<typeof load>>) => (await (mod ?? await restart()).getManagerVersion()).stackPending;
+  const warnings = () => vi.spyOn(console, 'warn').mockImplementation(() => {});
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('is not pending, and the memory holds the hashes of the compose in the image', async () => {
+    broughtUp();
+    const v = await (await restart()).getManagerVersion();
+    expect(v).toMatchObject({ stackPending: false, updateAvailable: false });
+    expect(stored()).toEqual({ composeVersion: '2.40.3', containers: { c0: 'h1', c1: 'h2' } });
+  });
+
+  it('a change made after the start and before the first version read is pending, also after two restarts', async () => {
+    broughtUp();
+    const mod = await restart();
+    edited();
+    expect(await pending(mod)).toBe(true);
+    expect(await pending()).toBe(true);
+    expect(await pending()).toBe(true);
+  });
+
+  it('a change that is taken back is not pending', async () => {
+    broughtUp();
+    await restart();
+    edited();
+    expect(await pending()).toBe(true);
+    h.want = 'manager h1\ncaddy h2\n';
+    expect(await pending()).toBe(false);
+  });
+
+  it('a container recreated by the host is a new first look, the others keep theirs, and the old id is dropped', async () => {
+    broughtUp();
+    await restart();
+    h.want = 'manager h9\ncaddy h3\n';
+    h.stack[1] = 'caddy host3 sha256:c caddy:2 true';
+    h.ids = ['c0', 'new'];
+    expect(await pending()).toBe(true);
+    expect(stored().containers).toEqual({ c0: 'h1', new: 'h3' });
+    h.ids = ['new0', 'new'];
+    expect(await pending()).toBe(false);
+    expect(stored().containers).toEqual({ new0: 'h9', new: 'h3' });
+  });
+
+  it('a label that this compose reproduces is not pending, and a later change is', async () => {
+    h.made = '5.3.1';
+    expect(await pending()).toBe(false);
+    edited();
+    expect(await pending()).toBe(true);
+  });
+
+  it('a first look after a change is corrected when the label shows what the container has', async () => {
+    h.made = '5.3.1';
+    edited();
+    expect(await pending()).toBe(false);
+    h.want = 'manager h1\ncaddy h2\n';
+    expect(await pending()).toBe(false);
+    edited();
+    expect(await pending()).toBe(true);
+  });
+
+  it('a service taken out of the compose file and put back changed is pending', async () => {
+    broughtUp();
+    await restart();
+    h.want = 'manager h1\n';
+    expect(await pending()).toBe(false);
+    edited();
+    expect(await pending()).toBe(true);
+  });
+
+  it('the same version with another hash is pending at the first look, and nothing is remembered for it', async () => {
+    broughtUp();
+    h.made = '2.40.3';
+    expect(await pending()).toBe(true);
+    expect(stored().containers).toEqual({});
+  });
+
+  it("a suffix on this image's version does not make the versions differ", async () => {
+    broughtUp();
+    h.compose = 'v2.40.3-desktop.1';
+    h.made = '2.40.3';
+    expect(await pending()).toBe(true);
+  });
+
+  for (const dir of ['D:\\dbm', 'D:/dbm']) {
+    it(`the working directory ${dir} is not pending with the same version, and a later change is`, async () => {
+      broughtUp();
+      h.made = '2.40.3';
+      h.workingDir = dir;
+      expect(await pending()).toBe(false);
+      edited();
+      expect(await pending()).toBe(true);
+    });
+  }
+
+  it('a memory of another compose version is a new first look', async () => {
+    broughtUp();
+    await restart();
+    h.compose = '2.41.0';
+    h.want = 'manager k1\ncaddy k2\n';
+    expect(await pending()).toBe(false);
+    expect(stored()).toEqual({ composeVersion: '2.41.0', containers: { c0: 'k1', c1: 'k2' } });
+  });
+
+  for (const [what, text] of [['cut short', '{"composeVersion":"2.40.3","cont'], ['of another shape', '{"composeVersion":"2.40.3","containers":{"c1":5}}'], ['null', 'null']]) {
+    it(`a damaged memory (${what}) is a new first look with one log line`, async () => {
+      broughtUp();
+      const warn = warnings();
+      fs.mkdirSync(process.env.DATA_DIR as string, { recursive: true });
+      fs.writeFileSync(file(), text);
+      const mod = await restart();
+      expect(await pending(mod)).toBe(false);
+      expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringMatching(/^\[ManagerUpdate\] Could not read .*manager-stack\.json: /)]);
+      edited();
+      expect(await pending()).toBe(true);
+    });
+  }
+
+  it('a memory that cannot be written logs one line, claims nothing, and this process still sees a change', async () => {
+    broughtUp();
+    const warn = warnings();
+    fs.writeFileSync(process.env.DATA_DIR as string, 'a file where the folder goes');
+    const mod = await restart();
+    const read = () => mod.stackNeedsApply({ project: 'dbm', service: 'manager', hostRepoDir: '/srv/dbm', composeFile: 'docker-compose.remote.yml', image: 'dbm-manager' });
+    expect(await read()).toBeNull();
+    expect(await read()).toBeNull();
+    expect(warn.mock.calls.filter((c) => String(c[0]).startsWith('[ManagerUpdate] Could not write '))).toHaveLength(1);
+    edited();
+    expect(await read()).toBe('service caddy runs an older compose config');
+    fs.rmSync(process.env.DATA_DIR as string);
+    await read();
+    expect(stored().containers).toEqual({ c0: 'h1', c1: 'h2' });
+  });
+
+  it('a missing memory logs nothing', async () => {
+    broughtUp();
+    const warn = warnings();
+    await restart();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('a compose version that cannot be read leaves the label as the only comparison and the memory as it was', async () => {
+    broughtUp();
+    await restart();
+    h.compose = '';
+    expect(await pending()).toBe(true);
+    expect(stored().containers).toEqual({ c0: 'h1', c1: 'h2' });
+    h.stack = ['manager h1 sha256:m dbm-manager true', 'caddy h2 sha256:c caddy:2 true'];
+    expect(await pending()).toBe(false);
+  });
+
+  it('a first look that fails is logged, and the containers are not forgotten', async () => {
+    broughtUp();
+    await restart();
+    const warn = warnings();
+    h.psFails = true;
+    expect(await pending()).toBe(true);
+    expect(warn.mock.calls.map((c) => c[0])).toEqual(['[ManagerUpdate] The manager could not compare its stack with .env and the compose file when it started: the stack containers could not be listed. A change of either made before the next version check may not show as "stack not applied".']);
+    expect(stored().containers).toEqual({ c0: 'h1', c1: 'h2' });
+  });
+
+  it('a service with no container does not keep the others from being remembered', async () => {
+    broughtUp();
+    h.stack = [h.stack[1]];
+    h.ids = ['c1'];
+    expect(await pending()).toBe(true);
+    expect(stored().containers).toEqual({ c1: 'h2' });
+  });
+
+  it('two looks at once follow each other: the later one compares with what the earlier one remembered', async () => {
+    broughtUp();
+    const mod = await load();
+    let release!: () => void;
+    h.hashWait = new Promise((r) => { release = r; });
+    const first = mod.firstStackLook();
+    await vi.waitFor(() => expect(h.hashArgs).not.toEqual([]));
+    h.hashWait = null;
+    edited();
+    const second = mod.getManagerVersion();
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    await first;
+    expect((await second).stackPending).toBe(true);
+    expect(stored().containers).toEqual({ c0: 'h1', c1: 'h2' });
+  });
+
+  it('a stopped service and an older image are pending as before', async () => {
+    broughtUp();
+    h.stack[1] = 'caddy host2 sha256:c caddy:2 false';
+    expect(await pending()).toBe(true);
+    h.stack[1] = 'caddy host2 sha256:old caddy:2 true';
+    expect(await pending()).toBe(true);
+  });
+
+  it('an update of an unstamped build with nothing to pull says what was compared and recreates nothing', async () => {
+    broughtUp();
+    process.env.MANAGER_BUILD_COMMIT = '';
+    const { outcome } = await update(await restart());
+    expect(outcome).toMatchObject({ state: 'noop', message: expect.stringContaining('already runs its current image, and the manager found no config change to apply (HEAD') });
+    expect(launched()).toBe(false);
+  });
+
+  it('an update with nothing to pull ends as up to date and recreates nothing; after a change it recreates', async () => {
+    broughtUp();
+    const mod = await restart();
+    const { outcome } = await update(mod);
+    expect(outcome).toEqual({ state: 'noop', message: `[Update] Already up to date: HEAD ${A.slice(0, 7)}, every service in the stack runs its current image, and the manager found no config change to apply.` });
+    expect(launched()).toBe(false);
+    vi.useRealTimers();
+    edited();
+    expect((await update(mod)).outcome?.state).toBe('applied');
+    expect(launched()).toBe(true);
   });
 });
 

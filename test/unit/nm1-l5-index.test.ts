@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 
-const h = vi.hoisted(() => ({ started: 0, stopped: 0, dbStart: vi.fn(), dbStop: vi.fn(), boot: [] as string[], locksError: '' }));
+const h = vi.hoisted(() => ({ started: 0, stopped: 0, dbStart: vi.fn(), dbStop: vi.fn(), boot: [] as string[], locksError: '', stackLook: vi.fn(async () => {}) }));
 
 vi.mock('child_process', () => { const mod = { execSync: () => '' }; return { ...mod, default: mod }; });
 vi.mock('../../src/webui/server', () => ({ startServer: () => { h.boot.push('server'); return { wss: { clients: new Set() } }; } }));
@@ -30,6 +30,7 @@ vi.mock('../../src/instance/maintenance', () => ({
   startMaintenanceReconciler: () => { h.started++; h.boot.push('reconciler'); },
   stopMaintenanceReconciler: () => { h.stopped++; },
 }));
+vi.mock('../../src/manager/selfUpdate', () => ({ firstStackLook: h.stackLook }));
 vi.mock('../../src/docker/stateReconciler', () => ({ startStateReconciler: () => {}, stopStateReconciler: () => {} }));
 vi.mock('../../src/casaos/detector', () => ({ getDeploymentMode: async () => 'casaos' }));
 vi.mock('../../src/config/fileModes', () => ({ warnOnOpenDataRoot: async () => {} }));
@@ -69,6 +70,22 @@ describe('the manager entry point', () => {
       expect(h.dbStop).not.toHaveBeenCalled();
       handlers.SIGTERM();
       expect(h.dbStop).toHaveBeenCalledTimes(1);
+    } finally {
+      on.mockRestore();
+      exit.mockRestore();
+      log.mockRestore();
+    }
+  });
+
+  it('NM182: looks at its own stack at boot, before anybody asks for the version', async () => {
+    vi.resetModules();
+    h.stackLook.mockClear();
+    const on = vi.spyOn(process, 'on').mockImplementation((() => process) as any);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await import('../../src/index');
+      await vi.waitFor(() => expect(h.stackLook).toHaveBeenCalledTimes(1), TEST_WAIT_MS);
     } finally {
       on.mockRestore();
       exit.mockRestore();

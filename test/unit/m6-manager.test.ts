@@ -301,7 +301,7 @@ describe('m6 manager: U', () => {
     f.emit('manager:log', { opId: 'op-9', line: 'Pulling origin/main', level: 'info' });
     await v.until('Pulling origin/main');
     expect(flat(v.frame())).not.toContain('Nothing was changed.');
-    f.emit('manager:update-complete', { opId: 'op-9', state: 'noop', message: '[Update] Already up to date: HEAD abc1234, and every service in the stack runs its current image and config.' });
+    f.emit('manager:update-complete', { opId: 'op-9', state: 'noop', message: '[Update] Already up to date: HEAD abc1234, every service in the stack runs its current image, and the manager found no config change to apply.' });
     await v.until('Nothing to apply');
     expect(v.posts()).toBe(1);
   });

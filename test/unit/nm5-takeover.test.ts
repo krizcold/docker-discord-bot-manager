@@ -30,7 +30,7 @@ import { SWITCH_TIMING, takeOverMain } from '../../src/instance/fleetSwitch';
 import * as fleetJoin from '../../src/instance/fleetJoin';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import * as containerManager from '../../src/docker/containerManager';
-import { COPY_PEM, copyFixture, fake, freshDb, h, resetHarness, stored, writeRegistry } from './switch-harness';
+import { COPY_PEM, copyFixture, fake, freshDb, h, resetHarness, RUNNING, setMaintenance, stored, writeRegistry } from './switch-harness';
 import type { FakeDb } from './switch-fake';
 import { fakeJoinRecord } from './join-fake';
 
@@ -247,7 +247,7 @@ describe('O3 Take over', () => {
     resetTo();
     h.app = false;
     h.start = { success: false, error: 'x' };
-    expect((await takeOverMain('c')).text).toContain(' The switch notice waits until the bot runs.');
+    expect((await takeOverMain('c')).text).toContain(' The switch notice waits until the bot runs and its state is Running.');
   });
 
   it('T32: unplanned with the restore record pending: the notice lands in the flip\'s save, no Running, no start', async () => {
@@ -510,16 +510,21 @@ describe('T18 to T21: a take-over cut by a manager crash, then Take over again',
     expect(fake.dbs['c-pg'].generation).toEqual({ generation: 4, machine: 'copy.example', since });
     expect(stored('c').fleetDbReplica).toBeUndefined();
   });
-  it('T21: after the adopt: the intent went with the copy record, the tick sends the notice, no Running is ordered', async () => {
+  it('T21: after the adopt: the intent went with the copy record, the tick orders no Running, and it sends the notice once the owner chose it', async () => {
     await crashAt((_e, seen) => seen.includes('adopt'));
     expect(stored('c').fleetDbReplica).toBeUndefined();
     expect(stored('c').fleetDb.switchNotice).toBeUndefined();
     const { switchTick, resetSwitchState } = await import('../../src/instance/fleetSwitch');
     resetSwitchState();
     await switchTick(Date.parse('2026-10-28T15:00:00Z'));
-    expect(h.hookCalls.filter(c => c.action === 'switch-notice')).toEqual([{ action: 'switch-notice', body: { machine: 'copy.example', generation: 4, date: fake.dbs['c-pg'].generation!.since } }]);
+    expect(h.hookCalls.filter(c => c.action === 'switch-notice')).toEqual([]);
+    expect(stored('c').fleetDb.switchNotice).toMatchObject({ generation: 4, waiting: true });
     expect(h.events.filter(e => e.startsWith('order:'))).toEqual([]);
     expect(stored('c').maintenance.state).toBe('maintenance');
+    setMaintenance('c', RUNNING);
+    await switchTick(Date.parse('2026-10-28T15:01:00Z'));
+    expect(h.hookCalls.filter(c => c.action === 'switch-notice')).toEqual([{ action: 'switch-notice', body: { machine: 'copy.example', generation: 4, date: fake.dbs['c-pg'].generation!.since } }]);
+    expect(h.events.filter(e => e.startsWith('order:'))).toEqual([]);
   });
 });
 

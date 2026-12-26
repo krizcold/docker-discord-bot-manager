@@ -156,7 +156,7 @@ import { runMigration } from '../../src/instance/migrate';
 import { admitNewStart, putBack } from '../../src/instance/keptData';
 import { joinOwed, joinOwedText, startsFromOff, switchStateRefusal } from '../../src/instance/switchSql';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
-import { COPY_PEM, docker, fakeJoin, fakeJoinCode, fakeJoinRecord, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
+import { COPY_FP, COPY_PEM, docker, fakeJoin, fakeJoinCode, fakeJoinRecord, FIXTURE_FP, FIXTURE_PEM, fixtureCert, resetDocker } from './join-fake';
 import { TEST_WAIT_MS } from './wait';
 
 const REGISTRY = path.join(h.dir, 'instances.json');
@@ -330,13 +330,16 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
   ])('NM84: $name drops the line that said why the rejoin did not start, and keeps the rest of the hand-over', async ({ start }) => {
     h.leftVolume = 'a-fleet-postgres-replica-data';
     await switchTick(Date.now());
-    const { rejoinError, ...rest } = rawReg().fleetDb.handover;
+    const { rejoinError, rejoinTriedAt, ...rest } = rawReg().fleetDb.handover;
     expect(rejoinError).toContain('needs your confirmation first');
+    const before = Date.now();
     await start();
     await settled();
     expectJoined();
     const last = h.snapshots.map(s => JSON.parse(s.reg).instances[ID]).filter(i => i.fleetDb).pop();
-    expect(last.fleetDb.handover).toEqual(rest);
+    expect(last.fleetDb.handover).toEqual({ ...rest, rejoinTriedAt: expect.any(Number) });
+    expect(last.fleetDb.handover.rejoinTriedAt).toBeGreaterThanOrEqual(before);
+    expect(before).toBeGreaterThanOrEqual(rejoinTriedAt);
   });
 
   it('NM84: a rejoin whose line cannot be removed still runs, and the log says so', async () => {
@@ -373,6 +376,257 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
     expect(last).toMatchObject({ mode: 'stream', machine: 'yundera' });
     expect(last).not.toHaveProperty('rejoinError');
     expect(last).not.toHaveProperty('lastCheck');
+  });
+
+  describe('NM163: a rebuild after a planned move that did not run to its end', () => {
+    const MIN = 60_000;
+    const mark = () => rawReg().fleetDb.handover;
+    const seeds = () => h.snapshots.map(s => JSON.parse(s.reg).instances[ID].fleetDbReplicaSeed?.startedAt).filter((s, i, all) => s && all.indexOf(s) === i).length;
+    /** A rebuild the check started, held where its preflight reads docker, so that a Cancel meets it running. */
+    const running = async () => {
+      let go!: () => void;
+      const gate = new Promise<void>(r => { go = r; });
+      vi.spyOn(containerManager, 'runningNonSidecarContainers').mockImplementationOnce(async () => { await gate; return []; });
+      await switchTick(Date.now());
+      expect(containerManager.isBotBusy(ID)).toBe('replica-seed');
+      return go;
+    };
+    const cancel = () => {
+      const seed = bot().fleetDbReplicaSeed!;
+      return fleetReplica.cancelReplicaSeed(bot(), { startedAt: seed.startedAt, parked: false, committed: false, confirm: true });
+    };
+    const CANCELLED = /^Handed over to yundera on 2026-12-01 02:00 UTC\. The rebuild of this machine as its copy was cancelled on .* UTC, so the manager starts none by itself\. Press Rejoin as a copy to start it\.$/;
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('cancelled by the operator: the check starts none again, also after a manager restart, and Rejoin as a copy does', async () => {
+      const go = await running();
+      expect(await cancel()).toEqual({ success: true });
+      go();
+      await settled();
+      expect(bot().fleetDbReplicaSeed).toBeUndefined();
+      expect(bot().fleetDb).toBeDefined();
+      expect(mark()).toMatchObject({ rejoinCancelledAt: expect.any(String) });
+      expect(switchView(bot()).lines).toEqual([expect.stringMatching(CANCELLED)]);
+      for (const m of [6, 31, 24 * 60]) {
+        resetSwitchState();
+        await switchTick(Date.now() + m * MIN);
+        expect(containerManager.isBotBusy(ID)).toBeNull();
+      }
+      expect(seeds()).toBe(1);
+      expect(await rejoinComposed(ID)).toEqual({ success: true, started: true });
+      expect(mark().rejoinCancelledAt).toBeUndefined();
+      await settled();
+      expectJoined();
+    });
+
+    it('cancelled, and the manager stopped before the run ended: settled at the start, and none starts again', async () => {
+      const go = await running();
+      await cancel();
+      const cut = fs.readFileSync(REGISTRY, 'utf-8');
+      go();
+      await settled();
+      fs.writeFileSync(REGISTRY, cut);
+      await fleetReplica.parkInterruptedReplicaSeeds();
+      expect(bot().fleetDbReplicaSeed).toBeUndefined();
+      resetSwitchState();
+      await switchTick(Date.now() + 24 * 60 * MIN);
+      expect(containerManager.isBotBusy(ID)).toBeNull();
+      expect(switchView(bot()).lines).toEqual([expect.stringMatching(CANCELLED)]);
+    });
+
+    it('a Cancel that cannot be saved is refused and leaves neither mark', async () => {
+      const go = await running();
+      h.onWrite = f => { if (f.endsWith('instances.json')) throw new Error('ENOSPC'); };
+      expect(await cancel()).toEqual({ success: false, error: 'The cancel could not be recorded (ENOSPC), so the seed runs on; nothing was changed' });
+      h.onWrite = null;
+      expect(mark().rejoinCancelledAt).toBeUndefined();
+      expect(rawReg().fleetDbReplicaSeed.cancelRequested).toBeUndefined();
+      go();
+      await settled();
+      expectJoined();
+    });
+
+    it('broken off by itself: the reason and the 30 minutes are recorded, shown and logged, and the check tries again then, not before, also after the note is dismissed', async () => {
+      const lines: string[] = [];
+      vi.spyOn(console, 'warn').mockImplementation(l => { lines.push(String(l)); });
+      vi.spyOn(containerManager, 'runningNonSidecarContainers').mockResolvedValueOnce(['a-bot']);
+      await switchTick(Date.now());
+      await settled();
+      const text = 'Rebuilding this machine as a copy of yundera stopped: containers of this instance still run (a-bot); stop them, then re-seed again; nothing was destroyed. The manager tries again in 30 minutes, or press Rejoin as a copy.';
+      const at = mark().rejoinTriedAt;
+      expect(mark().rejoinError).toBe(text);
+      expect(switchView(bot()).lines).toContain(text);
+      expect(lines.filter(l => l.startsWith('[Switch]'))).toEqual([`[Switch] Contabo: ${text}`]);
+      const seed = bot().fleetDbReplicaSeed!;
+      expect(seed.parked).toBe(true);
+      expect(await fleetReplica.cancelReplicaSeed(bot(), { startedAt: seed.startedAt, parked: true })).toEqual({ success: true, dismissed: true });
+      await switchTick(at + 30 * MIN - 1);
+      expect(containerManager.isBotBusy(ID)).toBeNull();
+      resetSwitchState();
+      await switchTick(at + 30 * MIN);
+      expect(containerManager.isBotBusy(ID)).toBe('replica-seed');
+      await settled();
+      expectJoined();
+    });
+
+    it('broken off by a manager restart: the same line, with 30 minutes from the restart', async () => {
+      const go = await running();
+      const cut = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+      go();
+      await settled();
+      cut.instances[ID].fleetDb.handover.rejoinTriedAt = 5;
+      fs.writeFileSync(REGISTRY, JSON.stringify(cut, null, 2));
+      const before = Date.now();
+      await fleetReplica.parkInterruptedReplicaSeeds();
+      expect(mark().rejoinError).toBe('Rebuilding this machine as a copy of yundera stopped: the manager restarted during the seed (phase preparing). The manager tries again in 30 minutes, or press Rejoin as a copy.');
+      expect(mark().rejoinTriedAt).toBeGreaterThanOrEqual(before);
+    });
+
+    it('broken off by a manager restart in the middle of the removal: no try is recorded or promised', async () => {
+      const lines: string[] = [];
+      vi.spyOn(console, 'warn').mockImplementation(l => { lines.push(String(l)); });
+      const go = await running();
+      const cut = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+      go();
+      await settled();
+      cut.instances[ID].fleetDb.retiringAt = '2026-12-01T03:00:00.000Z';
+      fs.writeFileSync(REGISTRY, JSON.stringify(cut, null, 2));
+      await fleetReplica.parkInterruptedReplicaSeeds();
+      expect(bot().fleetDbReplicaSeed?.parked).toBe(true);
+      expect(mark().rejoinError).toBeUndefined();
+      expect(lines.join(' ')).not.toContain('tries again in 30 minutes');
+      expect(switchView(bot()).lines).toEqual(['Handed over to yundera on 2026-12-01 02:00 UTC. A removal of this database began on 2026-12-01 03:00 UTC and has not finished; until it ends, the manager starts no rebuild of this machine as a copy by itself.']);
+    });
+
+    it('broken off while the reason cannot be saved: the check still waits 30 minutes from the start', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      vi.spyOn(containerManager, 'runningNonSidecarContainers').mockResolvedValueOnce(['a-bot']);
+      const before = Date.now();
+      h.onWrite = (f, d) => { if (f.endsWith('instances.json') && JSON.parse(d).instances[ID].fleetDb?.handover?.rejoinError) throw new Error('ENOSPC'); };
+      await switchTick(Date.now());
+      await settled();
+      h.onWrite = null;
+      expect(mark().rejoinError).toBeUndefined();
+      expect(mark().rejoinTriedAt).toBeGreaterThanOrEqual(before);
+      resetSwitchState();
+      await switchTick(before + 29 * MIN);
+      expect(containerManager.isBotBusy(ID)).toBeNull();
+    });
+
+    describe('a rebuild onto another main than the one handed over to, from its pasted code', () => {
+      const C = { host: 'third.invalid', port: 15440, machine: 'third', fp: COPY_FP };
+      beforeEach(() => { certSource.fetch = async host => (host === C.host ? { ok: true, pem: COPY_PEM, fp: COPY_FP } : fixtureCert()); });
+      const ontoC = () => fleetReplica.reseedStalePrimary(bot(), fakeJoinCode(C), 'old.invalid', 15433, true);
+      const held = async () => {
+        let go!: () => void;
+        const gate = new Promise<void>(r => { go = r; });
+        vi.spyOn(containerManager, 'runningNonSidecarContainers').mockImplementationOnce(async () => { await gate; return []; });
+        expect(await ontoC()).toEqual({ success: true, started: true });
+        expect(bot().fleetDbReplicaSeed).toMatchObject({ primaryHost: C.host, primaryPort: C.port });
+        return go;
+      };
+
+      it('broken off by itself: the hand-over is untouched, and neither the screen nor the log promises a try', async () => {
+        const lines: string[] = [];
+        vi.spyOn(console, 'warn').mockImplementation(l => { lines.push(String(l)); });
+        vi.spyOn(containerManager, 'runningNonSidecarContainers').mockResolvedValueOnce(['a-bot']);
+        const shown = switchView(bot()).lines;
+        expect(await ontoC()).toEqual({ success: true, started: true });
+        await settled();
+        expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, primaryHost: C.host, lastError: expect.stringContaining('still run (a-bot)') });
+        expect(mark()).toEqual(HANDOVER);
+        expect(switchView(bot()).lines).toEqual(shown);
+        expect(lines.filter(l => l.startsWith('[Switch]'))).toEqual([]);
+      });
+
+      it('broken off by a manager restart: the hand-over is untouched', async () => {
+        const go = await held();
+        const cut = fs.readFileSync(REGISTRY, 'utf-8');
+        expect(await cancel()).toEqual({ success: true });
+        go();
+        await settled();
+        fs.writeFileSync(REGISTRY, cut);
+        await fleetReplica.parkInterruptedReplicaSeeds();
+        expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, primaryHost: C.host });
+        expect(mark()).toEqual(HANDOVER);
+      });
+
+      it('cancelled: the rebuild onto the target of the hand-over is not cancelled, and the check starts it once that is the main', async () => {
+        const go = await held();
+        expect(await cancel()).toEqual({ success: true });
+        go();
+        await settled();
+        expect(bot().fleetDbReplicaSeed).toBeUndefined();
+        expect(mark()).toEqual(HANDOVER);
+        await switchTick(Date.now());
+        await settled();
+        expectJoined();
+      });
+
+      it('a code of the same machine under another address, known by its certificate: its Cancel stands for the check too', async () => {
+        let go!: () => void;
+        const gate = new Promise<void>(r => { go = r; });
+        vi.spyOn(containerManager, 'runningNonSidecarContainers').mockImplementationOnce(async () => { await gate; return []; });
+        expect(await fleetReplica.reseedStalePrimary(bot(), fakeJoinCode({ host: '192.0.2.7', port: 15432, machine: 'yundera' }), 'old.invalid', 15433, true)).toEqual({ success: true, started: true });
+        expect(bot().fleetDbReplicaSeed).toMatchObject({ primaryHost: '192.0.2.7', primaryFp: FIXTURE_FP });
+        expect(mark()).toMatchObject({ rejoinTriedAt: expect.any(Number) });
+        expect(await cancel()).toEqual({ success: true });
+        go();
+        await settled();
+        expect(mark()).toMatchObject({ rejoinCancelledAt: expect.any(String) });
+        await switchTick(Date.now() + 24 * 60 * MIN);
+        expect(containerManager.isBotBusy(ID)).toBeNull();
+      });
+
+      it('started after a Cancel of the rebuild onto the target: that Cancel stands', async () => {
+        const stopped = { ...HANDOVER, rejoinCancelledAt: '2026-12-01T03:00:00.000Z' };
+        writeState(main({}, { handover: stopped }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+        const go = await held();
+        expect(await cancel()).toEqual({ success: true });
+        go();
+        await settled();
+        expect(mark()).toEqual(stopped);
+        await switchTick(Date.now() + 24 * 60 * MIN);
+        expect(containerManager.isBotBusy(ID)).toBeNull();
+      });
+    });
+  });
+
+  describe('NM163: a re-seed beside another open operation, as the hook after a push asks for it', () => {
+    const asTheHook = () => fleetReplica.reseedStalePrimary(bot(), fakeJoinCode(), 'old.invalid', 15433, false, { dumpDone: true, safetyDump: 'pre-push-x.dump' });
+    const put = (over: Record<string, unknown>, others: Record<string, unknown> = {}) => fs.writeFileSync(REGISTRY, JSON.stringify({ instances: { [ID]: { ...rawReg(), ...over }, ...others } }, null, 2));
+    const rec = { to: 'file', phase: 'waiting', jobIds: [] };
+    const cases: Array<[string, () => void, RegExp]> = [
+      ["this bot's migration", () => put({ migrate: rec }), /^A data migration to JSON files is open on this bot, so its database setup cannot change until it ends; nothing was changed$/],
+      ["another bot's migration of its database", () => put({}, { b: { ...rawReg(), id: 'b', displayName: 'B', fleetDb: undefined, migrate: { ...rec, sharers: [ID] } } }), /^B's data migration to JSON files is open on the database this bot uses/],
+      ['an unfinished Put back', () => put({ keptOp: { op: 'put-back', set: 's', stamp: 's', startedAt: 'x', parts: ['folder'], dataDir: 'd', outDir: 'o', inDir: 'i', offMessage: '', sharers: [], step: 'recorded' } }), /did not finish on this bot, so a change of its database setup is refused until it does/],
+    ];
+    afterEach(() => { vi.restoreAllMocks(); });
+    it.each(cases)('%s: refused before the main is read, no seed', async (_n, open, text) => {
+      open();
+      certSource.fetch = async () => { throw new Error('the main was read'); };
+      expect(await asTheHook()).toEqual({ success: false, error: expect.stringMatching(text) });
+      expect(bot().fleetDbReplicaSeed).toBeUndefined();
+    });
+    it.each(cases)('%s that began while the main was read: refused, no seed', async (_n, open, text) => {
+      certSource.fetch = async (...a: Parameters<typeof fixtureCert>) => { open(); return fixtureCert(...a); };
+      expect(await asTheHook()).toEqual({ success: false, error: expect.stringMatching(text) });
+      expect(bot().fleetDbReplicaSeed).toBeUndefined();
+      expect(containerManager.isBotBusy(ID)).toBeNull();
+    });
+    it.each([
+      ['a removal of this database', () => put({ fleetDb: { ...rawReg().fleetDb, retiringAt: '2026-12-01T03:00:00Z' } })],
+      ['a Cancel', () => put({ fleetDb: { ...rawReg().fleetDb, handover: { ...rawReg().fleetDb.handover, rejoinCancelledAt: '2026-12-01T03:00:00Z' } } })],
+    ])("%s that began while the check's own rebuild read the main: not started, and no try is promised", async (_n, begin) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      let read = false;
+      h.onPeer = async () => { read = true; };
+      certSource.fetch = async (...a: Parameters<typeof fixtureCert>) => { if (read) begin(); return fixtureCert(...a); };
+      await switchTick(Date.now());
+      expect(containerManager.isBotBusy(ID)).toBeNull();
+      expect(bot().fleetDbReplicaSeed).toBeUndefined();
+      expect(rawReg().fleetDb.handover.rejoinError).toBeUndefined();
+    });
   });
 
   it('NM84 and NM85: after a push the automatic try meets a question; the yes to Rejoin as a copy starts the rebuild, and the record owes nothing more', async () => {

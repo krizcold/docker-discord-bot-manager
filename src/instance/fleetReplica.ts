@@ -26,16 +26,16 @@ import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
 import { keepFound, keptPair, newPair, PAIR_READ_SCRIPT, seedPair } from './serverCert';
-import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, JOIN_LOGIN, joinOwed, missingTable, parseGenRow, parsePushFacts, PUSH_FACTS_SQL, pushOpenOf, pushReceivedSql, RECEIVE_MARK_LINE_SQL } from './switchSql';
+import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, handoverNoAddress, JOIN_LOGIN, joinOwed, missingTable, parseGenRow, parsePushFacts, PUSH_FACTS_SQL, pushOpenOf, pushReceivedSql, RECEIVE_MARK_LINE_SQL } from './switchSql';
 import { findAppCapabilities, CompanionDbSpec } from '../config/appCapabilities';
 import { capabilityRefusal } from './appHookClient';
 import { probeErrorTail, urlPassword, verifierAccepts } from '../config/secretText';
-import { InstanceConfig, FleetBackupAlert, FleetDbReplicaRecord, FleetJoinRecord, FleetReplicaSeedPhase, FleetReplicaSeedPurpose, FleetReplicaSeedRecord } from '../types';
+import { InstanceConfig, FleetBackupAlert, FleetDbHandover, FleetDbReplicaRecord, FleetJoinRecord, FleetReplicaSeedPhase, FleetReplicaSeedPurpose, FleetReplicaSeedRecord } from '../types';
 import { decodeJoinCode, formatBackendUrlList, HOST_RE, JoinCode, lsnText, splitBackendUrls } from '../config/joinCode';
 import { hasHostParam, readDatabaseUrl } from '../config/databaseUrl';
 import { alertStep, dmOutcomeText, ownerMessageKey, stampOf, utcText } from './backupFiles';
 import {
-  AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sameAddress, sendAddresses, inRecoveryText, machineNameOf,
+  AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, rowFp, sameAddress, sendAddresses, inRecoveryText, machineNameOf,
   mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PEER_RECOVERY_SQL, PrimaryLogin, probeFailureText, readCopyFacts, RECEIVING, registerOwnCopy, runPrimaryClient, seedDsnFor,
   storedJoin, currentMainCode, movedMain, writeEnvList, joinFleet,
 } from './fleetJoin';
@@ -70,12 +70,15 @@ function seedRecord(botId: string): FleetReplicaSeedRecord | null {
   return containerManager.getBot(botId)?.fleetDbReplicaSeed ?? null;
 }
 
-function saveSeed(botId: string, patch: Partial<FleetReplicaSeedRecord>): void {
+/** `handover`: the main's hand-over record, saved in the same write. */
+function saveSeed(botId: string, patch: Partial<FleetReplicaSeedRecord>, handover?: FleetDbHandover): void {
   const current = seedRecord(botId);
   if (!current) return;
   const held = heldSeeds.get(botId);
   const kept = held && held.startedAt === current.startedAt && !held.done ? held.patch : {};
-  containerManager.updateInstanceFleetDbReplicaSeed(botId, { ...current, ...kept, ...patch, updatedAt: Date.now() });
+  const seed = { ...current, ...kept, ...patch, updatedAt: Date.now() };
+  if (handover) containerManager.updateInstanceFleetDbHandoverAndSeed(botId, handover, seed);
+  else containerManager.updateInstanceFleetDbReplicaSeed(botId, seed);
   heldSeeds.delete(botId);
 }
 
@@ -682,6 +685,7 @@ function startProvisioning(
       ...(record.publicHost && record.hostPort ? { publicHost: record.publicHost, hostPort: record.hostPort } : {}),
       primaryHost: record.primaryHost,
       primaryPort: record.primaryPort,
+      ...(purpose === 'reseed-stale-primary' ? { primaryFp: intake.join.fp } : {}),
       slot: record.slot,
     });
   } catch (err) {
@@ -763,6 +767,7 @@ function startProvisioning(
     } catch (writeErr) {
       holdSeed(instance.id, now, { parked: true, lastError: err instanceof SeedSuperseded ? `${message}; nothing is left to retry, so Dismiss this` : message }, writeErr);
     }
+    if (purpose === 'reseed-stale-primary') recordRejoinStopped(instance.id, { ...record, primaryFp: intake.join.fp }, message);
   }).finally(() => {
     onSettled?.();
     containerManager.broadcastBotUpdated(instance.id);
@@ -1631,6 +1636,7 @@ function unknownPinsText(keys: string[]): string {
  * (R6 calls the whole re-seed a convenience over the bot-side fence).
  *
  * The instance must be STOPPED: this deletes the database it is running on.
+ * `held` is the switch check's own reason not to start, asked again right before the run starts.
  */
 export async function reseedStalePrimary(
   instance: InstanceConfig,
@@ -1638,7 +1644,7 @@ export async function reseedStalePrimary(
   publicHost: string | undefined,
   hostPort?: number,
   confirm?: boolean,
-  opts: { dumpDone?: boolean; confirmVolume?: string; safetyDump?: string } = {},
+  opts: { dumpDone?: boolean; confirmVolume?: string; safetyDump?: string; held?: () => string | null } = {},
 ): Promise<{ success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string }> {
   if (!instance.fleetDb) {
     return { success: false, error: 'This instance hosts no managed fleet database, so there is no stale primary to heal - use Provision instead' };
@@ -1647,8 +1653,8 @@ export async function reseedStalePrimary(
   if (seedRunning(instance.id)) return { success: false, error: 'Provisioning is already running' };
   const busyOp = containerManager.isBotBusy(instance.id);
   if (busyOp) return { success: false, error: `Operation '${busyOp}' is running on this instance; wait for it to finish` };
-  const kept = containerManager.keptOpRefusal(instance.id, 'db');
-  if (kept) return kept;
+  const open = openOperationRefusal(instance.id);
+  if (open) return open;
   // Same null-record refusal as provisionFleetReplica: the re-seeded standby's
   // record is stamped from the capability record.
   if (!findAppCapabilities(instance.sourceUrl)?.companionDb) {
@@ -1815,6 +1821,11 @@ export async function reseedStalePrimary(
       throw new Error(unretiredPinsText(pins.unretired));
     }
   };
+  // The reads above can take minutes, and a migration or a removal can begin meanwhile.
+  const late = openOperationRefusal(instance.id);
+  if (late) return late;
+  const heldBack = opts.held?.();
+  if (heldBack) return { success: false, error: heldBack };
   // Held across the whole run, the way decommission holds it: the dump, the
   // retire and the seed take minutes, and a restore or the scheduled dump
   // interleaving with the wipe is what the slot exists to prevent. The lane's
@@ -1834,21 +1845,67 @@ export async function reseedStalePrimary(
     fleetBackupGuards.releaseFleetBackupBusy(instance.id);
     return started;
   }
-  clearRejoinError(instance.id);
+  recordRejoinStarted(instance.id, { ...record, primaryFp: main.fp });
   return { success: true, started: true };
 }
 
-/** A rebuild that runs ends the mark that one is owed and the recorded reason why an earlier one did not start; it goes on when they cannot be removed. */
-function clearRejoinError(botId: string): void {
+/** What an open migration (this bot's, or another's on its database) or an unfinished Start on a new database or Put back refuses of a re-seed. */
+const openOperationRefusal = (botId: string): { success: false; error: string } | null =>
+  containerManager.migrateRefusal(botId, 'db') ?? containerManager.keptOpRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId);
+
+/**
+ * A rebuild that runs ends the mark that one is owed, a Cancel of an earlier one, and the recorded reason why one did not
+ * run; after a planned move it keeps its start, from which the switch check counts, and a rebuild onto another main than
+ * the move's target changes nothing. It goes on when that cannot be saved.
+ */
+function recordRejoinStarted(botId: string, target: RejoinTarget): void {
   const bot = containerManager.getBot(botId);
   const handover = bot?.fleetDb?.handover;
-  if (!handover?.rejoinError && !handover?.rejoinOwed) return;
-  const { rejoinError: _ended, rejoinOwed: _started, ...kept } = handover;
+  if (!handover) return;
+  const { rejoinError, rejoinOwed, rejoinCancelledAt, ...kept } = handover;
+  const planned = handover.mode === 'stream';
+  if (planned && !plannedRejoin(botId, target)) return;
+  if (!planned && !rejoinError && !rejoinOwed) return;
   try {
-    containerManager.updateInstanceFleetDbSwitch(botId, { handover: kept });
+    containerManager.updateInstanceFleetDbSwitch(botId, { handover: planned ? { ...kept, rejoinTriedAt: Date.now() } : kept });
   } catch (err) {
-    console.warn(`[Switch] ${bot!.displayName}: the rebuild as a copy started, but the record that it had not started could not be removed (${errorText(err)})`);
+    console.warn(rejoinError || rejoinOwed || rejoinCancelledAt
+      ? `[Switch] ${bot!.displayName}: the rebuild as a copy started, but the record that it had not started could not be removed (${errorText(err)})`
+      : `[Switch] ${bot!.displayName}: the rebuild as a copy started, but the time of its start could not be recorded (${errorText(err)})`);
   }
+}
+
+type RejoinTarget = Pick<FleetReplicaSeedRecord, 'primaryHost' | 'primaryPort' | 'primaryFp'>;
+
+/** The hand-over whose rebuild the switch check starts by itself; null when a rebuild onto `target` is not that one. */
+function plannedRejoin(botId: string, target: RejoinTarget): FleetDbHandover | null {
+  const h = containerManager.getBot(botId)?.fleetDb?.handover;
+  if (!h || h.mode !== 'stream' || h.phase !== 'stopped' || handoverNoAddress(h) || !h.host || !h.port) return null;
+  if (sameAddress({ host: h.host, port: h.port }, { host: target.primaryHost, port: target.primaryPort })) return h;
+  return h.cert && target.primaryFp && rowFp({ cert: h.cert }) === target.primaryFp ? h : null;
+}
+
+/** A planned move's rebuild that broke off with the old database still on record: the reason, and the time from which the switch check counts to its next try. */
+function recordRejoinStopped(botId: string, target: RejoinTarget, reason: string): void {
+  const h = plannedRejoin(botId, target);
+  const bot = containerManager.getBot(botId);
+  if (!h || h.rejoinCancelledAt || bot?.fleetDb?.retiringAt) return;
+  const name = bot!.displayName;
+  const rejoinError = `Rebuilding this machine as a copy of ${h.machine || h.host} stopped: ${/[.?!]$/.test(reason) ? reason : `${reason}.`} The manager tries again in 30 minutes, or press Rejoin as a copy.`;
+  console.warn(`[Switch] ${name}: ${rejoinError}`);
+  try {
+    containerManager.updateInstanceFleetDbSwitch(botId, { handover: { ...h, rejoinTriedAt: Date.now(), rejoinError } });
+  } catch (err) {
+    console.warn(`[Switch] ${name}: that the rebuild as a copy stopped could not be recorded (${errorText(err)})`);
+  }
+}
+
+/** The hand-over record with the operator's Cancel of its rebuild; undefined when this seed is not such a rebuild. */
+function cancelledRejoin(botId: string, seed: FleetReplicaSeedRecord): FleetDbHandover | undefined {
+  const h = seed.purpose === 'reseed-stale-primary' ? plannedRejoin(botId, seed) : null;
+  if (!h) return undefined;
+  const { rejoinError: _ended, ...kept } = h;
+  return { ...kept, rejoinCancelledAt: new Date().toISOString() };
 }
 
 /**
@@ -2523,7 +2580,7 @@ export async function cancelReplicaSeed(instance: InstanceConfig, request: SeedC
   }
   try {
     if (seed.auto === true) holdAutoRebuild(instance.id);
-    saveSeed(instance.id, { cancelRequested: true });
+    saveSeed(instance.id, { cancelRequested: true }, cancelledRejoin(instance.id, seed));
   } catch (err) {
     return { success: false, error: `The cancel could not be recorded (${errorText(err)}), so the seed runs on; nothing was changed` };
   }
@@ -2650,6 +2707,7 @@ async function parkCutSeed(instance: InstanceConfig): Promise<void> {
   }
   const message = `the manager restarted during the seed (phase ${seed.phase})`;
   saveSeed(instance.id, { parked: true, lastError: message });
+  if (seed.purpose === 'reseed-stale-primary') recordRejoinStopped(instance.id, seed, message);
 }
 
 /**

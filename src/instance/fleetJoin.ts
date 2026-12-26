@@ -547,7 +547,7 @@ export function storedJoin(instance: InstanceConfig): JoinCode | null {
 
 export const sameAddress = (a: { host: string; port: number }, b: { host: string; port: number }) => a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
 
-function rowFp(row: JoinAddress | undefined): string | null {
+export function rowFp(row: Pick<JoinAddress, 'cert'> | undefined): string | null {
   try { return row ? certFingerprint(row.cert) : null; } catch { return null; }
 }
 

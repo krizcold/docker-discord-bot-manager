@@ -18,7 +18,7 @@ const execAsync = promisify(exec);
 import {
   InstanceConfig, FirstRepo, InstanceRegistry, BotStatus, BotSourceType, DeploymentMode,
   CreateInstanceRequest, CreateDockerImageInstanceRequest, UpdateInstanceRequest,
-  DetectionResult, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
+  DetectionResult, FleetDbHandover, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry, UpdateOutcome,
 } from '../types';
@@ -1036,6 +1036,18 @@ export function updateInstanceFleetDbReplicaAndSeed(botId: string, replica: Flee
   const instance = registry.instances[botId];
   if (!instance) throw new Error('the bot is no longer in the registry');
   instance.fleetDbReplica = replica;
+  instance.fleetDbReplicaSeed = seed;
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+}
+
+/** The main's hand-over record and the seed record in one registry write. Throws when the registry cannot be saved. */
+export function updateInstanceFleetDbHandoverAndSeed(botId: string, handover: FleetDbHandover, seed: FleetReplicaSeedRecord): void {
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
+  const instance = registry.instances[botId];
+  if (!instance?.fleetDb) throw new Error('the bot holds no main database record any more');
+  instance.fleetDb.handover = handover;
   instance.fleetDbReplicaSeed = seed;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);

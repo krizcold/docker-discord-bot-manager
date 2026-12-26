@@ -101,7 +101,11 @@ export function switchBadges(bot: Bot): Badge[] {
       : 'Press Hand over again, or Cancel the hand-over', true);
     else if (h.mode === 'stream') {
       b('Handed over', !noAddress
-        ? `Handed over to ${machine} on ${switchDate(h.at)}. This machine rejoins as its copy once ${machine} is the main; last check: ${h.lastCheck || 'not checked yet'}.`
+        ? `Handed over to ${machine} on ${switchDate(h.at)}. ${db.retiringAt
+          ? `A removal of this database began on ${switchDate(db.retiringAt)} and has not finished; until it ends, the manager starts no rebuild of this machine as a copy by itself.`
+          : h.rejoinCancelledAt
+            ? `The rebuild of this machine as its copy was cancelled on ${switchDate(h.rejoinCancelledAt)}, so the manager starts none by itself. Press Rejoin as a copy to start it.`
+            : `This machine rejoins as its copy once ${machine} is the main; last check: ${h.lastCheck || 'not checked yet'}.`}`
         : `Handed over to ${machine}, which has no address for other machines, so this machine does not rejoin it as a copy by itself. ${db.receive
          ? `Its database runs to receive the main back; the hand-over stays recorded until a push from ${machine}'s manager finishes, or until you press Stop receiving and then Run the main here again if ${machine} is lost for good.`
          : `Its database stays stopped. To move the main back, press Receive a main here, then Push the main in ${machine}'s manager.${db.pushBroken ? '' : ` Cancel the hand-over only if ${machine} never took over.`} If ${machine} is lost for good, press Run the main here again.`}`, false);

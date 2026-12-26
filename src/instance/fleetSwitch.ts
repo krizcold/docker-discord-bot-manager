@@ -40,6 +40,7 @@ export const SWITCH_TIMING = {
   tickMs: 60_000,
   peerEveryMs: 5 * 60_000,
   rejoinRetryMs: 30 * 60_000,
+  noticeSoonMs: 15 * 60_000,
   firstMs: 5_000,
   blockProbeMs: 15_000,
   blockGapMs: 250,
@@ -452,10 +453,13 @@ function writableVerdict(own: number, generation: number, receiveMark: boolean |
   return generation > own ? 'replaced' : 'tie';
 }
 
+/** A live copy above this main's generation follows a main that this one is not, so it shows that this database may be an old main. */
+const copyAbove = (own: number, peer: fleetJoin.PeerProbe) => peer.kind === 'in-recovery' && (peer.gen?.generation ?? 0) > own;
+
 export type PeerVerdict = 'none' | 'replaced' | 'tie' | 'receiving' | 'unknown';
 
 export function peerVerdict(own: number, peer: fleetJoin.PeerProbe | null, systemId: string | null): PeerVerdict {
-  if (!peer || (peer.kind !== 'writable' && peer.kind !== 'in-recovery')) return 'unknown';
+  if (!peer || (peer.kind !== 'writable' && peer.kind !== 'in-recovery') || copyAbove(own, peer)) return 'unknown';
   if (peer.kind === 'in-recovery' || (systemId !== null && peer.systemId !== systemId)) return 'none';
   const v = writableVerdict(own, peer.gen?.generation ?? 0, peer.receiveMark);
   return v === 'below' ? 'none' : v;
@@ -465,7 +469,7 @@ export type FormerVerdict = 'replaced' | 'tie' | 'receiving' | 'lower' | 'gone' 
 
 /** N-d's read of the main this database took over from (D45): `lower` is the reach, `gone` clears the record, `receiving` does neither. */
 export function formerVerdict(own: number, peer: fleetJoin.PeerProbe | null, systemId: string | null): FormerVerdict {
-  if (!peer || (peer.kind !== 'writable' && peer.kind !== 'in-recovery')) return 'unknown';
+  if (!peer || (peer.kind !== 'writable' && peer.kind !== 'in-recovery') || copyAbove(own, peer)) return 'unknown';
   if (peer.kind === 'in-recovery' || (systemId !== null && peer.systemId !== systemId)) return 'gone';
   const v = writableVerdict(own, peer.gen?.generation ?? 0, peer.receiveMark);
   return v === 'below' ? 'lower' : v;
@@ -482,11 +486,12 @@ export function noticeDue(row: GenRow | null, record: FleetDbSwitchNotice | unde
   if (!row || row.generation < 2 || !appRunning) return false;
   if (!record || record.generation < row.generation) return true;
   if (record.generation > row.generation) return false;
+  if (record.soonUntil !== undefined && now < record.soonUntil) return true;
   return (record.state === 'pending' || record.state === 'unknown' || record.state === 'refused' || tieUnfinished(record)) && now - (record.again?.at ?? record.triedAt ?? 0) >= DM_RETRY_MS;
 }
 
 /** Contract 5's answer as the record keeps it (D30); `standing`: an earlier answer said that the notice is in the owner's DMs. */
-export function noticeState(r: { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown }, standing = false): Pick<FleetDbSwitchNotice, 'state' | 'note' | 'channel' | 'error' | 'tie' | 'present' | 'pinned'> {
+export function noticeState(r: { ok: boolean; status?: number; unknown?: boolean; cut?: boolean; error?: string; body?: unknown }, standing = false): Pick<FleetDbSwitchNotice, 'state' | 'note' | 'channel' | 'error' | 'tie' | 'present' | 'pinned'> {
   const body = (r.body ?? {}) as { posted?: unknown; present?: unknown; pinned?: unknown; note?: unknown; channel?: unknown };
   const note = typeof body.note === 'string' && body.note ? { note: body.note } : {};
   const channel = typeof body.channel === 'string' ? { channel: body.channel } : {};
@@ -502,9 +507,13 @@ export function noticeState(r: { ok: boolean; status?: number; unknown?: boolean
     if (body.posted === false) return { state: 'refused', ...tie };
     return { state: 'refused', error };
   }
-  if (r.unknown) return { state: 'unknown', error: r.error || 'no reason given' };
+  if (r.unknown || r.cut) return { state: 'unknown', error: r.error || 'no reason given' };
   return { state: 'pending', error: r.error || 'no reason given' };
 }
+
+/** An answer that says nothing was posted because the bot was not there or had not read its databases yet, as while it starts. */
+const notReady = (r: { ok: boolean; status?: number }, answer: Pick<FleetDbSwitchNotice, 'state' | 'tie'>) =>
+  !r.ok && answer.state !== 'unknown' && !answer.tie && (r.status === undefined || r.status === 409);
 
 export type ReplacedPlan = 'none' | 'maintenance' | 'off' | 'wait';
 
@@ -524,7 +533,7 @@ export function dmDue(dm: OwnerDm | undefined, now: number): boolean {
 }
 
 export function rejoinDue(mark: FleetDbHandover | undefined, probe: fleetJoin.PeerProbe | null, now: number, systemId: string | null): boolean {
-  if (!mark || mark.mode !== 'stream' || mark.phase !== 'stopped' || handoverNoAddress(mark)) return false;
+  if (!mark || mark.mode !== 'stream' || mark.phase !== 'stopped' || handoverNoAddress(mark) || mark.rejoinCancelledAt) return false;
   if (!probe || probe.kind !== 'writable' || (probe.gen?.generation ?? 0) < (mark.generation ?? Infinity)) return false;
   if (systemId !== null && probe.systemId !== systemId) return false;
   if (probe.receiveMark !== false) return false;
@@ -2025,7 +2034,7 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
     }
   }
   const notice = await stepNotice(botId);
-  const noticeText = notice ? noticeLine(notice, containerManager.getBot(botId)?.fleetDb) : '';
+  const noticeText = notice ? noticeLine(notice, containerManager.getBot(botId)?.fleetDb, maintenance.maintenanceOf(containerManager.getBot(botId) ?? inst)) : '';
   if (noticeText) text += ` ${noticeText}`;
   const host = containerManager.getBot(botId)?.fleetDb?.replication?.publicHost;
   if (notice?.state === 'unsupported' && host && net.isIP(host)) {
@@ -2036,14 +2045,19 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
 
 // ─── Switch notice ───
 
-/** The V-NOTICE line; '' when no notice is owed. `db`: stepNotice asks nothing while it is replaced or two mains are recorded. */
-export function noticeLine(n: FleetDbSwitchNotice, db?: InstanceConfig['fleetDb']): string {
+/** The bot's login is open only in a settled Running, and without it the bot refuses the request for a notice. */
+const settledRunning = (rec: MaintenanceRecord) => rec.state === 'running' && rec.settled;
+
+/** The V-NOTICE line; '' when no notice is owed. stepNotice asks nothing while `db` is replaced or two mains are recorded, or outside a settled Running of `rec`. */
+export function noticeLine(n: FleetDbSwitchNotice, db?: InstanceConfig['fleetDb'], rec?: MaintenanceRecord): string {
   const date = n.triedAt ? utcText(n.triedAt) : 'an unknown date';
   if (n.state === 'not-owed') return '';
-  const paused = db?.replacedBy ? ' The manager requests no switch notice here, because another database replaced this one as the main.'
+  const noMain = db?.replacedBy ? ' The manager requests no switch notice here, because another database replaced this one as the main.'
     : db?.mainConflict ? ' The manager requests no switch notice here until you choose between the two mains.' : '';
-  if (n.waiting) return paused ? `The switch notice for generation ${n.generation} is not sent yet.${paused}` : 'The switch notice waits until the bot runs.';
-  const hourly = paused || ' The manager asks again every hour while this database holds that generation.';
+  if (n.waiting) return noMain ? `The switch notice for generation ${n.generation} is not sent yet.${noMain}` : "The switch notice waits until the bot runs and its state is Running.";
+  const paused = noMain || (rec && !settledRunning(rec) ? " The manager asks again only once the bot's state is Running." : '');
+  const soon = n.soonUntil !== undefined && Date.now() + SWITCH_TIMING.tickMs < n.soonUntil;
+  const hourly = paused || (soon ? ' The manager asks again within a minute.' : ' The manager asks again every hour while this database holds that generation.');
   const copy = n.channel === 'posted' ? ' A copy is in the owner messages channel.' : '';
   const note = n.note ? ` ${n.note}` : '';
   if (n.tie) {
@@ -2058,7 +2072,7 @@ export function noticeLine(n: FleetDbSwitchNotice, db?: InstanceConfig['fleetDb'
   if (n.state === 'refused') return `The bot did not post the switch notice for generation ${n.generation} (${n.error || 'no reason given'}).${hourly}`;
   if (n.state === 'unsupported') return "This bot's build has no switch-notice hook, so the owner got no message about this switch.";
   if (n.state === 'unknown') return `Whether the switch notice for generation ${n.generation} was posted can't be confirmed (${n.error || 'no reason given'})${paused ? `.${paused}` : '; the manager asks again within an hour, and the bot posts it only if it finds no notice of that generation.'}`;
-  return `The switch notice for generation ${n.generation} is not sent yet (${n.error || 'not tried yet'})${paused ? `.${paused}` : '; the manager tries again every hour.'}`;
+  return `The switch notice for generation ${n.generation} is not sent yet (${n.error || 'not tried yet'})${paused ? `.${paused}` : soon ? '; the manager tries again within a minute.' : '; the manager tries again every hour.'}`;
 }
 
 /** N-b: the notice for the generation this main holds, sent at least once; null when none is owed. */
@@ -2072,7 +2086,7 @@ export async function stepNotice(botId: string, now = Date.now()): Promise<Fleet
   const row = read.row;
   const record = db.switchNotice?.generation === row.generation ? db.switchNotice : undefined;
   const app = await containerManager.appContainerRunning(botId);
-  if (app !== true) {
+  if (app !== true || !settledRunning(maintenance.maintenanceOf(containerManager.getBot(botId) ?? inst))) {
     if (record && !record.waiting) return record;
     const waiting: FleetDbSwitchNotice = { generation: row.generation, machine: row.machine, since: row.since, state: 'pending', waiting: true };
     if (!record) saveSwitch(botId, { switchNotice: waiting });
@@ -2088,9 +2102,10 @@ export async function stepNotice(botId: string, now = Date.now()): Promise<Fleet
   }
   const r = await callAppHook(inst, 'switch-notice', 'POST', { machine: row.machine, generation: row.generation, date: row.since ?? new Date(now).toISOString(), ...(standing ? { repeat: true } : {}) }, SWITCH_TIMING.noticeMs);
   const answer = noticeState(r, !!standing);
+  const soonUntil = !record || record.waiting ? now + SWITCH_TIMING.noticeSoonMs : record.soonUntil;
   const next: FleetDbSwitchNotice = standing && !r.ok && !answer.tie
     ? { ...standing, again: { at: now, error: r.error || 'no reason given' } }
-    : { ...pending, ...answer };
+    : { ...pending, ...answer, ...(soonUntil !== undefined && now < soonUntil && notReady(r, answer) ? { soonUntil } : {}) };
   const after = saveSwitch(botId, { switchNotice: next });
   if (after) console.error(`[Switch] ${inst.displayName}: the switch notice outcome could not be recorded (${after})`);
   console.log(`[Switch] ${inst.displayName}: switch notice for generation ${row.generation}: ${next.state}${next.error ? ` (${next.error})` : ''}${next.again?.error ? `; the request to finish it failed (${next.again.error})` : ''}`);
@@ -2470,6 +2485,7 @@ function peerUnchecked(who: string, read: Pick<TargetRead, 'verdict' | 'reason' 
   if (read.skipped === 'code') return `${who} was not checked: its join code could not be composed (${read.reason})`;
   if (read.verdict?.kind === 'login-refused') return `${who} refused this machine's login`;
   if (read.verdict?.kind === 'fenced') return `${who} is under a write fence`;
+  if (read.verdict?.kind === 'in-recovery') return `${who} is a live copy with generation ${read.verdict.gen?.generation ?? 0}, above this database's, so it may follow a newer main`;
   if (read.verdict?.kind === 'writable') return `${who} accepts writes with generation ${read.verdict.gen?.generation ?? 0}, and whether it holds a push that did not finish could not be read`;
   return `${who} did not answer`;
 }
@@ -2924,13 +2940,25 @@ function rejoinRecord(botId: string, h: FleetDbHandover): { inst: InstanceConfig
   return seed && seed.parked !== true ? null : { inst, handover };
 }
 
+/** Why the tick must not start the rebuild of `h` now, on the records as they stand; null when it may. */
+function rejoinHeld(botId: string, h: FleetDbHandover): string | null {
+  const record = rejoinRecord(botId, h);
+  if (!record) return 'the record of the move changed, or a rebuild runs already';
+  const db = record.inst.fleetDb!;
+  if (db.retiringAt) return containerManager.unfinishedRetireRefusal(db.retiringAt);
+  if (record.handover.rejoinCancelledAt) return 'the rebuild was cancelled';
+  if (h.mode === 'push' && !pushRejoins(db)) return 'the record of the move changed';
+  return (containerManager.migrateRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId))?.error ?? null;
+}
+
 /**
  * Why a rejoin as a copy did not start, saved with the time of the try on the hand-over `h`; the tick tries again by
- * them. Answers the saved text, or null when nothing was saved: the record changed, a rebuild runs, or the save failed.
+ * them. Answers the saved text, or null when nothing was saved: the record changed, a rebuild runs or was cancelled, the
+ * database is being removed, or the save failed.
  */
 export function saveRejoinFailure(botId: string, h: FleetDbHandover, r: { error?: string; needsConfirm?: boolean }, now: number): string | null {
   const record = rejoinRecord(botId, h);
-  if (!record || (h.mode === 'push' && !pushRejoins(record.inst.fleetDb!))) return null;
+  if (!record || record.inst.fleetDb!.retiringAt || record.handover.rejoinCancelledAt || (h.mode === 'push' && !pushRejoins(record.inst.fleetDb!))) return null;
   const machine = h.machine || h.host || 'the main';
   const why = sentence(r.error || 'no reason given');
   const rejoinError = r.needsConfirm
@@ -2946,6 +2974,15 @@ function rejoinNotStarted(inst: InstanceConfig, h: FleetDbHandover, r: { error?:
   else if (saved !== h.rejoinError) console.warn(`[Switch] ${inst.displayName}: ${saved}`);
 }
 
+/** What only a pasted join code gets past: saved on the hand-over and logged when it is not the reason on record already. */
+function rejoinBlocked(inst: InstanceConfig, h: FleetDbHandover, rejoinError: string): void {
+  if (h.rejoinError === rejoinError) return;
+  saveSwitch(inst.id, { handover: { ...h, rejoinError } });
+  console.warn(`[Switch] ${inst.displayName}: ${rejoinError}`);
+}
+
+const codeNotComposed = (machine: string, why: string) => `The manager can't rebuild this machine as a copy of ${machine} by itself: the join code could not be composed (${why}). Copy ${machine}'s join code and paste it into Rejoin as a copy.`;
+
 /** The rebuild of a finished push's old main that did not start, tried again the way the operator's Rejoin goes. */
 async function pushRejoinCheck(inst: InstanceConfig, h: FleetDbHandover, now: number): Promise<void> {
   if (!pushRejoins(inst.fleetDb!) || !(h.rejoinOwed || h.rejoinError) || now - (h.rejoinTriedAt ?? 0) < SWITCH_TIMING.rejoinRetryMs) return;
@@ -2954,10 +2991,7 @@ async function pushRejoinCheck(inst: InstanceConfig, h: FleetDbHandover, now: nu
   const machine = h.machine || 'another machine';
   if (!h.code) {
     const record = rejoinRecord(inst.id, h);
-    const rejoinError = `The manager can't rebuild this machine as a copy of ${machine} by itself: the join code recorded with the push is missing or no longer decrypts. Copy ${machine}'s join code and paste it into Rejoin as a copy.`;
-    if (!record || record.handover.rejoinError === rejoinError) return;
-    saveSwitch(inst.id, { handover: { ...record.handover, rejoinError } });
-    console.warn(`[Switch] ${inst.displayName}: ${rejoinError}`);
+    if (record) rejoinBlocked(inst, record.handover, `The manager can't rebuild this machine as a copy of ${machine} by itself: the join code recorded with the push is missing or no longer decrypts. Copy ${machine}'s join code and paste it into Rejoin as a copy.`);
     return;
   }
   // Above the push's generation this database was raised after it, by Keep: the owner's choice stands also when its record could not be saved.
@@ -2969,7 +3003,7 @@ async function pushRejoinCheck(inst: InstanceConfig, h: FleetDbHandover, now: nu
     console.log(`[Switch] ${inst.displayName}: this database holds generation ${own.row.generation}, above the push to ${machine}, so the manager does not rebuild it by itself; Rejoin as a copy does`);
     return;
   }
-  const r: Awaited<ReturnType<typeof rejoinComposed>> = await rejoinComposed(inst.id).catch(err => ({ success: false, error: errText(err) }));
+  const r: Awaited<ReturnType<typeof rejoinComposed>> = await rejoinComposed(inst.id, { held: () => rejoinHeld(inst.id, h) }).catch(err => ({ success: false, error: errText(err) }));
   if (r.success) {
     console.log(`[Switch] ${inst.displayName}: ${machine} is the main now and holds the finished push (generation ${h.generation}); rebuilding this machine's database as its copy after a dump of it`);
     return;
@@ -2981,23 +3015,18 @@ async function pushRejoinCheck(inst: InstanceConfig, h: FleetDbHandover, now: nu
 async function rejoinCheck(listed: InstanceConfig, now: number): Promise<void> {
   const before = listed.fleetDb?.handover;
   if (before?.mode === 'push') return pushRejoinCheck(listed, before, now);
-  if (!before || before.mode !== 'stream' || before.phase !== 'stopped' || handoverNoAddress(before)) return;
+  if (!before || before.mode !== 'stream' || before.phase !== 'stopped' || handoverNoAddress(before) || before.rejoinCancelledAt) return;
   if (now - (rejoinCheckedAt.get(listed.id) ?? 0) < SWITCH_TIMING.peerEveryMs) return;
   rejoinCheckedAt.set(listed.id, now);
   const machine = before.machine || before.host;
   const probe = await probeTarget(listed, before);
   const record = rejoinRecord(listed.id, before);
-  if (!record || containerManager.isBotBusy(listed.id)) return;
+  if (!record || containerManager.isBotBusy(listed.id) || rejoinHeld(listed.id, before)) return;
   const { inst, handover: h } = record;
-  if (probe.fpError) {
-    saveSwitch(inst.id, { handover: { ...h, rejoinError: `${machine} shows another certificate than the one it registered (${probe.fpError}), so this machine did not rejoin it. Copy ${machine}'s join code and paste it into Rejoin as a copy.` } });
-    return;
-  }
+  if (probe.skipped === 'code') return rejoinBlocked(inst, h, codeNotComposed(machine || 'the main', probe.reason));
+  if (probe.fpError) return rejoinBlocked(inst, h, `${machine} shows another certificate than the one it registered (${probe.fpError}), so this machine did not rejoin it. Copy ${machine}'s join code and paste it into Rejoin as a copy.`);
   const p = probe.verdict;
-  if (p?.kind === 'login-refused') {
-    saveSwitch(inst.id, { handover: { ...h, rejoinError: `${machine} refused this machine's own login (${p.reason}). Copy ${machine}'s join code and paste it into Rejoin as a copy.` } });
-    return;
-  }
+  if (p?.kind === 'login-refused') return rejoinBlocked(inst, h, `${machine} refused this machine's own login (${p.reason}). Copy ${machine}'s join code and paste it into Rejoin as a copy.`);
   if (!rejoinDue(h, p, now, null)) {
     const marked = p?.kind === 'writable' && (p.gen?.generation ?? 0) >= (h.generation ?? Infinity) ? p.receiveMark : false;
     const reason = !p ? probe.reason : p.kind === 'in-recovery' ? `${machine} still follows another database`
@@ -3010,26 +3039,25 @@ async function rejoinCheck(listed: InstanceConfig, now: number): Promise<void> {
   await rejoinNow(inst, h, now);
 }
 
-async function rejoinNow(inst: InstanceConfig, h: FleetDbHandover, now: number): Promise<{ success: boolean; error?: string }> {
+async function rejoinNow(inst: InstanceConfig, h: FleetDbHandover, now: number): Promise<void> {
   const machine = h.machine || h.host || 'the main';
   const composed = composeJoinCode(inst, { host: h.host!, port: h.port!, cert: h.cert!, machine });
-  if (!composed.ok) return { success: false, error: composed.error };
+  if (!composed.ok) return rejoinBlocked(inst, h, codeNotComposed(machine, composed.error));
   const repl = inst.fleetDb?.replication;
-  const r = await fleetReplica.reseedStalePrimary(inst, composed.text, repl?.publicHost, repl?.hostPort, false);
+  const r = await fleetReplica.reseedStalePrimary(inst, composed.text, repl?.publicHost, repl?.hostPort, false, { held: () => rejoinHeld(inst.id, h) });
   if (r.success) {
     console.log(`[Switch] ${inst.displayName}: ${machine} is the main now (generation ${h.generation}); rebuilding this machine's database as its copy after a dump of it`);
-    return r;
+    return;
   }
   rejoinNotStarted(inst, h, r, now);
-  return r;
 }
 
 /**
  * The operator's Rejoin of a replaced main or a handed-over one, with the code composed from the recorded target; after
  * a push, with the code its record keeps, and only while the receiver answers as a main that holds the push. A question
- * of the re-seed is answered as it comes; `opts` carries the operator's yes to it.
+ * of the re-seed is answered as it comes; `opts` carries the operator's yes to it, or the tick's `held`.
  */
-export async function rejoinComposed(botId: string, opts: { confirm?: boolean; confirmVolume?: string } = {}): Promise<{ success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string }> {
+export async function rejoinComposed(botId: string, opts: { confirm?: boolean; confirmVolume?: string; held?: () => string | null } = {}): Promise<{ success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string }> {
   const inst = containerManager.getBot(botId);
   if (!inst?.fleetDb) return { success: false, error: containerManager.faultReason('This instance holds no main database to rebuild') };
   const h = inst.fleetDb.handover;
@@ -3053,7 +3081,7 @@ export async function rejoinComposed(botId: string, opts: { confirm?: boolean; c
     const fresh = containerManager.getBot(botId);
     if (!fresh && containerManager.registryFault()) return { success: false, error: `${containerManager.faultReason('Bot not found')}, ${untouched}` };
     if (!fresh?.fleetDb?.handover || fresh.fleetDb.handover.at !== h.at) return { success: false, error: `The record of the push to ${machine} changed while the manager read that machine, ${untouched}` };
-    return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, opts.confirm === true, { confirmVolume: opts.confirmVolume });
+    return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, opts.confirm === true, { confirmVolume: opts.confirmVolume, held: opts.held });
   }
   const t = inst.fleetDb.replacedBy ?? inst.fleetDb.mainConflict ?? (inst.fleetDb.handover?.mode === 'stream' ? inst.fleetDb.handover : null);
   if (!t || !t.host || !t.port || !t.cert) {
@@ -3304,9 +3332,13 @@ export function switchView(inst: InstanceConfig): SwitchView {
         ? `Handed over to ${machine}, which has no address for other machines, so this machine does not rejoin it as a copy by itself. ${db?.receive
           ? `Its database runs to receive the main back; the hand-over stays recorded until a push from ${machine}'s manager finishes, or until you press Stop receiving and then Run the main here again if ${machine} is lost for good.`
           : `Its database stays stopped. To move the main back, press Receive a main here, then Push the main in ${machine}'s manager.${db?.pushBroken ? '' : ` Cancel the hand-over only if ${machine} never took over.`} If ${machine} is lost for good, press Run the main here again.`}`
-        : `Handed over to ${machine} on ${whenText(h.at)}. This machine rejoins as its copy once ${machine} is the main; last check: ${h.lastCheck || 'not checked yet'}.`;
+        : `Handed over to ${machine} on ${whenText(h.at)}. ${db?.retiringAt
+          ? `A removal of this database began on ${whenText(db.retiringAt)} and has not finished; until it ends, the manager starts no rebuild of this machine as a copy by itself.`
+          : h.rejoinCancelledAt
+            ? `The rebuild of this machine as its copy was cancelled on ${whenText(h.rejoinCancelledAt)}, so the manager starts none by itself. Press Rejoin as a copy to start it.`
+            : `This machine rejoins as its copy once ${machine} is the main; last check: ${h.lastCheck || 'not checked yet'}.`}`;
       lines.push(title);
-      if (h.rejoinError) lines.push(h.rejoinError);
+      if (h.rejoinError && !db?.retiringAt && !h.rejoinCancelledAt) lines.push(h.rejoinError);
       badges.push({ text: 'Handed over', title, danger: false });
     } else {
       lines.push(`A move is recorded: ${moveModeText(h)}${h.phase === 'done' ? '' : ', not finished'}.`);
@@ -3353,7 +3385,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
     lines.push(text);
     badges.push({ text: 'Push not finished', title: text, danger: true });
   }
-  const noticeText = db?.switchNotice ? noticeLine(db.switchNotice, db) : '';
+  const noticeText = db?.switchNotice ? noticeLine(db.switchNotice, db, maintenance.maintenanceOf(inst)) : '';
   if (noticeText) lines.push(noticeText);
   const offer = inst.addressesPush;
   if (offer?.state === 'pending') lines.push(`The manager can't confirm that the running bot took its new database list (${offer.error || 'no reason given'}); it sends the list again every minute until the bot answers.`);

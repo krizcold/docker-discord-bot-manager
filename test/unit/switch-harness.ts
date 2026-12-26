@@ -46,8 +46,10 @@ export interface Harness {
   archiveCounts: { ok: true; counts: Record<string, number> } | { ok: false; error: string };
   notified: Array<{ text: string; key?: string }>;
   hookCalls: Array<{ action: string; body: unknown }>;
-  /** confirm is there only when the call carried a yes. */
+  /** The rebuilds that started: confirm is there only when the call carried a yes; the tick's `held` is left out of opts. */
   reseedCalls: Array<{ code: string; opts: unknown; confirm?: true }>;
+  /** Runs in the re-seed before it asks the tick's `held`, as its own reads of the main do. */
+  onReseed: (() => void) | null;
   adoptCalls: Array<{ opts: unknown }>;
   failSwitchWrite: string | null;
   failTakeoverWrite: string | null;
@@ -80,7 +82,7 @@ export function freshHarness(): Harness {
     adopt: null, reseed: { success: true, started: true },
     hook: () => ({ ok: true, status: 200 }), notice: () => ({ ok: true, status: 200, body: { success: true, notice: null } }), noticeReads: 0, dump: { success: true, file: 'pre-x-2026-10-28T12-00-00-000Z.dump' },
     archiveCounts: { ok: true, counts: { 'public.t': 2, 'smdb_data.meta': 1 } },
-    notified: [], hookCalls: [], reseedCalls: [], adoptCalls: [], failSwitchWrite: null, failTakeoverWrite: null, endSessions: { ok: true }, onOrder: null,
+    notified: [], hookCalls: [], reseedCalls: [], onReseed: null, adoptCalls: [], failSwitchWrite: null, failTakeoverWrite: null, endSessions: { ok: true }, onOrder: null,
     notifyOutcome: { dm: 'sent', posted: true, place: 'dm' },
     block: { ok: true }, open: { ok: true }, mint: { kind: 'exists' }, registerCalls: [], register: null, capsMode: null,
   };
@@ -97,6 +99,7 @@ export const COPY = {
   containerName: 'c-pg', volume: 'c-replica', user: 'app', db: 'app', slot: 'slot_c', primaryHost: 'main.invalid', primaryPort: 15432,
   publicHost: 'copy.example', hostPort: 5434, certHost: 'copy.example', seededAt: 1,
 };
+export const RUNNING = { state: 'running', message: '', orderedAt: '2026-10-28T00:00:00.000Z', settled: true, hook: 'confirmed', login: 'open', savedByBot: 'running' };
 export const SETTLED = { state: 'maintenance', message: 'Back soon', orderedAt: '2026-10-28T00:00:00.000Z', settled: true, hook: 'confirmed', login: 'blocked', savedByBot: 'maintenance', held: { state: 'yes' } };
 
 export function registryFile(): string {
@@ -115,6 +118,12 @@ export function writeRegistry(instances: Record<string, Record<string, unknown>>
 
 export function stored(id: string): any {
   return JSON.parse(fs.readFileSync(registryFile(), 'utf-8')).instances[id];
+}
+
+export function setMaintenance(id: string, record: Record<string, unknown>): void {
+  const all = JSON.parse(fs.readFileSync(registryFile(), 'utf-8'));
+  all.instances[id].maintenance = record;
+  fs.writeFileSync(registryFile(), JSON.stringify(all, null, 2));
 }
 
 export function mainFixture(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -166,7 +175,13 @@ export function maintenanceMock(real: typeof import('../../src/instance/maintena
   return {
     ...real,
     requireMaintenance: async () => { h.events.push('require-maintenance'); return h.proof; },
-    runMaintenanceOrder: async (_id: string, to: string) => { h.events.push(`order:${to}`); h.onOrder?.(to); return h.order; },
+    /** Without onOrder, a settled Running is recorded as the real order records it. */
+    runMaintenanceOrder: async (id: string, to: string) => {
+      h.events.push(`order:${to}`);
+      if (h.onOrder) h.onOrder(to);
+      else if (to === 'running' && h.order.settled) setMaintenance(id, RUNNING);
+      return h.order;
+    },
   };
 }
 
@@ -245,7 +260,10 @@ export function fleetReplicaMock(real: typeof import('../../src/instance/fleetRe
       const r = cm.adoptFleetDbReplicaAsPrimary(inst.id, repl as any, opts.restoreNotice, opts.formerMain);
       return r.success ? { success: true, restartRequired: true, flipped: true, ...(opts.alone ? { alone: true } : {}) } : r;
     },
-    reseedStalePrimary: (_inst: unknown, code: string, _h?: string, _p?: number, confirm?: boolean, opts: unknown = {}) => {
+    reseedStalePrimary: (_inst: unknown, code: string, _h?: string, _p?: number, confirm?: boolean, { held, ...opts }: { held?: () => string | null } = {}) => {
+      h.onReseed?.();
+      const why = held?.();
+      if (why) return { success: false, error: why };
       h.reseedCalls.push({ code, opts, ...(confirm ? { confirm: true as const } : {}) });
       h.events.push('reseed');
       return h.reseed;

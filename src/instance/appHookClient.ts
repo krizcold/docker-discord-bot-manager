@@ -18,6 +18,8 @@ export interface AppHookResult<T = any> {
   error?: string;
   /** The request went out and no answer came back in time: the app may have acted. */
   unknown?: boolean;
+  /** The connection to the app was there and ended without an answer to a POST: the app may have acted. */
+  cut?: boolean;
   /** The HTTP status, when a response came. */
   status?: number;
 }
@@ -41,6 +43,15 @@ function causeOf(err: Error): string {
     .join('; ');
   const text = cause.message || nested;
   return text ? ` (${text})` : '';
+}
+
+const NOT_CONNECTED = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
+/** Whether a failed fetch never had a connection, so that nothing reached the app. */
+function neverConnected(err: unknown): boolean {
+  const cause = err instanceof Error ? err.cause : undefined;
+  const codes = [cause, ...(cause instanceof AggregateError ? cause.errors : [])].map(e => String((e as { code?: unknown } | undefined)?.code ?? '')).filter(Boolean);
+  return codes.length > 0 && codes.every(code => NOT_CONNECTED.has(code));
 }
 
 /**
@@ -119,7 +130,7 @@ export async function callAppHook<T = any>(
     // resolves to several addresses fails as an AggregateError whose own message
     // is empty and whose reasons are in `errors`, so read that before giving up.
     const detail = err instanceof Error ? `${err.message}${causeOf(err)}` : String(err);
-    return { ok: false, error: `${action} unreachable: ${detail}` };
+    return { ok: false, error: `${action} unreachable: ${detail}`, ...(method === 'POST' && !neverConnected(err) ? { cut: true } : {}) };
   }
 }
 

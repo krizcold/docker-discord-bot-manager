@@ -34,12 +34,12 @@ import { utcText } from '../../src/instance/backupFiles';
 import { receive } from '../../src/instance/fleetMove';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as containerManager from '../../src/docker/containerManager';
-import { COPY_PEM, fake, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
+import { COPY_PEM, fake, freshDb, h, mainFixture, resetHarness, RUNNING, SETTLED, stored, writeRegistry } from './switch-harness';
 import { COPY_FP, FIXTURE_FP, fakeJoinCode } from './join-fake';
 import * as fleetJoin from '../../src/instance/fleetJoin';
 
 const PEER = { host: 'copy.example', port: 5434, slot: 'fleet_standby_cccccccccccccccccccccccccccccccc', machine: 'copy.example', cert: COPY_PEM };
-const withDb = (extra: Record<string, unknown> = {}, inst: Record<string, unknown> = {}) => writeRegistry({ a: mainFixture({ fleetDb: { ...mainFixture().fleetDb as object, ...extra }, ...inst }) });
+const withDb = (extra: Record<string, unknown> = {}, inst: Record<string, unknown> = {}) => writeRegistry({ a: mainFixture({ fleetDb: { ...mainFixture().fleetDb as object, ...extra }, maintenance: { ...RUNNING }, ...inst }) });
 const writable = (g: number, sys = '7001') => () => ({ kind: 'writable', systemId: sys, timeline: 2, gen: { generation: g, machine: 'copy.example', since: '2026-10-28T14:00:00Z' }, receiveMark: false }) as any;
 let now = Date.parse('2026-10-28T15:00:00Z');
 const RECV = { startedAt: '2026-10-28T10:00:00.000Z', expiresAt: '2026-10-28T11:00:00.000Z', safetyDump: 'pre-receive-x.dump', pushId: '0123456789abcdef01234567', dbOid: '16384' };
@@ -104,10 +104,107 @@ describe('O10 the switch tick', () => {
     await stepNotice('a', now + 2 * 3600_000 + 1);
     expect(h.hookCalls).toHaveLength(3);
   });
+  describe('NM157: the first request meets a bot that still starts', () => {
+    const MIN = 60_000;
+    const notice = () => stored('a').fleetDb.switchNotice;
+    const DOWN = { ok: false, error: 'switch-notice unreachable: ECONNREFUSED' };
+    const UNREAD = { ok: false, status: 409, error: "can't confirm the main database: no answer yet; no notice was posted", body: { success: false } };
+
+    it('not reachable, then its databases not read: asked again at the next ticks, and sent once', async () => {
+      const answers: any[] = [DOWN, UNREAD, { ok: true, status: 200 }];
+      h.hook = () => answers.shift();
+      await switchTick(now);
+      expect(notice()).toMatchObject({ state: 'pending', error: DOWN.error, soonUntil: now + 15 * MIN });
+      await switchTick(now + MIN);
+      expect(notice()).toMatchObject({ state: 'refused', error: UNREAD.error, soonUntil: now + 15 * MIN });
+      await switchTick(now + 2 * MIN);
+      expect(notice()).toMatchObject({ state: 'sent' });
+      expect(notice().soonUntil).toBeUndefined();
+      await switchTick(now + 3 * MIN);
+      expect(h.hookCalls).toHaveLength(3);
+    });
+    it('a quarter of an hour after the first request the hour counts again', async () => {
+      h.hook = () => DOWN;
+      for (let m = 0; m <= 14; m++) await stepNotice('a', now + m * MIN);
+      expect(h.hookCalls).toHaveLength(15);
+      await stepNotice('a', now + 15 * MIN);
+      await stepNotice('a', now + 73 * MIN);
+      expect(h.hookCalls).toHaveLength(15);
+      await stepNotice('a', now + 74 * MIN);
+      expect(h.hookCalls).toHaveLength(16);
+      expect(notice().soonUntil).toBeUndefined();
+      await stepNotice('a', now + 75 * MIN);
+      expect(h.hookCalls).toHaveLength(16);
+    });
+    it.each([
+      ['no answer in time, which can have posted it', { ok: false, unknown: true, error: 'no answer' }],
+      ['a connection cut before the answer, which can have posted it', { ok: false, cut: true, error: 'switch-notice unreachable: other side closed' }],
+      ['another failure of the bot', { ok: false, status: 503, error: 'the notices could not be read' }],
+      ['a tie', { ok: false, status: 409, error: 'tie', body: { posted: false } }],
+    ])('%s: the hour counts', async (_n, answer) => {
+      h.hook = () => answer;
+      await stepNotice('a', now);
+      if (!('status' in answer)) expect(notice().state).toBe('unknown');
+      expect(notice().soonUntil).toBeUndefined();
+      await stepNotice('a', now + MIN);
+      expect(h.hookCalls).toHaveLength(1);
+    });
+    it('a manager stopped between the request and its answer: the hour counts', async () => {
+      const seen: any[] = [];
+      h.hook = () => { seen.push(notice()); return DOWN; };
+      await stepNotice('a', now);
+      await stepNotice('a', now + MIN);
+      expect(seen.map(n => [n.state, n.soonUntil])).toEqual([['pending', undefined], ['pending', undefined]]);
+    });
+  });
   it('N7: the app not running: pending, waiting, no send', async () => {
     h.app = false;
     expect(await stepNotice('a', now)).toMatchObject({ state: 'pending', waiting: true });
     expect(h.hookCalls).toEqual([]);
+  });
+  describe('NM157: a notice asked for while the bot takes no login', () => {
+    const inState = (maintenance: Record<string, unknown>, extra: Record<string, unknown> = {}) => withDb(extra, { maintenance });
+    const WAITS = "The switch notice waits until the bot runs and its state is Running.";
+    it.each([
+      ['Maintenance', { ...SETTLED }],
+      ['Off with the container still up', { ...SETTLED, state: 'off' }],
+      ['a Running that is not settled', { ...RUNNING, settled: false }],
+    ])('%s: recorded as waiting and not sent; sent once at the first tick after a settled Running, also over a manager restart', async (_n, maintenance) => {
+      inState(maintenance);
+      await switchTick(now);
+      await switchTick(now + 60_000);
+      expect(h.hookCalls).toEqual([]);
+      expect(stored('a').fleetDb.switchNotice).toMatchObject({ generation: 3, state: 'pending', waiting: true });
+      expect(switchView(stored('a')).lines).toEqual([WAITS]);
+      const waiting = stored('a').fleetDb.switchNotice;
+      resetSwitchState();
+      inState(RUNNING, { switchNotice: waiting });
+      await switchTick(now + 120_000);
+      await switchTick(now + 180_000);
+      expect(h.hookCalls.map(c => c.action)).toEqual(['switch-notice']);
+      expect(stored('a').fleetDb.switchNotice).toMatchObject({ generation: 3, state: 'sent' });
+      expect(stored('a').fleetDb.switchNotice.waiting).toBeUndefined();
+    });
+    it('the state is read after docker answered: a Maintenance chosen meanwhile sends nothing', async () => {
+      const app = vi.spyOn(containerManager, 'appContainerRunning').mockImplementation(async () => { inState({ ...SETTLED }); return true; });
+      try {
+        expect(await stepNotice('a', now)).toMatchObject({ waiting: true });
+      } finally {
+        app.mockRestore();
+      }
+      expect(h.hookCalls).toEqual([]);
+    });
+    it('a request that was refused in Running stands in Maintenance: not asked there, the line says so, and due again in Running', async () => {
+      const refused = { generation: 3, machine: 'main.example', since: null, state: 'refused', error: 'E', triedAt: now - 2 * 3600_000 };
+      inState({ ...SETTLED }, { switchNotice: refused });
+      await stepNotice('a', now);
+      expect(h.hookCalls).toEqual([]);
+      expect(stored('a').fleetDb.switchNotice).toEqual(refused);
+      expect(switchView(stored('a')).lines).toEqual(["The bot did not post the switch notice for generation 3 (E). The manager asks again only once the bot's state is Running."]);
+      inState(RUNNING, { switchNotice: refused });
+      await stepNotice('a', now);
+      expect(h.hookCalls).toHaveLength(1);
+    });
   });
   it('N8: the pending write throws: no send', async () => {
     h.failSwitchWrite = 'disk full';
@@ -138,6 +235,21 @@ describe('O10 the switch tick', () => {
     h.peer = () => ({ kind: 'in-recovery', systemId: '7001', timeline: 2, gen: null }) as any;
     await switchTick(now + 6 * 60_000);
     expect(stored('a').fleetDb.mainConflict).toBeUndefined();
+  });
+  it('NM156: a copy above this main keeps the recorded conflict and the blocked login, and the screen names its generation; at this generation it ends the conflict', async () => {
+    withDb({ mainConflict: { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 3, at: 'x', cert: COPY_PEM } });
+    const follows = (g: number) => () => ({ kind: 'in-recovery', systemId: '7001', timeline: 2, gen: { generation: g, machine: 'third.example', since: null }, receiveMark: false }) as any;
+    h.peer = follows(4);
+    await switchTick(now);
+    expect(stored('a').fleetDb.mainConflict).toMatchObject({ machine: 'copy.example', generation: 3 });
+    expect(stored('a').fleetDb.replacedBy).toBeUndefined();
+    expect(h.events).not.toContain('open');
+    expect(switchView(stored('a')).peerCheck).toEqual({ state: 'failed', text: "This machine could not check whether another database replaced it as the main: copy.example is a live copy with generation 4, above this database's, so it may follow a newer main. It keeps checking every 5 minutes." });
+    h.peer = follows(3);
+    await switchTick(now + 6 * 60_000);
+    expect(stored('a').fleetDb.mainConflict).toBeUndefined();
+    expect(h.events).toContain('open');
+    expect(switchView(stored('a')).peerCheck).toBeUndefined();
   });
   it('N13, N14: unreachable, refused or another system changes nothing', async () => {
     for (const p of [() => ({ kind: 'unreachable', reason: 'x' }), () => ({ kind: 'login-refused', reason: 'x' }), writable(9, '8000')]) {
@@ -745,6 +857,16 @@ describe('N45 to N56 and V19 to V25 (the tick): receiving, two mains, the old ma
     await switchTick(now);
     expect(stored('a').fleetDb.formerMain).toBeUndefined();
     expect(stored('a').fleetDb.replacedBy).toBeUndefined();
+  });
+  it('NM156: formerMain is a copy above this main: kept, with its conflict and the blocked login, and named on the screen', async () => {
+    withDb({ formerMain: FORMER(), mainConflict: { machine: 'old.example', host: 'old.example', port: 5500, generation: 3, at: 'x', cert: COPY_PEM } });
+    fake.dbs['a-pg'].addresses = [];
+    h.peer = at('old.example', () => ({ kind: 'in-recovery', systemId: '7001', timeline: 3, gen: { generation: 5, machine: 'third.example', since: null } })) as any;
+    await switchTick(now);
+    expect(stored('a').fleetDb.formerMain).toBeDefined();
+    expect(stored('a').fleetDb.mainConflict).toBeDefined();
+    expect(h.events).not.toContain('open');
+    expect(switchView(stored('a')).peerCheck?.text).toContain("the old main old.example is a live copy with generation 5, above this database's, so it may follow a newer main");
   });
   it('N55: the copies list is synced before the probes; a failure is logged once per change and the probes go on', async () => {
     fake.dbs['a-pg'].slots = { fleet_standby_cccccccccccccccccccccccccccccccc: { active: true, state: 'streaming', replay: '0/5000000', client: '10.0.0.2' } };

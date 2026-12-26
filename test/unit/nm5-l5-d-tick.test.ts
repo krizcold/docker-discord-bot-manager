@@ -48,7 +48,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as backupCheck from '../../src/instance/backupCheck';
 import * as fleetJoin from '../../src/instance/fleetJoin';
 import * as fleetReplica from '../../src/instance/fleetReplica';
-import { COPY_PEM, fake, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
+import { COPY_PEM, fake, freshDb, h, mainFixture, resetHarness, RUNNING, stored, writeRegistry } from './switch-harness';
 import { fakeJoinCode } from './join-fake';
 
 const PEER = { host: 'copy.example', port: 5434, slot: 'fleet_standby_cccccccccccccccccccccccccccccccc', machine: 'copy.example', cert: COPY_PEM };
@@ -98,6 +98,7 @@ describe('the tick before any reset', () => {
 });
 
 describe('N-b: the switch notice log line', () => {
+  beforeEach(() => withDb({}, { maintenance: { ...RUNNING } }));
   it('names the state and the error the bot gave', async () => {
     h.hook = () => ({ ok: false, status: 500, error: 'boom' });
     const s = seen();

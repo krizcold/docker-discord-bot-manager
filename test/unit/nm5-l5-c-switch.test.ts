@@ -49,7 +49,7 @@ vi.mock('../../src/config/appCapabilities', async (o) => (await import('./switch
 import * as fs from 'fs';
 import { cancelHandOver, handOver, keepThisMain, noticeLine, stepNotice, SWITCH_TIMING, takeOver, takeOverMain } from '../../src/instance/fleetSwitch';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
-import { COPY_PEM, copyFixture, fake, freshDb, h, mainFixture, resetHarness, seedDbs, stored, writeRegistry } from './switch-harness';
+import { COPY_PEM, copyFixture, fake, freshDb, h, mainFixture, resetHarness, RUNNING, seedDbs, SETTLED, stored, writeRegistry } from './switch-harness';
 
 const NOTHING = '; nothing was changed';
 const ORDER = 'The bot is running normally: its database login is restored, and it took the order to leave maintenance.';
@@ -423,12 +423,33 @@ describe('L5 c: the switch notice', () => {
     expect(line({ state: 'pending', error: 'E' })).toBe(`The switch notice for generation 4 is not sent yet (E).${end}`);
     expect(line({ state: 'pending', waiting: true })).toBe(`The switch notice for generation 4 is not sent yet.${end}`);
   });
+  it('NM157: outside a settled Running the line promises no hourly request; two mains come first', () => {
+    const end = " The manager asks again only once the bot's state is Running.";
+    const line = (n: Record<string, unknown>, rec: unknown = SETTLED, db: unknown = {}) => noticeLine({ ...N, ...n } as any, db as any, rec as any);
+    expect(line({ state: 'refused', error: 'E' })).toBe(`The bot did not post the switch notice for generation 4 (E).${end}`);
+    expect(line({ state: 'unknown', error: 'E' })).toBe(`Whether the switch notice for generation 4 was posted can't be confirmed (E).${end}`);
+    expect(line({ state: 'pending', error: 'E' })).toBe(`The switch notice for generation 4 is not sent yet (E).${end}`);
+    expect(line({ state: 'sent' })).toBe('The owner was sent a switch notice for generation 4 on an unknown date.');
+    expect(line({ state: 'pending', waiting: true })).toBe('The switch notice waits until the bot runs and its state is Running.');
+    expect(line({ state: 'refused', error: 'E' }, { ...RUNNING, settled: false })).toContain(end);
+    expect(line({ state: 'refused', error: 'E' }, RUNNING)).toContain('asks again every hour');
+    expect(line({ state: 'refused', error: 'E' }, SETTLED, { mainConflict: {} })).toBe(`The bot did not post the switch notice for generation 4 (E).${TWO}`);
+  });
+
+  it('NM157: a bot that may still be starting is asked again within a minute, and the line says so until the quarter of an hour is over', () => {
+    const line = (n: Record<string, unknown>, rec: unknown = RUNNING) => noticeLine({ ...N, ...n } as any, {} as any, rec as any);
+    const soonUntil = Date.now() + 120_000;
+    expect(line({ state: 'pending', error: 'E', soonUntil })).toBe('The switch notice for generation 4 is not sent yet (E); the manager tries again within a minute.');
+    expect(line({ state: 'refused', error: 'E', soonUntil })).toBe('The bot did not post the switch notice for generation 4 (E). The manager asks again within a minute.');
+    expect(line({ state: 'pending', error: 'E', soonUntil: Date.now() + 59_000 })).toBe('The switch notice for generation 4 is not sent yet (E); the manager tries again every hour.');
+    expect(line({ state: 'pending', error: 'E', soonUntil }, SETTLED)).toBe("The switch notice for generation 4 is not sent yet (E). The manager asks again only once the bot's state is Running.");
+  });
 
   const main = (gen: number, notice?: Record<string, unknown>) => {
     resetHarness();
     seedDbs();
     fake.dbs['a-pg'].generation = { generation: gen, machine: 'main.example', since: '2026-10-28T10:00:00Z' };
-    writeRegistry({ a: mainFixture({ fleetDb: { ...mainFixture().fleetDb as object, ...(notice ? { switchNotice: notice } : {}) } }) });
+    writeRegistry({ a: mainFixture({ fleetDb: { ...mainFixture().fleetDb as object, ...(notice ? { switchNotice: notice } : {}) }, maintenance: { ...RUNNING } }) });
   };
 
   it('generation 1 with the bot stopped owes nothing', async () => {

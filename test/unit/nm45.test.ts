@@ -364,6 +364,17 @@ describe('NM85: the switch check tries the rebuild of a finished push again', ()
     expect(h.events).toEqual([]);
     expect(lines().filter(l => l.startsWith('Rejoining'))).toEqual([]);
   });
+  it.each([
+    ['a removal of this database', { retiringAt: '2026-12-01T11:00:00Z' }, {}],
+    ["a migration of this bot", {}, { migrate: { to: 'file', phase: 'waiting', jobIds: [] } }],
+  ])('NM163: %s that began while the re-seed read the main: the rebuild does not start', async (_n, db, inst) => {
+    h.onReseed = () => writeRegistry({ a: mainFixture({ ...inst, fleetDb: { ...stored('a').fleetDb, ...db } }) });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await switchTick(T0 + 31 * MIN);
+    warn.mockRestore();
+    expect(h.events).toContain(`probe:srv.example:${ID}`);
+    expect(h.reseedCalls).toEqual([]);
+  });
   it('the same reason is logged once for as long as it stands, and another one on its own', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     h.reseed = { success: false, error: 'the disk is full' };

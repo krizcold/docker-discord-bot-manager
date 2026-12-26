@@ -214,7 +214,8 @@ export interface FleetBackupStatus {
 /** The switch records of a bot's fleetDb as the list route sends them (src/types/index.ts FleetDbRecord). */
 export interface FleetDbView {
   replication?: { publicHost?: string; hostPort?: number } | null;
-  handover?: { mode?: string; phase?: string; machine?: string; host?: string; hasCode?: boolean; at?: string; lastCheck?: string; file?: string } | null;
+  retiringAt?: string;
+  handover?: { mode?: string; phase?: string; machine?: string; host?: string; hasCode?: boolean; at?: string; lastCheck?: string; rejoinCancelledAt?: string; file?: string } | null;
   receive?: { expiresAt?: string; safetyDump?: string } | null;
   replacedBy?: { machine?: string; generation?: number } | null;
   mainConflict?: { machine?: string; blockError?: string } | null;

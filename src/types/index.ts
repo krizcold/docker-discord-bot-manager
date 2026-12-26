@@ -103,8 +103,10 @@ export interface FleetDbHandover {
   /** A finished push whose rebuild here as a copy has not started; cleared once one starts. */
   rejoinOwed?: true;
   rejoinError?: string;
-  /** The last try of the rejoin; for a push whose rebuild was not tried yet, the time it finished. */
+  /** The last try of the rejoin, or when a planned move's rebuild started or broke off; for a push whose rebuild was not tried yet, the time it finished. */
   rejoinTriedAt?: number;
+  /** The operator cancelled the rebuild of a planned move's old main: the tick starts none, only Rejoin as a copy does. */
+  rejoinCancelledAt?: string;
   lastCheck?: string;
   /** Run the main here again's target generation, fixed before its raise; a rerun raises to it. */
   runAgainGeneration?: number;
@@ -178,8 +180,10 @@ export interface FleetDbSwitchNotice {
   pinned?: boolean;
   /** The last request after a tie whose notice is in the owner's DMs, when its answer says nothing about that notice. */
   again?: { at: number; error?: string };
-  /** The bot was not running, so nothing was sent yet. */
+  /** The bot was not running, or its state was not a settled Running, so nothing was sent yet. */
   waiting?: boolean;
+  /** The last request posted nothing and the first one was made less than a quarter of an hour before this time: the bot may still be starting. */
+  soonUntil?: number;
   error?: string;
 }
 
@@ -273,6 +277,8 @@ export interface FleetReplicaSeedRecord {
   hostPort?: number;
   primaryHost: string;
   primaryPort: number;
+  /** The certificate the join code names; a stale main's re-seed keeps it, since one machine can have two addresses. */
+  primaryFp?: string;
   slot: string;
   /** Past the first irreversible step (the copy cleared, or the stale database retired), so cancelling can no longer restore what was there. */
   committed?: boolean;

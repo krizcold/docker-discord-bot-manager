@@ -40,7 +40,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as dbLogin from '../../src/instance/dbLogin';
 import * as fleetReplication from '../../src/instance/fleetReplication';
 import { laneDone, runMigration, setMigrateListener, MIGRATE_TIMING } from '../../src/instance/migrate';
-import { fake, fakeJoin, freshDb, h, mainFixture, resetHarness, scripts, seedDbs, stored, writeRegistry, ENV, SETTLED } from './switch-harness';
+import { fake, fakeJoin, freshDb, h, mainFixture, resetHarness, RUNNING, scripts, seedDbs, setMaintenance, stored, writeRegistry, ENV, SETTLED } from './switch-harness';
 import { fastTiming, getJob, postJob } from './migrate-fake';
 
 const RECORD = { to: 'file', from: 'postgres', destination: null, companion: false, jobId: 'mgr-a', jobIds: ['mgr-a'], posted: true, started: 1, kept: 0, phase: 'waiting', resumeAt: 'following', loginOpened: true, sharers: [], sharersStopped: [], openedAt: '2026-10-31T00:00:00.000Z', text: 'press Migrate' } as const;
@@ -155,12 +155,13 @@ describe('N: NM10 against NM5', () => {
     await refused('file', 'Two main databases with the same generation are recorded; settle which one stays the main before migrating; nothing was changed');
   });
   it('A34 and N13 a press while a real tick pass is on the bot: MG-TICK, nothing written; admitted once the pass ends; a pass after the record write skips the bot', async () => {
-    writeRegistry({ a: noReplication() });
+    writeRegistry({ a: { ...noReplication(), maintenance: { ...RUNNING } } });
     const notice = held<unknown>();
     const save = held<unknown>();
     h.hook = ((action: string) => action === 'switch-notice' ? notice.promise : action === 'migrate' ? NO_JOB : action === 'maintenance' ? save.promise : { ok: false, status: 500, error: 'boom' }) as any;
     const tick = switchTick(Date.now());
     await until(() => calls('switch-notice') === 1);
+    setMaintenance('a', SETTLED);
     const before = JSON.stringify(stored('a'));
     const a = await press('file');
     expect(a).toEqual({ accepted: false, status: 409, error: "The manager's check of this bot's main database is running right now; press Migrate again in a minute; nothing was changed" });

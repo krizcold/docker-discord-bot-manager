@@ -25,8 +25,9 @@ vi.mock('../../src/config/appCapabilities', async (o) => (await import('./switch
 import * as fs from 'fs';
 import { decodeJoinCode } from '../../src/config/joinCode';
 import * as containerManager from '../../src/docker/containerManager';
+import { switchBadges } from '../../src/cli/tui/dbtext';
 import { rejoinComposed, resetSwitchState, switchTick, switchView } from '../../src/instance/fleetSwitch';
-import { COPY_PEM, fake, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
+import { COPY_PEM, fake, freshDb, h, mainFixture, registryFile, resetHarness, stored, writeRegistry } from './switch-harness';
 import { COPY_FP, fakeJoinCode } from './join-fake';
 
 const MARK = { mode: 'stream', phase: 'stopped', slot: 'slot_c', machine: 'copy.example', host: 'copy.example', port: 5434, cert: COPY_PEM, generation: 4, at: '2026-10-30T09:00:00.000Z' };
@@ -164,6 +165,81 @@ describe('O4 the old main rejoins as a copy', () => {
       during(() => containerManager.updateInstanceFleetDbSwitch('a', { handover: { ...MARK, runAgainGeneration: 7 } as any }), writable(3));
       await switchTick(now);
       expect(stored('a').fleetDb.handover).toEqual({ ...MARK, runAgainGeneration: 7, lastCheck: 'copy.example has generation 3' });
+    });
+  });
+  describe('NM163: what the switch check does not start, and what it says', () => {
+    const migrateRecord = { to: 'file', phase: 'waiting', jobIds: [] };
+    const edit = (fn: (all: any) => void) => {
+      const all = JSON.parse(fs.readFileSync(registryFile(), 'utf-8'));
+      fn(all.instances);
+      fs.writeFileSync(registryFile(), JSON.stringify(all, null, 2));
+    };
+    const warned = async (run: () => Promise<void>) => {
+      const out: string[] = [];
+      const warn = vi.spyOn(console, 'warn').mockImplementation((l) => { out.push(String(l)); });
+      await run();
+      warn.mockRestore();
+      return out;
+    };
+    const began: Array<[string, () => void]> = [
+      ['a removal of this database', () => edit(a => { a.a.fleetDb.retiringAt = '2026-10-30T09:50:00.000Z'; })],
+      ['a migration of this bot', () => edit(a => { a.a.migrate = migrateRecord; })],
+      ["another bot's migration of its database", () => edit(a => { a.b = { ...a.a, id: 'b', displayName: 'B', fleetDb: undefined, migrate: { ...migrateRecord, sharers: ['a'] } }; })],
+      ['a Cancel of a rebuild', () => edit(a => { a.a.fleetDb.handover.rejoinCancelledAt = '2026-10-30T09:50:00.000Z'; })],
+    ];
+    it.each(began)('%s that began while the target was read: nothing is started or saved', async (_n, begin) => {
+      h.peer = () => { begin(); return writable(4)(); };
+      await switchTick(now);
+      expect(h.reseedCalls).toEqual([]);
+      expect(h.events).not.toContain('reseed');
+      const { rejoinCancelledAt: _c, ...mark } = stored('a').fleetDb.handover;
+      expect(mark).toEqual(MARK);
+    });
+    it.each(began)('%s that began while the re-seed read the main: the rebuild does not start', async (_n, begin) => {
+      h.peer = writable(4);
+      h.onReseed = begin;
+      const out = await warned(() => switchTick(now));
+      expect(h.reseedCalls).toEqual([]);
+      expect(out.filter(l => l.includes('did not start: '))).toHaveLength(1);
+    });
+    it('a removal under way: the screen says so in place of the reason and the promise of a try, and nothing is tried', async () => {
+      edit(a => { a.a.fleetDb.retiringAt = '2026-10-30T09:50:00.000Z'; a.a.fleetDb.handover.rejoinError = 'Rejoining copy.example as a copy did not start: x. The manager tries again in 30 minutes, or press Rejoin as a copy.'; });
+      h.peer = writable(4);
+      await switchTick(now);
+      expect(h.events).toEqual([]);
+      const view = switchView(stored('a'));
+      const text = 'Handed over to copy.example on 2026-10-30 09:00 UTC. A removal of this database began on 2026-10-30 09:50 UTC and has not finished; until it ends, the manager starts no rebuild of this machine as a copy by itself.';
+      expect(view.lines).toEqual([text]);
+      expect(view.badges).toEqual([{ text: 'Handed over', title: text, danger: false }]);
+      expect(switchBadges({ fleetDb: stored('a').fleetDb } as any)[0].title).toBe(text);
+    });
+    it('a cancelled rebuild: the target is not even read, and the screen says who starts the next one', async () => {
+      handedOver({ ...MARK, rejoinCancelledAt: '2026-10-30T09:50:00.000Z' });
+      h.peer = writable(4);
+      for (const m of [0, 6, 31, 24 * 60]) await switchTick(now + m * 60_000);
+      expect(h.events).toEqual([]);
+      const text = 'Handed over to copy.example on 2026-10-30 09:00 UTC. The rebuild of this machine as its copy was cancelled on 2026-10-30 09:50 UTC, so the manager starts none by itself. Press Rejoin as a copy to start it.';
+      expect(switchView(stored('a')).lines).toEqual([text]);
+      expect(switchBadges({ fleetDb: stored('a').fleetDb } as any)[0].title).toBe(text);
+      expect(await rejoinComposed('a')).toMatchObject({ success: true });
+      expect(h.reseedCalls).toHaveLength(1);
+    });
+    const PASTE = "Copy copy.example's join code and paste it into Rejoin as a copy.";
+    it.each([
+      ['a certificate that changed', () => { h.cert = { ok: false, kind: 'fingerprint', reason: 'fp differs', text: 'x' }; }, `copy.example shows another certificate than the one it registered (fp differs), so this machine did not rejoin it. ${PASTE}`],
+      ['a refused login', () => { h.peer = () => ({ kind: 'login-refused', reason: 'no such role' }) as any; }, `copy.example refused this machine's own login (no such role). ${PASTE}`],
+      ['a join code that cannot be composed', () => edit(a => { delete a.a.fleetLogin; }), `The manager can't rebuild this machine as a copy of copy.example by itself: the join code could not be composed (this machine's own login to the other databases is not stored). ${PASTE}`],
+      ['a join code that only the rebuild cannot compose, since the kept code of the old main reads', () => {
+        h.peer = writable(4);
+        edit(a => { delete a.a.fleetLogin; a.a.fleetDb.formerMain = { code: fakeJoinCode({ host: 'copy.example', port: 5434, machine: 'copy.example', fp: COPY_FP }), slot: 's', machine: 'copy.example', host: 'copy.example', port: 5434, generation: 3, at: 'x' }; });
+      }, `The manager can't rebuild this machine as a copy of copy.example by itself: the join code could not be composed (this machine's own login to the other databases is not stored). ${PASTE}`],
+    ])('%s: the reason is saved, shown and logged once', async (_n, arrange, text) => {
+      arrange();
+      const out = await warned(async () => { for (const m of [0, 6, 12]) await switchTick(now + m * 60_000); });
+      expect(h.reseedCalls).toEqual([]);
+      expect(stored('a').fleetDb.handover.rejoinError).toBe(text);
+      expect(switchView(stored('a')).lines).toContain(text);
+      expect(out.filter(l => l.includes('copy.example'))).toEqual([`[Switch] A: ${text}`]);
     });
   });
   it('J8: the operator Rejoin of a replaced main composes the code from replacedBy', async () => {

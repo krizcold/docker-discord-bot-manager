@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { BackupFamilyStatus, Bot, Outcome } from '../../src/cli/tui/api';
 import {
   backUpNowOutcome, backupAlertLines, backupStatusLines, connectionLineText, dbImageLines, dbImageOutcome, emptyBackupsText, fleetBackupBadges, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText,
-  replicaLines, replicationLines, seedBannerLines, seedPurposeText, stateLineText, switchLines, timeIn,
+  replicaLines, replicationLines, seedBannerLines, seedPurposeText, stateLineFor, stateLineText, switchLines, timeIn,
 } from '../../src/cli/tui/dbtext';
 import { family, HOUR, T0 } from './m4-fake';
 
@@ -148,6 +148,11 @@ describe('m4 dbtext: the top lines, seed, replication and move', () => {
     expect(connectionLineText(good({ connections: { state: 'read', machines: 1, count: 10, allowed: 97 } }))).toBe('');
     expect(connectionLineText(good({ connections: { state: 'unread', error: 'psql failed' } }))).toBe(
       "Connections: can't confirm that this database accepts every connection the bot can open: psql failed");
+  });
+
+  it('NM180: Off names the database login only for a bot whose database this manager runs', () => {
+    expect(stateLineFor('off', 'database')).toBe("The bot is stopped. The manager also tries to block the bot's login in its database, and to keep the database running for backups and copies.");
+    for (const kind of ['json', 'copy', 'external', 'none', null]) expect(stateLineFor('off', kind)).toBe('The bot is stopped.');
   });
 
   it('the seed banner: parked, cancelling and the pins warning', () => {

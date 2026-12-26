@@ -325,6 +325,40 @@ describe('m5 Rejoin as a copy', () => {
     noCodeAnywhere(v);
   });
 
+  it('NM180: Y sends nothing once a check for a lost answer runs, for the recorded machine, a pasted code and a question of the manager', async () => {
+    // A check started from another screen of this bot, as in m5-copy.
+    const refuses = async (v: V, f: Parameters<typeof calls>[0], sent: number) => {
+      void v.session.followLost('b1', 2000, () => undefined);
+      await v.untilFn(() => v.session.lostChecks.has('b1'));
+      await v.press('y');
+      await v.until(CHECKING_REFUSAL);
+      expect(calls(f, 'POST', RESEED_STALE)).toHaveLength(sent);
+      closeAll();
+    };
+    const check = { reads: 200, everyMs: 300 };
+    const f = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, () => rejoinStarted());
+    const v = await toDb(f, { check });
+    await take(v, 'Rejoin as a copy');
+    await v.until('Y Rejoin');
+    await refuses(v, f, 0);
+
+    const g = mainRoutes({ bot: codeBot() }).on('POST', RESEED_STALE, () => rejoinStarted());
+    const w = await toDb(g, { check });
+    await take(w, 'Rejoin as a copy');
+    await w.until("Paste yundera's join code");
+    await paste(w);
+    await w.until('Y Rejoin');
+    await refuses(w, g, 0);
+
+    const h = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, () => staleVolume());
+    const x = await toDb(h, { check });
+    await take(x, 'Rejoin as a copy');
+    await x.until('Y Rejoin');
+    await x.press('y');
+    await x.until('Y Clear and rejoin');
+    await refuses(x, h, 1);
+  });
+
   it('NM84: a question that lands after the screen closed is not asked, and the bot screen says nothing was started', async () => {
     const q = held();
     const f = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, q.answer);

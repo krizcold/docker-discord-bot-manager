@@ -470,6 +470,7 @@ describe('m5 Keep this machine as the main', () => {
     await take(v, 'Keep this machine as the main');
     await v.until(QUESTION);
     await v.until('Y Confirm');
+    expect(flat(v.frame())).not.toContain('The question changed');
     await v.press('x');
     await v.until('Cancelled: nothing was changed.');
     expect(calls(f, 'POST', KEEP).map((c) => c.body)).toEqual([undefined]);
@@ -484,6 +485,16 @@ describe('m5 Keep this machine as the main', () => {
     await take(v, 'Keep this machine as the main');
     await v.until('the keep may still be running');
     expect(calls(f, 'POST', KEEP)).toHaveLength(5);
+  });
+
+  it('NM180: the screen says what it does until the manager answers', async () => {
+    const h = held();
+    const f = mainRoutes().on('POST', KEEP, h.answer);
+    const v = await toDb(f);
+    await take(v, 'Keep this machine as the main');
+    await v.until('Keeping this machine as the main.');
+    h.release(laneDone(KEPT));
+    await v.until(KEPT);
   });
 });
 

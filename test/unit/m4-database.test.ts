@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
-import { createApp } from '../../src/cli/tui/app';
+import { createApp, innerWidth } from '../../src/cli/tui/app';
 import type { DatabaseOptions } from '../../src/cli/tui/database';
 import { Session } from '../../src/cli/tui/session';
 import { botList, fake, Fake, noAnswer, ok, Reply } from './m2-fake';
@@ -539,6 +539,36 @@ describe('m4 the layout at 80 and 100 columns', () => {
       expect(parts(v.frame()).body).not.toEqual(all.slice(0, room));
     });
   }
+
+  it('NM180: PgDn keeps the last line of the page in sight as the first line of the next one', async () => {
+    const v = await openDb(mainRoutes(fake()).on('GET', `${B}/fleet-backups`, backupsBody([])), { columns: 80 });
+    await v.until('Move This database is the main');
+    const { all } = await whole(v, 80);
+    await resize(v, 80, 20);
+    const room = parts(v.frame()).body.length;
+    expect(all.length).toBeGreaterThan(2 * room);
+    await v.press('\u001B[6~');
+    expect(parts(v.frame()).body).toEqual(all.slice(room - 1, 2 * room - 1));
+  });
+
+  it('NM180: Up in a scrolled list moves the mark and leaves the lines, until the mark is at the top', async () => {
+    const name = (i: number) => `hourly-2026-11-14T09-${String(i).padStart(2, '0')}-00-000Z.dump`;
+    const v = await openDb(mainRoutes(fake()).on('GET', `${B}/fleet-backups`, backupsBody(Array.from({ length: 30 }, (_, i) => entry(name(i))))), { rows: 24 });
+    await v.until(`> ${name(0)}`);
+    await v.press(...Array(20).fill(DOWN));
+    const at = (frame: string) => parts(frame).body.findIndex((l) => l.startsWith('> '));
+    const first = parts(v.frame()).body[0];
+    const mark = at(v.frame());
+    expect(parts(v.frame()).body[mark]).toContain(name(20));
+    expect(mark).toBeGreaterThan(3);
+    const screen = v.session.held.database!;
+    const drawn = screen.view(innerWidth(120), parts(v.frame()).body.length);
+    expect(drawn.body[drawn.highlight!]).toMatch(new RegExp(`^> ${name(20)}`));
+    await v.press('\u001B[A', '\u001B[A');
+    expect(parts(v.frame()).body[0]).toBe(first);
+    expect(at(v.frame())).toBe(mark - 2);
+    expect(parts(v.frame()).body[mark - 2]).toContain(name(18));
+  });
 
   it('reaches the last line when the scroll keys themselves add a line to the key bar', async () => {
     const v = await openDb(mainRoutes(fake()).on('GET', `${B}/fleet-backups`, backupsBody([])), { columns: 80 });

@@ -214,6 +214,24 @@ describe('m3 config editor: fields and save', () => {
     v.unmount();
   });
 
+  it('NM180: a stored path with spaces around it is sent without them, still with the hash of its default', async () => {
+    const f = base([{ ...SAVED, path: ' /app/config.json ', defaultHash: 'h-saved' }]).on('PUT', CONFIG, savedAnswer());
+    const v = await openConfig(f);
+    await v.press(...TO_SAVE, ENTER);
+    await v.until('Config files of mybot saved.');
+    expect(putFiles(f)).toEqual([[{ path: '/app/config.json', body: SAVED.body, readOnly: true, enabled: true, defaultHash: 'h-saved' }]]);
+    v.unmount();
+  });
+
+  it('NM180: a file turned on whose body holds only spaces and line breaks is not sent, like an empty one', async () => {
+    const f = base([SAVED, file({ path: '/app/blank.txt', body: ' \n\n' })]).on('PUT', CONFIG, savedAnswer());
+    const v = await openConfig(f);
+    await v.press(...TO_SAVE, ENTER);
+    await v.until('Config files of mybot saved.');
+    expect(putFiles(f)).toEqual([[{ path: '/app/config.json', body: SAVED.body, readOnly: true, enabled: true }]]);
+    v.unmount();
+  });
+
   it('Ctrl+D removes a file from what is sent', async () => {
     const f = base().on('PUT', CONFIG, savedAnswer({ mountsUnknown: true }));
     const v = await openConfig(f);

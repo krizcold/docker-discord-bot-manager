@@ -7,6 +7,7 @@ import { createApp, frameLines, FrameState, scrollWindow } from '../../src/cli/t
 import { handOffCommand, screenModes } from '../../src/cli/tui/run';
 import { Session } from '../../src/cli/tui/session';
 import { bot, FakeScript, fakeClient, listBody, nextOpId, ok, refused, script } from './m1-fake';
+import { wrap } from '../../src/cli/tui/install';
 
 const App = createApp(ink);
 const DOWN = '\u001B[B';
@@ -314,7 +315,7 @@ describe('NM146 a notice with line breaks of its own', () => {
       v.session.changed();
       await tick();
       const at = rows(v.frame()).indexOf('mybot: Could not stop mybot: one');
-      expect(rows(v.frame()).slice(at, at + 3)).toEqual(['mybot: Could not stop mybot: one', 'two', 'three']);
+      expect(rows(v.frame()).slice(at - 1, at + 4)).toEqual(['', 'mybot: Could not stop mybot: one', 'two', 'three', '']);
       expect(v.frame().split('\n')).toHaveLength(height);
       for (const l of v.frame().split('\n')) expect(l).toHaveLength(99);
       v.unmount();
@@ -333,8 +334,107 @@ describe('NM146 a notice with line breaks of its own', () => {
     await v.press('r');
     await v.until('Could not list the containers of mybot: one');
     const at = rows(v.frame()).indexOf('Could not list the containers of mybot: one');
-    expect(rows(v.frame())[at + 1]).toBe('two.');
+    expect(rows(v.frame()).slice(at - 1, at + 2)).toEqual(['', 'Could not list the containers of mybot: one', 'two.']);
     for (const l of v.frame().split('\n')) expect(l).toHaveLength(99);
+    v.unmount();
+  });
+});
+
+describe('NM180 where a notice stands', () => {
+  const FOLDERS = '/api/bots/fleet/orphan-backups';
+  const rows = (frame: string) => frame.split('\n').slice(1, -1).map((l) => l.slice(2, -2).trimEnd());
+  const note = async (v: Awaited<ReturnType<typeof start>>, text: string) => {
+    v.session.notice = text;
+    v.session.changed();
+    await tick();
+  };
+
+  it('one that fits a line stands on the notice line above the keys, on the list and on the bot screen', async () => {
+    const v = await start(twoBots());
+    for (const keys of [[], ['\r']]) {
+      await v.press(...keys);
+      const at = rows(v.frame()).length - (keys.length ? 3 : 2);
+      await note(v, 'mybot: Backup made.');
+      expect(rows(v.frame()).indexOf('mybot: Backup made.')).toBe(at);
+      expect(rows(v.frame()).filter((l) => l === 'mybot: Backup made.')).toHaveLength(1);
+    }
+    v.unmount();
+  });
+
+  it('a long one stands between the bots and the dumps of removed bots, with an empty line on each side', async () => {
+    const plain = await start(withRoute(twoBots(), 'GET', FOLDERS, () => ok({ success: true, folders: [] })));
+    await note(plain, 'one\ntwo');
+    expect(rows(plain.frame()).slice(2, 8)).toEqual([expect.stringMatching(/^ {2}imgbot /), '', 'one', 'two', '', '']);
+    plain.unmount();
+    const v = await start(withRoute(twoBots(), 'GET', FOLDERS, () => ok({ success: true, folders: [{ id: 'gone1', dumps: 2, folder: 'backups/gone1/fleet-postgres' }] })));
+    await note(v, 'one\ntwo');
+    expect(rows(v.frame()).slice(2, 8)).toEqual([expect.stringMatching(/^ {2}imgbot /), '', 'one', 'two', '', "Database dumps of removed instances are kept in the manager's data folder:"]);
+    v.unmount();
+  });
+});
+
+describe('NM180 the lines and the keys of a log view', () => {
+  const LOGS = '/api/bots/b1/containers/mybot-app-1/logs/stream?lines=200';
+  const BUILD = '/api/bots/b1/build-logs';
+  const NOTE = "The manager could not read its record of running operations, so whether a manager restart cut an operation on this bot can't be confirmed. Check the bot's state and its logs.";
+  const row = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `row ${from + i}.`);
+  const body = (frame: string) => frame.split('\n').slice(1, 20).map((l) => l.slice(2, -2).trimEnd());
+
+  const logs = (over: Record<string, unknown> = {}) => withRoute(withRoute(twoBots({
+    streams: {
+      [LOGS]: { frames: row(1, 25).map((log) => ({ event: 'log', data: { log } })), then: 'hang' },
+      [BUILD]: { frames: row(1, 25).map((message) => ({ event: 'message', data: { message, type: 'info', timestamp: 1 } })), then: 'hang' },
+    },
+  }), 'GET', '/api/bots/b1/containers', () => ok({ success: true, containers: [{ name: 'mybot-app-1', state: 'running', status: 'Up 2 hours' }], appName: 'mybot' })),
+  'GET', '/api/bots', () => ok(listBody([bot(over)])));
+
+  for (const [title, keys] of [['Logs of mybot-app-1', ['\r', 'l', '\r']], ['Build log of mybot', ['\r', 'g']]] as const) {
+    it(`${title}: the title, an empty line and the newest lines fill the view`, async () => {
+      const v = await start(logs());
+      await v.press(...keys);
+      await v.until('row 25.');
+      expect(body(v.frame())).toEqual([title, '', ...row(9, 25)]);
+      v.unmount();
+    });
+
+    it(`${title}: Up and Down move it by one line, End goes to the newest line, another key leaves it`, async () => {
+      const v = await start(logs());
+      await v.press(...keys);
+      await v.until('row 25.');
+      await v.press(UP, UP, UP);
+      expect(body(v.frame()).at(-1)).toBe('row 22.');
+      await v.press('z');
+      expect(body(v.frame()).at(-1)).toBe('row 22.');
+      await v.press(DOWN);
+      expect(body(v.frame()).at(-1)).toBe('row 23.');
+      await v.press('\u001B[F');
+      expect(body(v.frame()).at(-1)).toBe('row 25.');
+      v.unmount();
+    });
+  }
+
+  it('the note of a cut operation stands whole under the newest lines of the build log, below an empty line', async () => {
+    const v = await start(logs({ cutOp: { unknown: true } }));
+    await v.press('\r', 'g');
+    await v.until('row 25.');
+    const note = wrap(NOTE, 95);
+    expect(note).toHaveLength(2);
+    expect(body(v.frame())).toEqual(['Build log of mybot', '', ...row(12, 25), '', ...note]);
+    expect(keyBar(v.frame())).toContain('X Dismiss note');
+    v.unmount();
+  });
+
+  it('a build log scrolled up stays where it is when the log of an action on the bot begins', async () => {
+    const v = await start(logs());
+    const progress = { lines: [] as string[], end: null };
+    v.session.runs.set('b1', { kind: 'start', botId: 'b1', name: 'mybot', result: null, progress });
+    await v.press('\r', 'g');
+    await v.until('row 25.');
+    await v.press(UP, UP, UP);
+    progress.lines.push('[Start] Starting mybot...');
+    v.session.changed();
+    await tick();
+    expect(body(v.frame()).at(-1)).toBe('row 22.');
     v.unmount();
   });
 });

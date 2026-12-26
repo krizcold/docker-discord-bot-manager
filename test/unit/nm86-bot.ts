@@ -18,9 +18,9 @@ export const tagOf = (image: string): string => image.slice(image.lastIndexOf(':
 
 /**
  * Refuses writes of compose files until it is lifted. `noSpace` picks the files whose new text finds no room on the
- * disk; `stuck` is the file whose new text is on the disk and cannot be renamed into place.
+ * disk; `stuck` is the file whose new text is on the disk and cannot be renamed into place, and `atStuck` runs then.
  */
-export function refuseComposeWrites({ noSpace = () => false, stuck }: { noSpace?: (file: string) => boolean; stuck?: string }): () => void {
+export function refuseComposeWrites({ noSpace = () => false, stuck, atStuck = () => {} }: { noSpace?: (file: string) => boolean; stuck?: string; atStuck?: () => void }): () => void {
   const { stageFileKeepingOwner: stage, writeFileKeepingOwner: write } = storeFile;
   const check = (file: string) => { if (file.endsWith('docker-compose.yml') && noSpace(file)) throw new Error('ENOSPC'); };
   const spies = [
@@ -28,7 +28,7 @@ export function refuseComposeWrites({ noSpace = () => false, stuck }: { noSpace?
     vi.spyOn(storeFile, 'stageFileKeepingOwner').mockImplementation((file, data, mode) => {
       check(file);
       const staged = stage(file, data, mode);
-      return file === stuck ? { drop: staged.drop, put: () => { staged.drop(); throw new Error('EPERM'); } } : staged;
+      return file === stuck ? { drop: staged.drop, put: () => { staged.drop(); atStuck(); throw new Error('EPERM'); } } : staged;
     }),
   ];
   return () => spies.forEach(s => s.mockRestore());

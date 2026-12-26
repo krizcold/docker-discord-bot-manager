@@ -357,6 +357,9 @@ describe('m6 manager: the update view', () => {
     const v = await accepted1(f, { rows: 24 });
     for (let i = 1; i <= 25; i++) f.emit('manager:log', { opId: 'op-1', line: `row ${i}.`, level: 'info' });
     await v.until('row 25.');
+    await v.press('\u001B[A');
+    expect(flat(v.frame())).toContain('row 24.');
+    expect(flat(v.frame())).not.toContain('row 25.');
     for (let i = 0; i < 40; i++) await v.press('\u001B[A');
     expect(flat(v.frame())).toContain('row 2.');
     const top = v.frame();

@@ -766,6 +766,16 @@ describe('R1: a manager restart at each write between the retire and the join', 
     expect(containerManager.startPreflightRefusal(ID)).toBeNull();
   });
 
+  it('NM180 a stored URL that names the new main with another login is removed too, so a seed that fails leaves none', async () => {
+    envManager.setEnvVars(ID, { DATA_BACKEND_URL: 'postgresql://other:pw@main.invalid:15432/smdb' });
+    docker.basebackupFail = 'pg_basebackup: error: cut';
+    await pasted();
+    await settled();
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, committed: true });
+    expect(env().DATA_BACKEND_URL).toBeUndefined();
+    expect(env().DATA_BACKEND).toBe('postgres');
+  });
+
   it('a URL pin that cannot be removed parks the seed, holds the lanes, and Finish retire keeps the mode key and the list', async () => {
     // The env store's first write after the retire is the removal of the URL.
     h.onWrite = f => { if (f.endsWith('storage.json') && !bot().fleetDb) throw new Error('EROFS'); };

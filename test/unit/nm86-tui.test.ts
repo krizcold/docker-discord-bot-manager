@@ -120,6 +120,11 @@ describe('NM86: the Last update field', () => {
     }
   });
 
+  it('NM180: the question for a bot whose Off is confirmed ends with what the update drops', () => {
+    const off = bot({ status: 'running', maintenance: { state: 'off', settled: true, held } }) as unknown as Bot;
+    expect(tui.confirmText('update', off).at(-1)).toBe("The manager can't confirm the bot saved the changes it holds. The update does not stop or replace the bot that still runs, so the update itself drops nothing.");
+  });
+
   it('U sends the Update without a question for a bot that does not run, whatever it is owed', async () => {
     const owed = { op: 'restart', ended: true, wasRunning: true, startedAt: ENDED };
     for (const over of [

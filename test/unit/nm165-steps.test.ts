@@ -262,6 +262,17 @@ describe('NM165 a lane that did its work before instances.json stopped reading',
     expect(r.success).toBe(false);
     expect(r.text).toBe(`The manager could not read whether the bot's database is READ-ONLY (${reason()}), so receiving was refused. The database was started for Receive and was not stopped again. Once instances.json reads again, press Receive a main again.`);
   });
+
+  it('NM180 Receive under a finished hand-over whose database ran already: the reply does not say that Receive started it', async () => {
+    await handedOver();
+    h.sidecar['a-pg'] = true;
+    let n = 0;
+    breakAtLookup(() => ++n === 2);
+    const r = await receive('a');
+    expect(r.success).toBe(false);
+    expect(r.text).toBe(`The manager could not read whether the bot's database is READ-ONLY (${reason()}), so receiving was refused and nothing was changed`);
+    expect(h.events).not.toContain('db-stop');
+  });
 });
 
 describe('NM165 instances.json stops reading in a take-over', () => {

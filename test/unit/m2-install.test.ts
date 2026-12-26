@@ -667,7 +667,7 @@ describe('NM93 an install tried again after something was taken out of the form'
     v.unmount();
   });
 
-  const OTHER = { path: '/app/other.json', body: '{"a":1}', readOnly: true, enabled: false };
+  const OTHER = { path: '/app/other.json', body: '{"a":1}', readOnly: true, enabled: false, defaultHash: 'h-other' };
   const TEMPLATE = { path: '/app/seed.json', fromTemplate: true };
 
   it('takes away only its own config file when another one was stored on the bot between the tries', async () => {

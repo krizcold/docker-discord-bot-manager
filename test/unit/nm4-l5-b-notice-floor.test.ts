@@ -323,6 +323,23 @@ describe('L5b the restore notice', () => {
   });
 });
 
+describe('NM180 a bot that shares the database, whose stop or start fails without a reason', () => {
+  it('the stop: the refused restore says that no reason was given', async () => {
+    vi.spyOn(containerManager, 'stopBot').mockResolvedValue({ success: false });
+    const r = await restore();
+    expect(r).toMatchObject({ success: false, error: 'Could not stop instance w: no reason given' });
+    expect(pg.events).not.toContain('fence');
+  });
+
+  it('the start: the log names the bot and says that the error is unknown', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(containerManager, 'startBot').mockResolvedValue({ success: false });
+    const r = await restore();
+    expect(r).toMatchObject({ success: true, warning: 'these instances were stopped and could not be restarted: w (start them by hand)' });
+    expect(errorLines(err)).toContain('[FleetBackup] Failed to restart w after restore: unknown error');
+  });
+});
+
 describe('L5b the claim floor', () => {
   it('a file holding null is an error, not a crash', () => {
     fs.writeFileSync(FLOOR, 'null');

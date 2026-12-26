@@ -276,6 +276,11 @@ describe('NM147 a step of an operation that already holds the bot when instances
     expect(answers).toEqual({ stop: { success: false, error: FAULT }, order: { refused: true, error: FAULT }, read: FAULT });
     expect(changes(from)).toEqual([]);
   }, LONG);
+
+  it('its read of the container says which bot was not found when a readable file does not list it', async () => {
+    fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {} }));
+    await expect(cm.appContainerRunning('b1')).rejects.toThrow(/^Instance b1 not found$/);
+  });
 });
 
 describe('NM165 a step in the middle of an operation whose instances.json stops reading', () => {
@@ -403,6 +408,14 @@ describe('NM147 the removal of env keys', () => {
     breakRegistry();
     expect(() => cm.removeStoredEnvKeys('b1', ['K'])).toThrow(/^The instance registry/);
     expect(envManager.getEnvVars('b1').K).toBe('v');
+  });
+
+  it('a key left in the env store by a bot that a readable file no longer lists is removed', () => {
+    writeBot(false);
+    envManager.setEnvVars('b1', { K: 'v' });
+    fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {} }));
+    expect(cm.removeStoredEnvKeys('b1', ['K', 'ABSENT'])).toEqual({ removed: ['K'], stillStored: [], composeFailures: [] });
+    expect(envManager.getEnvVars('b1')).not.toHaveProperty('K');
   });
 });
 

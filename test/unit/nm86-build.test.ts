@@ -330,6 +330,12 @@ describe.each(['git', 'docker-image'] as const)('NM140 casaos: a build that fail
     expect(leftTemps()).toEqual([]);
   }, 40_000);
 
+  it("the bot's own file fails on a first build, and the platform's new file has gone by then: the error does not say that this file has the version of the build", async () => {
+    bot();
+    expect(await buildRefused({ stuck: botCompose(), atStuck: () => fs.rmSync(deployedCompose()) })).toMatchObject({ success: false, error: 'Error: EPERM' });
+    expect(state()).toMatchObject({ bot: null, deployed: null, mounts: null });
+  }, 40_000);
+
   it("the bot's own file fails on a later build, after the platform's was written: both files are as before, and a Restart runs the version from before", async () => {
     await running();
     const before = state();
@@ -1201,6 +1207,18 @@ describe.each(['docker', 'casaos'] as const)('NM135 a config file at a path the 
     expect(r).toMatchObject({ success: true });
     expect(r.warning).toBeUndefined();
     expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('edited');
+    expect(logged().filter(l => l === '' || l.startsWith('[Config]'))).toEqual(['[Config] Re-applying 1 config file(s)']);
+  }, 40_000);
+
+  it('a file the bot changed since the build stays at a Start, and the log of the bot says so', async () => {
+    bot(compose(SHORT));
+    expect(await build()).toMatchObject({ success: true });
+    fs.writeFileSync(configHostFile(P), 'written by the bot');
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(fs.readFileSync(configHostFile(P), 'utf-8')).toBe('written by the bot');
+    const kept = logged().filter(l => l.startsWith(`${TAG} Kept existing `));
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toContain(` for config ${P}: it changed since the manager delivered it`);
   }, 40_000);
 
   it('a file that cannot be delivered refuses the build by name and leaves the compose as it was', async () => {
@@ -1232,6 +1250,7 @@ describe.each(['docker', 'casaos'] as const)('NM135 a config file at a path the 
       const r = await containerManager.startBot('b1');
       expect(r).toMatchObject({ success: true });
       expect(r.warning).toBeUndefined();
+      expect(logged().filter(l => l.includes('Re-applying'))).toEqual([]);
       expect(await build()).toMatchObject({ success: true });
     }
     store('token: x\n', { readOnly: false });

@@ -547,6 +547,20 @@ describe('NM142 the action screen at 80 columns', () => {
     s.close();
   });
 
+  for (const [what, begun] of [
+    ['its first line', { lines: ['line 1'], end: null }],
+    ['its end and no line', { lines: [], end: { ok: false, text: 'The start failed: x' } }],
+  ] as const) {
+    it(`NM180 a long result scrolled up beside a log with nothing in it goes back to the end when the log gets ${what}`, async () => {
+      const s = await screen({ result: { ok: false, text: `Could not start mybot: ${words(200, 'reason')}` }, progress: { lines: [], end: null } });
+      for (let i = 0; i < 3; i++) await s.press(UP);
+      expect(s.flat()).not.toContain('reason200');
+      await s.update({ progress: { lines: [...begun.lines], end: begun.end } });
+      expect(s.flat()).toContain('reason200');
+      s.close();
+    });
+  }
+
   it('NM146 Up stops counting at the top, so the first Down moves the view', async () => {
     const s = await screen({ result: { ok: true, text: 'Started mybot.' }, progress: { lines: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`), end: null } });
     for (let i = 0; i < 30; i++) await s.press(UP);

@@ -1,0 +1,47 @@
+{
+  "addresses": [
+    "host text NOT NULL, port integer NOT NULL, slot text, cert text NOT NULL, machine text NOT NULL,",
+    "updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (host, port)"
+  ],
+  "copies": [
+    "slot text PRIMARY KEY, machine text, client text, seen_at timestamptz NOT NULL DEFAULT now()"
+  ],
+  "generation": [
+    "one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row), machine text NOT NULL,",
+    "generation bigint NOT NULL CHECK (generation >= 1), since timestamptz NOT NULL DEFAULT now()"
+  ],
+  "handover": [
+    "one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row), slot text NOT NULL, machine text NOT NULL,",
+    "generation bigint NOT NULL, at timestamptz NOT NULL DEFAULT now()"
+  ],
+  "list_reads": [
+    "login text PRIMARY KEY CHECK (login ~ '^smdb_copy_[0-9a-f]{32}$'), machine text NOT NULL, bot text NOT NULL,",
+    "read_at timestamptz NOT NULL"
+  ],
+  "list_reads_since": [
+    "one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row), since timestamptz NOT NULL DEFAULT now()"
+  ],
+  "receive_mark": [
+    "one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row), mark_id text NOT NULL, push_ids text NOT NULL,",
+    "db_oid text NOT NULL, at timestamptz NOT NULL DEFAULT now()"
+  ],
+  "received": [
+    "push_id text PRIMARY KEY, from_system_id text NOT NULL, from_machine text NOT NULL, generation bigint NOT NULL,",
+    "at timestamptz NOT NULL DEFAULT now()"
+  ],
+  "restore_state": [
+    "one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row), pending boolean NOT NULL, file text NOT NULL,",
+    "at timestamptz NOT NULL, generation bigint NOT NULL CHECK (generation >= 0), machine text NOT NULL,",
+    "since timestamptz"
+  ],
+  "save_acks": [
+    "process_id text PRIMARY KEY, order_id text NOT NULL, node_id text, node_name text, saved boolean NULL,",
+    "unsaved_guilds integer, unsaved_files integer, unanswered_guilds integer, unconfirmed_files integer, unanswered_files integer,",
+    "resave_guilds integer NOT NULL DEFAULT 0, acked_at timestamptz NOT NULL DEFAULT now()"
+  ],
+  "save_order": [
+    "one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row), order_id text NOT NULL,",
+    "state text NOT NULL CHECK (state IN ('maintenance', 'running')), message text, generation bigint NOT NULL,",
+    "reason text NOT NULL CHECK (reason IN ('order', 'restore')), up_ms bigint, at timestamptz NOT NULL DEFAULT now()"
+  ]
+}

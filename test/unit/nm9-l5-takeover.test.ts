@@ -44,6 +44,7 @@ describe('L5 an unplanned take-over press', () => {
   it('over an unfinished restore: the intent saved before the raise names the restore', async () => {
     fake.dbs['c-pg'].restoreState = { pending: true, file: 'old.dump', at: '2026-10-28T09:00:00Z', generation: 3, machine: 'main.invalid', since: null };
     fake.dbs['c-pg'].fail.raise = 'ERROR:  disk full';
+    fake.dbs['c-pg'].failCodes = { raise: 3 };
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const r = await takeOverMain('c', { confirm: true, start: false });
     warn.mockRestore();

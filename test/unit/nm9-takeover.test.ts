@@ -107,6 +107,7 @@ describe('NM9 a take-over over an unchecked mark caps the shard claims (D18)', (
     fake.dbs['c-pg'].handover = null;
     markRow('11111');
     fake.dbs['c-pg'].fail.raise = 'ERROR:  permission denied for table shard_claims';
+    fake.dbs['c-pg'].failCodes = { raise: 3 };
     const seen = intents();
     const r = await takeOverMain('c', { confirmUnchecked: true, start: false });
     seen.restore();
@@ -119,6 +120,7 @@ describe('NM9 a take-over over an unchecked mark caps the shard claims (D18)', (
     fake.dbs['c-pg'].handover = null;
     markRow('11111');
     fake.dbs['c-pg'].fail.raise = 'ERROR:  disk full';
+    fake.dbs['c-pg'].failCodes = { raise: 3 };
     const seen = intents();
     await takeOverMain('c', { confirmUnchecked: true, start: false });
     delete fake.dbs['c-pg'].fail.raise;
@@ -191,6 +193,7 @@ describe('NM9 a press that is not a resume caps only by its own mark (D19)', () 
     delete fake.dbs['c-pg'].fail.promote;
     checkedMark();
     fake.dbs['c-pg'].fail.raise = 'ERROR:  disk full';
+    fake.dbs['c-pg'].failCodes = { raise: 3 };
     fake.calls.length = 0;
     const seen = intents();
     const r2 = await takeOverMain('c', { confirm: true, start: false });

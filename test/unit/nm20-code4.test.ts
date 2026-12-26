@@ -131,6 +131,7 @@ describe('NM20 part 4: the take-over caps as dbm_work, then raises as dbm_meta (
 
   it('T1: the cap commits and the raise fails: the existing text; the next press caps again and raises', async () => {
     fake.dbs['c-pg'].fail.raise = 'ERROR:  disk full';
+    fake.dbs['c-pg'].failCodes = { raise: 3 };
     const r1 = await press();
     expect(r1.text).toBe('The copy is promoted, but its generation could not be raised (ERROR:  disk full), so bots may not choose it over the old main. Press Take over again to finish.');
     expect(caps()).toHaveLength(1);

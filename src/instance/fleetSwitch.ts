@@ -142,6 +142,8 @@ export function rowSecurityRefusal(stderr: string, copy: { container: string; db
 const failText = (r: Guarded) => r.error || errorOf(r.stderr);
 /** psql stops a script at its first error with 3 (ON_ERROR_STOP) and docker exec with 125 to 127 when psql never ran. A docker process that a signal ended may have run the script. */
 const nothingCommitted = (r: Guarded) => r.code === 3 || (r.code !== null && r.code >= 125 && r.code <= 127) || r.unstarted === true;
+/** What a failed raise of the main's generation did, as a clause with its reason. */
+const notRaised = (r: Guarded) => `${nothingCommitted(r) ? 'its generation could not be raised' : "the manager can't confirm whether its generation was raised"} (${failText(r)})`;
 
 const HBA_REJECTS = 'pg_hba.conf rejects connection';
 
@@ -1171,7 +1173,7 @@ export async function cancelMove(botId: string, confirm: boolean, confirmRead = 
     const recorded = saveSwitch(botId, { switchNotice: { generation: g, machine: machineNameOf(inst), since: null, state: 'not-owed' } });
     if (recorded) console.error(`[Switch] ${inst.displayName}: the manager could not record that this cancel owes no switch notice (${recorded}); the bot may post one for generation ${g}`);
     const raised = await metaSql(t, db.db, raiseSql(machineNameOf(inst), g));
-    if (!raised.ok) return refusal(`This database runs and the hand-over row is deleted here, but its generation could not be raised (${failText(raised)}), so the hand-over is still recorded and the bot's login stays blocked; try again.`);
+    if (!raised.ok) return refusal(`This database runs and the hand-over row is deleted here, but ${notRaised(raised)}, so the hand-over is still recorded and the bot's login stays blocked; try again.`);
     raisedTail = ` The copy ${machine} had not received the cancel, so this database now holds generation ${g}, the one a take-over there would write: if ${machine} takes over, each manager blocks the bot's login on its side once it finds the other, until you choose one.`;
   }
   const clear = saveSwitch(botId, { handover: null });
@@ -2118,7 +2120,7 @@ END $$;
     }
   }
   const raised = await metaSql(t, rec.db, raiseSql(machineNameOf(inst), verdict.target, oldRow));
-  if (!raised.ok) return refusal(`The copy is promoted, but its generation could not be raised (${failText(raised)}), so bots may not choose it over the old main. Press Take over again to finish.`);
+  if (!raised.ok) return refusal(`The copy is promoted, but ${notRaised(raised)}, so bots may not choose it over the old main. Press Take over again to finish.`);
   const lifted = await liftBotBlock(t, rec.db);
   if (lifted) return refusal(`This machine's database is the main now (generation ${verdict.target}), but the bot's login to it is still blocked (${lifted}): the line the take-over put in its pg_hba.conf could not be removed. Press Take over again to finish.`);
 

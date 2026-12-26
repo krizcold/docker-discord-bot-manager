@@ -173,8 +173,15 @@ describe('O3 Take over', () => {
     expect((await takeOverMain('c')).success).toBe(true);
   });
 
+  it('NM187 the raise gives no answer: it may have been done, so the text can\'t confirm it', async () => {
+    fake.dbs['c-pg'].fail.raise = 'psql: error: server closed the connection unexpectedly';
+    fake.dbs['c-pg'].failCodes = { raise: 2 };
+    expect((await takeOverMain('c')).text).toBe("The copy is promoted, but the manager can't confirm whether its generation was raised (server closed the connection unexpectedly), so bots may not choose it over the old main. Press Take over again to finish.");
+  });
+
   it('T14: the raise fails; T20 resume finishes it', async () => {
     fake.dbs['c-pg'].fail.raise = 'ERROR:  disk full';
+    fake.dbs['c-pg'].failCodes = { raise: 3 };
     expect((await takeOverMain('c')).text).toBe('The copy is promoted, but its generation could not be raised (ERROR:  disk full), so bots may not choose it over the old main. Press Take over again to finish.');
     expect(fake.dbs['c-pg'].recovery).toBe(false);
     delete fake.dbs['c-pg'].fail.raise;

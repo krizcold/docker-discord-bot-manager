@@ -171,9 +171,18 @@ describe('X14 to X17: Cancel returns the main to service only once the copy repl
   it('X17: the raise fails: X-RAISE, the mark kept, the login blocked', async () => {
     unseen();
     fake.dbs['a-pg'].fail.raise = 'ERROR:  disk full';
+    fake.dbs['a-pg'].failCodes = { raise: 3 };
     const r = await cancelHandOver('a', true);
     expect(r).toEqual({ success: false, status: 409, text: "This database runs and the hand-over row is deleted here, but its generation could not be raised (ERROR:  disk full), so the hand-over is still recorded and the bot's login stays blocked; try again." });
     expect(stored('a').fleetDb.handover).toBeDefined();
     expect(h.events).not.toContain('open');
+  });
+  it('NM187 the raise gives no answer: it may have been done, so the text can\'t confirm it', async () => {
+    unseen();
+    fake.dbs['a-pg'].fail.raise = 'psql: error: server closed the connection unexpectedly';
+    fake.dbs['a-pg'].failCodes = { raise: 2 };
+    const r = await cancelHandOver('a', true);
+    expect(r).toEqual({ success: false, status: 409, text: "This database runs and the hand-over row is deleted here, but the manager can't confirm whether its generation was raised (server closed the connection unexpectedly), so the hand-over is still recorded and the bot's login stays blocked; try again." });
+    expect(stored('a').fleetDb.handover).toBeDefined();
   });
 });

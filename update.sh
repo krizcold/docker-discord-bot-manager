@@ -27,9 +27,6 @@ fi
 # Keep the locally-written admin hash; otherwise the tracked-file change blocks the pull.
 git -c safe.directory='*' update-index --skip-worktree authelia/users_database.yml 2>/dev/null || true
 
-auth_hash() { cat authelia/configuration.yml authelia/users_database.yml 2>/dev/null | sha256sum; }
-old_auth="$(auth_hash)"
-
 info "Pulling latest code..."
 git -c safe.directory='*' pull --ff-only || die "git pull failed - resolve it by hand, then re-run."
 
@@ -51,12 +48,24 @@ lane_check
 info "Recreating..."
 docker compose -f "$COMPOSE" up -d || sh ./stack-recover.sh "" "$COMPOSE" up -d || die "docker compose up failed."
 
-# compose recreates Authelia only when its image or compose config changed, not when its
-# bind-mounted files did, so restart it when the pull changed them.
-if [ "$(auth_hash)" != "$old_auth" ] && docker compose -f "$COMPOSE" config --services 2>/dev/null | grep -qx authelia; then
-  info "Authelia's configuration changed - restarting Authelia (this logs everyone out)..."
-  docker compose -f "$COMPOSE" restart authelia || die "Restarting Authelia failed - run:  docker compose -f $COMPOSE restart authelia"
-  ok "Authelia restarted."
+# compose recreates Authelia only when its image or compose config changed, and Authelia reads its bind-mounted
+# files only when it starts, so restart it when they changed after that, in this run or in an earlier one that failed.
+authelia_behind() {
+  local started changed="" f
+  started="$(docker inspect -f '{{.State.StartedAt}}' authelia 2>/dev/null)"
+  case "$started" in ????-??-??T*) ;; *) echo "Docker did not say when Authelia started"; return ;; esac
+  for f in authelia/configuration.yml authelia/users_database.yml; do
+    [ ! -f "$f" ] || changed="$changed$(find "$f" -newermt "$started" 2>&1)"
+  done
+  [ -z "$changed" ] || echo "Authelia started before its settings files last changed"
+}
+if docker compose -f "$COMPOSE" config --services 2>/dev/null | grep -qx authelia; then
+  behind="$(authelia_behind)"
+  if [ -n "$behind" ]; then
+    info "$behind - restarting Authelia (this logs everyone out)..."
+    docker compose -f "$COMPOSE" restart authelia || die "Restarting Authelia failed - run:  docker compose -f $COMPOSE restart authelia"
+    ok "Authelia restarted."
+  fi
 fi
 
 ok "Bot Manager updated."

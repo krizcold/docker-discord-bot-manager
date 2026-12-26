@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 // A fake docker (docker.cmd running this script under node) records every call in $FAKE/log. The Nth `compose up`
 // exits with line N of $FAKE/upcodes; `compose ps` prints $FAKE/ps, `inspect` prints $FAKE/inspect-<id>,
-// `network ls` prints $FAKE/nets and `network inspect` prints $FAKE/net-<network>. With $FAKE/refusal, every compose
-// call prints it as an error and exits 1, as compose does for a file it cannot load.
+// `network ls` prints $FAKE/nets and `network inspect` prints $FAKE/net-<network>. `compose config --services`
+// prints $FAKE/services. With $FAKE/refusal, every compose call prints it as an error and exits 1, as compose does for
+// a file it cannot load.
 const FAKE_DOCKER_JS = `
 const fs = require('fs');
 const path = require('path');
@@ -23,6 +24,8 @@ if (a[0] === 'compose' && read('refusal')) {
   const n = Number(read('ups') || 0) + 1;
   fs.writeFileSync(path.join(F, 'ups'), String(n));
   process.exitCode = Number((read('upcodes') || '').split('\\n')[n - 1]) || 0;
+} else if (a[0] === 'compose' && a.includes('--services')) {
+  process.stdout.write(read('services') || '');
 } else if (a[0] === 'compose' && a.includes('ps')) {
   process.stdout.write(read('ps') || '');
 } else if (a[0] === 'inspect') {
@@ -148,6 +151,47 @@ describe.skipIf(!hasPowershell)('NM80 update.ps1 recovers once from a stale netw
     expect(r.out).toContain('docker compose up failed again');
     expect(r.out).toContain('docker compose up failed (exit 1)');
     expect(r.out).not.toContain('after-up');
+  }, 60000);
+});
+
+describe.skipIf(!hasPowershell)('NM159 update.ps1 and an Authelia that started before its files changed', () => {
+  const RESTART = 'compose -f docker-compose.remote.yml restart authelia';
+  const update = (started: string, changedAt: string, services = 'discordbotmanagerapp\ncaddy\nauthelia\n') => {
+    fs.writeFileSync(path.join(bin, 'git.cmd'), '@echo abc\r\n@exit /b 0\r\n');
+    for (const f of ['update.ps1', 'docker-compose.remote.yml']) fs.copyFileSync(path.join(root, f), path.join(tmp, f));
+    fs.writeFileSync(path.join(tmp, '.env'), 'AUTHELIA_HOST=auth.dbot.example.com\n');
+    fs.mkdirSync(path.join(tmp, 'authelia'));
+    for (const [f, at] of [['configuration.yml', '2026-01-01T00:00:00Z'], ['users_database.yml', changedAt]]) {
+      fs.writeFileSync(path.join(tmp, 'authelia', f), 'a: 1\n');
+      fs.utimesSync(path.join(tmp, 'authelia', f), new Date(at), new Date(at));
+    }
+    fs.writeFileSync(path.join(fake, 'services'), services);
+    fs.writeFileSync(path.join(fake, 'inspect-authelia'), started);
+    const r = powershell(path.join(tmp, 'update.ps1'));
+    expect(r.status, r.out).toBe(0);
+    expect(r.calls).toContain(UP);
+    expect(r.out).toContain('[ok] Bot Manager updated.');
+    return r;
+  };
+
+  it('restarts it, though this run pulled no change', () => {
+    const r = update('2026-02-01T00:00:00.123456789Z\n', '2026-02-01T00:00:01Z');
+    expect(r.out).toContain('Authelia started before its settings files last changed - restarting Authelia (this logs everyone out)');
+    expect(r.calls).toContain(RESTART);
+  }, 60000);
+
+  it('leaves it running when the files are older than its start', () => {
+    expect(update('2026-02-01T00:00:00.123456789Z\n', '2026-01-31T23:59:59Z').calls).not.toContain(RESTART);
+  }, 60000);
+
+  it('restarts it and says so when docker does not give its start time', () => {
+    const r = update('', '2026-01-01T00:00:00Z');
+    expect(r.out).toContain('Docker did not say when Authelia started - restarting Authelia');
+    expect(r.calls).toContain(RESTART);
+  }, 60000);
+
+  it('a stack without Authelia restarts nothing', () => {
+    expect(update('', '2026-02-01T00:00:01Z', 'discordbotmanagerapp\n').calls).not.toContain(RESTART);
   }, 60000);
 });
 

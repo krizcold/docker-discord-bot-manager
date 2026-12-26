@@ -498,6 +498,8 @@ data_default="${data_dir_in_use:-$DEFAULT_DATA_DIR}"
 read -rp "Data directory [$data_default]: " HOST_DATA_DIR
 HOST_DATA_DIR="${HOST_DATA_DIR:-$data_default}"
 case "$HOST_DATA_DIR" in /*) : ;; *) die "Data directory must be an absolute path." ;; esac
+# docker compose reads these in .env as something else than the folder's name.
+case "$HOST_DATA_DIR" in *[\$\#\'\"\\\`]*) die "Data directory must not hold \$, #, a quote or a backslash: docker compose would read another folder from .env. Nothing was changed." ;; esac
 check_data_dir "$HOST_DATA_DIR" "$data_dir_in_use"
 
 TZ_VAL="$(timedatectl show -p Timezone --value 2>/dev/null)"; [ -n "$TZ_VAL" ] || TZ_VAL="$(env_get TZ)"; [ -n "$TZ_VAL" ] || TZ_VAL="UTC"
@@ -662,8 +664,8 @@ fi
 if [ -n "$other_containers" ]; then
   info "Stopping the present stack (the bots keep running) ..."
   # rm and not down: down also removes the networks, and a stopped bot needs them at its next start.
-  # The web stack's file does not load without BOT_DOMAIN_BASE, which a hand-made .env can lack; rm uses no value of it.
-  BOT_DOMAIN_BASE=unused docker compose -f "$OTHER_COMPOSE" rm -s -f || die "The present stack could not be taken down, so the new one was not started. Re-run this script."
+  # The web stack's file does not load without these four, which a hand-made .env can lack; rm uses no value of them.
+  AUTHELIA_HOST=unused COOKIE_DOMAIN=unused ACME_EMAIL=unused BOT_DOMAIN_BASE=unused docker compose -f "$OTHER_COMPOSE" rm -s -f || die "The present stack could not be taken down, so the new one was not started. Re-run this script."
   left="$(containers_of "$(project_of "$OTHER_COMPOSE")")" || die "Docker did not say whether the present stack is gone, so the new one was not started. Re-run this script."
   [ -z "$left" ] || die "Containers of the present stack are left ($(xargs <<<"$left")), so the new one was not started. Re-run this script."
 fi

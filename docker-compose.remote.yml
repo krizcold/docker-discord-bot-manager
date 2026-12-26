@@ -89,8 +89,8 @@ services:
       # Named AUTH_HOST inside the container: Authelia parses any AUTHELIA_*-prefixed
       # env as its own config (AUTHELIA_HOST -> deprecated 'host' key -> fatal clash
       # with server.address). The .env key stays AUTHELIA_HOST.
-      AUTH_HOST: ${AUTHELIA_HOST}
-      COOKIE_DOMAIN: ${COOKIE_DOMAIN}
+      AUTH_HOST: ${AUTHELIA_HOST:?set AUTHELIA_HOST in .env to the address of the login page, a name under COOKIE_DOMAIN, e.g. auth.dbot.example.com}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:?set COOKIE_DOMAIN in .env to the domain the login page and the bots' web addresses are under, e.g. dbot.example.com}
       # two_factor (default) or one_factor (password-only; setup.sh's MFA question).
       # The *.dev. access rule is always password-only.
       ACCESS_POLICY: ${ACCESS_POLICY:-two_factor}
@@ -111,9 +111,9 @@ services:
     # options - putting global options on the caddy controller itself can yield an
     # empty Caddyfile (caddy-docker-proxy#632), so they live here.
     labels:
-      caddy_0: ${AUTHELIA_HOST}
+      caddy_0: ${AUTHELIA_HOST:?set AUTHELIA_HOST in .env to the address of the login page, a name under COOKIE_DOMAIN, e.g. auth.dbot.example.com}
       caddy_0.reverse_proxy: "{{upstreams 9091}}"
-      caddy_1.email: ${ACME_EMAIL}
+      caddy_1.email: ${ACME_EMAIL:?set ACME_EMAIL in .env to the contact email address for the certificates, e.g. you@example.com}
       # Optional: let Authelia see the real client IP for its rate-limiter. If Caddy
       # fails to render the global block, this one label can be removed safely.
       caddy_1.servers.trusted_proxies: "static private_ranges"

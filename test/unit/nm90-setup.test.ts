@@ -7,7 +7,8 @@ import { parse } from 'yaml';
 
 // Runs the whole setup.sh (and update.sh) in a temporary clone, with every program that reaches the machine replaced by
 // a stub on PATH. The stub docker keeps its state in files of $FAKE and writes each call to $FAKE/log. Like compose, it
-// refuses a file that requires BOT_DOMAIN_BASE when the value is empty, and takes the shell's value before .env's.
+// refuses a file that requires a value the shell and .env leave empty, and takes the shell's value before .env's.
+// Authelia started at $FAKE/started, or long after every file.
 
 const root = path.resolve(__dirname, '../..');
 const SETUP = process.env.NM90_SETUP || path.join(root, 'setup.sh');
@@ -24,10 +25,11 @@ case "$1" in
 compose)
   [ "$2" = version ] && exit 0
   p=$(proj "$3")
-  asks=$(sed -n 's/.*[$]{BOT_DOMAIN_BASE:?\\([^}]*\\)}.*/\\1/p' "$3" | head -n1)
-  if [ -n "$asks" ] && [ -z "\${BOT_DOMAIN_BASE-$(sed -n 's/^BOT_DOMAIN_BASE=//p' .env 2>/dev/null)}" ]; then
-    echo "required variable BOT_DOMAIN_BASE is missing a value: $asks" >&2; exit 1
-  fi
+  for v in BOT_DOMAIN_BASE AUTHELIA_HOST COOKIE_DOMAIN ACME_EMAIL; do
+    asks=$(sed -n "s/.*[$]{$v:?\\([^}]*\\)}.*/\\1/p" "$3" | head -n1)
+    if val=$(printenv "$v"); then :; else val=$(sed -n "s/^$v=//p" .env 2>/dev/null); fi
+    if [ -n "$asks" ] && [ -z "$val" ]; then echo "required variable $v is missing a value: $asks" >&2; exit 1; fi
+  done
   shift 3
   case "$1" in
   build) exit "$(cat "$FAKE/build-exit")";;
@@ -41,6 +43,7 @@ network) if [ "$2" = ls ]; then cat "$FAKE/nets"; else cat "$FAKE/members"; fi;;
 volume) exit 1;;
 inspect)
   case "$*" in
+  '-f {{.State.StartedAt}} authelia'|'inspect -f {{.State.StartedAt}} authelia') cat "$FAKE/started" 2>/dev/null || echo 2099-01-01T00:00:00.123456789Z;;
   *State*) cat "$FAKE/state-$4" 2>/dev/null || echo 'running 2026-12-22T00:00:00Z';;
   *) [ -s "$FAKE/manager-dir" ] || exit 1; echo "HOST_DATA_DIR=$(cat "$FAKE/manager-dir")";;
   esac;;
@@ -115,7 +118,7 @@ interface Result { status: number | null; out: string; calls: string[] }
 function bash(script: string, args: string[], input: string): Result {
   set('log', '');
   const env: NodeJS.ProcessEnv = { ...process.env, FAKE: fake.replace(/\\/g, '/'), PATH: bin + path.delimiter + process.env.PATH, SSH_CONNECTION: ssh };
-  for (const k of ['HOST_DATA_DIR', 'DOCKER_HOST', 'TZ', 'BOT_DOMAIN_BASE']) delete env[k];
+  for (const k of ['HOST_DATA_DIR', 'DOCKER_HOST', 'TZ', 'BOT_DOMAIN_BASE', 'AUTHELIA_HOST', 'COOKIE_DOMAIN', 'ACME_EMAIL']) delete env[k];
   const r = spawnSync('sh', ['-c', 'exec bash "$@"', 'sh', script, ...args], { cwd: clone, env, encoding: 'utf8', input });
   // eslint-disable-next-line no-control-regex
   return { status: r.status, out: `${r.stdout}${r.stderr}`.replace(/\x1b\[\d+m/g, ''), calls: fs.readFileSync(path.join(fake, 'log'), 'utf8').split('\n').filter(Boolean) };
@@ -241,6 +244,14 @@ describe('setup.sh and the folder that holds the data (M3)', () => {
     expect(has(r, ' up -d')).toBe(false);
   }, TIMEOUT);
 
+  it.each(['$b', '#b', "'b", '"b', '\\b', '`b'])('a folder name with %s, which .env would change, stops before anything is changed', (tail) => {
+    const r = setup(['', `${posix(data)}${tail}`, '', '', '', '']);
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('Data directory must not hold $, #, a quote or a backslash');
+    expect(fs.existsSync(path.join(clone, '.env'))).toBe(false);
+    expect(has(r, ' up -d')).toBe(false);
+  }, TIMEOUT);
+
   it('an empty saved folder may be left for another', () => {
     installed(LOCAL, data);
     fs.rmSync(path.join(data, 'instances.json'));
@@ -360,7 +371,7 @@ describe('setup.sh without web pages (M4)', () => {
     expect(has(gone, 'compose -f docker-compose.remote.yml rm -s -f')).toBe(true);
   }, TIMEOUT);
 
-  // update.sh needs sha256sum and the pull; both are stubs or coreutils here.
+  // git is a stub here, so update.sh pulls nothing.
   it('update.sh updates the stack of the last answer, also while the manager is not running', () => {
     expect(setup(yes()).status).toBe(0);
     expect(has(bash('update.sh', [], ''), upWeb)).toBe(true);
@@ -431,6 +442,89 @@ describe('a remote stack whose .env has no BOT_DOMAIN_BASE (NM104)', () => {
     expect(r.out).toContain('The present stack was left as it is.');
     expect(changing(r)).toEqual([]);
     expect(envFile()).toBe(before);
+  }, TIMEOUT);
+});
+
+describe('a remote stack whose .env lacks a name of the login page or the certificates (NM159)', () => {
+  for (const name of ['AUTHELIA_HOST', 'COOKIE_DOMAIN', 'ACME_EMAIL']) {
+    const without = (): void => {
+      installed(WEB, data);
+      saveEnv(envFile().replace(new RegExp(`^${name}=.*$`, 'm'), `${name}=`));
+    };
+
+    it(`${name}: update.sh stops at the build with the text, and the stack was not touched`, () => {
+      without();
+      const r = bash('update.sh', [], '');
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`required variable ${name} is missing a value: set ${name} in .env to `);
+      expect(r.out).toContain('docker compose build failed.');
+      expect(r.calls.filter((c) => / (up|rm|restart|stop|down) ?/.test(c))).toEqual([]);
+    }, TIMEOUT);
+
+    it(`${name}: setup.sh repairs the stack, and takes it down when the answer is no`, () => {
+      without();
+      const r = setup(['y', '', '1', '', 'o@example.com', '']);
+      expect(r.status, r.out).toBe(0);
+      expect(has(r, upWeb)).toBe(true);
+      expect(envFile()).toMatch(new RegExp(`^${name}=\\S+$`, 'm'));
+      without();
+      const gone = setup(['n', '']);
+      expect(gone.status, gone.out).toBe(0);
+      expect(fs.readFileSync(path.join(fake, WEB), 'utf8')).toBe('');
+      expect(has(gone, upLocal)).toBe(true);
+    }, TIMEOUT);
+  }
+});
+
+describe('update.sh and an Authelia that started before its files changed (NM159)', () => {
+  const restarts = (r: Result): boolean => has(r, 'compose -f docker-compose.remote.yml restart authelia');
+  const RESTARTED = 'Authelia started before its settings files last changed - restarting Authelia (this logs everyone out)...';
+  beforeEach(() => {
+    installed(WEB, data);
+    fs.writeFileSync(path.join(clone, 'authelia/configuration.yml'), 'a: 1\n');
+    for (const f of ['configuration.yml', 'users_database.yml']) fs.utimesSync(path.join(clone, 'authelia', f), new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+    set('started', '2026-02-01T00:00:00.123456789Z\n');
+  });
+
+  it('files older than its start leave it running', () => {
+    const r = bash('update.sh', [], '');
+    expect(r.status, r.out).toBe(0);
+    expect(has(r, upWeb)).toBe(true);
+    expect(restarts(r)).toBe(false);
+  }, TIMEOUT);
+
+  it('the run after one whose build failed restarts it for the files that run pulled', () => {
+    stub('git', "case \"$*\" in *pull*) echo 'a: 2' > authelia/configuration.yml;; *rev-parse*) echo abc;; esac; exit 0");
+    set('build-exit', '1');
+    const failed = bash('update.sh', [], '');
+    expect(failed.status).not.toBe(0);
+    expect(restarts(failed)).toBe(false);
+    stub('git', STUBS.git);
+    set('build-exit', '0');
+    const r = bash('update.sh', [], '');
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(RESTARTED);
+    expect(restarts(r)).toBe(true);
+  }, TIMEOUT);
+
+  it('a change of the accounts alone restarts it', () => {
+    fs.utimesSync(usersFile(), new Date('2026-02-01T00:00:01Z'), new Date('2026-02-01T00:00:01Z'));
+    expect(restarts(bash('update.sh', [], ''))).toBe(true);
+  }, TIMEOUT);
+
+  it('a start time that docker does not give restarts it and says so', () => {
+    set('started', '');
+    const r = bash('update.sh', [], '');
+    expect(r.out).toContain('Docker did not say when Authelia started - restarting Authelia');
+    expect(restarts(r)).toBe(true);
+  }, TIMEOUT);
+
+  it('the standalone stack has no Authelia to restart', () => {
+    saveEnv(`HOST_DATA_DIR=${posix(data)}\nTZ=UTC\n`);
+    set('started', '');
+    const r = bash('update.sh', [], '');
+    expect(r.status, r.out).toBe(0);
+    expect(has(r, 'restart authelia')).toBe(false);
   }, TIMEOUT);
 });
 

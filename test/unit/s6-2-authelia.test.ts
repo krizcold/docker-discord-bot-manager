@@ -39,6 +39,16 @@ describe("Authelia's access rules", () => {
     expect(services.authelia.environment.BOT_DOMAIN_BASE).toBe(refusal);
     expect(compose.match(/\$\{?BOT_DOMAIN_BASE\b/g)).toHaveLength(2);
   });
+
+  it('NM159 the remote compose refuses an empty AUTHELIA_HOST, COOKIE_DOMAIN or ACME_EMAIL at every place it reads it; the standalone one names none', () => {
+    const read = (f: string) => fs.readFileSync(path.resolve(__dirname, '../..', f), 'utf8');
+    const { environment, labels } = parse(read('docker-compose.remote.yml')).services.authelia;
+    for (const [name, at] of [['AUTHELIA_HOST', [environment.AUTH_HOST, labels.caddy_0]], ['COOKIE_DOMAIN', [environment.COOKIE_DOMAIN]], ['ACME_EMAIL', [labels['caddy_1.email']]]] as const) {
+      for (const value of at) expect(value).toMatch(new RegExp(`^\\$\\{${name}:\\?set ${name} in \\.env to [^{}]+, e\\.g\\. \\S+\\}$`));
+      expect(read('docker-compose.remote.yml').match(new RegExp(`\\$\\{?${name}\\b`, 'g'))).toHaveLength(at.length);
+      expect(read('docker-compose.standalone.yml')).not.toContain(name);
+    }
+  });
 });
 
 describe("Authelia's session", () => {

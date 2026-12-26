@@ -7,8 +7,8 @@
  * build` (streamed live) -> a detached one-shot container (the manager's OWN image,
  * which bundles docker-cli-compose) runs `docker compose up -d` to recreate the
  * whole stack (manager + Caddy/Authelia). compose recreates Caddy/Authelia only when
- * their image or compose config changed; when the pull changed Authelia's bind-mounted
- * configuration.yml or users_database.yml, the helper also restarts Authelia.
+ * their image or compose config changed; when Authelia started before its bind-mounted
+ * configuration.yml or users_database.yml last changed, the helper also restarts Authelia.
  * Authelia secrets (*_FILE / gitignored) and its named data volume survive the
  * recreate untouched, so users and MFA seeds are preserved. Sessions are not: they
  * live in Authelia's memory, so a restart or recreate of Authelia logs admins out.
@@ -16,12 +16,13 @@
 import { execFile } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
 import { logEntryCount, readLogTail, stripLogStamps } from '../docker/dockerClient';
-import { randomUUID, createHash } from 'crypto';
+import { randomUUID } from 'crypto';
 import { promisify } from 'util';
 import * as fs from 'fs';
 import * as path from 'path';
 import { getDeploymentMode } from '../casaos/detector';
 import { LOG_CAP_RUN_ARGS } from '../templates/logCaps';
+import { redactSecrets } from '../config/secretText';
 import { databaseLaneBlocker } from '../instance/fleetBackup';
 
 const REPO = '/repo';
@@ -108,7 +109,14 @@ async function helperRunning(): Promise<boolean> {
   return isLive((await helperState()).status);
 }
 
-async function helperLogs(): Promise<string> {
+const HELPER_LOG_LINES = 60;
+
+/** What the recreate helper printed, compose's errors included: recreateScript puts both streams on standard output. */
+async function helperLogs(composeFile: string): Promise<string> {
+  return hideEnvValues(await readHelperLogs(), composeFile);
+}
+
+async function readHelperLogs(): Promise<string> {
   const read = await readLogTail(HELPER, 1000, async (args, maxBuffer) => {
     const r = await dockerCall(args, { timeout: DOCKER_READ_MS, maxBuffer });
     if (r.status !== 0) throw new Error(r.stderr.trim() || `docker ${args[0]} failed`);
@@ -118,13 +126,16 @@ async function helperLogs(): Promise<string> {
     const out = read.entries.filter((e) => e.stream === 'stdout');
     return [damagedHelperLogText(read.damaged.readable, out.reduce((sum, e) => sum + logEntryCount(e), 0)), ...out.map((e) => stripLogStamps(e.message))].join('\n');
   }
-  try { return await dockerOut(['logs', HELPER]); } catch { return ''; }
+  let lines: string[];
+  try { lines = (await dockerOut(['logs', HELPER])).split('\n'); } catch { return ''; }
+  if (lines.length <= HELPER_LOG_LINES) return lines.join('\n');
+  return [`(the last ${HELPER_LOG_LINES} of the recreate's ${lines.length} lines of output)`, ...lines.slice(-HELPER_LOG_LINES)].join('\n');
 }
 
 const RECOVERED_LINE = '[ok] The stack came up after the stale network endpoints were removed.';
 
 async function withRecoveryNote(message: string): Promise<string> {
-  const logs = await helperLogs();
+  const logs = await readHelperLogs();
   if (!logs.split('\n').some((l) => l.trim() === RECOVERED_LINE)) return message;
   return `${message} Docker had kept a stale network endpoint from a removed container, so the update removed it and started the stack again.`;
 }
@@ -190,8 +201,8 @@ export async function readLastUpdate(): Promise<LastUpdate | null> {
     return out;
   };
   const fromExitedHelper = async (exitCode: number): Promise<LastUpdate | null> => {
-    if (exitCode === 3) return judged('failed', autheliaRestartFailed(composeFile, await helperLogs()));
-    if (exitCode !== 0) return judged('failed', recreateFailed(composeFile, await helperLogs()));
+    if (exitCode === 3) return judged('failed', autheliaRestartFailed(composeFile, await helperLogs(composeFile)));
+    if (exitCode !== 0) return judged('failed', recreateFailed(composeFile, await helperLogs(composeFile)));
     return null;
   };
   if (bootId === BOOT_ID) {
@@ -204,7 +215,7 @@ export async function readLastUpdate(): Promise<LastUpdate | null> {
       let running = '';
       try { running = await dockerOut(['inspect', selfContainerId(), '--format', '{{.Image}}']); } catch { /* compared below */ }
       if (imageId && running === imageId) return judged('applied', await withRecoveryNote('Update applied without a manager restart.'));
-      return judged('failed', recreateFailed(composeFile, await helperLogs()));
+      return judged('failed', recreateFailed(composeFile, await helperLogs(composeFile)));
     }
     if (helper.status !== 'missing') return last;
     return judged('unknown', `The recreate helper is gone, so whether the update applied cannot be confirmed; check the stack, or run on the host:  ${upHint(composeFile)}`);
@@ -247,11 +258,65 @@ async function gitAsync(args: string[], opts: { writes?: boolean; termAfterMs?: 
   return stdout.trim();
 }
 
-/** Compose prefers its environment to .env, and the recreate helper has only .env, so the check and the build before it read BOT_DOMAIN_BASE from .env too. */
-function composeEnv(): NodeJS.ProcessEnv {
+function repoText(name: string): string {
+  try { return fs.readFileSync(path.join(REPO, name), 'utf-8'); } catch { return ''; }
+}
+
+/** The variables a compose file asks its environment or .env for. */
+function composeVariables(composeFile: string): Set<string> {
+  return new Set([...repoText(composeFile).replace(/\$\$/g, '').matchAll(/\$\{?([A-Za-z_]\w*)/g)].map((m) => m[1]));
+}
+
+/** The manager's own HOST_DATA_DIR when .env gives none (a standalone stack started by hand has it only in the shell), else null. */
+function ownDataDir(): string | null {
+  const inDotenv = /^[ \t]*(?:export[ \t]+)?HOST_DATA_DIR[ \t]*[=:][ \t]*(?![ \t\r\n#]|$|""|'')/m.test(repoText('.env'));
+  return inDotenv ? null : process.env.HOST_DATA_DIR || '';
+}
+
+/** Compose prefers its environment to .env, and the recreate helper has only .env and ownDataDir(), so every compose call before it reads the file's variables from there too. */
+function composeEnv(composeFile: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
-  delete env.BOT_DOMAIN_BASE;
+  for (const name of composeVariables(composeFile)) {
+    if (name !== 'HOST_DATA_DIR' || ownDataDir() === null) delete env[name];
+  }
   return env;
+}
+
+/** The refusal of an update that would start the manager on another data folder than its own, or null; config is what `compose config --format json` printed. */
+function dataDirMoved(self: SelfInfo, config: string): string | null {
+  const own = process.env.HOST_DATA_DIR;
+  if (!own) return null;
+  let next: unknown;
+  try {
+    next = JSON.parse(config).services?.[self.service]?.environment?.HOST_DATA_DIR;
+  } catch {
+    return `The stack was not rebuilt or recreated: the output of docker compose config for ${self.composeFile} could not be read, so the manager can't confirm that the update keeps its data folder ${own}.`;
+  }
+  if (typeof next !== 'string') return null;
+  // compose config prints each $ of a value as $$.
+  const given = next.replace(/\$\$/g, () => '$');
+  const plain = (dir: string) => path.posix.normalize(`${dir.replace(/\\/g, '/')}/`);
+  if (plain(given) === plain(own)) return null;
+  return `The stack was not rebuilt or recreated: this manager keeps its bots and their data in ${own}, and .env now gives HOST_DATA_DIR as ${given}. A manager started on ${given} would not show those bots.\n` +
+    `To keep the folder, set HOST_DATA_DIR in .env back to ${/[$#"`\\]/.test(own) ? `${own}, written in single quotes` : own}, then update again.\n` +
+    'To move it (from step 3 when the folder has already been moved):\n' +
+    '  1. Stop every bot in the manager, then stop the manager on the host:  docker stop discordbotmanagerapp\n' +
+    `  2. Move the folder ${own} to ${given}, which must not exist before the move, and leave a link to it at ${own}: the bots' files are looked up under the old name.\n` +
+    `  3. Run on the host:  ${upHint(self.composeFile)}\n` +
+    '  4. Start the bots in the manager, then update again.';
+}
+
+/** Compose quotes a .env line it cannot parse, so the values of variables the compose file does not name are hidden. */
+function hideEnvValues(text: string, composeFile: string): string {
+  const named = composeVariables(composeFile);
+  const hidden: string[] = [];
+  for (const line of repoText('.env').split(/\r?\n/)) {
+    const [, name, value] = /^\s*(?:export\s+)?([^=:#]*)[=:](.*)$/.exec(line) ?? [null, '', /^\s*#/.test(line) ? '' : line];
+    if (named.has(name.trim())) continue;
+    const bare = value.trim().replace(/^["']|["']$/g, '');
+    hidden.push(bare, JSON.stringify(bare).slice(1, -1));
+  }
+  return redactSecrets(text, hidden);
 }
 
 /** One docker CLI call off the event loop. A read passes a timeout; a call that changes the stack passes none. */
@@ -268,8 +333,8 @@ function dockerCall(args: string[], opts: { timeout?: number; cwd?: string; maxB
   });
 }
 
-async function dockerOut(args: string[]): Promise<string> {
-  const r = await dockerCall(args, { timeout: DOCKER_READ_MS });
+async function dockerOut(args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  const r = await dockerCall(args, { timeout: DOCKER_READ_MS, ...(env ? { env } : {}) });
   if (r.status !== 0) throw new Error(r.stderr.trim() || `docker ${args[0]} failed`);
   return r.stdout.trim();
 }
@@ -310,31 +375,40 @@ async function preserveLocalUsersDb(): Promise<void> {
 
 const AUTHELIA_FILES = ['configuration.yml', 'users_database.yml'];
 
-export function autheliaConfigHash(repoDir: string): string {
-  const h = createHash('sha256');
+/**
+ * Why the running Authelia may not have its settings files as they stand, or null when it has them. It reads them only
+ * when it starts, so its start time against theirs also shows a change that an earlier, failed update pulled.
+ */
+async function autheliaBehind(): Promise<string | null> {
+  const r = await dockerCall(['inspect', 'authelia', '--format', '{{.State.Running}} {{.State.StartedAt}}'], { timeout: DOCKER_READ_MS });
+  if (r.status !== 0 && /no such (container|object)/i.test(r.stderr)) return null;
+  const [running, startedAt] = r.stdout.trim().split(' ');
+  if (r.status === 0 && running === 'false') return null;
+  const started = r.status === 0 ? Date.parse(startedAt) : NaN;
+  if (isNaN(started)) return 'Docker did not say when Authelia started';
   for (const name of AUTHELIA_FILES) {
-    h.update(name + '\0');
-    try { h.update(fs.readFileSync(path.join(repoDir, 'authelia', name))); } catch { h.update('(missing)'); }
-    h.update('\0');
+    try {
+      if (fs.statSync(path.join(REPO, 'authelia', name)).mtimeMs > started) return 'Authelia started before its settings files last changed';
+    } catch { /* no such file to read */ }
   }
-  return h.digest('hex');
+  return null;
 }
 
 export function recreateScript(project: string, composeFile: string, restartAuthelia: boolean): string {
   const compose = `docker compose -p '${project}' -f '${composeFile}'`;
-  const up = `sleep 2; ${compose} up -d --remove-orphans || sh ./stack-recover.sh '${project}' '${composeFile}' up -d --remove-orphans`;
+  const up = `sleep 2; exec 2>&1; ${compose} up -d --remove-orphans || sh ./stack-recover.sh '${project}' '${composeFile}' up -d --remove-orphans`;
   return restartAuthelia ? `${up} && { ${compose} restart authelia || exit 3; }` : up;
 }
 
 async function composeHasService(self: SelfInfo, service: string): Promise<boolean> {
-  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--services'], { cwd: REPO, timeout: DOCKER_READ_MS });
+  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--services'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv(self.composeFile) });
   return r.status === 0 && r.stdout.split('\n').map((l) => l.trim()).includes(service);
 }
 
 /** Stream a child process's stdout+stderr to emit(), line by line. */
-function streamProc(cmd: string, args: string[], emit: Emit, cwd?: string): Promise<void> {
+function streamProc(cmd: string, args: string[], emit: Emit, opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<void> {
   return new Promise((resolve, reject) => {
-    const started = startProcess(cmd, args, { cwd, env: { ...composeEnv(), DOCKER_BUILDKIT: '1' } });
+    const started = startProcess(cmd, args, { env: process.env, ...opts });
     if (!started.child) return reject(new Error(started.error));
     const child = started.child;
     const onData = (buf: Buffer) => buf.toString().split(/[\r\n]+/).forEach((l) => { if (l.trim()) emit(l); });
@@ -369,13 +443,13 @@ export async function updateBlocker(): Promise<string | null> {
   if (!isGitRepo()) return 'Self-update needs the repo mounted at /repo (rebuild from docker-compose).';
   const self = await inspectSelf();
   if (!self) return 'Could not read this container\'s compose labels (is it compose-managed?).';
-  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv() });
+  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv(self.composeFile) });
   let build: unknown;
   try {
     if (r.status !== 0) throw new Error((r.stderr || '').trim() || 'docker compose config failed');
     build = JSON.parse(r.stdout || '').services?.[self.service]?.build;
   } catch (err) {
-    return `Could not read the compose file ${self.composeFile}: ${err instanceof Error ? err.message : err}`;
+    return `Could not read the compose file ${self.composeFile}: ${hideEnvValues(String(err instanceof Error ? err.message : err), self.composeFile)}`;
   }
   if (!build) return `The ${self.service} service in ${self.composeFile} runs a pulled image (${self.image}) with no build section, so a self-update cannot rebuild it.`;
   return null;
@@ -384,14 +458,16 @@ export async function updateBlocker(): Promise<string | null> {
 /**
  * Why `compose up -d` would change the stack, or null when it would not: every
  * declared service needs a running container with the current config hash and
- * the current id of its image. Anything that cannot be compared counts as a change.
+ * the current id of its image, and Authelia its settings files as they stand.
+ * Anything that cannot be compared counts as a change.
  */
 export async function stackNeedsApply(self: SelfInfo): Promise<string | null> {
   // The running labels were hashed on the host, where relative binds resolve
   // against hostRepoDir; resolve them the same way here.
   const compose = ['compose', '-p', self.project, '--project-directory', self.hostRepoDir, '-f', `${REPO}/${self.composeFile}`];
   if (fs.existsSync(`${REPO}/.env`)) compose.push('--env-file', `${REPO}/.env`);
-  const hashes = await dockerCall([...compose, 'config', '--hash', '*'], { cwd: REPO, timeout: DOCKER_READ_MS });
+  const env = composeEnv(self.composeFile);
+  const hashes = await dockerCall([...compose, 'config', '--hash', '*'], { cwd: REPO, timeout: DOCKER_READ_MS, env });
   if (hashes.status !== 0) return 'the stack config could not be read';
   const want = new Map<string, string>();
   for (const line of hashes.stdout.split('\n')) {
@@ -401,7 +477,7 @@ export async function stackNeedsApply(self: SelfInfo): Promise<string | null> {
   if (want.size === 0) return 'the stack config could not be read';
   let ids: string[];
   try {
-    ids = (await dockerOut([...compose, 'ps', '-a', '-q'])).split('\n').map((l) => l.trim()).filter(Boolean);
+    ids = (await dockerOut([...compose, 'ps', '-a', '-q'], env)).split('\n').map((l) => l.trim()).filter(Boolean);
   } catch { return 'the stack containers could not be listed'; }
   const have = new Map<string, string[]>();
   for (const id of ids) {
@@ -421,7 +497,7 @@ export async function stackNeedsApply(self: SelfInfo): Promise<string | null> {
     try { current = await dockerOut(['image', 'inspect', imageRef, '--format', '{{.Id}}']); } catch { return `the image of service ${svc} could not be read`; }
     if (current !== imageId) return `service ${svc} runs an older image`;
   }
-  return null;
+  return want.has('authelia') ? autheliaBehind() : null;
 }
 
 const FETCH_WAIT_MS = 30000;
@@ -589,17 +665,17 @@ async function doManagerUpdate(
   emit('[Update] Fetching latest code...', 'info');
   await preserveLocalUsersDb();
   const oldHead = await gitAsync(['rev-parse', 'HEAD']);
-  const oldAuthHash = autheliaConfigHash(REPO);
   await streamProc('git', ['-c', 'safe.directory=*', '-C', REPO, 'pull', '--ff-only'], emit);
   const newHead = await gitAsync(['rev-parse', 'HEAD']);
-  const loads = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--quiet'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv() });
+  const loads = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv(self.composeFile) });
   if (loads.status !== 0) {
-    throw new Error(`The stack was not rebuilt or recreated: could not read the compose file ${self.composeFile}: ${loads.stderr.trim() || 'docker compose config failed'}`);
+    throw new Error(`The stack was not rebuilt or recreated: could not read the compose file ${self.composeFile}: ${hideEnvValues(loads.stderr.trim(), self.composeFile) || 'docker compose config failed'}`);
   }
-  const restartAuthelia = autheliaConfigHash(REPO) !== oldAuthHash && await composeHasService(self, 'authelia');
+  const moved = dataDirMoved(self, loads.stdout);
+  if (moved) throw new Error(moved);
 
   emit('[Update] Rebuilding the stack images...', 'info');
-  await streamProc('docker', ['compose', '-p', self.project, '-f', self.composeFile, 'build', '--build-arg', `BUILD_COMMIT=${newHead}`], emit, REPO);
+  await streamProc('docker', ['compose', '-p', self.project, '-f', self.composeFile, 'build', '--build-arg', `BUILD_COMMIT=${newHead}`], emit, { cwd: REPO, env: { ...composeEnv(self.composeFile), DOCKER_BUILDKIT: '1' } });
 
   // When HEAD did not move and every service already runs its current image and
   // config, `compose up -d` is a no-op: the process would survive and a blind
@@ -613,6 +689,7 @@ async function doManagerUpdate(
     return outcome;
   }
 
+  const staleAuthelia = await composeHasService(self, 'authelia') ? await autheliaBehind() : null;
   const laneRefusal = (lane: string) => new Error(`The images were rebuilt, but the stack was not recreated: ${lane}, and a recreate would cut it short. Update again once it ends.`);
   const lane = updateLaneBlocker();
   if (lane) throw laneRefusal(lane);
@@ -621,16 +698,17 @@ async function doManagerUpdate(
   // runs `compose up -d` after we return. It uses the manager's own image (has compose).
   // The repo is mounted at its OWN host path so compose resolves the relative binds
   // (`.:/repo`, `./authelia`) to real host paths; HOST_DATA_DIR covers the standalone
-  // case (no .env). The same-path trick is Linux-only - on Windows the host path is not
+  // case (none in .env). The same-path trick is Linux-only - on Windows the host path is not
   // a valid Linux mount target, so `docker run` fails at launch and we fall back.
   if (await helperRunning()) throw new Error(`An earlier recreate (the ${HELPER} container) is still running; wait for it to finish, then update again.`);
   await dockerCall(['rm', HELPER]);   // free the name of the exited helper (keeps its logs until now)
-  const script = recreateScript(self.project, self.composeFile, restartAuthelia);
+  const script = recreateScript(self.project, self.composeFile, staleAuthelia !== null);
+  const dataDir = ownDataDir();
   const laneNow = updateLaneBlocker();
   if (laneNow) throw laneRefusal(laneNow);
   const r = await dockerCall([
     'run', '-d', '--name', HELPER, ...LOG_CAP_RUN_ARGS,
-    '-e', `HOST_DATA_DIR=${process.env.HOST_DATA_DIR || ''}`,
+    ...(dataDir === null ? [] : ['-e', `HOST_DATA_DIR=${dataDir}`]),
     '-v', '/var/run/docker.sock:/var/run/docker.sock',
     '-v', `${self.hostRepoDir}:${self.hostRepoDir}`,
     '-w', self.hostRepoDir, self.image, 'sh', '-c', script,
@@ -644,8 +722,8 @@ async function doManagerUpdate(
     );
   }
   emit('[Update] Recreate launched - waiting for the manager to restart...', 'info');
-  if (restartAuthelia) {
-    emit("[Update] Authelia's configuration changed, so the recreate also restarts Authelia; that logs everyone out. " +
+  if (staleAuthelia) {
+    emit(`[Update] ${staleAuthelia}, so the recreate also restarts Authelia; that logs everyone out. ` +
       `The manager checks only that the restart command succeeds; if the new Authelia settings do not apply, run on the host:  docker compose -f ${self.composeFile} restart authelia`, 'warning');
   }
   onRestarting(newHead, { composeFile: self.composeFile, imageId: newImageId });
@@ -669,21 +747,21 @@ async function doManagerUpdate(
       exitCode = Number(parts[1]);
     } catch { continue; }
     if (status !== 'exited') continue;
-    if (exitCode === 3) throw new Error(autheliaRestartFailed(self.composeFile, await helperLogs()));
-    if (exitCode !== 0) throw new Error(failMsg(await helperLogs()));
+    if (exitCode === 3) throw new Error(autheliaRestartFailed(self.composeFile, await helperLogs(self.composeFile)));
+    if (exitCode !== 0) throw new Error(failMsg(await helperLogs(self.composeFile)));
     await sleep(6000);   // grace tick: a real recreate kills this process during it
     if (await runningImageId() === newImageId) {
       emit('[Update] Applied without a manager restart.', 'success');
       return { state: 'applied', message: await withRecoveryNote('Update applied without a manager restart.') };
     }
-    throw new Error(failMsg(await helperLogs()));
+    throw new Error(failMsg(await helperLogs(self.composeFile)));
   }
   if (status !== '' && status !== 'exited' && status !== 'dead') {
-    const last = (await helperLogs()).split('\n').filter((l) => l.trim()).pop() ?? 'no output yet';
+    const last = (await helperLogs(self.composeFile)).split('\n').filter((l) => l.trim()).pop() ?? 'no output yet';
     const message = `The recreate is still running (${last}); when it finishes, the manager's last update shows its outcome.`;
     emit(`[Update] ${message}`, 'warning');
     onPending(newHead, message, { composeFile: self.composeFile, imageId: newImageId });
     return { state: 'pending', message };
   }
-  throw new Error(failMsg(await helperLogs()));
+  throw new Error(failMsg(await helperLogs(self.composeFile)));
 }

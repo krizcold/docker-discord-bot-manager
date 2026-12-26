@@ -159,7 +159,7 @@ You do **not** need any of this if you ran `setup.sh` above - these are the equi
    TZ=Europe/Madrid
    BOT_DOMAIN_BASE=dbot.203-0-113-5.sslip.io   # per-bot HTTPS hosts (<name>.<base>); Authelia's rules cover them
    ```
-   **Critical:** `AUTHELIA_HOST` and the bot hosts MUST be subdomains of `COOKIE_DOMAIN` - note the **dots** (`auth.dbot.203-0-113-5.sslip.io`, NOT `auth-dbot-203-0-113-5...`). A label glued on with a hyphen makes them *siblings* of `COOKIE_DOMAIN`, so the browser won't share the Authelia session cookie and login loops forever. (sslip.io maps any `<labels>.203-0-113-5.sslip.io` to `203.0.113.5`.) `BOT_DOMAIN_BASE` is required here: Authelia lets through only hosts under it.
+   **Critical:** `AUTHELIA_HOST` and the bot hosts MUST be subdomains of `COOKIE_DOMAIN` - note the **dots** (`auth.dbot.203-0-113-5.sslip.io`, NOT `auth-dbot-203-0-113-5...`). A label glued on with a hyphen makes them *siblings* of `COOKIE_DOMAIN`, so the browser won't share the Authelia session cookie and login loops forever. (sslip.io maps any `<labels>.203-0-113-5.sslip.io` to `203.0.113.5`.) `BOT_DOMAIN_BASE` is required here: Authelia lets through only hosts under it. `AUTHELIA_HOST`, `COOKIE_DOMAIN` and `ACME_EMAIL` are required too; `docker compose` refuses the file while one of the four is missing or empty, and names it.
    For a real domain: `AUTHELIA_HOST=auth.dbot.example.com`, `COOKIE_DOMAIN=dbot.example.com`, `BOT_DOMAIN_BASE=dbot.example.com`, and a wildcard A record `*.dbot.example.com` at the VPS for the auth portal and every bot. Then look up `check.dev.dbot.example.com`, a name like those of the bots' dev sites: if it does not resolve to the VPS while `auth.dbot.example.com` does, add a second A record, `*.dev.dbot.example.com`. The whole system lives under the dedicated `dbot.` sub-level, so `example.com`, all its other subdomains, AND the session cookie stay entirely separate from the rest of your domain (`manager`, `auth` and `dev` are reserved bot names so a bot can never shadow them). You do not edit `authelia/configuration.yml` - it reads these from the env. Caddy issues a **separate** certificate per hostname on demand; there is no wildcard certificate (that would need a DNS-01 challenge, which this stack does not set up), so each bot subdomain triggers its own Let's Encrypt issuance.
 5. **Run**, open the manager, and enroll MFA:
    ```bash
@@ -220,7 +220,7 @@ On Yundera/CasaOS the platform updates the manager. On a standalone (Windows or 
   ./update.ps1              # Windows (set $env:HOST_DATA_DIR first for the standalone stack)
   ```
 
-Both keep your local password hashes and `.env` and recreate the whole stack (the manager image is rebuilt; Caddy/Authelia are pinned images that `compose up -d` recreates only when their image or compose config changed). Both pick the remote stack when `.env` holds `AUTHELIA_HOST`, else the standalone stack. When an update changes Authelia's `configuration.yml` or `users_database.yml`, the update also restarts Authelia so the new settings apply; that restart logs everyone out. Managed bots are separate compose projects, so they keep running.
+Both keep your local password hashes and `.env` and recreate the whole stack (the manager image is rebuilt; Caddy/Authelia are pinned images that `compose up -d` recreates only when their image or compose config changed). Both pick the remote stack when `.env` holds `AUTHELIA_HOST`, else the standalone stack. When Authelia's `configuration.yml` or `users_database.yml` changed after Authelia started, in this update, an earlier one that failed, or by hand, the update also restarts Authelia so the new settings apply; that restart logs everyone out. Managed bots are separate compose projects, so they keep running.
 
 ---
 
@@ -338,7 +338,7 @@ In a containerized manager, only the keys listed in the compose file's `environm
 | `MANAGER_SOCKET` | `/run/dbm/manager.sock` | Path of the local socket the manager listens on and `dbm` connects to |
 | `MANAGER_SOCKET_OWNER` | (unset) | `<uid>:<gid>` the socket file is given (the Yundera compose sets `1000:1000` for its terminal service) |
 
-Remote mode adds `AUTHELIA_HOST`, `COOKIE_DOMAIN`, `BOT_DOMAIN_BASE`, `ACME_EMAIL`, `TZ` (see **Server on Linux**). On Yundera the platform supplies `PUID`/`PGID`/`TZ`/`APP_*`/`REF_*`/`DATA_ROOT`.
+Remote mode adds `AUTHELIA_HOST`, `COOKIE_DOMAIN`, `BOT_DOMAIN_BASE`, `ACME_EMAIL` (all four required) and `TZ` (see **Server on Linux**). On Yundera the platform supplies `PUID`/`PGID`/`TZ`/`APP_*`/`REF_*`/`DATA_ROOT`.
 
 </details>
 

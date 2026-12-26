@@ -6,10 +6,11 @@ import { PassThrough } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The route reads the repo at /repo: the fake fs maps it to h.repo, and the fake
-// git/docker CLIs act on it. `git pull` writes h.pulled into the Authelia config;
+// git/docker CLIs act on it. `git pull` writes h.pulled, when it is set, into the Authelia config,
+// whose files are older than h.authelia, Authelia's state and start time; `docker compose build` exits h.buildExit;
 // the helper container runs its script through sh with a fake docker on PATH
 // whose `restart` exits h.restartCode.
-const h = vi.hoisted(() => ({ repo: '', bin: '', pulled: '', restartCode: 0, script: '', helperExit: -1, head: 'a'.repeat(40) }));
+const h = vi.hoisted(() => ({ repo: '', bin: '', pulled: '', buildExit: 0, authelia: '', autheliaErr: '', restartCode: 0, script: '', helperExit: -1, head: 'a'.repeat(40) }));
 
 vi.mock('../../src/casaos/detector', () => ({ getDeploymentMode: async () => 'docker' }));
 vi.mock('fs', async (importOriginal) => {
@@ -20,7 +21,8 @@ vi.mock('fs', async (importOriginal) => {
   };
   const existsSync = (p: any) => real.existsSync(map(p));
   const readFileSync = (p: any, ...rest: any[]) => (real.readFileSync as any)(map(p), ...rest);
-  return { ...real, default: { ...real, existsSync, readFileSync }, existsSync, readFileSync };
+  const statSync = (p: any, ...rest: any[]) => (real.statSync as any)(map(p), ...rest);
+  return { ...real, default: { ...real, existsSync, readFileSync, statSync }, existsSync, readFileSync, statSync };
 });
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
@@ -39,10 +41,10 @@ vi.mock('child_process', async (importOriginal) => {
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     if (cmd === 'git' && args.includes('pull')) {
-      real.execFileSync(process.execPath, ['-e', 'require("fs").writeFileSync(process.argv[1], process.argv[2])', path.join(h.repo, 'authelia', 'configuration.yml'), h.pulled]);
+      if (h.pulled) real.execFileSync(process.execPath, ['-e', 'require("fs").writeFileSync(process.argv[1], process.argv[2])', path.join(h.repo, 'authelia', 'configuration.yml'), h.pulled]);
       h.head = 'b'.repeat(40);
     }
-    setImmediate(() => child.emit('close', 0));
+    setImmediate(() => child.emit('close', cmd === 'docker' ? h.buildExit : 0));
     return child;
   };
   const spawnSync = (cmd: string, args: string[]) => {
@@ -57,6 +59,7 @@ vi.mock('child_process', async (importOriginal) => {
       }
       return ok(`exited ${h.helperExit}`);
     }
+    if (args[0] === 'inspect' && args[1] === 'authelia') return h.autheliaErr ? { status: 1, stdout: '', stderr: h.autheliaErr } : ok(h.authelia);
     if (args[0] === 'inspect') return ok('sha256:new');
     if (args[0] === 'run') { h.script = args[args.length - 1]; return ok('id'); }
     return ok('');
@@ -81,8 +84,9 @@ vi.mock('child_process', async (importOriginal) => {
 import * as selfUpdate from '../../src/manager/selfUpdate';
 
 const root = path.join(__dirname, '../..');
-const mod = selfUpdate as any;
+const LATER = '2026-02-01T00:00:01Z';
 let tmp: string;
+const touch = (f: string, at: string) => fs.utimesSync(path.join(h.repo, 'authelia', f), new Date(at), new Date(at));
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'b24-2-'));
@@ -91,11 +95,15 @@ beforeEach(() => {
   fs.mkdirSync(path.join(h.repo, 'authelia'));
   fs.writeFileSync(path.join(h.repo, 'authelia', 'configuration.yml'), 'a: 1\n');
   fs.writeFileSync(path.join(h.repo, 'authelia', 'users_database.yml'), 'users: {}\n');
+  for (const f of ['configuration.yml', 'users_database.yml']) touch(f, '2026-01-01T00:00:00Z');
+  h.authelia = 'true 2026-02-01T00:00:00.123456789Z';
+  h.autheliaErr = '';
+  h.buildExit = 0;
   h.bin = path.join(tmp, 'bin');
   fs.mkdirSync(h.bin);
   fs.writeFileSync(path.join(h.bin, 'docker'), '#!/bin/sh\ncase "$*" in *restart*) exit "$RESTART_CODE";; esac\nexit 0\n');
   fs.chmodSync(path.join(h.bin, 'docker'), 0o755);
-  h.pulled = 'a: 1\n';
+  h.pulled = '';
   h.restartCode = 0;
   h.script = '';
   h.helperExit = -1;
@@ -122,16 +130,47 @@ async function update(): Promise<{ lines: Line[]; err: Error | null }> {
 const warned = (lines: Line[]) => lines.some(([m, l]) => l === 'warning' && m.includes('restart authelia'));
 
 describe('a manager update that changes Authelia config restarts Authelia', () => {
-  it('the config hash changes when either Authelia file changes', () => {
-    const dir = h.repo;
-    const h0 = mod.autheliaConfigHash(dir);
-    expect(mod.autheliaConfigHash(dir)).toBe(h0);
-    fs.writeFileSync(path.join(dir, 'authelia', 'configuration.yml'), 'a: 2\n');
-    const h1 = mod.autheliaConfigHash(dir);
-    expect(h1).not.toBe(h0);
-    fs.writeFileSync(path.join(dir, 'authelia', 'users_database.yml'), 'users: {x: 1}\n');
-    expect(mod.autheliaConfigHash(dir)).not.toBe(h1);
+  for (const f of ['configuration.yml', 'users_database.yml']) {
+    it(`NM159 a ${f} that changed after Authelia started, with nothing new to pull, restarts Authelia`, async () => {
+      touch(f, LATER);
+      const { lines, err } = await update();
+      expect(err).toBeNull();
+      expect(h.script).toContain('restart authelia');
+      expect(lines.some(([m, l]) => l === 'warning' && m.startsWith('[Update] Authelia started before its settings files last changed, so the recreate also restarts Authelia; that logs everyone out.'))).toBe(true);
+    });
+  }
+
+  it('NM159 the run after one whose build failed restarts Authelia for the files that run pulled', async () => {
+    h.pulled = 'a: 2\n';
+    h.buildExit = 1;
+    expect((await update()).err?.message).toContain('docker exited with code 1');
+    expect(h.script).toBe('');
+    h.pulled = '';
+    h.buildExit = 0;
+    expect((await update()).err).toBeNull();
+    expect(h.script).toContain('restart authelia');
   });
+
+  it('NM159 a start time that docker does not give restarts Authelia and says so', async () => {
+    h.autheliaErr = 'error during connect: context deadline exceeded';
+    const { lines } = await update();
+    expect(h.script).toContain('restart authelia');
+    expect(lines.some(([m]) => m.startsWith('[Update] Docker did not say when Authelia started, so the recreate also restarts Authelia'))).toBe(true);
+  });
+
+  for (const [what, stage] of [
+    ['is stopped', () => { h.authelia = 'false 2026-02-01T00:00:00Z'; }],
+    ['has no container', () => { h.autheliaErr = 'Error: No such object: authelia'; }],
+  ] as const) {
+    it(`NM159 an Authelia that ${what} is not restarted, since the recreate starts it with the present files`, async () => {
+      touch('configuration.yml', LATER);
+      stage();
+      const { err } = await update();
+      expect(err).toBeNull();
+      expect(h.script).toContain('up -d --remove-orphans');
+      expect(h.script).not.toContain('restart');
+    });
+  }
 
   it('a pull that changes the Authelia config restarts Authelia after the recreate and warns', async () => {
     h.pulled = 'a: 2\n';
@@ -172,7 +211,7 @@ describe('a manager update that changes Authelia config restarts Authelia', () =
   });
 });
 
-// update.sh needs bash, sha256sum and a POSIX PATH: Linux only.
+// update.sh needs bash and a POSIX PATH: Linux only.
 describe.skipIf(process.platform === 'win32')('update.sh', () => {
   // child_process is mocked above; update.sh needs the real one.
   const run = async (changeConfig: boolean): Promise<string[]> => {
@@ -184,9 +223,10 @@ describe.skipIf(process.platform === 'win32')('update.sh', () => {
     fs.writeFileSync(path.join(repo, '.env'), 'AUTHELIA_HOST=x\n');
     fs.writeFileSync(path.join(repo, 'authelia', 'configuration.yml'), 'a: 1\n');
     fs.writeFileSync(path.join(repo, 'authelia', 'users_database.yml'), 'users: {}\n');
+    for (const f of ['configuration.yml', 'users_database.yml']) fs.utimesSync(path.join(repo, 'authelia', f), new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
     const log = path.join(tmp, 'sh-calls');
     fs.writeFileSync(log, '');
-    fs.writeFileSync(path.join(h.bin, 'docker'), `#!/bin/sh\necho "docker $*" >> '${log}'\ncase "$*" in *--services*) printf 'manager\\nauthelia\\n';; esac\nexit 0\n`);
+    fs.writeFileSync(path.join(h.bin, 'docker'), `#!/bin/sh\necho "docker $*" >> '${log}'\ncase "$*" in *--services*) printf 'manager\\nauthelia\\n';; *StartedAt*authelia) echo 2026-02-01T00:00:00.123456789Z;; esac\nexit 0\n`);
     fs.writeFileSync(path.join(h.bin, 'git'), `#!/bin/sh\ncase "$*" in *pull*) ${changeConfig ? "echo 'a: 2' > authelia/configuration.yml" : ':'};; *rev-parse*) echo abc;; esac\nexit 0\n`);
     fs.chmodSync(path.join(h.bin, 'git'), 0o755);
     const r = realSpawnSync('bash', [path.join(repo, 'update.sh')], { cwd: repo, env: { ...process.env, PATH: h.bin + ':' + process.env.PATH }, encoding: 'utf-8' });

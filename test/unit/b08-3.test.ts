@@ -12,7 +12,8 @@ const h = vi.hoisted(() => ({
   repo: '', head: '', newHead: '', fetchFails: false, calls: [] as string[][],
   want: '' as string, stack: [] as string[], imageIds: {} as Record<string, string>,
   helper: '' as string, helperExit: 0, build: true as boolean, hashArgs: [] as string[], runningImage: '', helperErr: '', helperLog: null as null | ((args: string[]) => string),
-  helperLogFails: false, dotenvBase: null as string | null, spawned: [] as string[][],
+  authelia: 'true 2026-02-01T00:00:00.5Z', hashOf: null as null | ((value: (name: string) => string) => string), hashEnv: null as NodeJS.ProcessEnv | null,
+  helperLogFails: false, configText: '', dotenvBase: null as string | null, spawned: [] as string[][],
   // What compose answers for a file that requires BOT_DOMAIN_BASE: its environment goes before .env, also when empty.
   refusal: (args: string[], opts: any): string => {
     if (h.dotenvBase === null || args[0] !== 'compose') return '';
@@ -31,10 +32,12 @@ vi.mock('fs', async (importOriginal) => {
   };
   const existsSync = (p: any) => real.existsSync(map(p));
   const readFileSync = (p: any, ...rest: any[]) => (real.readFileSync as any)(map(p), ...rest);
-  return { ...real, default: { ...real, existsSync, readFileSync }, existsSync, readFileSync };
+  const statSync = (p: any, ...rest: any[]) => (real.statSync as any)(map(p), ...rest);
+  return { ...real, default: { ...real, existsSync, readFileSync, statSync }, existsSync, readFileSync, statSync };
 });
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
+  const real2 = await vi.importActual<typeof import('fs')>('fs');
   const labels = {
     'com.docker.compose.project': 'dbm', 'com.docker.compose.service': 'manager',
     'com.docker.compose.project.working_dir': '/srv/dbm', 'com.docker.compose.project.config_files': '/srv/dbm/docker-compose.remote.yml',
@@ -51,7 +54,7 @@ vi.mock('child_process', async (importOriginal) => {
       const refused = h.refusal(args, opts);
       const r = refused ? { status: 1, stdout: '', stderr: refused } : args[0] === 'logs' && h.helperLogFails ? { status: 1, stdout: '', stderr: 'error during connect: context deadline exceeded' }
         : args[0] === 'logs' && h.helperLog ?{ status: 0, stdout: h.helperLog(args), stderr: '' }
-        : viaExec ? { status: 0, stdout: String(execSync(`docker ${args.join(' ')}`)), stderr: '' } : spawnSync(cmd, args);
+        : viaExec ? { status: 0, stdout: String(execSync(`docker ${args.join(' ')}`)), stderr: '' } : spawnSync(cmd, args, opts as any);
       queueMicrotask(() => cb(r.status === 0 ? null : Object.assign(new Error(r.stderr), { stderr: r.stderr }), r.stdout, r.stderr));
       return;
     }
@@ -76,22 +79,33 @@ vi.mock('child_process', async (importOriginal) => {
     setImmediate(() => child.emit('close', cmd === 'docker' && h.refusal(args, opts) ? 1 : 0));
     return child;
   };
-  const spawnSync = (cmd: string, args: string[]) => {
+  // As compose does: its environment goes before .env, whose quotes it takes off.
+  const composeValue = (env: NodeJS.ProcessEnv) => (name: string): string => {
+    if (env[name] !== undefined) return env[name] as string;
+    let dotenv = '';
+    try { dotenv = real2.readFileSync(`${h.repo}/.env`, 'utf8'); } catch { /* none */ }
+    return new RegExp(`^(?:export )?${name}=(.*)$`, 'm').exec(dotenv)?.[1].replace(/^(["'])(.*)\1$/, '$2') ?? '';
+  };
+  const spawnSync = (cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
     h.calls.push([cmd, ...args]);
     const ok = (stdout: string) => ({ status: 0, stdout, stderr: '' });
     const no = { status: 1, stdout: '', stderr: 'No such object' };
     if (cmd !== 'docker') throw new Error(`unexpected ${cmd}`);
-    if (args[0] === 'compose' && args.includes('--services')) return ok('manager\ncaddy\n');
+    if (args[0] === 'compose' && args.includes('--services')) return ok(h.want.replace(/ \S+/g, ''));
     // Compose hashes binds as resolved; only the host's project dir reproduces
     // the hashes the running containers carry.
     if (args[0] === 'compose' && args.includes('--hash')) {
       const at = (f: string) => args[args.indexOf(f) + 1];
       const hostHash = at('--project-directory') === '/srv/dbm' && at('-f') === '/repo/docker-compose.remote.yml';
       h.hashArgs = args;
+      if (h.hashOf) return ok(`manager ${h.hashOf(composeValue(opts?.env ?? process.env))}\n`);
       return ok(hostHash ? h.want : h.want.replace(/ h/g, ' in-container-'));
     }
     if (args[0] === 'compose' && args.includes('json')) {
-      return ok(JSON.stringify({ services: { manager: h.build ? { build: { context: '.' }, image: 'dbm-manager' } : { image: 'ghcr.io/x/dbm:latest' } } }));
+      if (h.configText) return ok(h.configText);
+      // compose config prints each $ of a value as $$.
+      const environment = { HOST_DATA_DIR: composeValue(opts?.env ?? process.env)('HOST_DATA_DIR').replace(/\$/g, () => '$$') };
+      return ok(JSON.stringify({ services: { manager: { environment, ...(h.build ? { build: { context: '.' }, image: 'dbm-manager' } : { image: 'ghcr.io/x/dbm:latest' }) } } }));
     }
     if (args[0] === 'compose' && args.includes('ps')) return ok(h.stack.map((_, i) => `c${i}`).join('\n'));
     if (args[0] === 'container' && args[1] === 'inspect') {
@@ -102,6 +116,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (args[0] === 'image') return ok(h.imageIds[args[2]] || 'sha256:none');
     if (args[0] === 'inspect' && args[1] === 'dbm-self-update') return ok(`${h.helper || 'exited'} ${h.helperExit}`);
     if (args[0] === 'inspect' && /^c\d+$/.test(args[1])) return ok(h.stack[Number(args[1].slice(1))]);
+    if (args[0] === 'inspect' && args[1] === 'authelia') return ok(h.authelia);
     if (args[0] === 'inspect') return ok(h.runningImage || h.imageIds['dbm-manager']);
     if (args[0] === 'run') return ok('id');
     return ok('');
@@ -123,6 +138,7 @@ beforeEach(() => {
   h.repo = path.join(tmp, 'repo').replace(/\\/g, '/');
   fs.mkdirSync(path.join(h.repo, '.git'), { recursive: true });
   fs.mkdirSync(path.join(h.repo, 'authelia'));
+  fs.copyFileSync(path.join(__dirname, '../../docker-compose.remote.yml'), path.join(h.repo, 'docker-compose.remote.yml'));
   process.env.DATA_DIR = path.join(tmp, 'data');
   process.env.MANAGER_BUILD_COMMIT = A;
   h.head = A;
@@ -140,6 +156,9 @@ beforeEach(() => {
   h.helperErr = '';
   h.helperLog = null;
   h.helperLogFails = false;
+  h.configText = '';
+  h.authelia = 'true 2026-02-01T00:00:00.5Z';
+  h.hashOf = null;
   h.dotenvBase = null;
   h.spawned = [];
 });
@@ -277,6 +296,164 @@ describe('NM104 a pulled compose file that requires BOT_DOMAIN_BASE', () => {
     expect(await mod.updateBlocker()).toContain(REFUSAL);
     expect((await update(mod)).err?.message).toContain(REFUSAL);
     expect(launched()).toBe(false);
+  });
+});
+
+describe('NM159 "stack not applied" follows the .env that compose reads', () => {
+  const pending = async (dotenv: string | null, own: Record<string, string>, hashOf: (value: (name: string) => string) => string, running: string) => {
+    if (dotenv !== null) fs.writeFileSync(path.join(h.repo, '.env'), dotenv);
+    for (const name of ['BOT_DOMAIN_BASE', 'TZ', 'HOST_DATA_DIR']) { vi.stubEnv(name, ''); delete process.env[name]; }
+    for (const [name, value] of Object.entries(own)) vi.stubEnv(name, value);
+    h.hashOf = hashOf;
+    h.stack = [`manager ${running} sha256:m dbm-manager true`];
+    return (await (await load()).getManagerVersion()).stackPending;
+  };
+  const base = (value: (name: string) => string) => `base-${value('BOT_DOMAIN_BASE')}`;
+  const zone = (value: (name: string) => string) => `tz-${value('TZ') || 'UTC'}`;
+  const dir = (value: (name: string) => string) => `dir-${value('HOST_DATA_DIR')}`;
+
+  for (const [what, dotenv, own, hashOf, running, expected] of [
+    ['a value changed in .env', 'BOT_DOMAIN_BASE=new.example.com\n', { BOT_DOMAIN_BASE: 'old.example.com' }, base, 'base-old.example.com', true],
+    ['the same value in .env, in quotes', 'BOT_DOMAIN_BASE="a.example.com"\n', { BOT_DOMAIN_BASE: 'a.example.com' }, base, 'base-a.example.com', false],
+    ['another variable of the compose file changed in .env', 'TZ=Europe/Madrid\n', { TZ: 'UTC' }, zone, 'tz-UTC', true],
+    ['a value emptied in .env', 'TZ=\n', { TZ: 'Europe/Madrid' }, zone, 'tz-Europe/Madrid', true],
+    ["a value only in the manager's own environment", 'HOST_DATA_DIR=/srv\n', { TZ: 'Europe/Madrid' }, zone, 'tz-Europe/Madrid', true],
+    ['a data folder changed in .env', 'HOST_DATA_DIR="/new"\n', { HOST_DATA_DIR: '/old' }, dir, 'dir-/old', true],
+    ["a data folder only in the manager's own environment, which the helper is given", null, { HOST_DATA_DIR: '/srv/data' }, dir, 'dir-/srv/data', false],
+    ['a data folder left empty in .env', 'HOST_DATA_DIR=\nTZ=UTC\n', { HOST_DATA_DIR: '/srv/data' }, dir, 'dir-/srv/data', false],
+  ] as const) {
+    it(`${what}: ${expected ? 'not applied' : 'applied'}`, async () => {
+      expect(await pending(dotenv, own, hashOf, running)).toBe(expected);
+    });
+  }
+
+  for (const [dotenv, given] of [[null, true], ['HOST_DATA_DIR=\nTZ=UTC\n', true], ['HOST_DATA_DIR="" # none\n', true], ['HOST_DATA_DIR="/srv/data"\n', false], ['TZ=UTC\nexport HOST_DATA_DIR=/srv/data\n', false]] as const) {
+    it(`the recreate helper is ${given ? '' : 'not '}given the manager's own data folder with ${JSON.stringify(dotenv)} in .env`, async () => {
+      if (dotenv !== null) fs.writeFileSync(path.join(h.repo, '.env'), dotenv);
+      vi.stubEnv('HOST_DATA_DIR', '/srv/data');
+      h.newHead = B;
+      await update(await load());
+      const run = h.calls.find((c) => c[1] === 'run') as string[];
+      expect(run.filter((a) => a.startsWith('HOST_DATA_DIR='))).toEqual(given ? ['HOST_DATA_DIR=/srv/data'] : []);
+    });
+  }
+});
+
+describe("NM159 an update that would start the manager on another data folder", () => {
+  const press = async (dotenv: string, own: string) => {
+    fs.writeFileSync(path.join(h.repo, '.env'), dotenv);
+    vi.stubEnv('HOST_DATA_DIR', own);
+    h.newHead = B;
+    const mod = await load();
+    return { mod, ...(await update(mod)) };
+  };
+  const builds = () => h.spawned.filter((c) => c[0] === 'docker');
+
+  it('is refused before the build with both folders, the way back and the steps of a move', async () => {
+    const { mod, err } = await press('HOST_DATA_DIR="/new"\n', '/old');
+    expect(err?.message).toContain('The stack was not rebuilt or recreated: this manager keeps its bots and their data in /old, and .env now gives HOST_DATA_DIR as /new.');
+    expect(err?.message).toContain('set HOST_DATA_DIR in .env back to /old, then update again');
+    expect(err?.message).toContain('Move the folder /old to /new');
+    expect(err?.message).toContain('docker compose -f docker-compose.remote.yml up -d');
+    expect(builds()).toEqual([]);
+    expect(launched()).toBe(false);
+    expect(await mod.readLastUpdate()).toMatchObject({ state: 'failed', message: err?.message });
+  });
+
+  it('a folder name that .env changes without quotes: the way back names them', async () => {
+    const { err } = await press('HOST_DATA_DIR=/srv/a\n', '/srv/a$b');
+    expect(err?.message).toContain('set HOST_DATA_DIR in .env back to /srv/a$b, written in single quotes, then update again');
+    expect(builds()).toEqual([]);
+  });
+
+  for (const [dotenv, own] of [['HOST_DATA_DIR=/srv/data/\n', '/srv/data'], ['HOST_DATA_DIR=C:\\dbm\\data\n', 'C:/dbm/data'], ["HOST_DATA_DIR='/srv/a$b'\n", '/srv/a$b']]) {
+    it(`goes on when .env writes the same folder as ${dotenv.trim()}`, async () => {
+      expect((await press(dotenv, own)).err).toBeNull();
+      expect(builds()).toHaveLength(1);
+      expect(launched()).toBe(true);
+    });
+  }
+
+  it("is refused when compose's answer cannot be read, since the folder is then unknown", async () => {
+    h.configText = 'not json';
+    const { err } = await press('HOST_DATA_DIR=/srv/data\n', '/srv/data');
+    expect(err?.message).toContain("can't confirm that the update keeps its data folder /srv/data");
+    expect(builds()).toEqual([]);
+    expect(launched()).toBe(false);
+  });
+});
+
+describe('NM159 an Authelia that started before its settings files changed', () => {
+  const settings = (at: string) => {
+    const file = path.join(h.repo, 'authelia', 'configuration.yml');
+    fs.writeFileSync(file, 'a: 1\n');
+    fs.utimesSync(file, new Date(at), new Date(at));
+    h.want = 'manager h1\nauthelia h2\n';
+    h.stack = ['manager h1 sha256:m dbm-manager true', 'authelia h2 sha256:c caddy:2 true'];
+  };
+
+  it('reads as a stack not applied, and an update with nothing to pull does not end as up to date', async () => {
+    settings('2026-02-01T00:00:01Z');
+    const mod = await load();
+    expect((await mod.getManagerVersion()).stackPending).toBe(true);
+    const { outcome } = await update(mod);
+    expect(outcome?.state).toBe('applied');
+    expect(launched()).toBe(true);
+  });
+
+  it('is restarted, and nothing else reads as pending, while the running manager has an empty value that .env now gives', async () => {
+    vi.stubEnv('BOT_DOMAIN_BASE', '');
+    h.dotenvBase = 'dbot.example.com';
+    settings('2026-02-01T00:00:00.4Z');
+    expect((await (await load()).getManagerVersion()).stackPending).toBe(false);
+    settings('2026-02-01T00:00:01Z');
+    await update(await load());
+    expect(h.calls.find((c) => c[1] === 'run')?.at(-1)).toContain('restart authelia');
+  });
+
+  it('one that started after them is up to date', async () => {
+    settings('2026-02-01T00:00:00.4Z');
+    const mod = await load();
+    expect((await mod.getManagerVersion()).stackPending).toBe(false);
+    expect((await update(mod)).outcome?.state).toBe('noop');
+  });
+});
+
+describe("NM159 a failed recreate shows the helper's output", () => {
+  const failWith = async (log: string) => {
+    h.newHead = B;
+    h.helperExit = 1;
+    h.helperLog = () => log;
+    const mod = await load();
+    const { err } = await update(mod);
+    expect((await mod.readLastUpdate())?.message).toBe(err?.message);
+    return err?.message ?? '';
+  };
+
+  it('hides what .env holds beside the variables of the compose file, and keeps those', async () => {
+    fs.writeFileSync(path.join(h.repo, '.env'), 'BOT_DOMAIN_BASE=dbot.example.com\nMY KEY=hunter2zq\nOTHER="quoted\\zq7"\nloosezq9\n');
+    const message = await failWith('failed to read /srv/dbm/.env: line 2: unexpected character " " in variable name "MY KEY=hunter2zq"\n"OTHER=\\"quoted\\\\zq7\\"" loosezq9\nno address for dbot.example.com');
+    expect(message).toContain('failed to read /srv/dbm/.env: line 2: unexpected character " " in variable name "MY KEY=***"');
+    expect(message).toContain('no address for dbot.example.com');
+    expect(message).not.toMatch(/hunter2zq|zq7|loosezq9/);
+  });
+
+  it("the refusal of a .env that compose cannot read hides them too", async () => {
+    fs.writeFileSync(path.join(h.repo, '.env'), 'MY KEY=hunter2zq\n');
+    h.dotenvBase = '';
+    const refusal = h.refusal;
+    h.refusal = (args) => (args[0] === 'compose' ? 'unexpected character " " in variable name "MY KEY=hunter2zq"' : '');
+    try {
+      const mod = await load();
+      expect(await mod.updateBlocker()).toBe('Could not read the compose file docker-compose.remote.yml: unexpected character " " in variable name "MY KEY=***"');
+      expect((await update(mod)).err?.message).toMatch(/could not read the compose file .*"MY KEY=\*\*\*"$/);
+    } finally { h.refusal = refusal; }
+  });
+
+  it('shows the last 60 lines of a longer output and says how many there were', async () => {
+    const message = await failWith([...Array.from({ length: 199 }, (_, i) => `pull ${i + 1}`), 'Error response from daemon: port is already allocated'].join('\n'));
+    expect(message).toContain("(the last 60 of the recreate's 200 lines of output)\npull 141\n");
+    expect(message).toContain('Error response from daemon: port is already allocated\nFinish it from the host with:');
   });
 });
 

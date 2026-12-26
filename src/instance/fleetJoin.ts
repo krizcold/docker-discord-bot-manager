@@ -24,7 +24,7 @@ import {
   JoinCode, JoinLogin, lsnToBigInt, machineText, sqlLiteral,
 } from '../config/joinCode';
 import { FleetJoinRecord, InstanceConfig, JoinAddress } from '../types';
-import { COPY_LOGIN_RE, copyLogin, GEN_READ_SQL, GenRow, joinOwed, loginOfSlot, machineNameOf, parseGenRow, pushReceivedSql, RECEIVE_MARK_COUNT_SQL } from './switchSql';
+import { COPY_LOGIN_RE, copyLogin, GEN_READ_SQL, GenRow, joinOwed, loginOfSlot, machineNameOf, parseGenRow, parsePushFacts, PUSH_FACTS_SQL, pushOpenOf, RECEIVE_MARK_LINE_SQL } from './switchSql';
 
 const PGDATA = '/var/lib/postgresql/data';
 export const CERT_TIMEOUT_MS = 10_000;
@@ -331,6 +331,7 @@ export async function mainProbe(instance: InstanceConfig, code: JoinCode, pem: s
   return { ok: true, facts: { systemId, timeline: Number(timeline), lsn, inRecovery: rec === 'true', slot: slotState as SlotState } };
 }
 
+/** `receiveMark`: the database holds the mark of a push that runs or broke off in it (pushOpenOf); null: not read. Whatever its generation, it is then no main and nothing to copy from. */
 export type PeerProbe =
   | { kind: 'writable' | 'in-recovery'; systemId: string; timeline: number; gen: GenRow | null; receiveMark: boolean | null; received?: boolean | null }
   | { kind: 'fenced'; systemId: string; reason: string }
@@ -341,9 +342,11 @@ const HBA_REJECT_RE = /pg_hba\.conf rejects connection|no pg_hba\.conf entry/i;
 
 /**
  * Another database of this bot, read as this machine's login over verify-full: IDENTIFY_SYSTEM, whether it is in
- * recovery, and its generation row. When IDENTIFY_SYSTEM answered and the SQL session was refused by pg_hba, the
- * database is under a write fence (its lines admit replication only). With `pushId`, `received` says whether that push
- * finished in it (null: not read).
+ * recovery, the receive mark on `postgres`, then the finished pushes and the generation row in one session on the bot's
+ * database. In that order a push that starts or finishes meanwhile shows as open, never as a main at the pushing
+ * machine's generation. When IDENTIFY_SYSTEM answered and the SQL session was refused by pg_hba, the database is under a
+ * write fence (its lines admit replication only). With `pushId`, `received` says whether that push finished in it
+ * (null: not read).
  */
 export async function peerProbe(instance: InstanceConfig, code: JoinCode, pem: string, suffix = 'peer', pushId?: string): Promise<PeerProbe> {
   const login = copyLoginOf(instance, code);
@@ -353,10 +356,9 @@ export async function peerProbe(instance: InstanceConfig, code: JoinCode, pem: s
   await dockerRm(name);
   const dsn = seedDsnFor(login);
   const script = `psql -X "$1&replication=true" -Atc IDENTIFY_SYSTEM || exit 2; psql -X "$1" -v ON_ERROR_STOP=1 -Atc "${PEER_RECOVERY_SQL}" || exit 3; `
-    + 'psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$2" 2>/tmp/gen.err || { if grep -q "does not exist" /tmp/gen.err; then echo "0||"; else cat /tmp/gen.err >&2; exit 4; fi; }; '
-    + 'psql -X "$3" -v ON_ERROR_STOP=1 -Atc "$4" 2>/tmp/mark.err || { if grep -q smdb_manager /tmp/mark.err; then echo 0; else echo unread; fi; }'
-    + (pushId === undefined ? '' : '; psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$5" 2>/tmp/received.err || { if grep -q "relation .* does not exist" /tmp/received.err; then echo 0; else echo unread; fi; }');
-  const r = await runPrimaryClient(name, login, [mount], 'sh', ['-c', script, 'sh', dsn, GEN_READ_SQL, seedDsnFor({ ...login, db: 'postgres' }), RECEIVE_MARK_COUNT_SQL, ...(pushId === undefined ? [] : [pushReceivedSql(pushId)])], CLIENT_TIMEOUT_MS);
+    + 'psql -X "$3" -v ON_ERROR_STOP=1 -Atc "$4" 2>/tmp/mark.err || { if grep -q smdb_manager /tmp/mark.err; then echo 0; else echo unread; fi; }; '
+    + 'psql -X "$1" -v ON_ERROR_STOP=1 -At -c "$5" -c "$2" 2>/tmp/gen.err || { if grep -q "does not exist" /tmp/gen.err; then echo "0||"; else cat /tmp/gen.err >&2; exit 4; fi; }';
+  const r = await runPrimaryClient(name, login, [mount], 'sh', ['-c', script, 'sh', dsn, GEN_READ_SQL, seedDsnFor({ ...login, db: 'postgres' }), RECEIVE_MARK_LINE_SQL, PUSH_FACTS_SQL], CLIENT_TIMEOUT_MS);
   const lines = r.stdout.trim().split('\n').map(l => l.trim()).filter(Boolean);
   const [systemId, timeline] = (lines[0] || '').split('|');
   const identified = /^\d+$/.test(systemId || '') && /^\d+$/.test(timeline || '');
@@ -367,13 +369,13 @@ export async function peerProbe(instance: InstanceConfig, code: JoinCode, pem: s
     return { kind: isLoginRefusal(r.stderr) ? 'login-refused' : 'unreachable', reason };
   }
   const rec = lines[1];
-  const gen = parseGenRow(lines[2] || '');
+  const facts = parsePushFacts(lines[3] ?? '');
+  const gen = parseGenRow(lines[4] ?? '');
   if (!identified || (rec !== 'true' && rec !== 'false') || gen === undefined) {
     return { kind: 'unreachable', reason: 'the database gave an answer the manager does not read' };
   }
-  const receiveMark = /^\d+$/.test(lines[3] ?? '') ? Number(lines[3]) > 0 : null;
-  const received = pushId === undefined ? {} : { received: /^\d+$/.test(lines[4] ?? '') ? Number(lines[4]) > 0 : null };
-  return { kind: rec === 'true' ? 'in-recovery' : 'writable', systemId, timeline: Number(timeline), gen, receiveMark, ...received };
+  const received = pushId === undefined ? {} : { received: facts ? facts.received.includes(pushId) : null };
+  return { kind: rec === 'true' ? 'in-recovery' : 'writable', systemId, timeline: Number(timeline), gen, receiveMark: pushOpenOf(lines[2] ?? '', facts), ...received };
 }
 
 export function probeFailureText(code: JoinCode, p: Extract<MainProbe, { ok: false }>): string {
@@ -1148,7 +1150,7 @@ export async function registerOwnCopy(instance: InstanceConfig, pem?: string, at
 }
 
 /** A database of this bot that answered the search, and how it answered. */
-interface Answered { code: JoinCode; pem: string; writable: boolean; generation: number | null }
+interface Answered { code: JoinCode; pem: string; writable: boolean; generation: number | null; receiveMark: boolean | null }
 
 /** The main at the join code's own host, or why it is not read there; `search` when another address may be the main. */
 type CodeHostRead =
@@ -1163,18 +1165,35 @@ async function readCodeHost(instance: InstanceConfig, join: FleetJoinRecord, cod
   const probe = await mainProbe(instance, code, cert.pem);
   if (!probe.ok) return probe.kind === 'nologin' ? stop(probeFailureText(code, probe)) : look(probeFailureText(code, probe));
   const sameSystem = !join.systemId || probe.facts.systemId === join.systemId;
-  if (probe.facts.inRecovery) return look(inRecoveryText(code.host, code.port), sameSystem ? { code, pem: cert.pem, writable: false, generation: null } : undefined);
+  if (probe.facts.inRecovery) return look(inRecoveryText(code.host, code.port), sameSystem ? { code, pem: cert.pem, writable: false, generation: null, receiveMark: null } : undefined);
   if (!sameSystem) {
     return look(`The database at ${code.host}:${code.port} is not the one this machine joined (its system id changed), so the address list was not updated; copy a new join code from the main's manager.`);
   }
+  const notTaken = (receiveMark: boolean | null, generation: number | null) =>
+    look(`The database at ${code.host}:${code.port} ${receiveMark ? IN_PUSH : PUSH_UNREAD}, so the address list was not taken from it.`, { code, pem: cert.pem, writable: true, generation, receiveMark });
   const listed = await readAddresses(instance, code, cert.pem);
-  if (!listed.ok) return stop(`The list of the other databases could not be read from the main (${listed.reason}); the manager tries again within 5 minutes.`);
+  if (!listed.ok) {
+    // A push that broke off before the manager's tables leaves no list to read.
+    const p = await peerProbe(instance, code, cert.pem, 'refresh');
+    if ('receiveMark' in p && p.receiveMark) return notTaken(true, p.gen?.generation ?? null);
+    return stop(`The list of the other databases could not be read from the main (${listed.reason}); the manager tries again within 5 minutes.`);
+  }
   if (join.generation !== undefined && (listed.generation === undefined || listed.generation < join.generation)) {
     const holds = listed.generation === undefined ? 'did not give its generation' : `holds generation ${listed.generation}, below the ${join.generation} this machine read before`;
-    return look(`The database at ${code.host}:${code.port} accepts writes but ${holds}, so the address list was not taken from it.`, { code, pem: cert.pem, writable: true, generation: listed.generation ?? null });
+    return look(`The database at ${code.host}:${code.port} accepts writes but ${holds}, so the address list was not taken from it.`, { code, pem: cert.pem, writable: true, generation: listed.generation ?? null, receiveMark: null });
+  }
+  const p = await peerProbe(instance, code, cert.pem, 'refresh');
+  const receiveMark = 'receiveMark' in p ? p.receiveMark : null;
+  if (receiveMark !== false) {
+    return notTaken(receiveMark, listed.generation ?? null);
   }
   return { ok: true, code, pem: cert.pem, systemId: probe.facts.systemId, addresses: listed.addresses, ...(listed.generation === undefined ? {} : { generation: listed.generation }) };
 }
+
+/** What a database whose receive mark says that a push runs or broke off in it does. */
+export const RECEIVING = 'is receiving a push, or holds one that did not finish';
+const IN_PUSH = `accepts writes, but ${RECEIVING}`;
+const PUSH_UNREAD = 'accepts writes, but whether it holds a push that did not finish could not be read';
 
 type Moved = { main: Answered & { generation: number } } | { error: string };
 
@@ -1196,7 +1215,7 @@ export function otherAddresses(instance: InstanceConfig, rows: JoinAddress[], co
 
 /** How one database of the list answered, read with its own stored certificate as this machine's own login. */
 export type ListRead = { code: JoinCode } & (
-  | { kind: 'writable' | 'in-recovery'; pem: string; gen: GenRow | null }
+  | { kind: 'writable' | 'in-recovery'; pem: string; gen: GenRow | null; receiveMark: boolean | null }
   | { kind: 'fenced' | 'unread'; reason: string });
 
 export async function readListed(instance: InstanceConfig, other: JoinCode, systemId: string, suffix: string): Promise<ListRead> {
@@ -1205,7 +1224,7 @@ export async function readListed(instance: InstanceConfig, other: JoinCode, syst
   const p = await peerProbe(instance, other, cert.pem, suffix);
   if ('systemId' in p && p.systemId !== systemId) return { code: other, kind: 'unread', reason: `another database answers there, system id ${p.systemId}` };
   if ('reason' in p) return { code: other, kind: p.kind === 'fenced' ? 'fenced' : 'unread', reason: p.reason };
-  return { code: other, kind: p.kind, pem: cert.pem, gen: p.gen };
+  return { code: other, kind: p.kind, pem: cert.pem, gen: p.gen, receiveMark: p.receiveMark };
 }
 
 /** The main's machine where the list was last read, when that is not the join code's own address; null otherwise. */
@@ -1224,7 +1243,8 @@ export function currentMainCode(instance: InstanceConfig): JoinCode | null {
 /**
  * The main among the other addresses of the list, each read with its own stored certificate as this machine's own
  * login: the one that accepts writes, with the join's system id and a generation above that of every other one that
- * accepts writes, not below any that answers nor the one this machine read before. Null when the list has no other address.
+ * accepts writes, not below any that answers nor the one this machine read before. One that a push began to fill and did
+ * not finish does not count, and one whose mark did not read is not taken. Null when the list has no other address.
  */
 async function findMovedMain(instance: InstanceConfig, join: FleetJoinRecord, code: JoinCode, host: Extract<CodeHostRead, { ok: false }>): Promise<Moved | null> {
   const others = otherAddresses(instance, join.addresses ?? [], code);
@@ -1238,7 +1258,7 @@ async function findMovedMain(instance: InstanceConfig, join: FleetJoinRecord, co
     if (!own.writable) {
       const p = await peerProbe(instance, own.code, own.pem, 'refresh');
       if (p.kind === 'in-recovery' && p.systemId === join.systemId) own = { ...own, generation: p.gen?.generation ?? 0 };
-      if (p.kind === 'writable' && p.systemId === join.systemId) own = { ...own, writable: true, generation: p.gen?.generation ?? 0 };
+      if (p.kind === 'writable' && p.systemId === join.systemId) own = { ...own, writable: true, generation: p.gen?.generation ?? 0, receiveMark: p.receiveMark };
     }
     answered.push(own);
   }
@@ -1246,12 +1266,15 @@ async function findMovedMain(instance: InstanceConfig, join: FleetJoinRecord, co
     const p = await readListed(instance, other, join.systemId, 'refresh');
     if ('reason' in p) why.push(`${at(other)} (${p.reason})`);
     else {
-      answered.push({ code: other, pem: p.pem, writable: p.kind === 'writable', generation: p.gen?.generation ?? 0 });
+      answered.push({ code: other, pem: p.pem, writable: p.kind === 'writable', generation: p.gen?.generation ?? 0, receiveMark: p.receiveMark });
       if (p.kind === 'in-recovery') why.push(`${at(other)} (it follows another database)`);
     }
   }
-  const writable = answered.filter(a => a.writable);
-  const top = Math.max(...answered.map(a => a.generation ?? 0));
+  const before = join.generation ?? 0;
+  const accepting = answered.filter(a => a.writable);
+  const inPush = accepting.filter(a => a.receiveMark === true);
+  const writable = accepting.filter(a => !inPush.includes(a));
+  const top = Math.max(...answered.filter(a => !inPush.includes(a)).map(a => a.generation ?? 0));
   const highest = writable.filter(a => a.generation === top);
   // A switch writes a higher generation, so only a tie at the top, or one that was not read, leaves the main unknown.
   if (highest.length > 1 || (writable.length > 1 && writable.some(a => a.generation === null))) {
@@ -1259,9 +1282,11 @@ async function findMovedMain(instance: InstanceConfig, join: FleetJoinRecord, co
     return { error: `${writable.length} databases accept writes: ${names}. The manager can't confirm which one is the main, so the address list was taken from none of them.` };
   }
   const main = highest.find(a => a.code !== code);
-  if (main && top >= (join.generation ?? 0)) return { main: { ...main, generation: top } };
+  if (main && main.receiveMark === false && top >= before) return { main: { ...main, generation: top } };
+  why.push(...inPush.filter(a => a.code !== code).map(a => `${at(a.code)} (it ${IN_PUSH})`));
   for (const a of writable) {
     if (a.code === code) continue;
+    if (a === main && top >= before) { why.push(`${at(a.code)} (it ${PUSH_UNREAD})`); continue; }
     const above = answered.find(o => (o.generation ?? 0) > (a.generation ?? 0));
     why.push(`${at(a.code)} (it accepts writes, but holds generation ${a.generation}, below ${above ? `the ${above.generation} at ${at(above.code)}` : `the ${join.generation} this machine read before`})`);
   }

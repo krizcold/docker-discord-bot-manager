@@ -7,7 +7,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm3-reseed-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, dumpFail: '' };
+  return { dir, dumpFail: '', onDump: null as null | (() => void) };
 });
 
 vi.mock('child_process', async (importOriginal) => (await import('./join-fake')).childProcessMock(await importOriginal<typeof import('child_process')>()));
@@ -25,6 +25,7 @@ vi.mock('../../src/instance/fleetBackup', async (importOriginal) => {
     ...(await importOriginal<typeof import('../../src/instance/fleetBackup')>()),
     dumpCopyForRebuild: async () => {
       docker.events.push('dump');
+      h.onDump?.();
       return h.dumpFail ? { success: false, error: h.dumpFail } : { success: true, file: 'copy-pre-rebuild-x.dump' };
     },
   };
@@ -79,6 +80,7 @@ beforeEach(() => {
   resetDocker();
   docker.copy = 'true||7001|1|0/4000000';
   h.dumpFail = '';
+  h.onDump = null;
   certSource.fetch = async () => ({ ok: true, pem: FIXTURE_PEM, fp: FIXTURE_FP });
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
   fs.mkdirSync(path.join(h.dir, 'bots', 'b', 'env'), { recursive: true });
@@ -144,6 +146,25 @@ describe('O8: Re-seed from the stored join', () => {
     await reseedStandby(bot());
     const after = await settled();
     expect(after.fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: 'the safety dump of the copy failed, so nothing was deleted: the copy did not answer' });
+    expect(destructive()).toEqual(['dump']);
+    expect(after.fleetDbReplica?.copyCleared).not.toBe(true);
+  });
+
+  const OPEN = 'a1|a1|16384\n16999|b2';
+  const REFUSED = "the database at main.invalid:15432 is receiving a push, or holds one that did not finish, so it may not hold the bot's whole data. It can be copied once a push finishes there or a dump is restored there; this run copied and deleted nothing";
+  it('NM169 a push runs or broke off in the main: parked before the dump, the copy whole', async () => {
+    docker.mark = OPEN;
+    await reseedStandby(bot());
+    const after = await settled();
+    expect(after.fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: REFUSED });
+    expect(destructive()).toEqual([]);
+    expect(after.fleetDbReplica?.copyCleared).not.toBe(true);
+  });
+  it('NM169 a push into the main that began during the dump of the copy: parked with nothing deleted', async () => {
+    h.onDump = () => { docker.mark = OPEN; };
+    await reseedStandby(bot());
+    const after = await settled();
+    expect(after.fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: REFUSED });
     expect(destructive()).toEqual(['dump']);
     expect(after.fleetDbReplica?.copyCleared).not.toBe(true);
   });

@@ -406,50 +406,69 @@ export interface MainPlace {
   /** The database that is the main, or the ones tied for it; none when nothing at or above the floor accepts writes. */
   mains: SeenDb[];
   fenced: SeenDb | null;
-  /** They accept writes below the floor, or below the main that was found. */
+  /** They accept writes below the floor or below the main that was found, or a push into them runs or broke off. */
   old: SeenDb[];
   /** Copies that hold a generation above this copy's. */
   newer: SeenDb[];
   unread: SeenDb[];
+  /** The receive mark of the one main found did not read. */
+  unsure: boolean;
 }
 
 export const genOf = (s: fleetJoin.ListRead) => ('gen' in s ? s.gen?.generation ?? 0 : 0);
 
+const markOf = (s: fleetJoin.ListRead) => ('receiveMark' in s ? s.receiveMark : false);
+
 /**
  * Where the main is among the databases that answered. The floor is the higher of this copy's own generation and the
- * one read from the main before: a switch and a restore both raise it, so a database below it is an old main.
+ * one read from the main before: a switch and a restore both raise it, so a database below it is an old main. A push
+ * that runs or broke off gives its receiver the pushing machine's generation, so that one is no main at any generation.
  */
 export function placeMain(seen: SeenDb[], own: number, readBefore: number): MainPlace {
   const floor = Math.max(own, readBefore);
   const writable = seen.filter(s => s.kind === 'writable');
-  const top = Math.max(...writable.map(genOf));
-  const mains = writable.filter(s => genOf(s) === top && top >= floor);
+  const counted = writable.filter(s => markOf(s) !== true);
+  const top = Math.max(...counted.map(genOf));
+  const mains = counted.filter(s => genOf(s) === top && top >= floor);
   return {
     mains,
     fenced: seen.find(s => s.kind === 'fenced') ?? null,
     old: writable.filter(s => !mains.includes(s)),
     newer: seen.filter(s => s.kind === 'in-recovery' && genOf(s) > own),
     unread: seen.filter(s => s.kind === 'unread'),
+    unsure: mains.length === 1 && markOf(mains[0]) === null,
   };
 }
 
-export type PeerVerdict = 'none' | 'replaced' | 'tie' | 'unknown';
+/**
+ * Another database that accepts writes, against this one's generation: `receiving` while a push runs or broke off in it,
+ * at any generation, because the generation there is the pushing machine's. A mark that did not read leaves one at or
+ * above this one's unknown.
+ */
+function writableVerdict(own: number, generation: number, receiveMark: boolean | null): 'receiving' | 'below' | 'unknown' | 'tie' | 'replaced' {
+  if (receiveMark === true) return 'receiving';
+  if (generation < own) return 'below';
+  if (receiveMark !== false) return 'unknown';
+  return generation > own ? 'replaced' : 'tie';
+}
+
+export type PeerVerdict = 'none' | 'replaced' | 'tie' | 'receiving' | 'unknown';
 
 export function peerVerdict(own: number, peer: fleetJoin.PeerProbe | null, systemId: string | null): PeerVerdict {
   if (!peer || (peer.kind !== 'writable' && peer.kind !== 'in-recovery')) return 'unknown';
   if (peer.kind === 'in-recovery' || (systemId !== null && peer.systemId !== systemId)) return 'none';
-  const g = peer.gen?.generation ?? 0;
-  return g > own ? 'replaced' : g === own ? 'tie' : 'none';
+  const v = writableVerdict(own, peer.gen?.generation ?? 0, peer.receiveMark);
+  return v === 'below' ? 'none' : v;
 }
 
-export type FormerVerdict = 'replaced' | 'tie' | 'lower' | 'gone' | 'unknown';
+export type FormerVerdict = 'replaced' | 'tie' | 'receiving' | 'lower' | 'gone' | 'unknown';
 
-/** N-d's read of the main this database took over from (D45): `lower` is the reach, `gone` clears the record. */
+/** N-d's read of the main this database took over from (D45): `lower` is the reach, `gone` clears the record, `receiving` does neither. */
 export function formerVerdict(own: number, peer: fleetJoin.PeerProbe | null, systemId: string | null): FormerVerdict {
   if (!peer || (peer.kind !== 'writable' && peer.kind !== 'in-recovery')) return 'unknown';
   if (peer.kind === 'in-recovery' || (systemId !== null && peer.systemId !== systemId)) return 'gone';
-  const g = peer.gen?.generation ?? 0;
-  return g > own ? 'replaced' : g === own ? 'tie' : 'lower';
+  const v = writableVerdict(own, peer.gen?.generation ?? 0, peer.receiveMark);
+  return v === 'below' ? 'lower' : v;
 }
 
 /** The pin, the copy or the tie notice is missing. No field names a missing tie notice: the copy is then 'failed', or without an owner messages channel only the note tells it. */
@@ -1236,7 +1255,7 @@ async function stopPushSteps(inst: InstanceConfig): Promise<string | null> {
 type TargetRead = { verdict: fleetJoin.PeerProbe | null; reason: string; fpError?: string; login?: boolean; skipped?: 'pull' | 'code' };
 
 type PushRead = { login: boolean } & (
-  | { state: 'main'; generation: number; since: string | null }
+  | { state: 'main'; generation: number; since: string | null; receiveMark: boolean | null }
   | { state: 'follows'; generation: number }
   | { state: 'unproven'; generation: number }
   | { state: 'below'; generation: number; receiveMark: boolean | null }
@@ -1246,7 +1265,7 @@ type PushRead = { login: boolean } & (
  * The receiver of a push, read with the join code its record keeps. The receive logins end with the Receive, so this
  * reads as this machine's own login, which the code's join login mints when the receiver does not have it yet. The
  * receiver took over only with the push's generation or a later one and the push's received row: a restore there
- * reaches that generation without the push.
+ * reaches that generation without the push. Its receive mark says whether another push runs or broke off in it since.
  */
 async function readPushReceiver(inst: InstanceConfig, h: FleetDbHandover): Promise<PushRead> {
   const unread = (reason: string, login = false): PushRead => ({ state: 'unread', reason, login });
@@ -1263,7 +1282,7 @@ async function readPushReceiver(inst: InstanceConfig, h: FleetDbHandover): Promi
   }
   if (p.received === false) return { state: 'unproven', generation, login: true };
   if (!p.received) return unread(`it answered with generation ${generation}, but whether this push finished there could not be read`, true);
-  return p.kind === 'writable' ? { state: 'main', generation, since: p.gen?.since ?? null, login: true } : { state: 'follows', generation, login: true };
+  return p.kind === 'writable' ? { state: 'main', generation, since: p.gen?.since ?? null, receiveMark: p.receiveMark, login: true } : { state: 'follows', generation, login: true };
 }
 
 const loginTail = (inst: InstanceConfig, h: FleetDbHandover, r: PushRead): string =>
@@ -1274,6 +1293,9 @@ const FOLLOW_INSTEAD = "decommission this database and add a live copy with that
 /** Why a push that the receiver took is not cancelled, and what to do. */
 function pushTakenText(inst: InstanceConfig, h: FleetDbHandover, r: Extract<PushRead, { state: 'main' | 'follows' }>): string {
   const machine = h.machine || 'another machine';
+  if (r.state === 'main' && r.receiveMark === true) {
+    return `This push finished: ${machine}'s database holds its record, so it can no longer be cancelled. Another push into that database came after it: ${machine} ${fleetJoin.RECEIVING}, so its database is not the main now. To follow the machine that pushed there, ${FOLLOW_INSTEAD}${loginTail(inst, h, r)}`;
+  }
   if (r.state === 'main') {
     return `${machine} took over as the main: it answers as a main with generation ${r.generation}${r.since ? ` (since ${whenText(r.since)})` : ''} and holds the record of this push, which writes generation ${h.generation}. The push can no longer be cancelled. Stop the bot here if it runs, then press Rejoin as a copy: it dumps this database, then replaces it with a copy of ${machine}'s.${loginTail(inst, h, r)}`;
   }
@@ -1286,7 +1308,7 @@ function cancelPushQuestion(inst: InstanceConfig, h: FleetDbHandover, r: Extract
   const lead = `The push to ${machine} did not finish here`;
   const twoMains = 'two machines would each run the bot as the main';
   const read = r.state === 'below'
-    ? `${lead}. ${machine}'s database answers with generation ${r.generation}, below the ${h.generation} this push writes${r.receiveMark ? ', and it still waits for a push or holds one that did not finish' : ''}, so ${machine} has not taken over as the main with this push.`
+    ? `${lead}. ${machine}'s database answers with generation ${r.generation}, below the ${h.generation} this push writes${r.receiveMark ? `, and it ${fleetJoin.RECEIVING}` : ''}, so ${machine} has not taken over as the main with this push.`
     : r.state === 'unproven'
     ? `${lead}. ${machine}'s database answers with generation ${r.generation}, and this push writes ${h.generation}, but it holds no record that this push finished there. A restore on ${machine} or another push into it leaves it so, also after this push finished, so the manager can't confirm whether ${machine} holds this machine's data. Cancel only if the bot will not run on ${machine}: otherwise ${twoMains}.`
     : `${lead}, and the manager can't confirm whether ${machine} took over as the main: it could not read ${machine}'s database (${r.reason}). Cancel only if ${machine}'s manager does not show the database as received: if it does, ${twoMains}.`;
@@ -1625,7 +1647,8 @@ function switchWarning(ask: 'W-PROMOTED' | 'W-UNPLANNED', where: string, reason:
 }
 
 const dbAt = (c: Pick<JoinCode, 'machine' | 'host' | 'port'>) => (c.machine && c.machine !== c.host ? `${c.machine} (${c.host}:${c.port})` : `${c.host}:${c.port}`);
-const oldMainText = (s: SeenDb, above: string) => `${dbAt(s.code)} accepts writes with generation ${genOf(s)}, below ${above}`;
+const oldMainText = (s: SeenDb, above: string) => `${dbAt(s.code)} accepts writes with generation ${genOf(s)}, ${markOf(s) === true ? `but it ${fleetJoin.RECEIVING}` : `below ${above}`}`;
+const PUSHER_KEEPS = 'The machine that pushed keeps its own database until the push finishes: if that machine still runs, keep its database as the main instead of taking over here.';
 
 /** The addresses of the list other than the join code's own, read one after another as this machine's login; this machine's own address is left out. */
 async function searchMain(inst: InstanceConfig, rec: FleetDbReplicaRecord, code: JoinCode, systemId: string, rows: JoinAddress[]): Promise<SeenDb[]> {
@@ -1778,7 +1801,7 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
           oldMain = p.systemId !== facts.facts.systemId ? 'other-system' : p.kind;
           reason = oldMain === 'other-system' ? `another database answers there (system id ${p.systemId})` : p.kind;
           hostGen = oldMain === 'other-system' ? null : p.gen;
-          if (oldMain !== 'other-system') seen.push({ code, kind: p.kind, pem: cert.pem, gen: p.gen, own: true });
+          if (oldMain !== 'other-system') seen.push({ code, kind: p.kind, pem: cert.pem, gen: p.gen, receiveMark: p.receiveMark, own: true });
         } else if (p.kind === 'fenced') {
           oldMain = p.systemId !== facts.facts.systemId ? 'other-system' : 'fenced';
           reason = p.reason;
@@ -1822,18 +1845,21 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
   const verdict = takeoverMode({ inRecovery, handover, gen: copyGen?.generation ?? null, intent, oldMain, slot: rec.slot, restore, confirm: confirm || confirmUnchecked, known, otherDown });
   const unreadList = place.unread.map(s => `${dbAt(s.code)} (${'reason' in s ? s.reason : ''})`);
   // 7: a confirm holds only for the reads its question named.
-  const readKey = seen.filter(s => !s.own).map(s => `${s.code.host}:${s.code.port}=${s.kind}:${genOf(s)}`).sort().join(',') + (replicatedError ? ',replicated-unread' : '');
+  const readKey = seen.filter(s => !s.own).map(s => `${s.code.host}:${s.code.port}=${s.kind}:${genOf(s)}${markOf(s) === true ? ':push' : ''}`).sort().join(',') + (replicatedError ? ',replicated-unread' : '');
   if ('refusal' in verdict) {
     const promoted = !inRecovery;
     const not = promoted ? 'so this copy, which was promoted outside the manager, was not made the main' : 'so this copy was not promoted';
     const also = place.old.length > 0 && main ? ` ${place.old.map(s => oldMainText(s, `the main's ${genOf(main)}`)).join('; ')}.` : '';
     const found = verdict.refusal === 'TK-MAINUP' || verdict.refusal === 'TK-MAINUP-P' || verdict.refusal === 'TK-MAINFENCED' || verdict.refusal === 'TK-MAINFENCED-P';
+    const oldHost = place.old.find(s => s.own);
     const elsewhereText = !found ? null
+      : place.unsure ? `The database at ${dbAt(main!.code)} accepts writes with generation ${genOf(main!)}, but whether it holds a push that did not finish could not be read. The manager can't confirm whether it is the main, ${not}. Press Take over again; if that read keeps failing, stop the bot and the database there in its manager first${NOTHING}`
       : place.mains.length > 1 ? `${place.mains.length} databases accept writes with the same generation ${genOf(main!)}: ${place.mains.map(s => dbAt(s.code)).join(' and ')}. The manager can't confirm which one is the main, ${not}. Choose the one that stays the main in their managers; then Join here with its join code and press Re-seed${NOTHING}`
       : elsewhere ? `The main is at ${dbAt(main!.code)} now: it answers as the main (generation ${genOf(main!)}), ${not}. ${fleetJoin.sameAddress(main!.code, code!) ? 'The join code here names another certificate for that address.' : `The join code here still names ${where}.`}${also}${unreadList.length > 0 ? ` The manager could not read these other addresses of the list: ${unreadList.join('; ')}.` : ''} ${promoted
         ? "Both databases accept writes now. To keep that main, remove this copy, Join with that main's join code and add the copy again, which deletes every change made to it since it was promoted; nothing was changed."
         : `To move the main here, Join with that main's join code, press Re-seed, then hand over from that main's manager (that loses nothing)${NOTHING}`}`
-      : !main && oldMain === 'writable' ? `The database at ${oldMainText(place.old.find(s => s.own)!, above)}, so it is an old main, and ${not.replace(/^so /, '')}: two databases would accept writes. Stop the bot and the database there in its manager, then press Take over again${NOTHING}`
+      : !main && oldMain === 'writable' && markOf(oldHost!) === true ? `The database at ${oldMainText(oldHost!, above)}, so it was not taken for the main, and ${not.replace(/^so /, '')}: two databases would accept writes. ${PUSHER_KEEPS} Otherwise stop the bot and the database there in its manager, then press Take over again${NOTHING}`
+      : !main && oldMain === 'writable' ? `The database at ${oldMainText(oldHost!, above)}, so it is an old main, and ${not.replace(/^so /, '')}: two databases would accept writes. Stop the bot and the database there in its manager, then press Take over again${NOTHING}`
       : fencedAt && !main ? `The database at ${dbAt(fencedAt.code)} answers, but refuses every session except replication (${'reason' in fencedAt ? fencedAt.reason : ''}): a lane on its machine, such as a restore, holds a write fence on it, and it may be the main, ${not}. Let that lane finish there, then press Take over again${NOTHING}`
       : null;
     const movedRead = shownMoved && seen.find(s => !s.own && fleetJoin.sameAddress(s.code, shownMoved));
@@ -1863,7 +1889,7 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
         ? ` This copy holds a hand-over to ${handover.machine} with generation ${handover.generation}, but generation ${known} is known here, so that hand-over was overtaken.`
         : !otherRow ? ` The main was being handed over to ${handover.machine} when this copy last received a change; that machine has no address here, so the manager can't read it; if it took over, taking over here makes two mains.`
         : ` The main was being handed over to ${otherRead ? dbAt(otherRead.code) : handover.machine} when this copy last received a change, and that machine did not answer (${otherRead && 'reason' in otherRead ? otherRead.reason : 'not read'}): if it took over, taking over here makes two mains.`) : '')
-      + place.old.map(s => ` ${oldMainText(s, above)}, so it was not taken for the main. Its bot may still run there: stop the bot and the database there in its manager; no manager stops it after this take-over.`).join('')
+      + place.old.map(s => ` ${oldMainText(s, above)}, so it was not taken for the main. ${markOf(s) === true ? PUSHER_KEEPS :'Its bot may still run there: stop the bot and the database there in its manager; no manager stops it after this take-over.'}`).join('')
       + place.newer.map(s => ` ${dbAt(s.code)} follows another database and holds generation ${genOf(s)}${'gen' in s && s.gen?.machine ? `, written by ${s.gen.machine}` : ''}, above this copy's ${ownGen}: this copy lacks the changes made since a switch or a restore raised it.`).join('')
       + (readBefore > ownGen ? ` This manager read generation ${readBefore} from the main before, above this copy's ${ownGen}: this copy lacks the changes made since a switch or a restore raised it.` : '');
     const body = switchWarning(ask === 'W-PROMOTED' || ('mode' in verdict && verdict.mode === 'promoted') ? 'W-PROMOTED' : 'W-UNPLANNED', movedRead ? dbAt(movedRead.code) : where, movedRead && 'reason' in movedRead ? movedRead.reason : reason, lastAt, verdict.inherit) + note;
@@ -2112,8 +2138,8 @@ interface KeepDb {
   /** How a sentence about a failed read names it. */
   who: string;
   record?: { at: string; generation: number; as: string };
-  /** The generation it answered with; null when it was not read, for the reason in `unread`. */
-  read: { main: boolean; generation: number } | null;
+  /** The generation it answered with and, of one that accepts writes, its receive mark; null when it was not read, for the reason in `unread`. */
+  read: { main: boolean; generation: number; receiveMark: boolean | null } | null;
   unread: string;
 }
 interface SwitchNotice { generation: number; machines: string[]; date: string }
@@ -2177,7 +2203,7 @@ async function keepRead(inst: InstanceConfig): Promise<{ ok: true; facts: KeepFa
     }
     const probe = await probeTarget(inst, d);
     const p = probe.verdict;
-    if (p && (p.kind === 'writable' || p.kind === 'in-recovery')) d.read = { main: p.kind === 'writable', generation: p.gen?.generation ?? 0 };
+    if (p && (p.kind === 'writable' || p.kind === 'in-recovery')) d.read = { main: p.kind === 'writable', generation: p.gen?.generation ?? 0, receiveMark: p.receiveMark };
     else d.unread = peerUnchecked(d.who, probe);
   }
   // The question's own sentence about the push names a receiver that has no record of its own.
@@ -2230,12 +2256,15 @@ function keepPlan(inst: InstanceConfig, facts: KeepFacts): { target: number; que
 
   const at = (d: KeepDb) => `${d.machine} (${d.host}:${d.port})`;
   const recordText = (r: NonNullable<KeepDb['record']>) => `recorded here on ${whenText(r.at)} as ${r.as}, with generation ${r.generation}`;
-  const mains = dbs.filter(d => d.read?.main);
+  const writable = dbs.filter(d => d.read?.main);
+  const mains = writable.filter(d => d.read!.receiveMark === false);
+  const accepts = (d: KeepDb) => `accepts writes with generation ${d.read!.generation}${d.read!.receiveMark === true ? `, but it ${fleetJoin.RECEIVING}, so it is not a main`
+    : d.read!.receiveMark === false ? '' : ", but whether it holds a push that did not finish could not be read, so the manager can't confirm that it is a main"}.`;
   const copies = dbs.filter(d => d.read && !d.read.main && (d.record || d.read.generation > mine));
   const lost = dbs.filter(d => !d.read && d.record);
   const found = [
-    ...[...mains, ...copies].flatMap(d => [
-      `${at(d)} ${d.read!.main ? 'accepts writes' : 'is a live copy'} with generation ${d.read!.generation}.`,
+    ...[...writable, ...copies].flatMap(d => [
+      `${at(d)} ${d.read!.main ? accepts(d) : `is a live copy with generation ${d.read!.generation}.`}`,
       ...(d.record ? [`It was ${recordText(d.record)}.`] : []),
     ]),
     ...lost.map(d => `${at(d)} was ${recordText(d.record!)}, and could not be read now: ${d.unread}.`),
@@ -2265,7 +2294,7 @@ function keepPlan(inst: InstanceConfig, facts: KeepFacts): { target: number; que
     ...(named.length ? [`To go on with ${named.join(' or ')} instead, answer no, make it the main in its own Bot Manager, and rejoin this machine as its copy.`] : []),
   ].join(' ');
 
-  const told = notMoved([...mains, ...copies.filter(d => d.record), ...lost].map(d => d.machine).concat(others));
+  const told = notMoved([...writable.filter(d => d.read!.receiveMark !== true), ...copies.filter(d => d.record), ...lost].map(d => d.machine).concat(others));
   const tail = [
     ...told.flatMap(w => (db.replication
       ? [
@@ -2410,6 +2439,19 @@ function peerStep(inst: InstanceConfig, step: string, state: PeerFailure['state'
   else peerFailures.delete(inst.id);
 }
 
+/** Per bot and step, for the view: the machine in whose database a push runs or broke off. */
+const peersReceiving = new Map<string, Map<string, string>>();
+
+function peerReceiving(inst: InstanceConfig, step: string, machine: string | null): void {
+  const standing = peersReceiving.get(inst.id) ?? new Map<string, string>();
+  const known = standing.has(step);
+  if (machine !== null) standing.set(step, machine);
+  else standing.delete(step);
+  if (standing.size) peersReceiving.set(inst.id, standing);
+  else peersReceiving.delete(inst.id);
+  if (machine !== null && !known) console.log(`[Switch] ${inst.displayName}: ${machine} ${fleetJoin.RECEIVING}, so it is not counted as a main`);
+}
+
 function endPeerPass(inst: InstanceConfig): void {
   const seen = peerPass.get(inst.id);
   peerPass.delete(inst.id);
@@ -2417,6 +2459,7 @@ function endPeerPass(inst: InstanceConfig): void {
 }
 
 function clearPeerSteps(inst: InstanceConfig, keep = new Set<string>()): void {
+  for (const step of [...(peersReceiving.get(inst.id)?.keys() ?? [])]) if (!keep.has(step)) peerReceiving(inst, step, null);
   for (const step of [...(peerFailures.get(inst.id)?.keys() ?? [])]) if (!keep.has(step)) peerStep(inst, step, 'failed', '');
 }
 
@@ -2427,6 +2470,7 @@ function peerUnchecked(who: string, read: Pick<TargetRead, 'verdict' | 'reason' 
   if (read.skipped === 'code') return `${who} was not checked: its join code could not be composed (${read.reason})`;
   if (read.verdict?.kind === 'login-refused') return `${who} refused this machine's login`;
   if (read.verdict?.kind === 'fenced') return `${who} is under a write fence`;
+  if (read.verdict?.kind === 'writable') return `${who} accepts writes with generation ${read.verdict.gen?.generation ?? 0}, and whether it holds a push that did not finish could not be read`;
   return `${who} did not answer`;
 }
 
@@ -2702,8 +2746,8 @@ async function markTie(inst: InstanceConfig, peer: { machine: string; host: stri
   await ownerMessage(inst.id, 'mainConflict', now);
 }
 
-/** N49: the conflict with this peer ends; the login opens again when the state is a settled Running. */
-async function endTie(inst: InstanceConfig, host: string, port: number): Promise<void> {
+/** N49: the conflict with this peer ends, for the reason in `now`; the login opens again when the state is a settled Running. */
+async function endTie(inst: InstanceConfig, host: string, port: number, now = 'no longer accepts writes as a main', so = '; this database is the only main'): Promise<void> {
   const fresh = containerManager.getBot(inst.id) ?? inst;
   const c = fresh.fleetDb?.mainConflict;
   if (!c || c.host !== host || c.port !== port) return;
@@ -2712,12 +2756,18 @@ async function endTie(inst: InstanceConfig, host: string, port: number): Promise
     const db = fresh.fleetDb!;
     const opened = await dbLogin.openBotLogin({ container: db.containerName, user: db.user });
     if (!opened.ok) {
-      console.warn(`[Switch] ${inst.displayName}: ${c.machine} no longer accepts writes as a main, but the bot's database login could not be opened (${opened.error}); the manager tries again every 5 minutes`);
+      console.warn(`[Switch] ${inst.displayName}: ${c.machine} ${now}, but the bot's database login could not be opened (${opened.error}); the manager tries again every 5 minutes`);
       return;
     }
   }
   saveSwitch(inst.id, { mainConflict: null });
-  console.log(`[Switch] ${inst.displayName}: ${c.machine} no longer accepts writes as a main; this database is the only main`);
+  console.log(`[Switch] ${inst.displayName}: ${c.machine} ${now}${so}`);
+}
+
+/** Whether a push may replace this database or replaced it without finishing: its generation can then be the pushing machine's own. */
+function ownPushOpen(botId: string): boolean {
+  const db = containerManager.getBot(botId)?.fleetDb;
+  return !!(db?.receive || db?.pushBroken);
 }
 
 /** N-d: whether another database of this bot took over from this one, or ties with it. */
@@ -2764,15 +2814,17 @@ async function peerChecks(inst: InstanceConfig, t: Target, mine: number, systemI
       const verdict = peerVerdict(mine, probe.verdict, systemId);
       const p = probe.verdict;
       peerStep(inst, `peer:${peer.host}:${peer.port}`, 'failed', verdict === 'unknown' ? peerUnchecked(peer.machine, probe) : '');
+      peerReceiving(inst, `peer:${peer.host}:${peer.port}`, verdict === 'receiving' ? peer.machine : null);
       if (verdict === 'replaced' && p && 'gen' in p) {
         await markReplaced(inst, { machine: peer.machine, host: peer.host, port: peer.port, generation: p.gen?.generation ?? 0, own: mine, since: p.gen?.since ?? null, cert: peer.cert }, now);
         return;
       }
-      if (verdict === 'tie') {
+      if (verdict === 'tie' && !ownPushOpen(inst.id)) {
         await markTie(inst, peer, mine, now);
         return;
       }
       if (verdict === 'none') await endTie(inst, peer.host, peer.port);
+      if (verdict === 'receiving') await endTie(inst, peer.host, peer.port, fleetJoin.RECEIVING, ', so it is not counted as a main');
     }
   }
   await formerCheck(inst, mine, systemId, now);
@@ -2814,13 +2866,18 @@ async function formerCheck(inst: InstanceConfig, mine: number, systemId: string 
   const p = await fleetJoin.peerProbe(inst, decoded.code, cert.pem, 'former');
   const verdict = formerVerdict(mine, p, systemId);
   peerStep(inst, 'former', 'failed', verdict === 'unknown' ? peerUnchecked(who, { verdict: p, reason: '' }) : '');
+  peerReceiving(inst, 'former', verdict === 'receiving' ? fm.machine : null);
   const target = { machine: fm.machine, host: fm.host, port: fm.port, cert: cert.pem };
   if (verdict === 'replaced' && 'gen' in p) {
     await markReplaced(inst, { ...target, generation: p.gen?.generation ?? 0, own: mine, since: p.gen?.since ?? null }, now);
     return;
   }
   if (verdict === 'tie') {
-    await markTie(inst, target, mine, now);
+    if (!ownPushOpen(inst.id)) await markTie(inst, target, mine, now);
+    return;
+  }
+  if (verdict === 'receiving') {
+    await endTie(inst, fm.host, fm.port, fleetJoin.RECEIVING, ', so it is not counted as a main');
     return;
   }
   if (verdict === 'gone') {
@@ -2984,6 +3041,8 @@ export async function rejoinComposed(botId: string, opts: { confirm?: boolean; c
       if (steps) return refusal(`The manager can't confirm that the push to ${machine} stopped (${steps}), ${untouched}; press Rejoin as a copy again`);
       const r = await readPushReceiver(inst, h);
       const tail = loginTail(inst, h, r);
+      if (r.state === 'main' && r.receiveMark === true) return refusal(`${pushTakenText(inst, h, r)} The database here was not touched.`);
+      if (r.state === 'main' && r.receiveMark === null) return refusal(`Whether ${machine}'s database holds another push that did not finish could not be read, so the manager can't confirm that it holds the bot's whole data, ${untouched}; press Rejoin as a copy again.${tail}`);
       if (r.state === 'main') return { success: true, text: '' };
       if (r.state === 'follows') return refusal(pushTakenText(inst, h, r));
       if (r.state === 'below') return refusal(`${machine}'s database answers with generation ${r.generation}, below the ${h.generation} this push writes, so ${machine} has not taken over as the main with this push, ${untouched}.${tail}`);
@@ -3164,6 +3223,7 @@ export function resetSwitchState(): void {
   knownLogins.clear();
   staleMarkLogged.clear();
   peerFailures.clear();
+  peersReceiving.clear();
   peerPass.clear();
   tickRunning = false;
 }
@@ -3275,6 +3335,9 @@ export function switchView(inst: InstanceConfig): SwitchView {
     const keep = keepRefusedNow(inst) ?? `${KEEP} says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running.`;
     lines.push(`Two databases of ${inst.displayName} are mains with the same generation ${c.generation}: this one and ${c.machine} (${c.host}:${c.port}). ${blocked} ${keep} Or rejoin this machine as a copy of ${c.machine}, which replaces this database after a dump of it.${dmClause(c.dm)}`);
     badges.push({ text: 'Two mains', title: lines[lines.length - 1], danger: true });
+  }
+  for (const machine of db ? peersReceiving.get(inst.id)?.values() ?? [] : []) {
+    lines.push(`${machine}'s database ${fleetJoin.RECEIVING}, so the manager does not count it as a main. The Database screen in ${machine}'s manager says which.`);
   }
   const fmError = db?.formerMain?.checkError;
   if (fmError) {

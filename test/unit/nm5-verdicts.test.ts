@@ -79,13 +79,17 @@ describe('takeoverMode against an oracle, exhaustively', () => {
 });
 
 describe('peerVerdict', () => {
-  const peer = (kind: string, gen: number | null, sys = '7001') => (kind === 'writable' || kind === 'in-recovery'
-    ? { kind, systemId: sys, timeline: 2, gen: gen === null ? null : { generation: gen, machine: 'b', since: null } }
+  const peer = (kind: string, gen: number | null, sys = '7001', receiveMark: boolean | null = false) => (kind === 'writable' || kind === 'in-recovery'
+    ? { kind, systemId: sys, timeline: 2, gen: gen === null ? null : { generation: gen, machine: 'b', since: null }, receiveMark }
     : { kind, reason: 'x', systemId: sys }) as any;
   it.each([
     [peer('in-recovery', 9), 'none'], [peer('writable', 9, '8000'), 'none'], [peer('writable', 6), 'replaced'], [peer('writable', 5), 'tie'],
     [peer('writable', 4), 'none'], [peer('writable', null), 'none'], [peer('unreachable', null), 'unknown'], [peer('login-refused', null), 'unknown'],
     [peer('fenced', null), 'unknown'], [null, 'unknown'],
+    // NM169: a push that runs or broke off there makes it no main at any generation; a mark that did not read leaves it unknown from this one's generation on.
+    [peer('writable', 5, '7001', true), 'receiving'], [peer('writable', 5, '7001', null), 'unknown'], [{ ...peer('writable', 5), receiveMark: undefined }, 'unknown'],
+    [peer('writable', 6, '7001', true), 'receiving'], [peer('writable', 6, '7001', null), 'unknown'], [peer('writable', 4, '7001', true), 'receiving'],
+    [peer('writable', 4, '7001', null), 'none'], [peer('writable', 5, '8000', true), 'none'],
   ])('%j -> %s', (p, want) => {
     expect(peerVerdict(5, p, '7001')).toBe(want);
   });
@@ -338,15 +342,15 @@ describe('pushBrokenOf over received x the oid (D42)', () => {
   });
 });
 
-describe('formerVerdict over recovery x system id x generation order (D45)', () => {
-  const peer = (kind: string, gen: number | null, sys = '7001') => (kind === 'writable' || kind === 'in-recovery'
-    ? { kind, systemId: sys, timeline: 2, gen: gen === null ? null : { generation: gen, machine: 'b', since: null } }
+describe('formerVerdict over recovery x system id x generation order x receive mark (D45, NM169)', () => {
+  const peer = (kind: string, gen: number | null, sys = '7001', receiveMark: boolean | null = false) => (kind === 'writable' || kind === 'in-recovery'
+    ? { kind, systemId: sys, timeline: 2, gen: gen === null ? null : { generation: gen, machine: 'b', since: null }, receiveMark }
     : { kind, reason: 'x', systemId: sys }) as any;
   const cases: Array<[string, unknown, string]> = [];
-  for (const kind of ['writable', 'in-recovery']) for (const sys of ['7001', '8000']) for (const gen of [null, 4, 5, 6]) {
+  for (const kind of ['writable', 'in-recovery']) for (const sys of ['7001', '8000']) for (const gen of [null, 4, 5, 6]) for (const mark of [false, true, null]) {
     const g = gen ?? 0;
-    const want = kind === 'in-recovery' || sys !== '7001' ? 'gone' : g > 5 ? 'replaced' : g === 5 ? 'tie' : 'lower';
-    cases.push([`${kind} ${sys} ${gen}`, peer(kind, gen, sys), want]);
+    const want = kind === 'in-recovery' || sys !== '7001' ? 'gone' : mark ? 'receiving' : g < 5 ? 'lower' : mark === null ? 'unknown' : g > 5 ? 'replaced' : 'tie';
+    cases.push([`${kind} ${sys} ${gen}, mark ${mark}`, peer(kind, gen, sys, mark), want]);
   }
   cases.push(['unreachable', peer('unreachable', null), 'unknown'], ['login-refused', peer('login-refused', null), 'unknown'], ['fenced', peer('fenced', null), 'unknown'], ['none', null, 'unknown']);
   it.each(cases)('%s -> %s', (_n, p, want) => {

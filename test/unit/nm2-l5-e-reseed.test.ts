@@ -30,7 +30,7 @@ vi.mock('child_process', async (importOriginal) => {
     child.stderr = new PassThrough();
     child.stdin = new PassThrough();
     child.kill = () => true;
-    setTimeout(() => { child.stdout.end('f\n'); child.stderr.end(''); setTimeout(() => child.emit('close', 0), 2); }, 1);
+    setTimeout(() => { child.stdout.end(args.join(' ').includes('smdb_manager.receive_mark') ? '0\n' : 'f\n'); child.stderr.end(''); setTimeout(() => child.emit('close', 0), 2); }, 1);
     return child;
   };
   return { ...mocked, spawn, default: { ...mocked.default, spawn } };

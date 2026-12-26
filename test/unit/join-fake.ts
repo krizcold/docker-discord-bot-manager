@@ -86,6 +86,8 @@ export const docker = {
   volumeExists: false,
   slotFail: '',
   seedProbe: 'f',
+  /** The main's receive mark and the facts of its database, as their two lines. */
+  mark: '0\n16384|',
   basebackupFail: '',
   wipeFail: '',
   statusProbe: 't|streaming|t|0.5' as string | null,
@@ -105,7 +107,7 @@ export function resetDocker(): void {
     addresses: [], addressFail: '', registerFail: '', unregisterFail: '',
     copy: 'true|streaming|7001|1|0/4000000', copyCert: COPY_PEM, mainCertExec: FIXTURE_PEM,
     imagePresent: true, pullFail: '', running: 'true', volumeExists: false,
-    slotFail: '', seedProbe: 'f', basebackupFail: '', wipeFail: '', statusProbe: 't|streaming|t|0.5',
+    slotFail: '', seedProbe: 'f', mark: '0\n16384|', basebackupFail: '', wipeFail: '', statusProbe: 't|streaming|t|0.5',
     mint: { out: 'created', fail: '' }, calls: [], spawns: [], hang: [],
   });
 }
@@ -155,12 +157,21 @@ function spawnAnswer(args: string[], stdin = ''): Answer {
     docker.events.push('mint');
     return { ...(docker.mint.fail ? fail(docker.mint.fail) : ok(`${docker.mint.out}\n`)), event: 'mint' };
   }
+  if (args[0] === 'run' && text.includes('-fleet-refresh-probe')) {
+    const m = docker.main;
+    return m.fail ? fail(m.fail) : ok(`${m.systemId}|${m.timeline}|${m.lsn}|\n${m.inRecovery}\n${docker.mark}\n0||\n`);
+  }
   if (args[0] === 'run' && text.includes('IDENTIFY_SYSTEM') && args.includes('sh')) {
     docker.events.push('main-probe');
     const m = docker.main;
     if (m.fail) return { ...fail(m.fail), event: 'main-probe' };
     return { ...ok(`${m.systemId}|${m.timeline}|${m.lsn}|\n${m.inRecovery}|${m.slot}\n`), event: 'main-probe' };
   }
+  if (args[0] === 'run' && text.includes('smdb_manager.receive_mark')) {
+    docker.events.push('mark-read');
+    return ok(`${docker.mark.split('\n')[0]}\n`);
+  }
+  if (args[0] === 'run' && text.includes('smdb_manager.received')) return ok(`${docker.mark.split('\n')[1]}\n`);
   if (args[0] === 'run' && text.includes('FROM smdb_manager.addresses a')) {
     docker.events.push('address-read');
     return docker.addressFail ? fail(docker.addressFail) : ok(`${JSON.stringify(docker.addresses)}\n`);

@@ -36,14 +36,16 @@ vi.mock('child_process', async (importOriginal) => {
 
 import * as fs from 'fs';
 import { peerProbe, runPrimaryClient } from '../../src/instance/fleetJoin';
-import { GEN_READ_SQL } from '../../src/instance/switchSql';
+import { GEN_READ_SQL, PUSH_FACTS_SQL, RECEIVE_MARK_LINE_SQL } from '../../src/instance/switchSql';
 import { FIXTURE_PEM, fakeJoin } from './join-fake';
 
 const inst = { id: 'a', sanitizedName: 'a', displayName: 'A', fleetLogin: { password: 'Own-Machine-Secret-01' } } as any;
 const GEN = '4|copy.example|2026-10-30T09:00:00Z';
 const SCRIPT = 'psql -X "$1&replication=true" -Atc IDENTIFY_SYSTEM || exit 2; psql -X "$1" -v ON_ERROR_STOP=1 -Atc "SELECT pg_catalog.pg_is_in_recovery()::text" || exit 3; '
-  + 'psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$2" 2>/tmp/gen.err || { if grep -q "does not exist" /tmp/gen.err; then echo "0||"; else cat /tmp/gen.err >&2; exit 4; fi; }; '
-  + 'psql -X "$3" -v ON_ERROR_STOP=1 -Atc "$4" 2>/tmp/mark.err || { if grep -q smdb_manager /tmp/mark.err; then echo 0; else echo unread; fi; }';
+  + 'psql -X "$3" -v ON_ERROR_STOP=1 -Atc "$4" 2>/tmp/mark.err || { if grep -q smdb_manager /tmp/mark.err; then echo 0; else echo unread; fi; }; '
+  + 'psql -X "$1" -v ON_ERROR_STOP=1 -At -c "$5" -c "$2" 2>/tmp/gen.err || { if grep -q "does not exist" /tmp/gen.err; then echo "0||"; else cat /tmp/gen.err >&2; exit 4; fi; }';
+const MARK = 'a1|a1,b2|16384';
+const OPEN = '16999|';
 const UNREAD = { kind: 'unreachable', reason: 'the database gave an answer the manager does not read' };
 const HBA = 'psql: error: FATAL:  pg_hba.conf rejects connection for host "10.0.0.2", user "replicator"';
 const PWFAIL = 'psql: error: FATAL:  password authentication failed for user "replicator"';
@@ -63,7 +65,7 @@ describe('runPrimaryClient when docker cannot start', () => {
 
 describe('peerProbe argv', () => {
   it('the default name, the certificate mount, the sh entrypoint and the script', async () => {
-    answer(`7001|2|0/5\nfalse\n${GEN}\n1\n`);
+    answer(`7001|2|0/5\nfalse\n${MARK}\n${OPEN}\n${GEN}\n`);
     await probe();
     const a = sp.args;
     expect(a.slice(0, 7)).toEqual(['run', '--rm', '--name', 'a-fleet-peer-probe', '-e', 'PGPASSWORD', '-v']);
@@ -73,56 +75,63 @@ describe('peerProbe argv', () => {
     expect(a[12]).toBe(SCRIPT);
     expect(a[13]).toBe('sh');
     expect(a[15]).toBe(GEN_READ_SQL);
+    expect(a.slice(17)).toEqual([RECEIVE_MARK_LINE_SQL, PUSH_FACTS_SQL]);
     expect(sp.rms).toContainEqual(['rm', '-f', 'a-fleet-peer-probe']);
   });
 });
 
 describe('peerProbe reads an answer that ran to the end', () => {
   it('a blank line between the answers is skipped', async () => {
-    answer(`7001|2|0/5\n\nfalse\n${GEN}\n1\n`);
+    answer(`7001|2|0/5\n\nfalse\n${MARK}\n${OPEN}\n\n${GEN}\n`);
     expect(await probe()).toMatchObject({ kind: 'writable', systemId: '7001', timeline: 2, receiveMark: true });
   });
   it('CRLF line ends are read', async () => {
-    answer(`7001|2|0/5\r\nfalse\r\n${GEN}\r\n1\r\n`);
-    expect(await probe()).toMatchObject({ kind: 'writable', systemId: '7001', timeline: 2, gen: { generation: 4 } });
+    answer(`7001|2|0/5\r\nfalse\r\n${MARK}\r\n${OPEN}\r\n${GEN}\r\n`);
+    expect(await probe()).toMatchObject({ kind: 'writable', systemId: '7001', timeline: 2, gen: { generation: 4 }, receiveMark: true });
   });
   it('in recovery', async () => {
-    answer(`7001|2|0/5\ntrue\n${GEN}\n0\n`);
+    answer(`7001|2|0/5\ntrue\n0\n${OPEN}\n${GEN}\n`);
     expect(await probe()).toMatchObject({ kind: 'in-recovery', systemId: '7001', receiveMark: false });
   });
   it('a two-digit timeline', async () => {
-    answer(`7001|12|0/5\nfalse\n${GEN}\n1\n`);
+    answer(`7001|12|0/5\nfalse\n0\n${OPEN}\n${GEN}\n`);
     expect(await probe()).toMatchObject({ kind: 'writable', timeline: 12 });
   });
   it.each(['abc|2|0/5', '7001|x|0/5', 'a7001|2|0/5', '7001a|2|0/5', '7001|a2|0/5', '7001|2a|0/5'])('a first line %j is not read', async first => {
-    answer(`${first}\nfalse\n${GEN}\n1\n`);
+    answer(`${first}\nfalse\n0\n${OPEN}\n${GEN}\n`);
     expect(await probe()).toEqual(UNREAD);
   });
   it('a recovery answer other than true or false is not read', async () => {
-    answer(`7001|2|0/5\nmaybe\n${GEN}\n1\n`);
+    answer(`7001|2|0/5\nmaybe\n0\n${OPEN}\n${GEN}\n`);
     expect(await probe()).toEqual(UNREAD);
   });
-  it.each([['1a', null], ['a1', null], ['12', true]] as const)('the mark line %j -> receiveMark %s', async (line, want) => {
-    answer(`7001|2|0/5\nfalse\n${GEN}\n${line}\n`);
+  it.each([['1', null], ['a1', null], ['unread', null], [MARK, true]] as const)('the mark line %j -> receiveMark %s', async (line, want) => {
+    answer(`7001|2|0/5\nfalse\n${line}\n${OPEN}\n${GEN}\n`);
     expect(await probe()).toMatchObject({ kind: 'writable', receiveMark: want });
+  });
+  it.each([['16384|', false], ['16384|c3', false], ['16999|c3', true], ['16999|c3,b2', false], ['x', null]] as const)('NM169 the facts line %j beside a mark -> receiveMark %s', async (line, want) => {
+    answer(`7001|2|0/5\nfalse\n${MARK}\n${line}\n${GEN}\n`);
+    expect(await probe()).toMatchObject({ kind: 'writable', gen: { generation: 4 }, receiveMark: want });
+  });
+  it('a database without the generation table', async () => {
+    answer(`7001|2|0/5\nfalse\n0\n${OPEN}\n0||\n`);
+    expect(await probe()).toMatchObject({ kind: 'writable', gen: null, receiveMark: false });
   });
 });
 
 describe('NM45: peerProbe with a push id', () => {
-  const pushProbe = () => peerProbe(inst, fakeJoin(), FIXTURE_PEM, 'peer', 'p1');
-  it('reads the received row after the generation, as this machine login on the bot database', async () => {
-    answer(`7001|2|0/5\nfalse\n${GEN}\n1\n1\n`);
+  const pushProbe = () => peerProbe(inst, fakeJoin(), FIXTURE_PEM, 'peer', 'c3');
+  it('reads the received row beside the mark of another push, with the same script', async () => {
+    answer(`7001|2|0/5\nfalse\n${MARK}\n16999|c3\n${GEN}\n`);
     expect(await pushProbe()).toMatchObject({ kind: 'writable', receiveMark: true, received: true });
-    const a = sp.args;
-    expect(a[12]).toBe(`${SCRIPT}; psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$5" 2>/tmp/received.err || { if grep -q "relation .* does not exist" /tmp/received.err; then echo 0; else echo unread; fi; }`);
-    expect(a[a.length - 1]).toBe("SELECT pg_catalog.count(*) FROM smdb_manager.received WHERE push_id = 'p1'");
+    expect(sp.args[12]).toBe(SCRIPT);
   });
-  it.each([['0', false], ['unread', null], ['', null]] as const)('the line %j -> received %s', async (line, want) => {
-    answer(`7001|2|0/5\nfalse\n${GEN}\n0\n${line}\n`);
-    expect(await pushProbe()).toMatchObject({ kind: 'writable', received: want });
+  it.each([['16999|', false], ['16999|c4', false], ['16999|c4,c3', true], ['unread', null]] as const)('the facts line %j -> received %s', async (line, want) => {
+    answer(`7001|2|0/5\nfalse\n0\n${line}\n${GEN}\n`);
+    expect(await pushProbe()).toMatchObject({ kind: 'writable', receiveMark: false, received: want });
   });
-  it('without a push id nothing is read or answered', async () => {
-    answer(`7001|2|0/5\nfalse\n${GEN}\n0\n1\n`);
+  it('without a push id nothing is answered', async () => {
+    answer(`7001|2|0/5\nfalse\n0\n16999|c3\n${GEN}\n`);
     expect(await probe()).not.toHaveProperty('received');
   });
 });

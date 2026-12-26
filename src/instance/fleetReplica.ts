@@ -26,7 +26,7 @@ import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
 import { keepFound, keptPair, newPair, PAIR_READ_SCRIPT, seedPair } from './serverCert';
-import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, JOIN_LOGIN, joinOwed, parseGenRow, pushReceivedSql } from './switchSql';
+import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, JOIN_LOGIN, joinOwed, missingTable, parseGenRow, parsePushFacts, PUSH_FACTS_SQL, pushOpenOf, pushReceivedSql, RECEIVE_MARK_LINE_SQL } from './switchSql';
 import { findAppCapabilities, CompanionDbSpec } from '../config/appCapabilities';
 import { capabilityRefusal } from './appHookClient';
 import { probeErrorTail, urlPassword, verifierAccepts } from '../config/secretText';
@@ -36,7 +36,7 @@ import { hasHostParam, readDatabaseUrl } from '../config/databaseUrl';
 import { alertStep, dmOutcomeText, ownerMessageKey, stampOf, utcText } from './backupFiles';
 import {
   AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, sameAddress, sendAddresses, inRecoveryText, machineNameOf,
-  mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PEER_RECOVERY_SQL, PrimaryLogin, probeFailureText, readCopyFacts, registerOwnCopy, runPrimaryClient, seedDsnFor,
+  mainCertificate, mainProbe, MintAnswer, NO_OWN_LOGIN, ownProbeFailureText, PEER_RECOVERY_SQL, PrimaryLogin, probeFailureText, readCopyFacts, RECEIVING, registerOwnCopy, runPrimaryClient, seedDsnFor,
   storedJoin, currentMainCode, movedMain, writeEnvList, joinFleet,
 } from './fleetJoin';
 import { notifyOwner, withOutcome, type OwnerMessageOutcome } from './backupCheck';
@@ -630,6 +630,8 @@ interface SeedRunContext {
   /** A stale-primary re-seed: the join code the rebuilt copy joins once it runs, and the restore notice its retire removed. */
   joinText?: string;
   noticeFile?: string;
+  /** This machine's login to the source, once the source answered it. */
+  login?: PrimaryLogin;
 }
 
 interface StartOptions {
@@ -697,6 +699,7 @@ function startProvisioning(
       // Ahead of the preflight, which is where every lane destroys: a refusal
       // here has changed nothing and stays retryable.
       const { certPem, login } = await assertSeedableSource(instance, intake, auto);
+      ctx.login = login;
       // The probe can take a minute, and the preflight past it destroys; a cancel
       // filed while it ran is honoured here, with everything still in place.
       throwIfCancelled(instance.id);
@@ -908,7 +911,7 @@ export function provisionFleetReplica(
 
   // The op lock keeps start/rebuild/delete away from the minutes-long seed
   // (and vice versa: the busy check above refuses while one of those runs).
-  const started = startProvisioning(instance, record, validated.intake, 'provision', { confirmVolume });
+  const started = startProvisioning(instance, record, validated.intake, 'provision', { confirmVolume, preflight: ctx => assertNoOpenPush(instance, ctx) });
   if (!started.success) return started;
   return { success: true, started: true };
 }
@@ -1853,14 +1856,14 @@ function clearRejoinError(botId: string): void {
  * copy of it (the same system id) on a later timeline. A different cluster or a lower timeline is refused, and so is
  * an identity that could not be read on either side. Null when the two match. The receiver of this machine's push is
  * another cluster: its code must name this bot's database and role, and it must answer as a main at or above the push's
- * generation that holds the push's received row.
+ * generation that holds the push's received row. Either is refused while a push runs or broke off in it.
  */
 async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNullable<InstanceConfig['fleetDb']>, dsn: ParsedDsn, appUser: string): Promise<string | null> {
   const push = fleetDb.handover;
   if (push?.mode === 'push' && push.host?.toLowerCase() === dsn.host.toLowerCase() && push.port === dsn.port) {
     if (dsn.db !== fleetDb.db || appUser !== fleetDb.user) return `the join code names the database ${dsn.db} and the role ${appUser}, and this bot's are ${fleetDb.db} and ${fleetDb.user}`;
     if (push.generation === undefined || !push.pushId) return "the record of the push holds no generation or no push id, so the manager can't confirm that it finished there";
-    return pushReceiverRefusal(instance, dsn, push.generation, push.pushId);
+    return await pushReceiverRefusal(instance, dsn, push.generation, push.pushId) ?? openPushRefusal(instance, dsn);
   }
   const local = await new Promise<{ ok: boolean; out: string }>(resolve => {
     execFileGuarded('docker', dbLogin.clusterPsql(fleetDb.containerName, 'SELECT (SELECT system_identifier FROM pg_control_system()), (SELECT timeline_id FROM pg_control_checkpoint())').args,
@@ -1885,7 +1888,7 @@ async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNulla
   if (Number(primaryTl) < Number(localTl)) {
     return `the pasted primary is on timeline ${primaryTl}, below this database's timeline ${localTl}: this copy was promoted after the two parted and may hold the newer writes`;
   }
-  return null;
+  return openPushRefusal(instance, dsn);
 }
 
 async function pushReceiverRefusal(instance: InstanceConfig, dsn: ParsedDsn, target: number, pushId: string): Promise<string | null> {
@@ -1903,6 +1906,36 @@ async function pushReceiverRefusal(instance: InstanceConfig, dsn: ParsedDsn, tar
   const generation = gen?.generation ?? 0;
   if (generation < target) return `the database this machine pushed to holds generation ${generation}, below the ${target} the push writes, so it did not take over as the main`;
   return Number(count) > 0 ? null : `the database this machine pushed to holds generation ${generation}, but no record that the push finished there, so the manager can't confirm that it holds this machine's data`;
+}
+
+/**
+ * Why a database must not be copied over this machine's: a push runs or broke off in it (pushOpenOf), or that could not
+ * be read. Null otherwise. The mark is read on `postgres` first, the bot's database only beside a mark.
+ */
+async function openPushRefusal(instance: InstanceConfig, dsn: ParsedDsn): Promise<string | null> {
+  const ask = async (db: string, sql: string) => {
+    const probeName = primaryProbeContainerName(instance);
+    await dockerRmForce(probeName);
+    return runPrimaryClient(probeName, dsn, [`${hostCertPathFor(instance.id)}:/primary-ca.crt:ro`], 'psql',
+      ['-X', seedDsnFor({ ...dsn, db }), '-v', 'ON_ERROR_STOP=1', '-Atc', sql], PROBE_TIMEOUT_MS);
+  };
+  const mark = await ask('postgres', RECEIVE_MARK_LINE_SQL);
+  // No table, or a schema no Receive opened to other logins: no Receive ever wrote a mark there.
+  if (!mark.ok && !mark.timedOut && (missingTable(mark.stderr) || /permission denied for schema smdb_manager/.test(mark.stderr))) return null;
+  const none = mark.ok && pushOpenOf(mark.stdout, undefined) === false;
+  const last = !mark.ok || none ? mark : await ask(dsn.db, PUSH_FACTS_SQL);
+  const open = none ? false : mark.ok && last.ok ? pushOpenOf(mark.stdout, parsePushFacts(last.stdout)) : null;
+  if (open === null) {
+    const reason = (last.timedOut ? 'no answer' : keptLines(last.stderr)[0] || (last.ok ? 'its answer is not one the manager reads' : 'no answer')).split(dsn.password).join('***');
+    return `whether the database at ${dsn.host}:${dsn.port} holds a push that did not finish could not be read (${reason}), so the manager can't confirm that it holds the bot's whole data`;
+  }
+  return open ? `the database at ${dsn.host}:${dsn.port} ${RECEIVING}, so it may not hold the bot's whole data. It can be copied once a push finishes there or a dump is restored there` : null;
+}
+
+/** Before a first live copy or a re-seed of one deletes or copies anything: no push runs or broke off in the source. */
+async function assertNoOpenPush(instance: InstanceConfig, ctx: SeedRunContext): Promise<void> {
+  const refused = await openPushRefusal(instance, ctx.login!);
+  if (refused) throw new Error(`${refused}; this run copied and deleted nothing`);
 }
 
 // A re-seed or a decommission run again takes a fence over and deletes the database; it never lifts the fence.
@@ -2636,12 +2669,15 @@ function reseedPreflight(instance: InstanceConfig, rec: FleetDbReplicaRecord, re
       console.log(`[FleetCopy] ${instance.displayName}: the copy no longer needs a rebuild`);
       throw new SeedSuperseded('the copy no longer needs a rebuild');
     }
+    await assertNoOpenPush(instance, ctx);
     if (fresh.copyCleared !== true) {
       const dump = await fleetBackup.dumpCopyForRebuild(containerManager.getBot(instance.id) ?? instance, 'pre-rebuild-');
       if (!dump.success) throw new Error(`the safety dump of the copy failed, so nothing was deleted: ${dump.error}`);
       ctx.safetyDump = dump.file;
       saveSafetyDump(instance.id, dump.file, !!recheck);
       await keepServedPair(instance.id, rec.publicHost, { container: rec.containerName }, storedJoin(instance)?.fp);
+      // The dump can take minutes, and a push into the source can begin meanwhile.
+      await assertNoOpenPush(instance, ctx);
     }
     throwIfCancelled(instance.id);
     ctx.serviceOut = true;

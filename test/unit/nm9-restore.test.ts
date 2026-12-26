@@ -149,7 +149,7 @@ const REGISTRY = path.join(tmp.dir, 'instances.json');
 const DIR = path.join(tmp.dir, 'backups', 'a', 'fleet-postgres');
 const FLOOR = path.join(DIR, 'claim-floor.json');
 const primary = { containerName: 'bot-a-postgres', user: 'app', db: 'app', volume: 'bot-a-pgdata' };
-const BROKEN = { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump' };
+const BROKEN = { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump', generation: 1 };
 
 function writeRegistry(extraA: Record<string, unknown> = MAINTAINED): void {
   fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {

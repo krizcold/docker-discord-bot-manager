@@ -46,7 +46,7 @@ vi.mock('child_process', async (importOriginal) => {
     const probe = args.includes('SELECT pg_is_in_recovery()');
     const failSeed = h.failBasebackup && args.includes('pg_basebackup');
     setTimeout(() => {
-      child.stdout.end(probe && h.probeOk ? 'f\n' : '');
+      child.stdout.end(probe && h.probeOk ? 'f\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end(probe && !h.probeOk ? 'psql: error: connection refused (fake)\n' : '');
       setTimeout(() => child.emit('close', (probe && !h.probeOk) || failSeed ? 2 : 0), 1);
     }, 1);

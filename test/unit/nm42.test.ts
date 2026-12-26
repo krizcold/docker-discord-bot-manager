@@ -260,7 +260,7 @@ describe('NM42 row 3: the copy that took over reads the old main as higher', () 
     h.sidecar['a-pg'] = false;
     expect((await runAgain('a', true)).success).toBe(true);
     h.peer = (host: string) => (host === COPY.primaryHost
-      ? { kind: 'writable', systemId: '7001', timeline: 2, gen: { ...fake.dbs['a-pg'].generation! } }
+      ? { kind: 'writable', systemId: '7001', timeline: 2, gen: { ...fake.dbs['a-pg'].generation! }, receiveMark: false }
       : { kind: 'unreachable', reason: 'connection refused' }) as any;
     h.events.length = 0;
   }

@@ -176,7 +176,7 @@ describe('the pure verdicts', () => {
     expect((heldVerdict({ state: 'stopped' } as any, false, 'push') as { ask: string }).ask).toBe('The bot was stopped without confirming that it saved what it held. Whatever it had not saved was lost at that stop, not by this push, which loses nothing more. Push anyway?');
   });
   it('peerVerdict and formerVerdict without a system id compare generations', () => {
-    const p = { kind: 'writable', systemId: '7001', timeline: 1, gen: { generation: 5, machine: 'm', since: null } } as any;
+    const p = { kind: 'writable', systemId: '7001', timeline: 1, gen: { generation: 5, machine: 'm', since: null }, receiveMark: false } as any;
     expect(peerVerdict(3, p, null)).toBe('replaced');
     expect(formerVerdict(3, p, null)).toBe('replaced');
   });

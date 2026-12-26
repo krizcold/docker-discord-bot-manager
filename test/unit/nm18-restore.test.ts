@@ -488,8 +488,8 @@ const ROWS: Row[] = [
   },
   { id: 'Q27 the lift ends lifted after a difference', setup: () => { claimDb.restoredCounts = DIFFER; }, check: r => doubtful(r, CT) },
   {
-    id: 'Q27 a push mark stays after a difference', setup: () => { writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, pushBroken: { at: '2026-11-12T09:00:00.000Z', safetyDump: 'pre-receive-x.dump' } } }); claimDb.restoredCounts = DIFFER; },
-    check: r => { doubtful(r, CT); expect(registryA().fleetDb.pushBroken).toEqual({ at: '2026-11-12T09:00:00.000Z', safetyDump: 'pre-receive-x.dump' }); expect(claimDb.genEvents).not.toContain('mark-clear'); },
+    id: 'Q27 a push mark stays after a difference', setup: () => { writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, pushBroken: { at: '2026-11-12T09:00:00.000Z', safetyDump: 'pre-receive-x.dump', generation: 1 } } }); claimDb.restoredCounts = DIFFER; },
+    check: r => { doubtful(r, CT); expect(registryA().fleetDb.pushBroken).toEqual({ at: '2026-11-12T09:00:00.000Z', safetyDump: 'pre-receive-x.dump', generation: 1 }); expect(claimDb.genEvents).not.toContain('mark-clear'); },
   },
   {
     id: 'Q29 the registry refuses the N-COUNTS write', setup: () => { claimDb.restoredCounts = DIFFER; claimDb.onCount = () => { pg.events.push('count'); pg.saveFails = true; }; },

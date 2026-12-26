@@ -39,7 +39,7 @@ vi.mock('child_process', async (importOriginal) => {
 
 import { runGuarded } from '../../src/instance/fleetSwitch';
 import { peerProbe, runPrimaryClient } from '../../src/instance/fleetJoin';
-import { RECEIVE_MARK_COUNT_SQL } from '../../src/instance/switchSql';
+import { GEN_READ_SQL, PUSH_FACTS_SQL, RECEIVE_MARK_LINE_SQL } from '../../src/instance/switchSql';
 import { FIXTURE_PEM, fakeJoin } from './join-fake';
 
 const uncaught: unknown[] = [];
@@ -63,20 +63,22 @@ describe('runGuarded and runPrimaryClient under the fork faults', () => {
   });
 });
 
-describe('peerProbe reads the receive mark count on the target\'s postgres database (D64)', () => {
+describe('peerProbe reads the receive mark on the target\'s postgres database (D64), before the facts of the bot\'s database', () => {
   const inst = { id: 'a', sanitizedName: 'a', displayName: 'A', fleetLogin: { password: 'Own-Machine-Secret-01' } } as any;
   it.each([
-    ['1', true], ['0', false], ['unread', null], ['', null],
-  ] as const)('the fourth line %j -> receiveMark %s', async (line, want) => {
+    ['a1|a1|16384', true], ['a1|a1|16999', false], ['0', false], ['unread', null],
+  ] as const)('the third line %j -> receiveMark %s', async (line, want) => {
     sp.mode = 'answer';
     sp.code = 0;
-    sp.stdout = `7001|2|0/5000000\nfalse\n4|copy.example|2026-10-30T09:00:00Z\n${line}\n`;
+    sp.stdout = `7001|2|0/5000000\nfalse\n${line}\n16999|\n4|copy.example|2026-10-30T09:00:00Z\n`;
     const p = await peerProbe(inst, fakeJoin({ host: 'copy.example', port: 5434, db: 'app' }), FIXTURE_PEM);
     expect(p).toMatchObject({ kind: 'writable', systemId: '7001', receiveMark: want });
     const tail = sp.args.slice(sp.args.indexOf('-c') + 1);
     expect(tail[0]).toContain('2>/tmp/mark.err || { if grep -q smdb_manager /tmp/mark.err; then echo 0; else echo unread; fi; }');
     expect(tail[2]).toMatch(/\/app\?/);
     expect(tail[4]).toMatch(/@copy\.example:5434\/postgres\?sslmode=verify-full/);
-    expect(tail[5]).toBe(RECEIVE_MARK_COUNT_SQL);
+    expect([tail[3], ...tail.slice(5)]).toEqual([GEN_READ_SQL, RECEIVE_MARK_LINE_SQL, PUSH_FACTS_SQL]);
+    // The mark first, then the finished pushes and the generation in one session on the bot's database.
+    expect(tail[0].indexOf('"$3"')).toBeLessThan(tail[0].indexOf('psql -X "$1" -v ON_ERROR_STOP=1 -At -c "$5" -c "$2"'));
   });
 });

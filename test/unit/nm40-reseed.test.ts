@@ -81,7 +81,7 @@ vi.mock('child_process', async (importOriginal) => {
     const identify = args.includes('IDENTIFY_SYSTEM');
     if (identify) pg.events.push('identify');
     setTimeout(() => {
-      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? `${pg.primary}\n` : '');
+      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? `${pg.primary}\n` : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end('');
       setTimeout(() => child.emit('close', 0), 5);
     }, 5);

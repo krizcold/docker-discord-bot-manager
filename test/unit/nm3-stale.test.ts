@@ -113,7 +113,7 @@ vi.mock('child_process', async (importOriginal) => {
         setTimeout(() => child.emit('close', 2), 5);
         return;
       }
-      child.stdout.end(mint ? `${tmp.mint}\n` : isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? '7001|3|0/3000000|\n' : '');
+      child.stdout.end(mint ? `${tmp.mint}\n` : isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? '7001|3|0/3000000|\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end('');
       setTimeout(() => child.emit('close', 0), 5);
     }, 5);

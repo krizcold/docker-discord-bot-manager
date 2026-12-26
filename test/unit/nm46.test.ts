@@ -273,7 +273,7 @@ beforeEach(() => {
   resetMaintenanceState();
   releaseFleetBackupBusy(ID);
   certSource.fetch = fixtureCert;
-  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, onState: null, modeFail: '', leftVolume: '', onPeer: null, copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0'] });
+  Object.assign(h, { app: false, upFail: '', onWrite: null, onEvent: null, onState: null, modeFail: '', leftVolume: '', onPeer: null, copyMute: false, realStart: false, peerLines: ['7001|2|0/5000000|', 'false', '0', '16384|', '2|yundera|2026-12-01T02:05:00Z'] });
   for (const list of [h.starts, h.execs, h.sync, h.snapshots, h.ups]) list.length = 0;
   Object.assign(COPY_WAIT, { ms: 30, pauseMs: 5 });
   Object.assign(MAINTENANCE_TIMING, { hookWaitMs: 20, hookWaitPauseMs: 1, hookWaitTryMs: 10, sessionPauseMs: 0 });
@@ -361,7 +361,7 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
     h.leftVolume = 'a-fleet-postgres-replica-data';
     await switchTick(Date.now());
     expect(rawReg().fleetDb.handover.rejoinError).toContain('needs your confirmation first');
-    h.peerLines = ['7001|2|0/5000000|', 'false', '1|yundera|2026-12-01T02:05:00Z', '0'];
+    h.peerLines = ['7001|2|0/5000000|', 'false', '0', '16384|', '1|yundera|2026-12-01T02:05:00Z'];
     let yes: unknown;
     h.onPeer = async () => { h.onPeer = null; yes = await rejoinComposed(ID, { confirmVolume: h.leftVolume }); };
     h.snapshots.length = 0;
@@ -377,8 +377,8 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
 
   it('NM84 and NM85: after a push the automatic try meets a question; the yes to Rejoin as a copy starts the rebuild, and the record owes nothing more', async () => {
     const at = Date.now();
-    writeState(main({}, { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code: fakeJoinCode(), pushId: 'p1', generation: 2, at: 'x', rejoinOwed: true, rejoinTriedAt: at } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
-    h.peerLines = ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0', '1'];
+    writeState(main({}, { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code: fakeJoinCode(), pushId: 'b1', generation: 2, at: 'x', rejoinOwed: true, rejoinTriedAt: at } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    h.peerLines = ['7001|2|0/5000000|', 'false', '0', '16384|b1', '2|yundera|2026-12-01T02:05:00Z'];
     h.leftVolume = 'a-fleet-postgres-replica-data';
     await switchTick(at + 30 * 60_000);
     expect(containerManager.isBotBusy(ID)).toBeNull();
@@ -396,15 +396,15 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
     expect(bot().fleetDbReplica?.volume).toBe(asked.confirmVolume);
     expect(docker.events).toContain('wipe');
     const last = h.snapshots.map(s => JSON.parse(s.reg).instances[ID]).filter(i => i.fleetDb).pop().fleetDb.handover;
-    expect(last).toMatchObject({ mode: 'push', phase: 'done', pushId: 'p1' });
+    expect(last).toMatchObject({ mode: 'push', phase: 'done', pushId: 'b1' });
     expect(last).not.toHaveProperty('rejoinError');
     expect(last).not.toHaveProperty('rejoinOwed');
   });
 
   it('the rejoin of a push', async () => {
     const code = fakeJoinCode();
-    writeState(main({}, { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code, pushId: 'p1', generation: 2, at: 'x' } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
-    h.peerLines = ['7001|2|0/5000000|', 'false', '2|yundera|2026-12-01T02:05:00Z', '0', '1'];
+    writeState(main({}, { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code, pushId: 'b1', generation: 2, at: 'x' } }), { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: OLD_URL, OTHER: 'kept' });
+    h.peerLines = ['7001|2|0/5000000|', 'false', '0', '16384|b1', '2|yundera|2026-12-01T02:05:00Z'];
     expect(await rejoinComposed(ID)).toEqual({ success: true, started: true });
     await settled();
     expectJoined();

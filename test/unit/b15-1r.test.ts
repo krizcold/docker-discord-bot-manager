@@ -104,7 +104,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (args.some(a => a.includes(`${REPLICA_VOL}:`)) && args.some(a => a.includes('rm -rf'))) h.events.push('wipe');
     const identify = args.includes('IDENTIFY_SYSTEM');
     setTimeout(() => {
-      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? '7001|3|0/3000000|\n' : '');
+      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? '7001|3|0/3000000|\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end('');
       setTimeout(() => child.emit('close', 0), 5);
     }, 5);

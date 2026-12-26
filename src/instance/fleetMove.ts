@@ -25,7 +25,7 @@ import {
 } from './switchSql';
 import {
   clusterSql, DbStop, ensureMainGeneration, finishUnconnectedHandover, finishWaitingHandover, handedOverNoAddress, handoverNoAddress, LaneOutcome, mainAdmission, metaSql, noticeRefusal, ownGeneration,
-  noBotRefusal, provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, saveRejoinFailure, sentence, setReceiveStep, startHere, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
+  noBotRefusal, provenMaintenance, PushStep, pushStepContainer, readGeneration, runGuarded, runLane, saveRejoinFailure, sentence, setReceiveStep, startHere, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
 } from './fleetSwitch';
 import { FleetDbReceive, InstanceConfig, JoinAddress } from '../types';
 
@@ -244,7 +244,7 @@ async function finishReceive(inst: InstanceConfig, r: FleetDbReceive, line: stri
 
 const STOP_FAIL = (error: string) => refusal(`The receive login could not be removed (${error}); try again.`, 500);
 const NOT_MARKED = (error: string) => refusal(`The receive login was removed, but receiving could not be marked stopped (${error}); try again.`, 500);
-const brokenMark = (r: FleetDbReceive, at: string) => ({ at, safetyDump: r.safetyDump, ...(r.copies ? { copies: r.copies } : {}) });
+const brokenMark = (r: FleetDbReceive, at: string) => ({ at, safetyDump: r.safetyDump, ...(r.copies ? { copies: r.copies } : {}), ...(r.generation === undefined ? {} : { generation: r.generation }) });
 
 /** This machine's copy rows whose slots exist, written back after a push (D49); empty when they cannot be read. */
 async function ownCopies(inst: InstanceConfig): Promise<JoinAddress[]> {
@@ -419,6 +419,7 @@ async function receiveAdmitted(botId: string, inst: InstanceConfig, flow: { prov
   let safetyDump = prior?.safetyDump ?? '';
   let dbOid = prior?.dbOid ?? '';
   let copies = prior?.copies ?? [];
+  let generation = prior ? prior.generation : broken?.generation;
   if (!prior) {
     if (broken) {
       safetyDump = broken.safetyDump;
@@ -439,6 +440,12 @@ async function receiveAdmitted(botId: string, inst: InstanceConfig, flow: { prov
       return refusal(`The manager could not read this database's identity before receiving (${error}), so it could not tell later whether a push replaced it; the dump ${safetyDump} was kept and nothing else was changed`, 500);
     }
     dbOid = oid.stdout.trim();
+    if (!broken) {
+      // The row alone, without the restore record's floor: it is what the pushing machine compares with its own.
+      const own = await readGeneration(t, db.db);
+      if (!own.ok) return refusal(`The manager could not read this database's generation before receiving (${own.error}), so a restore after a push that did not finish could not go back to it; the dump ${safetyDump} was kept and nothing else was changed`, 500);
+      generation = own.row?.generation ?? 0;
+    }
     copies = broken?.copies ?? await ownCopies(inst);
   }
   const join = await getJoinCode(containerManager.getBot(botId) ?? inst, { forReceive: true });
@@ -452,7 +459,7 @@ async function receiveAdmitted(botId: string, inst: InstanceConfig, flow: { prov
   const expiresAt = new Date(Date.now() + MOVE_TIMING.receiveForMs).toISOString();
   const pushId = crypto.randomBytes(12).toString('hex');
   const priorIds = prior ? [...(prior.priorIds ?? []), prior.pushId] : [];
-  const marked = saveSwitch(botId, { receive: { startedAt: prior?.startedAt ?? startedAt, expiresAt, safetyDump, pushId, priorIds, dbOid, copies } });
+  const marked = saveSwitch(botId, { receive: { startedAt: prior?.startedAt ?? startedAt, expiresAt, safetyDump, pushId, priorIds, dbOid, copies, ...(generation === undefined ? {} : { generation }) } });
   if (marked) return refusal(`Receiving could not be recorded (${marked}); the dump ${safetyDump} was kept; receiving was not started`, 500);
   const backTail = (back: string | null) => (back ? ` The manager could not put the earlier record back (${back}); a push made with the earlier code is still recognised.` : '');
   const unrecTail = (back: string) => `. The manager could not clear its record of receiving (${back}); press Stop receiving.`;

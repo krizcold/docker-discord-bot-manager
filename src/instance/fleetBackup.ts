@@ -37,7 +37,7 @@ import { addressTableSql } from './fleetReplication';
 import { parseAddressRows, readCopyCert, validAddress } from './fleetJoin';
 import {
   ADDRESS_DDL_SQL, COPY_GROUP, copiesInsertSql, copyGroupEnsureSql, cutAddressesSql, GENERATION_SCHEMA_SQL, GEN_READ_SQL, MetaParse, MetaRowsReader, OWN_COPIES_READ_SQL, GenRow, generationAfterRestore, generationBefore, handoverNoAddress, machineNameOf, missingTable, moveModeText, noAddressRestoreRefusal, parseGenRow, parseRestoreStateBefore, restoreStateBackSql,
-  raiseSql, recordedMoves, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET,
+  raiseSql, recordedMoves, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreFloorLowerSql, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET,
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import * as maintenance from './maintenance';
@@ -185,8 +185,8 @@ function carriedStuckText(entry: StuckEntry): string {
 
 type RestoreNotice = FleetRestoreNotice;
 type AsWas = FleetRestoreNotice['asWas'];
-type NoticeExtra = Pick<FleetRestoreNotice, 'asWas' | 'beforeDrop' | 'ends' | 'aside'>;
-const extraOf = (extra: NoticeExtra): NoticeExtra => ({ ...(extra.asWas ? { asWas: extra.asWas } : {}), ...(extra.beforeDrop ? { beforeDrop: true as const } : {}), ...(extra.ends ? { ends: extra.ends } : {}), ...(extra.aside ? { aside: true as const } : {}) });
+type NoticeExtra = Pick<FleetRestoreNotice, 'asWas' | 'beforeDrop' | 'ends' | 'aside' | 'pushUndone'>;
+const extraOf = (extra: NoticeExtra): NoticeExtra => ({ ...(extra.asWas ? { asWas: extra.asWas } : {}), ...(extra.beforeDrop ? { beforeDrop: true as const } : {}), ...(extra.ends ? { ends: extra.ends } : {}), ...(extra.aside ? { aside: true as const } : {}), ...(extra.pushUndone === undefined ? {} : { pushUndone: extra.pushUndone }) });
 
 /** Whether a set under Kept data still holds this database volume. */
 export const volumeKept = (inst: InstanceConfig | null | undefined, volume: string): boolean => !!inst?.keptSets?.some(s => s.db?.volume === volume);
@@ -226,8 +226,28 @@ export function dismissFleetRestoreError(botId: string): boolean {
   return true;
 }
 
+/**
+ * The operator's Dismiss: refused as dismissShownRestoreNotice refuses. A notice that offers to keep data restored over a
+ * push that did not finish ends that push first, as a clean end of the restore does; when that fails the notice stays.
+ */
+export async function dismissRestoreNotice(botId: string, at: string): Promise<{ dismissed: boolean; error?: string }> {
+  const undone = restoreNotice(botId)?.pushUndone;
+  if (undone === undefined || !containerManager.getBot(botId)?.fleetDb?.pushBroken) return dismissShownRestoreNotice(botId, at);
+  const refused = dismissRefusal(botId, at);
+  if (refused) return refused;
+  return containerManager.withExternalBotOp(botId, 'dismiss-notice', async () => {
+    const error = await endPushBroken(botId, undone);
+    if (error) return { dismissed: false, error: `The notice was kept, because the record of the push that did not finish could not be ended (${error}), and Running stays refused while it stands; start the database if it is stopped, then dismiss the notice again` };
+    return { dismissed: dismissFleetRestoreError(botId) };
+  });
+}
+
 /** Refused while an operation holds the bot; clears only the notice written at `at` (any notice that has no time). */
 export function dismissShownRestoreNotice(botId: string, at: string): { dismissed: boolean; error?: string } {
+  return dismissRefusal(botId, at) ?? { dismissed: dismissFleetRestoreError(botId) };
+}
+
+function dismissRefusal(botId: string, at: string): { dismissed: false; error?: string } | null {
   const op = containerManager.isBotBusy(botId);
   if (op === 'restore') return { dismissed: false, error: 'A restore of this bot is running; dismiss its notice when it ends' };
   if (op) return { dismissed: false, error: `Operation '${op}' is running on this bot; dismiss the restore notice when it ends` };
@@ -235,7 +255,7 @@ export function dismissShownRestoreNotice(botId: string, at: string): { dismisse
   if (!notice) return { dismissed: false };
   if (notice.at && notice.at !== at) return { dismissed: false, error: 'A newer restore notice replaced the one shown, so it was kept; read it, then dismiss it again' };
   if (notice.aside) return { dismissed: false, error: "This notice stays until a dump is restored, because the new database holds none of the bot's data: restore a dump" + orPutBack(containerManager.getBot(botId)) };
-  return { dismissed: dismissFleetRestoreError(botId) };
+  return null;
 }
 
 /** Drops a notice the registry could not save, for a bot whose database record is gone. */
@@ -1585,9 +1605,11 @@ async function dumpDatabase(instance: InstanceConfig, target: DumpTarget, fileNa
   const disk = diskRefusal(instance.id, family, dir);
   if (disk) return { success: false, error: disk };
   const label = backupCheck.familyText(instance, family);
+  const main = containerManager.getBot(instance.id)?.fleetDb;
+  const unfinishedPush = main?.containerName === target.containerName && !!(main.receive || main.pushBroken);
   const runStart = Date.now();
   for (let attempt = 1; ; attempt++) {
-    const last = await dumpOnce(target, dir, fileName, { family, kind, at, label });
+    const last = await dumpOnce(target, dir, fileName, { family, kind, at, label, unfinishedPush });
     if (!last.success) dbLogin.noteLoginFault(target.containerName);
     if (last.success || !last.conflict) return last;
     if (attempt >= CONFLICT_ATTEMPTS) {
@@ -1605,7 +1627,7 @@ async function dumpDatabase(instance: InstanceConfig, target: DumpTarget, fileNa
  * counts it sees; pg_dump then dumps that same snapshot, so the counts describe the dump. The dump and its counts
  * file go through synced temp files and renames, the counts file first; the holder commits once the dump is written.
  */
-function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { family: BackupFamily; kind: DumpKind; at: number; label: string }): Promise<DumpResult> {
+function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { family: BackupFamily; kind: DumpKind; at: number; label: string; unfinishedPush: boolean }): Promise<DumpResult> {
   const finalPath = path.join(dir, fileName);
   const tmpPath = `${finalPath}.tmp`;
   const metaPath = `${finalPath}.json`;
@@ -1663,7 +1685,7 @@ ${dumpErr}`);
       const rows = Object.values(snap.counts).reduce((a, b) => a + b, 0);
       const meta: DumpMeta = {
         file: fileName, takenAt: about.at, family: about.family, kind: about.kind, inRecovery: snap.inRecovery, dataAt: snap.dataAt,
-        dbBytes: snap.dbBytes, tables: Object.keys(snap.counts).length, rows, counts: snap.counts,
+        dbBytes: snap.dbBytes, tables: Object.keys(snap.counts).length, rows, counts: snap.counts, ...(about.unfinishedPush ? { unfinishedPush: true as const } : {}),
       };
       try {
         await flushPath(tmpPath, 'r+');
@@ -2883,6 +2905,9 @@ function readRestoreMeta(botId: string, file: string, lane = false): { ok: true;
   if (checked.meta.file !== file) {
     return { ok: false, error: `The counts file ${file}.json names the dump ${checked.meta.file}, so it does not describe this dump and the restore was refused (nothing was changed); ${other}` };
   }
+  if (checked.meta.unfinishedPush) {
+    return { ok: false, error: `The dump ${file} was taken while this database waited for a push or held one that did not finish, so the manager can't confirm that it holds the bot's whole data and the restore was refused (nothing was changed); ${other}` };
+  }
   return { ok: true, meta: checked.meta };
 }
 
@@ -2958,14 +2983,27 @@ export async function restoreUnderLane(botId: string, file: string, op: string):
   };
 }
 
+/** The lane restore's clear of an unfinished push. True when no pushBroken stands afterwards. */
+export const clearPushBrokenMark = async (botId: string): Promise<boolean> => await endPushBroken(botId) === null;
+
 /**
- * The lane restore's clear of an unfinished push: pushBroken and a stored run-again target in one save, then the
- * receive mark. True when no pushBroken stands afterwards.
+ * An unfinished push ended by a restore: with `undone`, the generation a restore wrote when it undid the push, the
+ * restore record's floor is lowered to it first, because it can hold the pushing machine's; then pushBroken and a stored
+ * run-again target go in one save, then the receive mark. The error while pushBroken still stands, null once it is gone.
  */
-export async function clearPushBrokenMark(botId: string): Promise<boolean> {
-  const db = containerManager.getBot(botId)?.fleetDb;
-  if (!db?.pushBroken) return true;
-  const name = containerManager.getBot(botId)?.displayName || botId;
+async function endPushBroken(botId: string, undone?: number): Promise<string | null> {
+  const inst = containerManager.getBot(botId);
+  const db = inst?.fleetDb;
+  if (!inst || !db?.pushBroken) return null;
+  const name = inst.displayName || botId;
+  if (undone !== undefined) {
+    const lowered = await clusterCall(db, restoreFloorLowerSql(undone, machineNameOf(inst)), true);
+    if (!lowered.ok) {
+      const error = `the generation kept with the restore record could not be lowered to ${undone}: ${scrubbed(botId, lastLine(lowered.stderr))}`;
+      console.error(`[Switch] ${name}: the restore finished, but the push that did not finish stays recorded (${error})`);
+      return error;
+    }
+  }
   const h = db.handover;
   let handover: FleetDbHandover | undefined;
   if (h && h.runAgainGeneration !== undefined) {
@@ -2975,12 +3013,13 @@ export async function clearPushBrokenMark(botId: string): Promise<boolean> {
   try {
     containerManager.updateInstanceFleetDbSwitch(botId, { pushBroken: null, ...(handover ? { handover } : {}) });
   } catch (err) {
-    console.error(`[Switch] ${name}: the restore finished, but the mark of an unfinished push could not be cleared (${err instanceof Error ? err.message : String(err)})`);
-    return false;
+    const error = err instanceof Error ? err.message : String(err);
+    console.error(`[Switch] ${name}: the restore finished, but the mark of an unfinished push could not be cleared (${error})`);
+    return error;
   }
   const gone = await clusterCall(db, receiveMarkClearSql(null));
   if (!gone.ok) console.error(`[Switch] ${name}: the restore finished, but the mark that tells this database's copies a push did not finish could not be removed (${scrubbed(botId, lastLine(gone.stderr))}); the switch check removes it within a minute`);
-  return true;
+  return null;
 }
 
 async function runFleetRestore(botId: string, file: string, lane: string | null = null, choices: RestoreChoices = {}): Promise<RestoreResult> {
@@ -3016,6 +3055,9 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
 
   const admission = restoreAdmissionRefusal(instance, lane !== null);
   if (admission) return { success: false, error: `${admission} (nothing was changed)`, steps };
+  if (lane === null && restoreKindOf(file) === 'ordinary' && fleetDb.pushBroken && fleetDb.pushBroken.generation === undefined) {
+    return { success: false, error: "A push into this database did not finish, and the generation this database had before it is not on record, so the manager can't confirm that a restore leaves this machine below the one that kept the main; press Receive a main again so that machine can push again (nothing was changed)", steps };
+  }
 
   const floorRead = readClaimFloor(botId);
   if (!floorRead.ok) {
@@ -3177,7 +3219,7 @@ async function restoreLocked(
       const prior = priorUnsaved ?? priorNotice;
       if (prior && prior.doubt !== false) {
         const earlier = noticeText(botId, prior).replace(UNSAVED_MARK, '').replace(/\.$/, '');
-        keepNotice(botId, prior.file, restoreLiftNotice(`${earlier}. Then a restore of ${file} was refused before the database was dropped`, cleared, layersHeld, fleetDb.volume, false, true, undefined, laneFile), true, { asWas: prior.asWas, beforeDrop: prior.beforeDrop, aside: prior.aside });
+        keepNotice(botId, prior.file, restoreLiftNotice(`${earlier}. Then a restore of ${file} was refused before the database was dropped`, cleared, layersHeld, fleetDb.volume, false, true, undefined, laneFile), true, { asWas: prior.asWas, beforeDrop: prior.beforeDrop, aside: prior.aside, pushUndone: prior.pushUndone });
       } else {
         const unchanged = cleared === 'gone' ? '' : ', so its data is unchanged';
         keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} was refused before the database was dropped${unchanged}`, cleared, layersHeld, fleetDb.volume, false, false, undefined, laneFile), cleared === 'gone', cleared === 'gone' ? knownAsWas() : { beforeDrop: true });
@@ -3462,7 +3504,10 @@ async function restoreLocked(
     // D21: an unfinished push's own pre-receive- dump without claim numbers is this database before any claim was drawn.
     const receiveUndo = shape === 'none' && pushBroken?.safetyDump === file;
     let floor: number | null = receiveUndo ? null : floorRead.claim;
-    let liveGen: GenRow | null = null;
+    // The row in the database is the pushing machine's: the generation from before the push is written back, and the restore record keeps the pushed one, so Run the main here again and a moved- dump go above both.
+    const beforePush = !isLane && restoreKindOf(file) === 'ordinary' ? pushBroken?.generation ?? null : null;
+    const rowBeforePush: GenRow | null = !isLane && pushBroken?.generation ? { generation: pushBroken.generation, machine: machineNameOf(instance), since: null } : null;
+    let liveGen = rowBeforePush;
     let ownCopies: JoinAddress[] = [];
     if (exists.stdout.trim() !== '0') {
       // A3: settings the bot's role made on its database, and grants it revoked, would stop the dump and the restore.
@@ -3498,7 +3543,7 @@ async function restoreLocked(
       if (row === undefined) {
         return await refuse("Could not read the database's generation before the restore, so the restore was refused", scrubbed(botId, gen.ok ? `it answered '${gen.stdout.trim()}'` : lastLine(gen.stderr)));
       }
-      liveGen = row;
+      liveGen = generationBefore(row, rowBeforePush);
       // D49: a moved- restore replaces the address rows; this machine's own copies are written back after it.
       if (restoreKindOf(file) === 'moved') {
         const copies = await metaCall(fleetDb, OWN_COPIES_READ_SQL);
@@ -3527,7 +3572,7 @@ async function restoreLocked(
     if (keptFloor === undefined) {
       return await refuse("The database's generation could not be kept before the drop, so the restore was refused", scrubbed(botId, kept.ok ? `it answered '${kept.stdout.trim().split('\n').pop()}'` : lastLine(kept.stderr)));
     }
-    const genBefore = generationBefore(liveGen, keptFloor);
+    const genBefore = beforePush === null ? generationBefore(liveGen, keptFloor) : rowBeforePush;
     const recordBefore = parseRestoreStateBefore(kept.stdout);
     recordToPutBack = { before: recordBefore };
     if (!standing && recordBefore?.pending && unclearedRecords.get(botId) !== recordBefore.file) earlierRestore = { file: recordBefore.file, asWas: undefined };
@@ -3732,8 +3777,8 @@ async function restoreLocked(
       }
     }
 
-    // The generation: raised above both the row before the drop and the restored row.
-    const genWrite = await writeRestoredGeneration(instance, fleetDb, file, genBefore, ownCopies, cert);
+    // The generation: raised above both the row before the drop and the restored row, or the one from before an unfinished push.
+    const genWrite = await writeRestoredGeneration(instance, fleetDb, file, genBefore, beforePush, ownCopies, cert);
     if (!genWrite.ok) {
       const reason = scrubbed(botId, `the generation row could not be written back (${genWrite.error})${countsSuffix}`);
       setRestoreError(botId, file, reason, `Bots may take another database of this bot for the main while this one shows the dump's older generation, so the write fence stays on (${back})`, asWas(), isLane);
@@ -3775,6 +3820,9 @@ async function restoreLocked(
       ? `the pre-restore dump ${steps.preRestoreDump} holds the database as it was`
       : 'no pre-restore dump was taken, because the database was missing');
     let noticeWarning = '';
+    let pushWarning = '';
+    // The lifts whose notice offers a dismissal that keeps the restored data.
+    const pushUndone = pushBroken && !isLane && (lift === 'lifted' || lift === 'stripped' || lift === 'held') ? { pushUndone: genWrite.generation } : {};
     let pushCleared = true;
     const stillBroken = `The push is still recorded as not finished, so the next press of Run the main here again restores ${file} again (${doubtBack})`;
     if (doubtful && lift === 'lifted') {
@@ -3788,10 +3836,10 @@ async function restoreLocked(
         // A8, A12: the next press asks only once the notice that gates it is in the registry.
         pushCleared = saved && await clearPushBrokenMark(botId);
       } else {
-        keepNotice(botId, file, `Restore of ${file} ran, but ${countsText}. The bot's login stays blocked, so the bot writes nothing${stoppedClause}. Running is refused until you restore a dump again (${doubtBack}) or dismiss this notice to keep the restored data`, true, { asWas: asWas() });
+        keepNotice(botId, file, `Restore of ${file} ran, but ${countsText}. The bot's login stays blocked, so the bot writes nothing${stoppedClause}. Running is refused until you restore a dump again (${doubtBack}) or dismiss this notice to keep the restored data`, true, { asWas: asWas(), ...pushUndone });
       }
     } else if (doubtful) {
-      keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} ran (${countsText})`, lift, layersHeld, fleetDb.volume, true, false, doubtBack, laneFile), true, { asWas: asWas() });
+      keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} ran (${countsText})`, lift, layersHeld, fleetDb.volume, true, false, doubtBack, laneFile), true, { asWas: asWas(), ...pushUndone });
     } else if (lift === 'lifted') {
       unsavedRestoreErrors.delete(botId);
       let cleared = true;
@@ -3801,6 +3849,10 @@ async function restoreLocked(
         cleared = false;
         console.error(`[FleetBackup] Could not clear the restore notice for ${botId}: ${err}`);
         noticeWarning = '; the notice that this restore had not finished could not be cleared (dismiss it on the Database screen)';
+        if (pushUndone.pushUndone !== undefined) {
+          const saved = keepNotice(botId, file, `Restore of ${file} finished, but its notice could not be cleared, so the push that did not finish is still recorded and Running is refused. Dismiss this notice to keep the restored data and end the record of that push`, false, pushUndone);
+          noticeWarning = `; the notice of this restore could not be cleared, so the push that did not finish is still recorded and Running stays refused: dismiss the notice on the Database screen, which keeps the restored data and ends the record of that push${saved ? '' : `. The notice is not saved: once the manager restarts, a dismissal no longer ends that record, so restore ${file} again then`}`;
+        }
       }
       if (cleared) {
         const done = await clusterCall(fleetDb, RESTORE_STATE_CLEAR);
@@ -3809,10 +3861,11 @@ async function restoreLocked(
           unclearedRecords.set(botId, file);
           console.error(`[FleetBackup] Could not mark the restore of ${file} finished for ${botId}'s copies (${scrubbed(botId, lastLine(done.stderr))}); the switch check marks it within a minute`);
         }
-        await clearPushBrokenMark(botId);
+        const left = await endPushBroken(botId, beforePush === null ? undefined : genWrite.generation);
+        if (left && !isLane) pushWarning = `; the push that did not finish stays recorded (${left}), so Running stays refused: restore ${file} again`;
       }
     } else {
-      keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} ran`, lift, layersHeld, fleetDb.volume, true, false, undefined, laneFile), lift === 'gone', lift === 'gone' ? { asWas: asWas() } : {});
+      keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} ran`, lift, layersHeld, fleetDb.volume, true, false, undefined, laneFile), lift === 'gone', lift === 'gone' ? { asWas: asWas() } : pushUndone);
     }
 
     if (doubtful) {
@@ -3845,7 +3898,7 @@ async function restoreLocked(
     const startWarning = unstarted.length > 0 ? `; these instances were stopped and could not be restarted: ${unstarted.join(', ')} (start them by hand)` : '';
 
     if (lift !== 'lifted') return { success: false, error: `${lift === 'gone' ? 'The restore ran' : 'Restored'}, but ${restoreLiftClause(lift, layersHeld, fleetDb.volume, true, retryLift)} (see manager logs)${startWarning}`, steps, ...liftSaysAgain(lift) };
-    const warning = `${earlierRestore ? `; ${doubtBack}` : ''}${noticeWarning}${startWarning}`;
+    const warning = `${earlierRestore ? `; ${doubtBack}` : ''}${noticeWarning}${pushWarning}${startWarning}`;
     return { success: true, ...(warning ? { warning: warning.slice(2) } : {}), steps };
   } finally {
     // The leftover-lift attempt must finish before the busy gate opens, or a
@@ -3862,8 +3915,10 @@ async function restoreLocked(
  * had before the drop and the restored row, with this machine's name. An ordinary backup owes no switch notice, which
  * is recorded before the raise; a backup made for a move also cuts the address rows to this machine's own. With
  * replication, every kind writes this machine's own address row with cert, read before the fence (Q2, P1).
+ * `beforePush` is the generation this database had before a push that did not finish: a dump at or below it is written at that
+ * generation and not one above, because the machine that kept the main can hold the very next one.
  */
-async function writeRestoredGeneration(instance: InstanceConfig, fleetDb: RestoreFleetDb, file: string, before: GenRow | null, ownCopies: JoinAddress[], cert: string | null): Promise<{ ok: true; generation: number } | { ok: false; error: string }> {
+async function writeRestoredGeneration(instance: InstanceConfig, fleetDb: RestoreFleetDb, file: string, before: GenRow | null, beforePush: number | null, ownCopies: JoinAddress[], cert: string | null): Promise<{ ok: true; generation: number } | { ok: false; error: string }> {
   const kind = restoreKindOf(file);
   const repl = instance.fleetDb?.replication;
   if (repl && !cert) return { ok: false, error: "this database's certificate could not be read for its address row" };
@@ -3871,7 +3926,8 @@ async function writeRestoredGeneration(instance: InstanceConfig, fleetDb: Restor
   const restored = read.ok ? parseGenRow(read.stdout) : missingTable(read.stderr) ? null : undefined;
   if (restored === undefined) return { ok: false, error: read.ok ? `the restored row read back as '${read.stdout.trim()}'` : lastLine(read.stderr) };
   const machine = machineNameOf(instance);
-  const target = generationAfterRestore(before, restored, machine, new Date().toISOString());
+  const raised = generationAfterRestore(before, restored, machine, new Date().toISOString());
+  const target = beforePush !== null && (restored?.generation ?? 0) <= beforePush ? { ...raised, generation: Math.max(beforePush, 1) } : raised;
   // Decision 7: the raise rewrites the save order with the record's id at the new generation, reason 'restore'.
   const orderId = maintenance.declaresSaveOrder(instance) ? (instance.maintenance?.fleet?.orderId ?? maintenance.newOrderId()) : null;
   const own = `${repl && cert ? addressTableSql(repl.publicHost, repl.hostPort, cert, machine) : ''}${orderId ? restoreOrderSql({ user: fleetDb.user, orderId, message: instance.maintenance?.message ?? '' }) : ''}`;

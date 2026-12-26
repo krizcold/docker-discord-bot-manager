@@ -486,6 +486,8 @@ describe('NM52 the counts file read from a dump file', () => {
     expect(meta).toEqual({ file: FILE, takenAt: AT, family: 'main', kind: 'other', inRecovery: false, dataAt: null, dbBytes: 0, tables: 2, rows: 3, counts: CLAIM_COUNTS, readFromFile: true });
     expect(validateDumpMeta(JSON.parse(JSON.stringify(meta)))).toEqual({ ok: true, meta });
     expect(validateDumpMeta({ ...meta, readFromFile: 'yes' })).toEqual({ ok: false, error: 'the counts file has a mark that is not true' });
+    expect(validateDumpMeta({ ...meta, unfinishedPush: true })).toMatchObject({ ok: true, meta: { unfinishedPush: true } });
+    expect(validateDumpMeta({ ...meta, unfinishedPush: 'yes' })).toEqual({ ok: false, error: 'the counts file has a mark that is not true' });
   });
 
   it('M2 the difference names the counts it compared with', () => {

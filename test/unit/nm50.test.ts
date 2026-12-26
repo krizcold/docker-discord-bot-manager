@@ -237,7 +237,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (isDump) st.log.push(`dump:${st.live.readOnly && st.live.hba ? 'fenced' : 'OPEN'}`);
     const code = isDump && st.dumpFails ? 1 : 0;
     setTimeout(() => {
-      child.stdout.end(isDump && !st.dumpFails ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.includes('IDENTIFY_SYSTEM') ? '7001|3|0/3000000|\n' : '');
+      child.stdout.end(isDump && !st.dumpFails ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.includes('IDENTIFY_SYSTEM') ? '7001|3|0/3000000|\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end(code ? 'pg_dump: error: connection lost' : '');
       setTimeout(() => child.emit('close', code), 5);
     }, 5);

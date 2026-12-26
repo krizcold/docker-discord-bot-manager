@@ -59,12 +59,13 @@ vi.mock('child_process', async (importOriginal) => {
     const to = /postgresql:\/\/[^@]+@([^/]+)\//.exec(text)?.[1] ?? '';
     if (text.includes('-fleet-refresh-probe')) {
       h.runs.push(`peer ${to}`);
-      const p = h.peers[to] ?? { fail: 'psql: error: connection refused' };
+      const p = h.peers[to] ?? (to === 'main.invalid:15432' ? ['7001|1|0/5000000|', `${jf.docker.main.inRecovery}`, '0', '16384|', '0||'] : { fail: 'psql: error: connection refused' });
       return 'fail' in p ? client(2, '', p.fail) : client(0, `${p.join('\n')}\n`, '');
     }
-    if (text.includes('-fleet-switch-probe')) return client(0, '7001|2|0/5000000|\nfalse\n2|yundera|2026-12-01T02:05:00Z\n0\n1\n', '');
+    if (text.includes('-fleet-switch-probe')) return client(0, '7001|2|0/5000000|\nfalse\n0\n16384|b1\n2|yundera|2026-12-01T02:05:00Z\n', '');
     if (text.includes('-fleet-replica-seed-probe')) {
       if (text.includes('IDENTIFY_SYSTEM')) return client(0, '7001|2|0/5000000|\n', '');
+      if (text.includes('smdb_manager.receive_mark')) return client(0, '0\n', '');
       if (text.includes('smdb_manager.received')) return client(0, 'false\n2|yundera|2026-12-01T02:05:00Z\n1\n', '');
     }
     if (text.includes('FROM smdb_manager.addresses a')) {
@@ -280,7 +281,7 @@ describe('F1: each lane keeps the pair', () => {
     ['a code pasted into Rejoin', () => pasted(), {}],
     ['Rejoin of the recorded hand-over', () => rejoinComposed(ID), {}],
     ['the automatic rejoin of a hand-over', async () => { await switchTick(Date.now()); return { success: true, started: true }; }, {}],
-    ['the rejoin of a push', () => rejoinComposed(ID), { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code: fakeJoinCode(CODE), pushId: 'p1', generation: 2, at: 'x' } }],
+    ['the rejoin of a push', () => rejoinComposed(ID), { handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'main.invalid', port: 15432, code: fakeJoinCode(CODE), pushId: 'b1', generation: 2, at: 'x' } }],
   ])('an old main rebuilt as a copy by %s', async (_n, run, db) => {
     const pair = selfSigned(COPY_HOST);
     put(MAIN_VOL, pair);
@@ -581,8 +582,12 @@ const DPAIR = selfSigned('d.invalid');
 const cRow = { ...C, slot: null, cert: CPAIR.cert.trim(), machine: 'yundera' };
 const cCopyRow = { ...cRow, slot: 'fleet_standby_c' };
 const dRow = { host: 'd.invalid', port: 15436, slot: 'fleet_standby_d', cert: DPAIR.cert.trim(), machine: 'dee' };
-const writable = (gen: number, systemId = '7001') => [`${systemId}|2|0/5000000|`, 'false', gen ? `${gen}|yundera|2026-12-01T20:30:00Z` : '0||', '0'];
-const recovery = (gen: number) => ['7001|2|0/5000000|', 'true', gen ? `${gen}|yundera|2026-12-01T20:30:00Z` : '0||', '0'];
+/** A client's lines: the identity, the recovery flag, the receive mark, the bot's database with its finished pushes, the generation. */
+const lines = (gen: number, mark = '0', facts = '16384|', systemId = '7001', rec = 'false') => [`${systemId}|2|0/5000000|`, rec, mark, facts, gen ? `${gen}|yundera|2026-12-01T20:30:00Z` : '0||'];
+const writable = (gen: number, systemId = '7001') => lines(gen, '0', '16384|', systemId);
+const recovery = (gen: number) => lines(gen, '0', '16384|', '7001', 'true');
+/** A database at `gen` with a receive mark over another one: a push into it runs or broke off, finished, or the mark does not read; `waits`: the mark is over this one. */
+const marked = (gen: number, mark: 'open' | 'done' | 'waits' | 'unread') => lines(gen, mark === 'unread' ? mark : 'a1|a1|16384', { open: '16999|b2', done: '16999|b2,a1', waits: '16384|b2', unread: '16999|' }[mark]);
 const certs: Record<string, ServerPair | null> = {};
 const HOUR_AGO = Date.now() - 3600_000;
 /** A member that read a list naming these rows more than an hour ago. */
@@ -616,7 +621,7 @@ describe('F2: the address list is read where the main moved', () => {
   it("the code's host is still the main: read there alone, as before", async () => {
     h.lists['main.invalid:15432'] = { rows: [dRow], gen: '2|contabo|2026-12-01T06:20:00Z' };
     await runFleetCopyTick(Date.now());
-    expect(h.runs).toEqual(['main main.invalid:15432', 'list main.invalid:15432']);
+    expect(h.runs).toEqual(['main main.invalid:15432', 'list main.invalid:15432', 'peer main.invalid:15432']);
     expect(join()).toMatchObject({ addresses: [dRow], generation: 2 });
     expect(join().readFrom).toBeUndefined();
     expect(joinView(bot())).not.toHaveProperty('listSource');
@@ -750,6 +755,109 @@ describe('F2: the address list is read where the main moved', () => {
     await runFleetCopyTick(Date.now());
     expectKept([cCopyRow, dRow]);
     expect(join().addressesError).toMatch(/^The database at main\.invalid:15432 accepts writes but did not give its generation, so the address list was not taken from it\. 2 databases accept writes: main\.invalid:15432 \(generation not read\) and c\.invalid:15435 \(generation 3\)\./);
+  });
+
+  describe('NM169: a database that a push began to fill and did not finish gives no list', () => {
+    const HELD = 'accepts writes, but is receiving a push, or holds one that did not finish';
+    const UNREAD = 'accepts writes, but whether it holds a push that did not finish could not be read';
+
+    it.each([['open', HELD, 3], ['unread', UNREAD, 3], ['open', HELD, 2], ['unread', UNREAD, 2]] as const)('the main is gone and the receiver holds its generation (mark %s; this machine read %s): the list stays', async (mark, why, before) => {
+      listOf([cCopyRow, dRow], { generation: before });
+      delete certs['main.invalid:15432'];
+      h.peers['c.invalid:15435'] = marked(3, mark);
+      await runFleetCopyTick(Date.now());
+      expectKept([cCopyRow, dRow]);
+      expect(join().addressesError).toContain(`found the main at none of them: `);
+      expect(join().addressesError).toContain(`c.invalid:15435 (it ${why})`);
+      expect(h.runs.filter(r => r.startsWith('list'))).toEqual([]);
+    });
+
+    it('beside the main that pushed: the list comes from that main, and no second one is named', async () => {
+      docker.main.inRecovery = true;
+      h.peers['d.invalid:15436'] = marked(3, 'open');
+      await runFleetCopyTick(Date.now());
+      expect(join()).toMatchObject({ addresses: [cRow, dRow], generation: 3, readFrom: { ...C, machine: 'yundera' } });
+      expect(join().addressesError).toBeUndefined();
+    });
+
+    it('beside the main that pushed, the mark not read: neither is taken', async () => {
+      docker.main.inRecovery = true;
+      h.peers['d.invalid:15436'] = marked(3, 'unread');
+      await runFleetCopyTick(Date.now());
+      expectKept([cCopyRow, dRow]);
+      expect(join().addressesError).toContain('2 databases accept writes: c.invalid:15435 (generation 3) and d.invalid:15436 (generation 3).');
+    });
+
+    it.each([['done', 2], ['done', 3], ['waits', 2], ['waits', 3]] as const)('its push finished, or it only waits for one (%s; this machine read %s): the list is read there', async (mark, before) => {
+      listOf([cCopyRow, dRow], { generation: before });
+      delete certs['main.invalid:15432'];
+      h.peers['c.invalid:15435'] = marked(3, mark);
+      await runFleetCopyTick(Date.now());
+      expect(join()).toMatchObject({ generation: 3, readFrom: { ...C, machine: 'yundera' } });
+    });
+
+    it.each([['open', HELD, 1], ['open', HELD, 2], ['unread', UNREAD, 1]] as const)("the receiver is the code's own host, where the list was read last (mark %s; this machine read %s): the list is not taken from it", async (mark, why, before) => {
+      listOf([dRow], { generation: before });
+      h.lists['main.invalid:15432'] = { rows: [], gen: '2|yundera|2026-12-01T20:30:00Z' };
+      h.peers['main.invalid:15432'] = marked(2, mark);
+      await runFleetCopyTick(Date.now());
+      expectKept([dRow]);
+      expect(join().generation).toBe(before);
+      expect(join().addressesError).toContain(`The database at main.invalid:15432 ${why}, so the address list was not taken from it.`);
+    });
+
+    const NO_LIST = { rows: [], fail: 'ERROR:  relation "smdb_manager.addresses" does not exist' };
+    it("the receiver is the code's own host and its push broke off before it had a list: the list comes from the main at another address", async () => {
+      h.lists['main.invalid:15432'] = NO_LIST;
+      h.peers['main.invalid:15432'] = marked(0, 'open');
+      await runFleetCopyTick(Date.now());
+      expect(join()).toMatchObject({ addresses: [cRow, dRow], generation: 3, readFrom: { ...C, machine: 'yundera' } });
+      expect(join().addressesError).toBeUndefined();
+    });
+
+    it('the same with no main at another address: the list stays, and that receiver is not called the main', async () => {
+      listOf([dRow]);
+      h.lists['main.invalid:15432'] = NO_LIST;
+      h.peers['main.invalid:15432'] = marked(0, 'open');
+      await runFleetCopyTick(Date.now());
+      expectKept([dRow]);
+      expect(join().addressesError).toBe(`The database at main.invalid:15432 ${HELD}, so the address list was not taken from it. The manager also tried the other databases of the list and found the main at none of them: d.invalid:15436 (it follows another database).`);
+    });
+
+    it.each([
+      ['no mark', writable(3)],
+      ['a mark that only waits', marked(3, 'waits')],
+      ['a finished push', marked(3, 'done')],
+      ['a mark that did not read', marked(3, 'unread')],
+      ['no answer', { fail: 'psql: error: connection refused' }],
+    ])("the list does not read at the code's own host (%s): the list stays and no other address is tried", async (_n, peer) => {
+      h.lists['main.invalid:15432'] = NO_LIST;
+      h.peers['main.invalid:15432'] = peer;
+      await runFleetCopyTick(Date.now());
+      expectKept([cCopyRow, dRow]);
+      expect(peerRuns()).toEqual(['peer main.invalid:15432']);
+      expect(join().addressesError).toMatch(/^The list of the other databases could not be read from the main \(.*relation "smdb_manager\.addresses" does not exist.*\); the manager tries again within 5 minutes\.$/);
+    });
+
+    it.each([['open', HELD], ['unread', UNREAD]] as const)("the receiver is the code's own host and the main was last read elsewhere (mark %s): the list is not taken from it", async (mark, why) => {
+      listOf([cRow, dRow], { generation: 3, readFrom: { ...C, machine: 'yundera' } });
+      h.lists['main.invalid:15432'] = { rows: [], gen: '3|yundera|2026-12-01T20:30:00Z' };
+      h.peers['main.invalid:15432'] = marked(3, mark);
+      h.peers['c.invalid:15435'] = { fail: 'psql: error: connection refused' };
+      await runFleetCopyTick(Date.now());
+      expect(join()).toMatchObject({ addresses: [cRow, dRow], addressesReadAt: HOUR_AGO });
+      expect(join().addressesError).toContain(`The database at main.invalid:15432 ${why}, so the address list was not taken from it.`);
+      expect(join().readFrom).toEqual({ ...C, machine: 'yundera' });
+    });
+
+    it("the code's own host at that generation without the mark is the main again", async () => {
+      listOf([cRow, dRow], { generation: 3, readFrom: { ...C, machine: 'yundera' } });
+      h.lists['main.invalid:15432'] = { rows: [dRow], gen: '3|contabo|2026-12-01T20:30:00Z' };
+      h.peers['main.invalid:15432'] = writable(3);
+      await runFleetCopyTick(Date.now());
+      expect(join()).toMatchObject({ addresses: [dRow], generation: 3 });
+      expect(join().readFrom).toBeUndefined();
+    });
   });
 
   it('another system id', async () => {
@@ -888,7 +996,7 @@ describe('F2: the address list is read where the main moved', () => {
     listOf([cCopyRow, dRow], { generation: 2 });
     h.lists['main.invalid:15432'] = { rows: [cCopyRow, dRow], gen: '2|contabo|2026-12-01T06:20:00Z' };
     await runFleetCopyTick(Date.now());
-    expect(h.runs).toEqual(['main main.invalid:15432', 'list main.invalid:15432']);
+    expect(h.runs).toEqual(['main main.invalid:15432', 'list main.invalid:15432', 'peer main.invalid:15432']);
     expect(join().addressesReadAt).toBeGreaterThan(HOUR_AGO);
     expect(join().generation).toBe(2);
     expect(join().readFrom).toBeUndefined();

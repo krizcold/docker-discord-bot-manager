@@ -924,11 +924,39 @@ INSERT INTO smdb_manager.receive_mark AS m (one_row, mark_id, push_ids, db_oid, 
     db_oid = EXCLUDED.db_oid, at = now();`;
 }
 
-export const RECEIVE_MARK_READ_SQL = `SELECT coalesce((SELECT mark_id || '|' || push_ids || '|' || db_oid FROM smdb_manager.receive_mark), '')`;
+const markReadSql = (none: string) => `SELECT coalesce((SELECT mark_id || '|' || push_ids || '|' || db_oid FROM smdb_manager.receive_mark), '${none}')`;
+export const RECEIVE_MARK_READ_SQL = markReadSql('');
+/** The same mark for a read of another machine's database, `0` without one, so an empty answer is not taken for none. */
+export const RECEIVE_MARK_LINE_SQL = markReadSql('0');
+
 /** Whether the push with this id finished in this database, as the count of its received row. */
 export const pushReceivedSql = (pushId: string): string => `SELECT pg_catalog.count(*) FROM smdb_manager.received WHERE push_id = ${sqlLiteral(pushId)}`;
 
-export const RECEIVE_MARK_COUNT_SQL = 'SELECT pg_catalog.count(*) FROM smdb_manager.receive_mark';
+/** The oid of the bot's database this runs in and the ids of the pushes that finished in it, `<oid>|<id>,<id>`, in one statement; no id without the table. */
+export const PUSH_FACTS_SQL = `SELECT (SELECT d.oid::text FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()) || '|' || coalesce(
+  CASE WHEN pg_catalog.to_regclass('smdb_manager.received') IS NOT NULL THEN (pg_catalog.xpath('/row/ids/text()', pg_catalog.query_to_xml(
+    'SELECT pg_catalog.string_agg(push_id, '','') AS ids FROM smdb_manager.received WHERE push_id ~ ''^[0-9a-f]+$''', false, true, '')))[1]::text END, '')`;
+
+export interface PushFacts { oid: string; received: string[] }
+
+/** PUSH_FACTS_SQL's line; undefined when it does not parse. */
+export function parsePushFacts(text: string): PushFacts | undefined {
+  const m = /^(\d+)\|((?:[0-9a-f]+(?:,[0-9a-f]+)*)?)$/.exec(text.trim());
+  return m ? { oid: m[1], received: m[2] ? m[2].split(',') : [] } : undefined;
+}
+
+/**
+ * Whether a push into another machine's database runs or broke off, from RECEIVE_MARK_LINE_SQL's line and the facts of
+ * the bot's database, read after it: false without a mark, over a mark that only waits and over one whose push
+ * finished; null when it cannot be told.
+ */
+export function pushOpenOf(markLine: string, facts: PushFacts | undefined): boolean | null {
+  const line = markLine.trim();
+  if (line === '0') return false;
+  const mark = line ? parseReceiveMark(line) : undefined;
+  if (!mark || !facts) return null;
+  return receiveMarkVerdict(mark, facts.oid, mark.pushIds.some(id => facts.received.includes(id))) === 'unchecked';
+}
 
 /** The mark removed: only the row of this mark id, or any row when null. Rerun-safe; nothing without the table. */
 export function receiveMarkClearSql(markId: string | null): string {
@@ -960,7 +988,10 @@ export function pushBrokenOf(dbOid: string, oidNow: string, received: boolean): 
   return oidNow === '' || oidNow !== dbOid;
 }
 
-/** D63: what a copy's take-over reads from the receive mark its cluster replayed. */
+/**
+ * What a receive mark says of the bot's database beside it (D63), here and on another machine: `untouched`, it waits and
+ * nothing was pushed into it; `checked`, a push of the mark finished; `unchecked`, a push runs or broke off.
+ */
 export function receiveMarkVerdict(mark: ReceiveMark | null, oidNow: string, received: boolean): 'none' | 'checked' | 'unchecked' | 'untouched' {
   if (!mark) return 'none';
   if (received) return 'checked';
@@ -1021,6 +1052,11 @@ export function parseRestoreStateBefore(text: string): { pending: boolean; file:
 /** The record's pending flag and file put back as parseRestoreStateBefore read them; with none before, not pending. The floor stays. */
 export function restoreStateBackSql(before: { pending: boolean; file: string } | null): string {
   return `UPDATE smdb_manager.restore_state SET (pending, file) = (${before?.pending ? 'true' : 'false'}, ${before ? sqlLiteral(before.file) : 'file'})`;
+}
+
+/** The floor lowered to the generation a restore wrote when it undid an unfinished push: an earlier try can have kept the pushing machine's. */
+export function restoreFloorLowerSql(generation: number, machine: string): string {
+  return `UPDATE smdb_manager.restore_state SET (generation, machine, since) = (${generation}, ${sqlLiteral(machineText(machine))}, now()) WHERE generation > ${generation}`;
 }
 
 export const RESTORE_STATE_CLEAR = `DO $$ BEGIN

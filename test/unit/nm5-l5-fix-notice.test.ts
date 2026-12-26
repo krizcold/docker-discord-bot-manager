@@ -113,7 +113,7 @@ vi.mock('child_process', async (importOriginal) => {
     const isDump = args.includes('pg_dump');
     const reseed = tmp.mode === 'reseed';
     setTimeout(() => {
-      if (reseed) child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.includes('IDENTIFY_SYSTEM') ? '7001|3|0/3000000|\n' : '');
+      if (reseed) child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.includes('IDENTIFY_SYSTEM') ? '7001|3|0/3000000|\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       else child.stdout.end(isDump ? 'dump' : undefined);
       child.stderr.end(reseed || isDump || tmp.restoreCode === 0 ? '' : 'pg_restore: error: out of disk');
       setTimeout(() => child.emit('close', reseed || isDump ? 0 : tmp.restoreCode), 5);

@@ -30,7 +30,7 @@ import { COPY_PEM, fake, h, mainFixture, resetHarness, seedDbs, stored, writeReg
 const CONFLICT = { machine: 'b.example', host: 'b.example', port: 5440, generation: 3, at: 'x', cert: COPY_PEM };
 const withConflict = (c: Record<string, unknown> | null, extra: Record<string, unknown> = {}) =>
   writeRegistry({ a: mainFixture({ fleetDb: { ...mainFixture().fleetDb as object, ...(c ? { mainConflict: c } : {}) }, ...extra }) });
-const writable = (g: number) => () => ({ kind: 'writable', systemId: '7001', timeline: 2, gen: { generation: g, machine: 'b.example', since: '2026-10-28T14:00:00Z' } }) as any;
+const writable = (g: number) => () => ({ kind: 'writable', systemId: '7001', timeline: 2, gen: { generation: g, machine: 'b.example', since: '2026-10-28T14:00:00Z' }, receiveMark: false }) as any;
 
 /** The press, which asks, then the yes with the question it answers. */
 async function keep(): Promise<LaneOutcome> {

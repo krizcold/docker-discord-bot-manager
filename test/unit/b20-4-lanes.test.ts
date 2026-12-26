@@ -78,7 +78,7 @@ vi.mock('child_process', async (importOriginal) => {
     const isDump = args.includes('pg_dump');
     if (isDump) pg.events.push('dump');
     setTimeout(() => {
-      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.includes('IDENTIFY_SYSTEM') ? '7001|3|0/3000000|\n' : '');
+      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.includes('IDENTIFY_SYSTEM') ? '7001|3|0/3000000|\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end('');
       setTimeout(() => child.emit('close', 0), 5);
     }, 5);

@@ -256,7 +256,7 @@ describe('V18 to V25 (Receive and Stop receiving): the push id, the oid and an u
     spy.mockRestore();
     expect(r).toEqual({ success: true, text: BROKEN });
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toEqual({ receive: null, pushBroken: { at: expect.any(String), safetyDump: 'pre-receive-2026-10-28T12-00-00-000Z.dump', copies: [] } });
+    expect(calls[0]).toEqual({ receive: null, pushBroken: { at: expect.any(String), safetyDump: 'pre-receive-2026-10-28T12-00-00-000Z.dump', copies: [], generation: 3 } });
     expect(stored('a').fleetDb.receive).toBeUndefined();
     expect(stored('a').fleetDb.pushBroken).toMatchObject({ safetyDump: 'pre-receive-2026-10-28T12-00-00-000Z.dump' });
     expect(fake.dbs['a-pg'].roles.smdb_receive).toBeUndefined();
@@ -329,7 +329,7 @@ describe('Round 2 (D51 to D54, D59): Receive, Receive again, Stop receiving and 
     await step();
     saves.restore();
     expect(steps().indexOf('receive-drop')).toBeLessThan(steps().indexOf('oid-read'));
-    expect(saves.patches).toEqual([{ receive: null, pushBroken: { at: expect.any(String), safetyDump: DUMP, copies: [ROW] } }]);
+    expect(saves.patches).toEqual([{ receive: null, pushBroken: { at: expect.any(String), safetyDump: DUMP, copies: [ROW], generation: 3 } }]);
   });
   it('V21: N-c expiry whose check cannot read: the login dropped, the mark kept', async () => {
     await receive('a');
@@ -364,6 +364,33 @@ describe('Round 2 (D51 to D54, D59): Receive, Receive again, Stop receiving and 
     expect(r.moveCode).toBeTruthy();
     expect(h.events).not.toContain('dump:pre-receive-');
     expect(stored('a').fleetDb.receive).toMatchObject({ safetyDump: 'pre-receive-old.dump', copies: [ROW], dbOid: '16384', priorIds: [] });
+  });
+  it('NM169: Receive records the generation row from before it, without the restore record\'s floor; 0 without a row', async () => {
+    fake.dbs['a-pg'].restoreState = { pending: false, file: 'r.dump', at: 'x', generation: 9, machine: 'm', since: null };
+    await receive('a');
+    expect(stored('a').fleetDb.receive.generation).toBe(3);
+    fake.dbs['a-pg'].generation = { generation: 7, machine: 'win.local', since: null };
+    await receive('a');
+    expect(stored('a').fleetDb.receive.generation).toBe(3);
+    off();
+    fake.dbs['a-pg'].generation = null;
+    await receive('a');
+    expect(stored('a').fleetDb.receive.generation).toBe(0);
+  });
+  it('NM169: the generation does not read: receiving is refused after the dump, with no record, mark or login', async () => {
+    fake.dbs['a-pg'].fail['gen-read'] = 'ERROR:  canceling statement due to statement timeout';
+    expect(await receive('a')).toMatchObject({ success: false, status: 500, text: "The manager could not read this database's generation before receiving (ERROR:  canceling statement due to statement timeout), so a restore after a push that did not finish could not go back to it; the dump pre-receive-2026-10-28T12-00-00-000Z.dump was kept and nothing else was changed" });
+    expect(stored('a').fleetDb.receive).toBeUndefined();
+    expect(fake.dbs['a-pg'].receiveMark).toBeNull();
+    expect(fake.dbs['a-pg'].roles.smdb_receive).toBeUndefined();
+  });
+  it('NM169: Receive under pushBroken carries the generation from before the first push, whatever the pushed row holds, into the next pushBroken', async () => {
+    off({ fleetDb: { ...(mainFixture().fleetDb as object), pushBroken: { ...BROKEN, generation: 1 } } });
+    await receive('a');
+    expect(stored('a').fleetDb.receive.generation).toBe(1);
+    fake.dbs['a-pg'].dbOid = '30000';
+    await stopReceive('a');
+    expect(stored('a').fleetDb.pushBroken).toMatchObject({ safetyDump: 'pre-receive-old.dump', generation: 1 });
   });
   it('V28: Receive under pushBroken with the bot database missing: admitted with an empty oid', async () => {
     off({ fleetDb: { ...(mainFixture().fleetDb as object), pushBroken: { at: BROKEN.at, safetyDump: 'pre-receive-old.dump' } } });

@@ -3,7 +3,7 @@ import {
   ADDRESS_DDL_SQL, BLOCKED_SESSIONS_SQL, COPY_GROUP, COPY_ROLES_READ_SQL, COPY_ROLES_SQL, FOREIGN_READ_SQL,
   FUNCTION_ACL_REPAIR_SQL, GEN_READ_SQL, LOGIN_RIGHTS_REPAIR_SQL, copyRolesStepSql,
   JOIN_LOGIN, LOBJ_SWEEP_SQL, LOGINS_READ_SQL, MEMBERSHIP_REPAIR_SQL, MINTER, NEW_LOGINS_READ_SQL, OWN_ADDRESS_SQL,
-  RECEIVE_MARK_COUNT_SQL, REMOVE_BLOCK_SQL, ROLE_SETTINGS_RESET_SQL, SETTINGS_HOLDERS_SQL, SETTINGS_REPAIR_SQL,
+  PUSH_FACTS_SQL, RECEIVE_MARK_LINE_SQL, REMOVE_BLOCK_SQL, ROLE_SETTINGS_RESET_SQL, SETTINGS_HOLDERS_SQL, SETTINGS_REPAIR_SQL,
   TAINTED_SLOT_SQL, copyGroupEnsureSql, copyLogin, copyLoginsLoopSql, copySlot, joinLoginSql, loginOfSlot, ownLoginSql,
   parseCopyRoles, parseForeignStreams, parseRemoveBlock,
 } from '../../src/instance/switchSql';
@@ -390,10 +390,10 @@ function calledNames(text: string): string[] {
   const bare = text.replace(/'(?:[^']|'')*'/g, "''");
   return [...bare.matchAll(/([A-Za-z_][A-Za-z0-9_.]*)\s*\(/g)].map(m => m[1]);
 }
-const ALLOWED = new Set(['COALESCE', 'EXISTS', 'IN', 'VALUES', 'AND', 'OR', 'NOT', 'CASE', 'WHEN']);
+const ALLOWED = new Set(['COALESCE', 'EXISTS', 'IN', 'VALUES', 'AND', 'OR', 'NOT', 'CASE', 'WHEN', 'THEN', 'SELECT']);
 
 describe('pg_catalog names in what a machine login or the join login runs (R6)', () => {
-  it.each([['GEN_READ_SQL', GEN_READ_SQL], ['RECEIVE_MARK_COUNT_SQL', RECEIVE_MARK_COUNT_SQL]])('%s', (_name, text) => {
+  it.each([['GEN_READ_SQL', GEN_READ_SQL], ['RECEIVE_MARK_LINE_SQL', RECEIVE_MARK_LINE_SQL], ['PUSH_FACTS_SQL', PUSH_FACTS_SQL]])('%s', (_name, text) => {
     const names = calledNames(text);
     expect(names.length).toBeGreaterThan(0);
     for (const n of names) {
@@ -407,7 +407,7 @@ describe('pg_catalog names in what a machine login or the join login runs (R6)',
 
   it('GEN_READ_SQL still reads the row and falls back to 0||', () => {
     expect(GEN_READ_SQL).toContain("FROM smdb_manager.generation), '0||')");
-    expect(RECEIVE_MARK_COUNT_SQL).toBe('SELECT pg_catalog.count(*) FROM smdb_manager.receive_mark');
+    expect(RECEIVE_MARK_LINE_SQL).toContain("FROM smdb_manager.receive_mark), '0')");
   });
 });
 

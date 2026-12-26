@@ -209,6 +209,18 @@ describe('K2: nothing recorded, the other machine silent', () => {
   });
 });
 
+describe('NM169: a database that a push runs or broke off in is no main to go on with', () => {
+  const asks = (says: string) => ['Make this machine the main of A? This database has generation 2.', `b.example (b.example:5440) accepts writes with generation 2${says}.`, 'Confirm to raise this database to generation 3.', RUNNING_Q, NOTHING_COPIED];
+  it.each([
+    ['a push runs or broke off there', true, ', but it is receiving a push, or holds one that did not finish, so it is not a main', []],
+    ['its mark does not read', null, ", but whether it holds a push that did not finish could not be read, so the manager can't confirm that it is a main", [itsManager('b.example'), makeCopy('b.example')]],
+  ] as Array<[string, boolean | null, string, string[]]>)('%s: named with its generation, and the question does not offer it', async (_n, receiveMark, says, tail) => {
+    db().addresses = [LISTED_B];
+    h.peer = answers({ 'b.example': { ...writable(2), receiveMark } as Peer });
+    await keeps(asks(says), 3, ["This database holds generation 3 now, and the bot's login is open here.", ...tail]);
+  });
+});
+
 describe('K3: another database accepts writes', () => {
   const rows = [[3, 4], [2, 3], [1, 3]].flatMap(([peer, target]) => [true, false].flatMap(repl => [true, false].map(recorded => ({ peer, target, repl, recorded }))));
   it.each(rows)('at $peer with this one at 2, replication $repl, recorded $recorded: raised to $target', async ({ peer, target, repl, recorded }) => {

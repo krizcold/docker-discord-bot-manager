@@ -43,7 +43,7 @@ const withMark = (over: Record<string, unknown> = {}) => writeRegistry({ a: main
 const answers = (kind: 'writable' | 'in-recovery', generation: number, receiveMark: boolean | null = false, received: boolean | null = generation >= 4) => () => ({ kind, systemId: '9009', timeline: 1, gen: generation ? { generation, machine: 'srv', since: '2026-12-01T10:05:00Z' } : null, receiveMark, received }) as any;
 
 const TOOK = 'srv took over as the main: it answers as a main with generation 4 (since 2026-12-01 10:05 UTC) and holds the record of this push, which writes generation 4. The push can no longer be cancelled. Stop the bot here if it runs, then press Rejoin as a copy: it dumps this database, then replaces it with a copy of srv\'s. This machine\'s login smdb_copy_a stands on srv\'s database until it is removed on the Database screen there.';
-const ASK_BELOW = (mark: boolean) => `The push to srv did not finish here. srv's database answers with generation 3, below the 4 this push writes${mark ? ', and it still waits for a push or holds one that did not finish' : ''}, so srv has not taken over as the main with this push.${LOGIN} Cancelling keeps this machine's database as the main. Cancel the push?`;
+const ASK_BELOW = (mark: boolean) => `The push to srv did not finish here. srv's database answers with generation 3, below the 4 this push writes${mark ? ', and it is receiving a push, or holds one that did not finish' : ''}, so srv has not taken over as the main with this push.${LOGIN} Cancelling keeps this machine's database as the main. Cancel the push?`;
 const ASK_UNREAD = (why: string, login = '') => `The push to srv did not finish here, and the manager can't confirm whether srv took over as the main: it could not read srv's database (${why}). Cancel only if srv's manager does not show the database as received: if it does, two machines would each run the bot as the main.${login} Cancelling keeps this machine's database as the main. Cancel the push?`;
 const LOGIN = " This machine's login smdb_copy_a stands on srv's database until it is removed on the Database screen there.";
 const DONE_BELOW = `The push is cancelled. To push again with the same code, leave Receive on there and press Push the main. Otherwise first press Stop receiving on srv; then choose Running on the State screen to start the bot here. srv's database answered with generation 3, below the 4 this push writes. The push changed none of the bot's data in this database.${LOGIN}`;
@@ -247,6 +247,19 @@ describe('NM45: Rejoin as a copy of a recorded push', () => {
     expect(r.success).toBe(false);
     if (typeof error === 'string') expect(r.error).toBe(error);
     else expect(r.error).toMatch(error);
+    expect(h.reseedCalls).toEqual([]);
+  });
+  const ANOTHER = `This push finished: srv's database holds its record, so it can no longer be cancelled. Another push into that database came after it: srv is receiving a push, or holds one that did not finish, so its database is not the main now. To follow the machine that pushed there, decommission this database and add a live copy with that main's join code.${LOGIN}`;
+  it('NM169 a later push runs or broke off in the receiver that holds this one: Cancel and Rejoin are refused, and nothing is rebuilt', async () => {
+    h.peer = answers('writable', 5, true);
+    expect(await cancelHandOver('a', true, 'below')).toEqual({ success: false, status: 409, text: ANOTHER });
+    expect(await rejoinComposed('a')).toEqual({ success: false, error: `${ANOTHER} The database here was not touched.` });
+    expect(h.reseedCalls).toEqual([]);
+    expect(stored('a').fleetDb.handover).toBeDefined();
+  });
+  it('NM169 the receiver holds this push and its receive mark does not read: no rebuild', async () => {
+    h.peer = answers('writable', 5, null);
+    expect(await rejoinComposed('a')).toEqual({ success: false, error: `Whether srv's database holds another push that did not finish could not be read, so the manager can't confirm that it holds the bot's whole data, and the database here was not touched; press Rejoin as a copy again.${LOGIN}` });
     expect(h.reseedCalls).toEqual([]);
   });
   it('NM84: a question comes back as it is, and the yes goes on after the receiver is read again', async () => {

@@ -20,6 +20,12 @@ const pg = vi.hoisted(() => ({
   genArgs: [] as string[],
   volumes: [] as string[],
   seeded: '',
+  /** The primary's receive mark read: its stdout, or the stderr it fails with. */
+  mark: { out: '0\n' } as { out: string } | { err: string },
+  markArgs: [] as string[],
+  /** The oid of the primary's bot database and the pushes that finished in it. */
+  facts: '16384|',
+  factsArgs: [] as string[],
 }));
 
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => {
@@ -89,10 +95,15 @@ vi.mock('child_process', async (importOriginal) => {
     if (identify) pg.events.push('identify');
     const gen = !identify && args.includes('-At') && args.some(a => a.includes('smdb_manager.generation'));
     if (gen) { pg.events.push('generation'); pg.genArgs = args; }
+    const mark = args.some(a => a.includes('smdb_manager.receive_mark'));
+    if (mark) { pg.events.push('mark'); pg.markArgs = args; }
+    const facts = args.some(a => a.includes('current_database()'));
+    if (facts) { pg.events.push('facts'); pg.factsArgs = args; }
+    const markErr = mark && 'err' in pg.mark ? pg.mark.err : '';
     setTimeout(() => {
-      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? `${pg.primary}\n` : gen ? pg.gen : '');
-      child.stderr.end('');
-      setTimeout(() => child.emit('close', 0), 5);
+      child.stdout.end(isDump ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : identify ? `${pg.primary}\n` : gen ? pg.gen : mark && 'out' in pg.mark ? pg.mark.out : facts ? `${pg.facts}\n` : '');
+      child.stderr.end(markErr);
+      setTimeout(() => child.emit('close', markErr ? 1 : 0), 5);
     }, 5);
     return child;
   });
@@ -127,6 +138,10 @@ beforeEach(() => {
   pg.local = '7001|2';
   pg.primary = '7001|3|0/3000000|';
   pg.gen = '';
+  pg.mark = { out: '0\n' };
+  pg.markArgs = [];
+  pg.facts = '16384|';
+  pg.factsArgs = [];
   pg.volumes = [];
   pg.seeded = '';
   fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {
@@ -291,6 +306,65 @@ describe('R23-J3: the stale-primary re-seed compares the pasted primary with thi
     const bot = await settled();
     expect(pg.events).not.toContain('retire');
     expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/this database's identity could not be read/);
+  });
+});
+
+describe('NM169: a source that a push began to fill never replaces this machine\'s database', () => {
+  const PUSHED = (received: number) => { pg.primary = '9009|1|0/3000000|'; pg.gen = `false\n4|srv|2026-12-01T00:00:00Z\n${received}\n`; pushedTo(); };
+  const MARK = { out: 'c3|c3|16384\n' };
+  const STANDS = "the database at primary.invalid:5433 is receiving a push, or holds one that did not finish, so it may not hold the bot's whole data. It can be copied once a push finishes there or a dump is restored there; nothing was destroyed";
+  const unread = (why: string) => `whether the database at primary.invalid:5433 holds a push that did not finish could not be read (${why}), so the manager can't confirm that it holds the bot's whole data; nothing was destroyed`;
+  it.each([
+    ['a pasted code, a push broke off there', MARK, '16999|', STANDS],
+    ['a pasted code, a push broke off there after another one finished', MARK, '16999|b1', STANDS],
+    ['a pasted code, no answer to the mark read', { out: '' }, '16384|', unread('its answer is not one the manager reads')],
+    ['a pasted code, no answer to the facts beside a mark', MARK, '', unread('its answer is not one the manager reads')],
+    ['a pasted code, the mark table refused', { err: 'ERROR:  permission denied for table receive_mark\n' }, '16384|', unread('ERROR:  permission denied for table receive_mark')],
+  ] as Array<[string, { out: string } | { err: string }, string, string]>)('%s: refused after the dump, nothing retired, the fence lifted', async (_n, mark, facts, text) => {
+    pg.mark = mark;
+    pg.facts = facts;
+    expect(await start()).toMatchObject({ success: true });
+    const bot = await settled();
+    expect(pg.events).toContain('dump');
+    expect(pg.events).not.toContain('retire');
+    expect(pg.events).toContain('lift');
+    expect(bot.fleetDbReplicaSeed?.lastError).toBe(text);
+    expect(containerManager.getBot('a')?.fleetDb).toMatchObject(primary);
+  });
+  it.each([
+    ['of that push stands: it finished there, so the mark that its manager has not removed yet stops nothing', { out: 'b1|b1|16384\n' }, 1, true, undefined],
+    ['of a later push stands, and the record of that push came back with the later one: refused', MARK, 1, false, STANDS],
+    ['of a later push does not read: refused', { err: 'ERROR:  x\n' }, 1, false, unread('ERROR:  x')],
+    ['stands and the record of that push is missing: refused', { out: 'b1|b1|16384\n' }, 0, false, undefined],
+  ] as Array<[string, { out: string } | { err: string }, number, boolean, string | undefined]>)('the receiver of a recorded push, where the mark %s', async (_n, mark, received, retired, text) => {
+    PUSHED(received);
+    pg.mark = mark;
+    pg.facts = '16999|b1';
+    expect(await startPushed()).toMatchObject({ success: true });
+    const bot = await settled();
+    expect(pg.events).toContain('dump');
+    expect(pg.events.includes('retire')).toBe(retired);
+    if (text) expect(bot.fleetDbReplicaSeed?.lastError).toBe(text);
+  });
+  it.each([['it only waits for a push', '16384|'], ['the push of the mark finished', '16999|b1,c3']])('a mark stands and %s: retired over, the facts read on the bot\'s database after the mark', async (_n, facts) => {
+    pg.mark = MARK;
+    pg.facts = facts;
+    expect(await start()).toMatchObject({ success: true });
+    await settled();
+    expect(pg.events.indexOf('mark')).toBeLessThan(pg.events.indexOf('facts'));
+    expect(pg.events.indexOf('facts')).toBeLessThan(pg.events.indexOf('retire'));
+    expect(pg.factsArgs.find(a => a.startsWith('postgresql://'))).toMatch(/@primary\.invalid:5433\/app\?/);
+  });
+  it.each([
+    ['the mark table was never made', { err: 'ERROR:  relation "smdb_manager.receive_mark" does not exist\n' }],
+    ['the schema was never opened to other logins', { err: 'ERROR:  permission denied for schema smdb_manager\n' }],
+  ])('%s: no Receive ever ran there, so the database is retired over', async (_n, mark) => {
+    pg.mark = mark;
+    expect(await start()).toMatchObject({ success: true });
+    await settled();
+    expect(pg.events.indexOf('mark')).toBeGreaterThan(pg.events.indexOf('dump'));
+    expect(pg.events.indexOf('mark')).toBeLessThan(pg.events.indexOf('retire'));
+    expect(pg.markArgs.find(a => a.startsWith('postgresql://'))).toMatch(/@primary\.invalid:5433\/postgres\?/);
   });
 });
 

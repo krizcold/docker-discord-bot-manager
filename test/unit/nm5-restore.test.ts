@@ -486,13 +486,13 @@ describe('S18 to S20: the copies of a moved- restore, and an unfinished push (D4
     expect(claimDb.genWrites[0]).not.toContain('INSERT INTO smdb_manager.addresses (host, port, slot, cert, machine) SELECT');
   });
   it('S20: a restore that ends lifted clears pushBroken', async () => {
-    writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump' } } });
+    writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump', generation: 1 } } });
     claimDb.generation = LIVE;
     const r = await restore();
     expect(r.success).toBe(true);
     expect(registryA().fleetDb.pushBroken).toBeUndefined();
   });
-  const BROKEN = () => writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump' } } });
+  const BROKEN = () => writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump', generation: 1 } } });
   it('S23 (D62): after the pushBroken clear is saved, the receive mark is removed with no id, on postgres', async () => {
     BROKEN();
     claimDb.generation = LIVE;
@@ -530,6 +530,306 @@ describe('S18 to S20: the copies of a moved- restore, and an unfinished push (D4
     expect(r.success).toBe(true);
     expect(seen).toContain("[Switch] a: the restore finished, but the mark that tells this database's copies a push did not finish could not be removed (ERROR:  connection reset by peer); the switch check removes it within a minute");
     expect(registryA().fleetDb.pushBroken).toBeUndefined();
+  });
+});
+
+describe('NM169: a restore after a push that did not finish stays below the machine that kept the main', () => {
+  const SAFETY = 'pre-receive-x.dump';
+  const MOVED = 'moved-2026-10-30T13-00-00-000Z.dump';
+  const PUSHED = { generation: 2, machine: 'win.example', since: '2026-10-30T09:00:00Z' };
+  const row = (generation: number) => ({ generation, machine: 'a', since: null });
+  /** The push left this machine with the main's generation 2; before it began to receive, this database was at `before`. */
+  const broken = (before: number | undefined, over: Record<string, unknown> = {}) => {
+    writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: SAFETY, ...(before === undefined ? {} : { generation: before }) }, ...over } });
+    claimDb.generation = PUSHED;
+    for (const f of [SAFETY, MOVED]) {
+      fs.writeFileSync(path.join(DIR, f), 'dump');
+      writeDumpMeta(DIR, f);
+    }
+  };
+  const metaOf = (file: string) => JSON.parse(fs.readFileSync(path.join(DIR, `${file}.json`), 'utf-8'));
+
+  it.each([
+    ['the pre-receive dump of a database at 1', 1, 1, SAFETY, 1],
+    ['the pre-receive dump of a database without a generation row', 0, null, SAFETY, 1],
+    ['an older dump, below the generation from before the push', 5, 3, 'old.dump', 5],
+  ] as Array<[string, number, number | null, string, number]>)('%s: written at the generation from before the push, not above the pushed one', async (_n, before, restored, file, want) => {
+    broken(before);
+    claimDb.restoredGeneration = restored === null ? null : row(restored);
+    const r = await restore(file);
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.genWrites).toHaveLength(1);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(want));
+    expect(r.steps?.generation).toBe(want);
+    expect(notice()).toEqual({ generation: want, machine: 'a', since: null, state: 'not-owed' });
+    expect(claimDb.restoreState?.generation).toBe(want);
+    expect(registryA().fleetDb.pushBroken).toBeUndefined();
+    expect(claimDb.markClears).toHaveLength(1);
+  });
+
+  it('the pushed row does not read: refused before the drop, and the push stays recorded', async () => {
+    broken(1);
+    claimDb.fail = 'gen';
+    const r = await restore(SAFETY);
+    expect(r).toMatchObject({ success: false, error: expect.stringMatching(/^Could not read the database's generation before the restore, so the restore was refused; /) });
+    expect(claimDb.dropSeen).toBe(false);
+    expect(claimDb.genEvents).not.toContain('state-upsert');
+    expect(registryA().fleetDb.pushBroken).toMatchObject({ generation: 1 });
+  });
+
+  it('a push that broke off before the manager\'s tables left no row: the undo goes on, and the record keeps the generation from before the push', async () => {
+    broken(5);
+    claimDb.generation = null;
+    claimDb.restoredGeneration = row(3);
+    pg.restoreCode = 1;
+    expect((await restore(SAFETY)).success).toBe(false);
+    expect(claimDb.restoreState).toMatchObject({ generation: 5, machine: 'a' });
+    pg.restoreCode = 0;
+    claimDb.dropSeen = false;
+    const r = await restore(SAFETY);
+    expect(r.success, r.error).toBe(true);
+    expect(r.steps?.generation).toBe(5);
+  });
+
+  it.each([['left no row', '1'], ['left no database', '0']])('over a push that %s a moved- dump goes above the generation from before the push, not only above its own', async (_n, exists) => {
+    broken(5);
+    pg.exists = exists;
+    claimDb.generation = null;
+    claimDb.restoredGeneration = row(3);
+    const r = await restore(MOVED);
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(6));
+  });
+
+  it('a retry over the database the first try dropped writes the same generation', async () => {
+    broken(1);
+    claimDb.restoredGeneration = row(1);
+    pg.restoreCode = 1;
+    expect((await restore(SAFETY)).success).toBe(false);
+    expect(registryA().fleetDb.pushBroken).toMatchObject({ generation: 1 });
+    pg.restoreCode = 0;
+    pg.exists = '0';
+    claimDb.dropSeen = false;
+    const r = await restore(SAFETY);
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.genWrites.map(w => /VALUES \(true, 'a', (\d+), now\(\)\)/.exec(w)?.[1])).toEqual(['1']);
+  });
+
+  it('a dump above the generation from before the push is no earlier state of this database, and raises as any restore', async () => {
+    broken(1);
+    claimDb.restoredGeneration = row(4);
+    expect((await restore()).steps?.generation).toBe(5);
+  });
+
+  it('such a dump below the pushed generation is raised above itself alone, not above the pushed one', async () => {
+    broken(1);
+    claimDb.generation = { ...PUSHED, generation: 6 };
+    claimDb.restoredGeneration = row(3);
+    const r = await restore();
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(4));
+    expect(claimDb.restoreState).toMatchObject({ generation: 4, machine: 'a' });
+  });
+
+  it('a moved- dump makes this machine the main: above the pushed row too', async () => {
+    broken(1);
+    claimDb.restoredGeneration = row(1);
+    const r = await restore(MOVED);
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(3));
+  });
+
+  /** What this machine's own check compares with the other main: the higher of its row and the restore record's floor. */
+  const ownAfter = (r: Awaited<ReturnType<typeof restore>>) => Math.max(r.steps?.generation ?? 0, claimDb.restoreState?.generation ?? 0);
+  it.each([
+    ['a moved- restore', {}, () => restore(MOVED)],
+    ['the lane of Run the main here again', { handover: { mode: 'stream', phase: 'stopped', at: '2026-10-29T10:00:00.000Z', slot: 'slot_c', machine: 'win.example', generation: 2 } }, () => containerManager.withExternalBotOp('a', 'run-again', () => fleetBackup.restoreUnderLane('a', SAFETY, 'run-again'))],
+  ])('%s that failed first kept the pushed generation as the floor: the undo lowers it, so this machine reads itself at 1', async (_n, db, first) => {
+    broken(1, db);
+    claimDb.restoredGeneration = row(1);
+    pg.restoreCode = 1;
+    expect((await first()).success).toBe(false);
+    expect(claimDb.restoreState).toMatchObject({ generation: 2, machine: 'win.example' });
+    containerManager.updateInstanceFleetDbSwitch('a', { handover: null });
+    pg.restoreCode = 0;
+    pg.exists = '0';
+    claimDb.dropSeen = false;
+    const r = await restore(SAFETY);
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.restoreState).toMatchObject({ generation: 1, machine: 'a', pending: false });
+    expect(ownAfter(r)).toBe(1);
+  });
+
+  const KEPT_FLOOR = { pending: false, file: 'x.dump', ...PUSHED };
+  it('a floor that could not be lowered: the push stays recorded, the answer says so, and the next restore ends it', async () => {
+    broken(1);
+    claimDb.restoredGeneration = row(1);
+    claimDb.restoreState = { ...KEPT_FLOOR };
+    claimDb.fail = 'lower';
+    const r = await restore(SAFETY);
+    expect(r.success, r.error).toBe(true);
+    expect(r.warning).toBe(`the push that did not finish stays recorded (the generation kept with the restore record could not be lowered to 1: ERROR:  connection reset by peer), so Running stays refused: restore ${SAFETY} again`);
+    expect(registryA().fleetDb.pushBroken).toMatchObject({ generation: 1 });
+    expect(claimDb.markClears).toEqual([]);
+    claimDb.fail = null;
+    claimDb.dropSeen = false;
+    const again = await restore(SAFETY);
+    expect(again.success && again.warning).toBeUndefined();
+    expect(registryA().fleetDb.pushBroken).toBeUndefined();
+    expect(claimDb.restoreState).toMatchObject({ generation: 1 });
+  });
+
+  it.each([
+    ['the first restore here', null],
+    ['after an earlier one that kept the pushed floor', KEPT_FLOOR],
+  ])('an undo that failed after it wrote its row (%s) keeps the pushed floor, so a moved- restore after it goes above the pushed generation', async (_n, kept) => {
+    broken(1);
+    claimDb.restoredGeneration = row(1);
+    claimDb.restoreState = kept && { ...kept };
+    pg.at.pg_restore = () => { pg.live.w = ['bot-w-app']; };
+    const r = await restore(SAFETY);
+    expect(r.success).toBe(false);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(1));
+    expect(registryA().fleetDb.pushBroken).toMatchObject({ generation: 1 });
+    expect(claimDb.restoreState).toMatchObject({ generation: 2 });
+    pg.at = {};
+    pg.live.w = [];
+    claimDb.generation = row(1);
+    claimDb.dropSeen = false;
+    const moved = await restore(MOVED);
+    expect(moved.success, moved.error).toBe(true);
+    expect(claimDb.genWrites[1]).toMatch(raisedTo(3));
+  });
+
+  describe('the notice of an undo whose counts could not be confirmed', () => {
+    const doubtful = async () => {
+      broken(1);
+      claimDb.restoredGeneration = row(1);
+      claimDb.restoreState = { ...KEPT_FLOOR };
+      claimDb.fail = 'counts';
+      expect((await restore(SAFETY)).success).toBe(false);
+      claimDb.fail = null;
+      expect(registryA().fleetRestoreError.text).toContain('or dismiss this notice to keep the restored data');
+      expect(registryA().fleetDb.pushBroken).toMatchObject({ generation: 1 });
+      expect(claimDb.restoreState).toMatchObject({ generation: 2 });
+      expect(claimDb.markClears).toEqual([]);
+      return registryA().fleetRestoreError.at as string;
+    };
+    it('dismissed, the restored data is kept and the push ends as after a clean restore: floor, record and mark', async () => {
+      const shown = await doubtful();
+      expect(await fleetBackup.dismissRestoreNotice('a', 'another time')).toMatchObject({ dismissed: false });
+      expect(registryA().fleetDb.pushBroken).toBeDefined();
+      expect(await fleetBackup.dismissRestoreNotice('a', shown)).toEqual({ dismissed: true });
+      expect(registryA().fleetRestoreError).toBeUndefined();
+      expect(registryA().fleetDb.pushBroken).toBeUndefined();
+      expect(claimDb.restoreState).toMatchObject({ generation: 1, machine: 'a' });
+      expect(claimDb.markClears).toHaveLength(1);
+      expect(containerManager.isBotBusy('a')).toBeNull();
+    });
+    it('the push could not be ended: the notice and the push both stay, and the answer says why', async () => {
+      const shown = await doubtful();
+      claimDb.fail = 'lower';
+      expect(await fleetBackup.dismissRestoreNotice('a', shown)).toEqual({ dismissed: false, error: 'The notice was kept, because the record of the push that did not finish could not be ended (the generation kept with the restore record could not be lowered to 1: ERROR:  connection reset by peer), and Running stays refused while it stands; start the database if it is stopped, then dismiss the notice again' });
+      expect(registryA().fleetRestoreError).toBeDefined();
+      expect(registryA().fleetDb.pushBroken).toBeDefined();
+      expect(claimDb.markClears).toEqual([]);
+    });
+    it('an operation on the bot: refused, and nothing is ended', async () => {
+      const shown = await doubtful();
+      const r = await containerManager.withExternalBotOp('a', 'receive', () => fleetBackup.dismissRestoreNotice('a', shown));
+      expect(r).toEqual({ dismissed: false, error: "Operation 'receive' is running on this bot; dismiss the restore notice when it ends" });
+      expect(registryA().fleetDb.pushBroken).toBeDefined();
+    });
+    it('the notice of a restore that failed keeps no data: dismissed, the push stays recorded', async () => {
+      broken(1);
+      pg.restoreCode = 1;
+      expect((await restore(SAFETY)).success).toBe(false);
+      expect(await fleetBackup.dismissRestoreNotice('a', registryA().fleetRestoreError.at)).toEqual({ dismissed: true });
+      expect(registryA().fleetDb.pushBroken).toMatchObject({ generation: 1 });
+      expect(claimDb.markClears).toEqual([]);
+    });
+    it.each([['counts that match', null], ['counts that could not be read', 'counts']] as const)('a fence that did not lift, %s: the notice carries the push to end when it names the dismissal', async (_n, fail) => {
+      broken(1);
+      claimDb.restoredGeneration = row(1);
+      claimDb.fail = fail;
+      pg.liftFails = true;
+      expect((await restore(SAFETY)).success).toBe(false);
+      const { text, pushUndone } = registryA().fleetRestoreError;
+      expect(text).toMatch(/dismiss this notice/);
+      expect(pushUndone).toBe(1);
+      expect(registryA().fleetDb.pushBroken).toBeDefined();
+    });
+    const STILL = 'the notice of this restore could not be cleared, so the push that did not finish is still recorded and Running stays refused: dismiss the notice on the Database screen, which keeps the restored data and ends the record of that push';
+    it.each([
+      ['saved in the registry', false, STILL],
+      ['held in memory only', true, `${STILL}. The notice is not saved: once the manager restarts, a dismissal no longer ends that record, so restore ${SAFETY} again then`],
+    ])('a clean undo whose notice could not be cleared (%s): the answer says so, and the dismissal ends the push and removes the mark', async (_n, unsaved, warning) => {
+      broken(1);
+      claimDb.restoredGeneration = row(1);
+      pg.clearFails = true;
+      pg.at.clear = () => { pg.saveFails = unsaved; };
+      const r = await restore(SAFETY);
+      expect(r).toMatchObject({ success: true, warning });
+      expect(registryA().fleetDb.pushBroken).toMatchObject({ generation: 1 });
+      expect(claimDb.markClears).toEqual([]);
+      const said = `Restore of ${SAFETY} finished, but its notice could not be cleared, so the push that did not finish is still recorded and Running is refused. Dismiss this notice to keep the restored data and end the record of that push`;
+      expect(fleetBackup.getFleetRestoreError('a')).toBe(unsaved ? `${said} (this notice is not saved and a manager restart drops it)` : said);
+      if (unsaved) expect(registryA().fleetRestoreError).not.toHaveProperty('pushUndone');
+      else expect(registryA().fleetRestoreError).toMatchObject({ text: said, doubt: false, pushUndone: 1 });
+      Object.assign(pg, { clearFails: false, saveFails: false, at: {} });
+      const shown = fleetBackup.fleetBackupStatus(containerManager.getBot('a')!).restoreErrorAt!;
+      expect(await fleetBackup.dismissRestoreNotice('a', shown)).toEqual({ dismissed: true });
+      expect(registryA().fleetDb.pushBroken).toBeUndefined();
+      expect(registryA().fleetRestoreError).toBeUndefined();
+      expect(claimDb.restoreState).toMatchObject({ generation: 1, machine: 'a' });
+      expect(claimDb.markClears).toHaveLength(1);
+    });
+    it('without an unfinished push the notice carries nothing to end', async () => {
+      claimDb.fail = 'counts';
+      expect((await restore()).success).toBe(false);
+      expect(registryA().fleetRestoreError).not.toHaveProperty('pushUndone');
+      expect(await fleetBackup.dismissRestoreNotice('a', registryA().fleetRestoreError.at)).toEqual({ dismissed: true });
+    });
+  });
+
+  it('the lane of Run the main here again keeps its rule: above the pushed row', async () => {
+    broken(1, { handover: { mode: 'stream', phase: 'stopped', at: '2026-10-29T10:00:00.000Z', slot: 'slot_c', machine: 'win.example', generation: 2 } });
+    claimDb.restoredGeneration = row(1);
+    const r = await containerManager.withExternalBotOp('a', 'run-again', () => fleetBackup.restoreUnderLane('a', SAFETY, 'run-again'));
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(3));
+  });
+
+  it('the generation from before the push is not on record: refused with nothing run', async () => {
+    broken(undefined);
+    const r = await restore(SAFETY);
+    expect(r).toMatchObject({ success: false, error: "A push into this database did not finish, and the generation this database had before it is not on record, so the manager can't confirm that a restore leaves this machine below the one that kept the main; press Receive a main again so that machine can push again (nothing was changed)" });
+    expect(pg.events).toEqual([]);
+  });
+
+  it('the safety dump of such a restore holds the unfinished push, is marked so, and is refused, also once the push is no longer recorded', async () => {
+    broken(1);
+    claimDb.restoredGeneration = row(1);
+    const pre = (await restore(SAFETY)).steps!.preRestoreDump!;
+    expect(pre).toMatch(/^pre-restore-/);
+    expect(metaOf(pre).unfinishedPush).toBe(true);
+    pg.events.length = 0;
+    const refused = `The dump ${pre} was taken while this database waited for a push or held one that did not finish, so the manager can't confirm that it holds the bot's whole data and the restore was refused (nothing was changed); restore another dump`;
+    expect(registryA().fleetDb.pushBroken).toBeUndefined();
+    expect(await restore(pre)).toMatchObject({ success: false, error: refused });
+    broken(1);
+    expect(await restore(pre)).toMatchObject({ success: false, error: refused });
+    expect(pg.events).toEqual([]);
+  });
+
+  it.each([
+    ['receive stands', { receive: { startedAt: 'x', expiresAt: 'y', safetyDump: SAFETY, pushId: 'p1', dbOid: '1' } }, true],
+    ['nothing of a push is recorded', {}, undefined],
+  ])('a dump taken while %s: marked %s', async (_n, db, want) => {
+    writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, ...db } });
+    const d = await fleetBackup.runFleetDump(containerManager.getBot('a')!, 'pre-decommission-');
+    expect(d.success, d.error).toBe(true);
+    expect(metaOf(d.file!).unfinishedPush).toBe(want);
   });
 });
 

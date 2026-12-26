@@ -295,7 +295,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM9 the shard clai
     expect(fb.dumpClaimShape(toc.toc)).toBe('none');
     ok(`${V3(10000)}\nSELECT setval('smdb_data.claim_seq', 20); ${row('g9', 20)} ${shard(1, 0, 20, 50000)}`, 'pg11');
     const broken = bot(id, 'pg11');
-    fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: { [id]: { ...broken, fleetDb: { ...broken.fleetDb, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: P11.file } } } } }));
+    fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: { [id]: { ...broken, fleetDb: { ...broken.fleetDb, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: P11.file, generation: 1 } } } } }));
     const r = await fleetBackup.restoreFleetBackup(id, P11.file!);
     expect(r.success, r.error).toBe(true);
     expect(r.steps.claimFloor).toBeNull();
@@ -323,13 +323,13 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM9 the shard clai
     expect(fb.dumpShardTables(toc.toc)).toEqual({ shards: false, clock: false });
     ok(`${V3(10000)}\nSELECT setval('smdb_data.claim_seq', 20); ${row('g9', 20)} ${shard(1, 0, 20, 50000)}`, 'pg11b');
     const broken = bot(id, 'pg11b');
-    fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: { [id]: { ...broken, fleetDb: { ...broken.fleetDb, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: P11.file } } } } }));
+    fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: { [id]: { ...broken, fleetDb: { ...broken.fleetDb, pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: P11.file, generation: 1 } } } } }));
     const r = await fleetBackup.restoreFleetBackup(id, P11.file!);
     expect(r.success, r.error).toBe(true);
     expect(r.steps.claimFloor).toBeNull();
     expect(fs.existsSync(path.join(backupDir(id), 'claim-floor.json'))).toBe(false);
     expect(ok("SELECT count(*) FROM pg_namespace WHERE nspname = 'smdb_data'", 'pg11b')).toBe('0');
-    expect(Number(ok('SELECT generation FROM smdb_manager.generation', 'pg11b'))).toBeGreaterThan(1);
+    expect(ok('SELECT generation FROM smdb_manager.generation', 'pg11b')).toBe('1');
     expect(JSON.parse(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).instances[id].fleetDb.pushBroken).toBeUndefined();
   }, 300000);
 

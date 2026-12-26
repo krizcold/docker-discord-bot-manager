@@ -27,7 +27,7 @@ export interface ClaimDb {
   /** The no-floor cap statement's answer. */
   cap: string;
   toc: TocShape;
-  fail: null | 'login' | 'tables' | 'floor' | 'raise' | 'cap' | 'toc' | 'managerToc' | 'restored' | 'gen' | 'state' | 'genwrite' | 'clear' | 'owncopies' | 'ensure' | 'markclear' | 'counts';
+  fail: null | 'login' | 'tables' | 'floor' | 'raise' | 'cap' | 'toc' | 'managerToc' | 'restored' | 'gen' | 'state' | 'genwrite' | 'clear' | 'owncopies' | 'ensure' | 'markclear' | 'counts' | 'lower';
   /** The counts the restored database answers (null: the counts file of the dump the TOC read was fed). */
   restoredCounts: Record<string, number> | null;
   /** When set, the count answers this as its stdout. */
@@ -253,6 +253,13 @@ export function withRestoreFakes<F extends ExecFileFake>(fake: F): F {
         claimDb.genEvents.push('state-clear');
         if (claimDb.fail === 'clear') return fail('connection reset by peer');
         if (claimDb.restoreState) claimDb.restoreState.pending = false;
+        return cb(null, '', '');
+      }
+      const lowered = /UPDATE smdb_manager\.restore_state SET \(generation, machine, since\) = \((\d+), '([^']*)', now\(\)\) WHERE generation > (\d+)/.exec(sql);
+      if (lowered) {
+        claimDb.genEvents.push('state-lower');
+        if (claimDb.fail === 'lower') return fail('connection reset by peer');
+        if (claimDb.restoreState && claimDb.restoreState.generation > Number(lowered[3])) Object.assign(claimDb.restoreState, { generation: Number(lowered[1]), machine: lowered[2], since: null });
         return cb(null, '', '');
       }
       const putBack = /UPDATE smdb_manager\.restore_state SET \(pending, file\) = \((true|false), (?:'((?:[^']|'')*)'|file)\)/.exec(sql);

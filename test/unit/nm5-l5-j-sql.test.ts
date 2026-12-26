@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   copiesInsertSql, cutAddressesSql, generationBefore, handoverMachine, parseGenRow, parseReceiveMark, parseRestoreState,
-  pushBrokenOf, raiseSql, RECEIVE_MARK_COUNT_SQL, receiveMarkClearSql, restoreStateUpsertSql, switchStateRefusal, takeoverBlockScript,
+  parsePushFacts, pushBrokenOf, pushOpenOf, raiseSql, RECEIVE_MARK_LINE_SQL, RECEIVE_MARK_READ_SQL, receiveMarkClearSql, restoreStateUpsertSql, switchStateRefusal, takeoverBlockScript,
 } from '../../src/instance/switchSql';
 
 const SINCE = `to_char(since AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
@@ -51,8 +51,27 @@ describe('copiesInsertSql', () => {
 });
 
 describe('the receive mark', () => {
-  it('counts the mark rows', () => {
-    expect(RECEIVE_MARK_COUNT_SQL).toBe('SELECT pg_catalog.count(*) FROM smdb_manager.receive_mark');
+  it('reads 0 on another machine without a row, and an empty line here', () => {
+    expect(RECEIVE_MARK_LINE_SQL).toBe("SELECT coalesce((SELECT mark_id || '|' || push_ids || '|' || db_oid FROM smdb_manager.receive_mark), '0')");
+    expect(RECEIVE_MARK_READ_SQL).toBe(RECEIVE_MARK_LINE_SQL.replace("'0')", "'')"));
+  });
+
+  it.each([
+    ['no mark', '0', '16384|', false],
+    ['no mark, and the facts did not read', '0', '', false],
+    ['the database it was made for, nothing received: it waits', 'a1|a1|16384', '16384|', false],
+    ['the database it was made for, a push of another mark received before', 'a1|a1|16384', '16384|b2', false],
+    ['another database, nothing received', 'a1|a1|16384', '16999|', true],
+    ['another database, a push of another mark in its rows', 'a1|a1|16384', '16999|b2,c3', true],
+    ['another database, its own push received', 'a1|a1|16384', '16999|a1', false],
+    ['another database, a later push of the mark received', 'a1|a1,b2|16384', '16999|c3,b2', false],
+    ['made over a push that had broken off', 'a1|a1|', '16999|', true],
+    ['the mark did not read', 'unread', '16384|', null],
+    ['no answer', '', '16384|', null],
+    ['the facts did not read beside a mark', 'a1|a1|16384', '', null],
+    ['facts that do not parse', 'a1|a1|16384', '16384|a1,', null],
+  ])('NM169 whether a push runs or broke off: %s', (_name, mark, facts, want) => {
+    expect(pushOpenOf(mark, parsePushFacts(facts))).toBe(want);
   });
 
   it('clears every row when no mark id is named', () => {

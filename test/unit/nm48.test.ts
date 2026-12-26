@@ -89,8 +89,15 @@ const row = (at: string, pair: ServerPair, machine: string, slot: string | null)
 const mRow = row(M, MAIN, 'contabo', null), cRow = row(C, CP, 'yundera', 'fleet_standby_c'), eRow = row(E, EP, 'dee', 'fleet_standby_e'), ownRow = row(OWN, OP, 'copy.example', 'slot_c');
 const cMain = { ...cRow, slot: null };
 const LIST = [mRow, cRow, eRow, ownRow];
-const writable = (gen: number, by = 'yundera', sys = '7001') => [`${sys}|2|0/5000000|`, 'false', gen ? `${gen}|${by}|2026-12-01T20:30:00Z` : '0||', '0'];
-const recovery = (gen: number, by = 'yundera') => ['7001|2|0/5000000|', 'true', gen ? `${gen}|${by}|2026-12-01T20:30:00Z` : '0||', '0'];
+/** A client's lines: the identity, the recovery flag, the receive mark, the bot's database with its finished pushes, the generation. */
+const lines = (gen: number, by: string, mark = '0', facts = '16384|', sys = '7001', rec = 'false') => [`${sys}|2|0/5000000|`, rec, mark, facts, gen ? `${gen}|${by}|2026-12-01T20:30:00Z` : '0||'];
+const writable = (gen: number, by = 'yundera', sys = '7001') => lines(gen, by, '0', '16384|', sys);
+/** The receiver of a push that runs or broke off: another database than the marked one, the pushing machine's generation and its rows. */
+const inPush = (gen: number, by = 'contabo') => lines(gen, by, 'a1|a1|16384', '16999|b2');
+const waiting = (gen: number, by = 'yundera') => lines(gen, by, 'a1|a1|16384', '16384|b2');
+const pushDone = (gen: number, by = 'yundera') => lines(gen, by, 'a1|a1|16384', '16999|b2,a1');
+const unreadMark = (gen: number, by = 'yundera') => lines(gen, by, 'unread');
+const recovery = (gen: number, by = 'yundera') => lines(gen, by, '0', '16384|', '7001', 'true');
 const fenced = { fail: 'FATAL:  pg_hba.conf rejects connection for host "1.2.3.4"', lines: ['7001|2|0/5000000|'] };
 const certs: Record<string, ServerPair | null> = {};
 const write = (join: Record<string, unknown> = {}, over: Record<string, unknown> = {}) => writeRegistry({ c: copyFixture({
@@ -337,10 +344,91 @@ describe('the search of a take-over', () => {
   });
 
   it('placeMain: the floor is the higher of the two generations', () => {
-    const seen = [{ code: {} as any, kind: 'writable' as const, pem: '', gen: { generation: 2, machine: 'x', since: null }, own: false }];
+    const seen = [{ code: {} as any, kind: 'writable' as const, pem: '', gen: { generation: 2, machine: 'x', since: null }, receiveMark: false, own: false }];
     expect(placeMain(seen, 2, 0).mains).toHaveLength(1);
     expect(placeMain(seen, 3, 0).mains).toEqual([]);
     expect(placeMain(seen, 0, 3)).toMatchObject({ mains: [], old: seen });
+  });
+});
+
+describe('NM169: a database that a push began to fill and did not finish is not the main of a take-over', () => {
+  const KEEPS = 'The machine that pushed keeps its own database until the push finishes: if that machine still runs, keep its database as the main instead of taking over here.';
+  const HOLDS = (n: number) => `accepts writes with generation ${n}, but it is receiving a push, or holds one that did not finish`;
+  const at2 = () => { fake.dbs['c-pg'].generation = { generation: 2, machine: 'contabo', since: null }; tmp.peers[E] = recovery(2, 'contabo'); };
+
+  it('the main is lost after a push from it broke off: the question names the receiver, and the copy takes over', async () => {
+    at2();
+    tmp.peers[C] = inPush(2);
+    const asked = await press();
+    expect(asked).toMatchObject({ success: false, needsConfirm: true });
+    expect(asked.text).toContain(` yundera (${C}) ${HOLDS(2)}, so it was not taken for the main. ${KEEPS} Take over now?`);
+    expect(asked.text).not.toMatch(/The main is at|Re-seed|Its bot may still run/);
+    untouched();
+    expect((await press(true)).text).toMatch(/^This machine is the main now \(generation 3, /);
+    expect(former()).toMatchObject({ machine: 'contabo', host: 'main.invalid' });
+  });
+
+  it('a confirm given for a main without the mark does not hold once the mark stands', async () => {
+    fake.dbs['c-pg'].generation = { generation: 3, machine: 'contabo', since: null };
+    tmp.peers[E] = recovery(3, 'contabo');
+    const asked = await press();
+    tmp.peers[C] = inPush(2);
+    expect(await takeOverMain('c', { confirm: true, confirmRead: asked.confirmRead })).toMatchObject({ success: false, needsConfirm: true });
+    untouched();
+  });
+
+  it("at the join code's own address it refuses until it is stopped there, and is not called the main", async () => {
+    at2();
+    certs[M] = MAIN;
+    tmp.peers[M] = inPush(2);
+    tmp.peers[C] = recovery(2);
+    expect((await press(true)).text).toBe(`The database at contabo (${M}) ${HOLDS(2)}, so it was not taken for the main, and this copy was not promoted: two databases would accept writes. ${KEEPS} Otherwise stop the bot and the database there in its manager, then press Take over again${NOTHING}`);
+    untouched();
+    gone(M);
+    expect((await press(true)).text).toMatch(/^This machine is the main now \(generation 3, /);
+  });
+
+  it('beside the main that pushed, also when this copy has not read that generation: the pushing machine is the main', async () => {
+    tmp.peers[E] = inPush(2);
+    const r = await press(true);
+    expect(r.text).toContain(`The main is at yundera (${C}) now: it answers as the main (generation 2), so this copy was not promoted.`);
+    expect(r.text).toContain(` dee (${E}) ${HOLDS(2)}.`);
+    untouched();
+  });
+
+  it('its push finished: it is the main, also while its mark still stands', async () => {
+    at2();
+    tmp.peers[C] = pushDone(3);
+    expect((await press(true)).text).toContain(`The main is at yundera (${C}) now: it answers as the main (generation 3)`);
+    untouched();
+  });
+
+  it('above every generation known here a push that broke off is still no main, and the copy goes above it', async () => {
+    tmp.peers[C] = inPush(5);
+    const asked = await press();
+    expect(asked).toMatchObject({ success: false, needsConfirm: true });
+    expect(asked.text).toContain(` yundera (${C}) ${HOLDS(5)}, so it was not taken for the main.`);
+    untouched();
+    expect((await press(true)).text).toMatch(/^This machine is the main now \(generation 6, /);
+  });
+
+  it('a main that only waits in Receive is still the main, elsewhere and beside a push that broke off', async () => {
+    at2();
+    tmp.peers[C] = waiting(2);
+    expect((await press(true)).text).toContain(`The main is at yundera (${C}) now: it answers as the main (generation 2), so this copy was not promoted.`);
+    tmp.peers[E] = inPush(2);
+    expect((await press(true)).text).toContain(`The main is at yundera (${C}) now: it answers as the main (generation 2), so this copy was not promoted.`);
+    untouched();
+  });
+
+  it.each([['elsewhere', C, 'yundera', 2], ["at the join code's own address", M, 'contabo', 2], ['elsewhere, above the generation known here', C, 'yundera', 4]])('a mark that does not read, %s: refused, and neither called the main nor passed over', async (_n, host, machine, gen) => {
+    at2();
+    certs[M] = MAIN;
+    tmp.peers[M] = recovery(2);
+    tmp.peers[C] = recovery(2);
+    tmp.peers[host] = unreadMark(gen);
+    expect((await press(true)).text).toBe(`The database at ${machine} (${host}) accepts writes with generation ${gen}, but whether it holds a push that did not finish could not be read. The manager can't confirm whether it is the main, so this copy was not promoted. Press Take over again; if that read keeps failing, stop the bot and the database there in its manager first${NOTHING}`);
+    untouched();
   });
 });
 

@@ -60,7 +60,7 @@ vi.mock('child_process', async (importOriginal) => {
     child.stdin = new PassThrough();
     child.kill = () => {};
     setTimeout(() => {
-      child.stdout.end(args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : '');
+      child.stdout.end(args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end('');
       setTimeout(() => child.emit('close', 0), 1);
     }, 1);

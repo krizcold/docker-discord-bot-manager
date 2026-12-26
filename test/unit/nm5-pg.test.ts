@@ -25,8 +25,8 @@ import { fenceHbaScript, metaTransactionSql } from '../../src/instance/fleetBack
 import { ensureCopyLogin, peerProbe, readCopyFacts, readCopyFactsWhenUp } from '../../src/instance/fleetJoin';
 import {
   COPIES_READ_SQL, COPIES_SYNC_SQL, DB_OID_SQL, ensureGenerationSql, GEN_READ_SQL, pushBrokenOf, GENERATION_SCHEMA_SQL, generationAfterRestore, generationBefore, parseGenRow, parseRestoreState, parseRestoreStateBefore, raiseSql,
-  missingTable, parseReceiveMark, RECEIVE_DROP_SQL, RECEIVE_END_SQL, RECEIVE_MARK_COUNT_SQL, RECEIVE_MARK_READ_SQL, RECEIVE_NOLOGIN_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkSql,
-  copyGroupEnsureSql, copyLogin, JOIN_LOGIN, LOCAL_COMMIT_SQL, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, restoreStateBackSql, restoreStateUpsertSql, takeoverBlockScript, takeoverLiftScript,
+  missingTable, parsePushFacts, parseReceiveMark, PUSH_FACTS_SQL, pushOpenOf, RECEIVE_DROP_SQL, RECEIVE_END_SQL, RECEIVE_MARK_LINE_SQL, RECEIVE_MARK_READ_SQL, RECEIVE_NOLOGIN_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkSql,
+  copyGroupEnsureSql, copyLogin, JOIN_LOGIN, LOCAL_COMMIT_SQL, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, restoreFloorLowerSql, restoreStateBackSql, restoreStateUpsertSql, takeoverBlockScript, takeoverLiftScript,
 } from '../../src/instance/switchSql';
 import { provisionedCluster } from './pg-cluster';
 
@@ -245,6 +245,10 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     until('the record reaches the copy', () => parseRestoreState(psql(COPY, RESTORE_STATE_READ, 'postgres').out)?.pending === true);
     ok(MAIN, RESTORE_STATE_CLEAR, 'postgres');
     until('the clear reaches the copy', () => parseRestoreState(psql(COPY, RESTORE_STATE_READ, 'postgres').out)?.pending === false);
+    ok(MAIN, restoreFloorLowerSql(6, 'x'), 'postgres');
+    expect(parseRestoreState(ok(MAIN, RESTORE_STATE_READ, 'postgres'))).toMatchObject({ floor: { generation: 5, machine: 'main' } });
+    ok(MAIN, restoreFloorLowerSql(2, "o'k"), 'postgres');
+    expect(parseRestoreState(ok(MAIN, RESTORE_STATE_READ, 'postgres'))).toMatchObject({ pending: false, floor: { generation: 2, machine: "o'k" } });
   }, 300000);
 
   it('PG8 a restore raises above both: g + 2 after a dump at g into a row at g + 1, then above the floor after a failed drop', () => {
@@ -307,25 +311,38 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     asAdmin(receiveMarkSql(id, [id], oid));
     until('the mark reaches the copy', () => psql(COPY, RECEIVE_MARK_READ_SQL, 'postgres').out === `${id}|${id}|${oid}`);
     expect(parseReceiveMark(psql(COPY, RECEIVE_MARK_READ_SQL, 'postgres').out)).toEqual({ markId: id, pushIds: [id], dbOid: oid });
-    const replCount = (ip: string) => run(['run', '--rm', '--network', NET, '-e', 'PGPASSWORD', '-v', `${certFile}:/primary-ca.crt:ro`, '--entrypoint', 'psql', 'postgres:16-alpine',
-      `postgresql://${LOGIN}@${ip}:5432/postgres?sslmode=verify-full&sslrootcert=/primary-ca.crt`, '-X', '-v', 'ON_ERROR_STOP=1', '-Atc', RECEIVE_MARK_COUNT_SQL], undefined, { PGPASSWORD: OWN_PW });
-    for (const ip of [MAIN_IP, COPY_IP]) {
-      const r = replCount(ip);
+    const asLogin = (ip: string, sql: string, db = 'postgres') => {
+      const r = run(['run', '--rm', '--network', NET, '-e', 'PGPASSWORD', '-v', `${certFile}:/primary-ca.crt:ro`, '--entrypoint', 'psql', 'postgres:16-alpine',
+        `postgresql://${LOGIN}@${ip}:5432/${db}?sslmode=verify-full&sslrootcert=/primary-ca.crt`, '-X', '-v', 'ON_ERROR_STOP=1', '-Atc', sql], undefined, { PGPASSWORD: OWN_PW });
       expect(r.status, `${ip}: ${r.err}`).toBe(0);
-      expect(r.out).toBe('1');
-    }
+      return r.out;
+    };
+    for (const ip of [MAIN_IP, COPY_IP]) expect(asLogin(ip, RECEIVE_MARK_LINE_SQL)).toBe(`${id}|${id}|${oid}`);
+    // NM169: the mark and the facts of the bot's database, as another machine's login reads them, through a push that breaks off and one that finishes.
+    const open = () => pushOpenOf(asLogin(MAIN_IP, RECEIVE_MARK_LINE_SQL), parsePushFacts(asLogin(MAIN_IP, PUSH_FACTS_SQL, BOTDB)));
+    expect(asLogin(MAIN_IP, PUSH_FACTS_SQL, BOTDB)).toBe(`${oid}|`);
+    expect(open()).toBe(false);
     ok(MAIN, `DROP DATABASE ${BOTDB}`, 'postgres');
     ok(MAIN, `CREATE DATABASE ${BOTDB}`, 'postgres');
+    const oid2 = ok(MAIN, DB_OID_SQL(BOTDB), 'postgres');
+    expect(open()).toBe(true);
+    const received = (push: string) => ok(MAIN, `${GENERATION_SCHEMA_SQL}\nINSERT INTO smdb_manager.received (push_id, from_system_id, from_machine, generation) VALUES ('${push}', '1', 'x', 2)`, BOTDB);
+    received('ffff01');
+    expect(asLogin(MAIN_IP, PUSH_FACTS_SQL, BOTDB)).toBe(`${oid2}|ffff01`);
+    expect(open()).toBe(true);
+    received(id);
+    expect(parsePushFacts(asLogin(MAIN_IP, PUSH_FACTS_SQL, BOTDB))!.received.sort()).toEqual([id, 'ffff01']);
+    expect(open()).toBe(false);
     expect(asAdmin(RECEIVE_MARK_READ_SQL)).toBe(`${id}|${id}|${oid}`);
     until('the new oid reaches the copy', () => { const now = psql(COPY, DB_OID_SQL(BOTDB), 'postgres').out; return /^\d+$/.test(now) && now !== oid; });
     asAdmin(receiveMarkSql(id, [id, id2], oid));
-    expect(asAdmin(RECEIVE_MARK_COUNT_SQL)).toBe('1');
     expect(asAdmin(RECEIVE_MARK_READ_SQL)).toBe(`${id}|${id},${id2}|${oid}`);
     asAdmin(receiveMarkClearSql('ffff00'));
-    expect(asAdmin(RECEIVE_MARK_COUNT_SQL)).toBe('1');
+    expect(asAdmin(RECEIVE_MARK_LINE_SQL)).toBe(`${id}|${id},${id2}|${oid}`);
     until('the second write reaches the copy', () => psql(COPY, RECEIVE_MARK_READ_SQL, 'postgres').out === `${id}|${id},${id2}|${oid}`);
     asAdmin(receiveMarkClearSql(id));
     expect(asAdmin(RECEIVE_MARK_READ_SQL)).toBe('');
+    expect(asLogin(MAIN_IP, RECEIVE_MARK_LINE_SQL)).toBe('0');
     until('the removal reaches the copy', () => psql(COPY, RECEIVE_MARK_READ_SQL, 'postgres').out === '');
     // D66: Hand over removes a left-over mark in postgres, then writes its row in the bot database; the slot's proof of L covers the removal.
     asAdmin(receiveMarkSql(id2, [id2], oid));
@@ -344,9 +361,9 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM5 switch and mov
     const read = bare(RECEIVE_MARK_READ_SQL);
     expect(read.status).not.toBe(0);
     expect(missingTable(read.err), read.err).toBe(true);
-    const count = bare(RECEIVE_MARK_COUNT_SQL);
-    expect(count.status).not.toBe(0);
-    expect(count.err).toContain('smdb_manager');
+    const line = bare(RECEIVE_MARK_LINE_SQL);
+    expect(line.status).not.toBe(0);
+    expect(line.err).toContain('smdb_manager');
     ok(MAIN, `DROP DATABASE ${BARE}`, 'postgres');
     ok(MAIN, `DROP DATABASE ${BOTDB}`, 'postgres');
   }, 600000);

@@ -61,7 +61,7 @@ export interface FleetDbRecord {
   replacedBy?: FleetDbReplaced;        // another database of this bot took over as the main with a higher generation
   mainConflict?: FleetDbConflict;      // another database accepts writes as the main with the same generation
   switchNotice?: FleetDbSwitchNotice;  // the switch-notice sent to the bot for the generation this main holds
-  pushBroken?: { at: string; safetyDump: string; copies?: JoinAddress[] }; // a push replaced this database and did not finish; cleared by a finished push or a restore
+  pushBroken?: { at: string; safetyDump: string; copies?: JoinAddress[]; generation?: number }; // a push replaced this database and did not finish; cleared by a finished push or a restore; generation as in FleetDbReceive
   formerMain?: FleetDbFormerMain;      // the main this database took over from, with its join code (encrypted at rest)
   image?: string;                      // the image its container runs, by repository digest (postgres@sha256:...); moved only by the image step
   previousImage?: string;              // the image the last image step moved away from
@@ -122,6 +122,8 @@ export interface FleetDbReceive {
   dbOid: string;
   /** This machine's copy rows, written back once a push finishes. */
   copies?: JoinAddress[];
+  /** The generation this database had before it began to receive, 0 for no row; absent: not known. */
+  generation?: number;
 }
 
 export interface FleetDbReplaced {
@@ -404,6 +406,8 @@ export interface FleetRestoreNotice {
   aside?: true;
   /** A doubtful lane restore's two endings, after text: the reader adds still while the push is recorded as not finished, cleared otherwise. */
   ends?: { cleared: string; still: string };
+  /** The generation of a restore over a push that did not finish, on a notice that offers to keep its data: dismissing it ends that push. */
+  pushUndone?: number;
 }
 
 export interface InstanceConfig {

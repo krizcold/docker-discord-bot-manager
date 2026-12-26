@@ -1939,7 +1939,7 @@ export async function backUpNow(client: Client, botId: string): Promise<Outcome<
   return { ok: true, value: r.value as { success?: boolean; file?: string; error?: string } };
 }
 
-/** DELETE /api/bots/:id/fleet-backups/restore-error?at=, dismissShownRestoreNotice. */
+/** DELETE /api/bots/:id/fleet-backups/restore-error?at=, dismissRestoreNotice. */
 export async function dismissRestoreNotice(client: Client, botId: string, at: string): Promise<Outcome<{ success?: boolean; error?: string; dismissed?: boolean }>> {
   const r = await call(client, 'DELETE', `/api/bots/${botId}/fleet-backups/restore-error?at=${encodeURIComponent(at)}`);
   if (r.ok !== true) return r;

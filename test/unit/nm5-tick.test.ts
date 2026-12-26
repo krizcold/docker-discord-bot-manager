@@ -710,7 +710,7 @@ describe('N45 to N56 and V19 to V25 (the tick): receiving, two mains, the old ma
   });
   it('N51: formerMain writable at a higher generation: replaced, with its host and port and the certificate read', async () => {
     withDb({ formerMain: FORMER() });
-    h.peer = at('old.example', () => ({ kind: 'writable', systemId: '7001', timeline: 3, gen: { generation: 5, machine: 'old.example', since: '2026-10-28T14:00:00Z' } })) as any;
+    h.peer = at('old.example', () => ({ kind: 'writable', systemId: '7001', timeline: 3, gen: { generation: 5, machine: 'old.example', since: '2026-10-28T14:00:00Z' }, receiveMark: false })) as any;
     await switchTick(now);
     expect(stored('a').fleetDb.replacedBy).toMatchObject({ machine: 'old.example', host: 'old.example', port: 5500, generation: 5, own: 3 });
     expect(stored('a').fleetDb.replacedBy.cert).toBeTruthy();
@@ -718,7 +718,7 @@ describe('N45 to N56 and V19 to V25 (the tick): receiving, two mains, the old ma
   });
   it('N52: formerMain at the same generation: the tie', async () => {
     withDb({ formerMain: FORMER() });
-    h.peer = at('old.example', () => ({ kind: 'writable', systemId: '7001', timeline: 3, gen: { generation: 3, machine: 'old.example', since: null } })) as any;
+    h.peer = at('old.example', () => ({ kind: 'writable', systemId: '7001', timeline: 3, gen: { generation: 3, machine: 'old.example', since: null }, receiveMark: false })) as any;
     await switchTick(now);
     expect(stored('a').fleetDb.mainConflict).toMatchObject({ machine: 'old.example', host: 'old.example', port: 5500, generation: 3 });
   });

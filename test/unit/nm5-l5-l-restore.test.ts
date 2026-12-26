@@ -259,7 +259,7 @@ import { MANAGER_SESSION_OPTIONS } from '../../src/instance/dbLogin';
 import { cutAddressesSql, GEN_READ_SQL, machineNameOf, OWN_COPIES_READ_SQL, raiseSql, RESTORE_STATE_CLEAR, receiveMarkClearSql } from '../../src/instance/switchSql';
 
 const MOVED = 'moved-2026-10-30T12-00-00-000Z.dump';
-const BROKEN = { pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump' } };
+const BROKEN = { pushBroken: { at: '2026-10-30T09:00:00.000Z', safetyDump: 'pre-receive-x.dump', generation: 1 } };
 const REPL = { role: 'replicator', password: 'pw', hostPort: 5434, publicHost: 'main.example', certHost: 'main.example' };
 const EXEMPT = ['exec', '-e', 'PGOPTIONS=-c default_transaction_read_only=off'];
 const ON_POSTGRES = ['psql', '-X', '-U', 'dbm_admin', '-d', 'postgres', '-tA', '-v', 'ON_ERROR_STOP=1', '-q', '-c'];

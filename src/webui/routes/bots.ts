@@ -1755,17 +1755,21 @@ export function createBotRoutes(wss: WebSocketServer): Router {
   });
 
   /** DELETE /api/bots/:id/fleet-backups/restore-error?at=<the notice's time> - Dismiss the restore notice. */
-  router.delete('/:id/fleet-backups/restore-error', (req: Request, res: Response) => {
-    if (!containerManager.getBot(req.params.id)) {
-      res.status(404).json({ success: false, error: 'Bot not found' });
-      return;
+  router.delete('/:id/fleet-backups/restore-error', async (req: Request, res: Response) => {
+    try {
+      if (!containerManager.getBot(req.params.id)) {
+        res.status(404).json({ success: false, error: 'Bot not found' });
+        return;
+      }
+      const result = await fleetBackup.dismissRestoreNotice(req.params.id, typeof req.query.at === 'string' ? req.query.at : '');
+      if (result.error) {
+        res.status(409).json({ success: false, error: result.error });
+        return;
+      }
+      res.json({ success: true, dismissed: result.dismissed });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
     }
-    const result = fleetBackup.dismissShownRestoreNotice(req.params.id, typeof req.query.at === 'string' ? req.query.at : '');
-    if (result.error) {
-      res.status(409).json({ success: false, error: result.error });
-      return;
-    }
-    res.json({ success: true, dismissed: result.dismissed });
   });
 
   /** GET /api/bots/:id/fleet-backups/restore-preview - The instances a restore would stop, for its confirm. */

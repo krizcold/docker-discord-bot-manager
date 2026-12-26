@@ -119,6 +119,24 @@ describe('O5: a live copy from the stored join', () => {
     expect(docker.events).not.toContain('wipe');
   });
 
+  it.each([
+    ['a push runs or broke off in the main', 'a1|a1|16384\n16999|b2', "the database at main.invalid:15432 is receiving a push, or holds one that did not finish, so it may not hold the bot's whole data. It can be copied once a push finishes there or a dump is restored there; this run copied and deleted nothing"],
+    ['the receive mark does not read', '\n16384|', "whether the database at main.invalid:15432 holds a push that did not finish could not be read (its answer is not one the manager reads), so the manager can't confirm that it holds the bot's whole data; this run copied and deleted nothing"],
+  ])('NM169 a first Add, %s: parked before the slot and the wipe', async (_n, mark, error) => {
+    docker.mark = mark;
+    provisionFleetReplica(bot(), 'copy.invalid', 15433);
+    const after = await settled();
+    expect(after.fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: error });
+    expect(after.fleetDbReplicaSeed?.committed).not.toBe(true);
+    expect(docker.events.filter(e => ['slot', 'wipe', 'basebackup'].includes(e))).toEqual([]);
+  });
+  it.each([['only waits for a push', 'a1|a1|16384\n16384|'], ['holds the mark of a push that finished', 'a1|a1|16384\n16999|a1']])('NM169 a first Add from a main that %s copies it', async (_n, mark) => {
+    docker.mark = mark;
+    provisionFleetReplica(bot(), 'copy.invalid', 15433);
+    expect((await settled()).fleetDbReplicaSeed).toBeUndefined();
+    expect(docker.events).toContain('basebackup');
+  });
+
   it('C45: an address that cannot be registered finishes the seed with T-31', async () => {
     docker.registerFail = 'ERROR:  permission denied for table addresses';
     provisionFleetReplica(bot(), 'copy.invalid', 15433);

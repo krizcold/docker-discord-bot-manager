@@ -29,6 +29,8 @@ export interface DumpMeta {
   rows: number;
   counts: Record<string, number>;
   readFromFile?: true;
+  /** Taken while the database waited for a push or held one that did not finish. */
+  unfinishedPush?: true;
 }
 
 const HOUR_MS = 3_600_000;
@@ -312,7 +314,7 @@ export function validateDumpMeta(value: unknown): { ok: true; meta: DumpMeta } |
   const values = Object.values(m.counts);
   if (!values.every(isCount)) return { ok: false, error: 'a count in the counts file is not a whole number of 0 or more' };
   if (m.tables !== values.length || m.rows !== values.reduce((a, b) => a + b, 0)) return { ok: false, error: 'the totals in the counts file do not match its counts' };
-  if (m.readFromFile !== undefined && m.readFromFile !== true) return { ok: false, error: 'the counts file has a mark that is not true' };
+  if ([m.readFromFile, m.unfinishedPush].some(mark => mark !== undefined && mark !== true)) return { ok: false, error: 'the counts file has a mark that is not true' };
   return { ok: true, meta: m };
 }
 

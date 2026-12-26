@@ -29,6 +29,7 @@ vi.mock('../../src/instance/fleetReplication', async (o) => ({
 import * as fs from 'fs';
 
 import { keepThisMain, LaneOutcome, noticeDue, resetSwitchState, switchTick, switchView, SWITCH_TIMING } from '../../src/instance/fleetSwitch';
+import { certFingerprint } from '../../src/config/joinCode';
 import { switchStateRefusal } from '../../src/instance/switchSql';
 import * as containerManager from '../../src/docker/containerManager';
 import * as fleetJoin from '../../src/instance/fleetJoin';
@@ -329,6 +330,32 @@ describe('K6: a recorded conflict at 2', () => {
     ].join(' '));
     expect((await answer(again.confirmRead)).success).toBe(true);
     expect(db().generation?.generation).toBe(4);
+  });
+});
+
+describe('NM180: why the switch notices or another main were not read', () => {
+  const answered = (machines: unknown[]) => () => ({ ok: true, status: 200, body: { success: true, notice: { generation: 3, machines, date: NOTICE_AT } } });
+  it.each([
+    ['the bot does not run', () => { h.app = false; }, 'the bot does not run here'],
+    ['docker gives no answer about the bot', () => { h.app = null; }, 'docker did not say whether the bot runs'],
+    ['the bot refuses with no reason', () => { h.notice = () => ({ ok: false, status: 500 }); }, 'no reason given'],
+    ['one of the machines in the notice is no text', () => { h.notice = answered(['b.example', 5]); }, 'the bot answered no notice the manager can read'],
+  ])('%s: the question says so', async (_n, set, cause) => {
+    set();
+    expect((await press()).text).toBe([
+      'Make this machine the main of A? This database has generation 2.', NO_OTHER_READ,
+      `The manager could not check everything: the switch notices could not be read (${cause}).`, HIGHER,
+      'Confirm to raise this database to generation 3.', RUNNING_Q, NOTHING_COPIED,
+    ].join(' '));
+  });
+  it('a second main that is also the old main, under a new certificate: read with the certificate of its newer record', async () => {
+    main({ mainConflict: conflictAt(2), formerMain: formerAt(B) });
+    h.peer = answers({ 'b.example': writable(2) });
+    const cert = vi.spyOn(fleetJoin, 'mainCertificate').mockImplementation(async code => (code.fp === certFingerprint(COPY_PEM)
+      ? { ok: true, pem: COPY_PEM } : { ok: false, kind: 'fingerprint', reason: 'another certificate answered', text: '' }));
+    try {
+      expect((await press()).text).toContain(' b.example (b.example:5440) accepts writes with generation 2. ');
+    } finally { cert.mockRestore(); }
   });
 });
 

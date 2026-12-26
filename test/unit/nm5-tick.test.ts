@@ -463,6 +463,22 @@ describe('O10 the switch tick', () => {
     await stepNotice('a', third + 3600_000);
     expect(repeats()).toEqual([undefined, true, true, undefined]);
   });
+  it.each([
+    ['with a reason', { error: 'Discord did not answer' }, 'Discord did not answer'],
+    ['with no reason', {}, 'no reason given'],
+  ])('a repeat for a tie notice that fails %s: the log and the line say why', async (_n, failure, why) => {
+    fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: null };
+    h.hook = tieHook('posted', { posted: true, note: MISSING });
+    await stepNotice('a', now);
+    const { error } = stored('a').fleetDb.switchNotice;
+    const later = now + 3600_000;
+    h.hook = () => ({ ok: false, status: 503, ...failure });
+    const logged: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((m: unknown) => { logged.push(String(m)); });
+    try { await stepNotice('a', later); } finally { log.mockRestore(); }
+    expect(logged).toEqual([`[Switch] A: switch notice for generation 5: sent (${error}); the request to finish it failed (${why})`]);
+    expect(switchView(stored('a')).lines.join('|')).toContain(` The manager's last request was on ${utcText(later)} (${why}).`);
+  });
   it('a tie whose notice was there before the first request: asked once more, and not after an answer with nothing left', async () => {
     fake.dbs['a-pg'].generation = { generation: 5, machine: 'main.example', since: null };
     h.hook = tieHook('already posted', { posted: false, channel: 'already', note: "can't confirm that the copy is still there" });

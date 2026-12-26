@@ -620,7 +620,7 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     mark({ mainConflict: { ...CONFLICT, machine: 'srv', host: 'srv.example', port: 5440 } });
     const q = await keepThisMain('a');
     expect(q).toMatchObject({ success: false, needsConfirm: true });
-    expect(q.text).toContain(`srv (srv.example:5440) was recorded here on ${WHEN} as a second main, with generation 3, and could not be read now`);
+    expect(q.text).toContain(`srv (srv.example:5440) was recorded here on ${WHEN} as a second main, with generation 3, and could not be read now: Keep this machine as the main does not read the machine of a recorded push.`);
     expect(q.text).not.toContain('To go on with');
     const r = await keepThisMain('a', true, q.confirmRead);
     expect(r.success).toBe(true);

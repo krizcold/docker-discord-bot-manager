@@ -1635,7 +1635,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       ['a second main', () => record({ mainConflict: { machine: 'other-main', host: 'o.example', port: 15432, generation: 1, at: 'x' } }), 'other-main is on record as a second main'],
       ['a live copy of its own', () => patchRegistry('a', { fleetDbReplica: { containerName: 'c', volume: 'v', slot: SLOT, primaryHost: 'm.example', primaryPort: 15432, certHost: 'c' } }), 'this bot also has a live copy on record'],
       ['a joined main', () => patchRegistry('a', { fleetJoin: { code: 'x', host: 'm.example', port: 15432, db: 'smdb', fp: 'x', machine: 'joined-main', joinedAt: 'x' } }), 'this bot joined the main on joined-main'],
-      ['the copies an unfinished push left on record', () => record({ pushBroken: { at: 'x', safetyDump: 'pre-receive-x.dump', copies: [{ host: 'c.example', port: 15432, slot: SLOT, cert: 'x', machine: 'copy-machine' }] } }), 'live copies are on record (copy-machine)'],
+      ['the copies an unfinished push left on record', () => record({ pushBroken: { at: 'x', safetyDump: 'pre-receive-x.dump', generation: 1, copies: [{ host: 'c.example', port: 15432, slot: SLOT, cert: 'x', machine: 'copy-machine' }] } }), 'live copies are on record (copy-machine)'],
       ['a Database URL with a second address', () => envManager.setEnvVars('a', { DATA_BACKEND_URL: `${envManager.getEnvVars('a').DATA_BACKEND_URL},postgresql://smdb:x@copy.example:15432/smdb` }), 'its Database URL lists more than one database address'],
       ['another bot of this manager that copies it', () => {
         seedBot({ sourceUrl: SMDB }, 'b');

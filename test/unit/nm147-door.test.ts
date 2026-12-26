@@ -315,6 +315,23 @@ describe('NM165 a step in the middle of an operation whose instances.json stops 
   });
 });
 
+describe('NM174 a decommission whose instances.json stops reading under its lock', () => {
+  it('the file is the reason, not a missing database, and a bot with no database is still told so', async () => {
+    writeBot();
+    const from = fake.calls.length;
+    breakAtLookup(() => cm.isBotBusy('b1') !== null);
+    try {
+      expect(await fleetReplica.decommissionFleetDb('b1')).toEqual({ success: false, error: REFUSED });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(fake.calls.slice(from)).toEqual([]);
+    writeBot(false);
+    patchRecord({ fleetDb: undefined });
+    expect(await fleetReplica.decommissionFleetDb('b1')).toEqual({ success: false, error: 'This instance hosts no managed fleet database' });
+  });
+});
+
 describe('NM147 an operation of a bot that runs as a step of another one', () => {
   const step = { success: false, error: FAULT };
   it.each<[string, () => Promise<unknown>, unknown]>([

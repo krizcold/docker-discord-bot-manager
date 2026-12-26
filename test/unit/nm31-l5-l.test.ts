@@ -81,6 +81,12 @@ describe('nm31 l5 l: Delete texts', () => {
     expect(KEPT_TEXT.xStays({ archive: 'a.tar' })).toBe('; nothing was deleted, and the archive a.tar stays in the backups folder');
     expect(KEPT_TEXT.xStays({ dump: 'd.dump', archive: 'a.tar' })).toBe('; nothing was deleted, and the dump d.dump and the archive a.tar stay in the backups folder');
   });
+  it('NM174: xStays with what is gone, alone and beside a dump, does not say that nothing was deleted', () => {
+    expect(KEPT_TEXT.xStays({ gone: [] })).toBe('; nothing was deleted');
+    expect(KEPT_TEXT.xStays({ gone: ['A'] })).toBe('; A');
+    expect(KEPT_TEXT.xStays({ gone: ['A', 'B'] })).toBe('; A, and B');
+    expect(KEPT_TEXT.xStays({ gone: ['A', 'B'], dump: 'd.dump' })).toBe('; A, B, and the dump d.dump stays in the backups folder');
+  });
 });
 
 describe('nm31 l5 l: the stored env', () => {

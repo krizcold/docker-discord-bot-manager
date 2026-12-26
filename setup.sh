@@ -234,6 +234,52 @@ running_data_dir() {
   docker inspect "$MANAGER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HOST_DATA_DIR=//p' | head -n1
 }
 
+# The folder docker compose reads from .env; nothing when it would replace something in the value ($, or \ between double quotes).
+saved_data_dir_of_env() {
+  local v
+  v="$(env_get HOST_DATA_DIR)"
+  case "$v" in
+    \'*) sed -nE "s/^'([^']*[^'\\\\])'[[:space:]]*(#.*)?\$/\1/p" <<<"$v" ;;
+    \"*) sed -nE 's/^"([^"$\\]*)"[[:space:]]*(#.*)?$/\1/p' <<<"$v" ;;
+    *)
+      v="${v%% #*}"
+      v="${v%"${v##*[![:space:]]}"}"
+      case "$v" in *\$*) : ;; *) printf '%s\n' "$v" ;; esac ;;
+  esac
+}
+
+# The folder as a value of .env: without the quotes compose replaces $, ends the value at " #" and drops a blank at its end.
+env_folder() {
+  case "$1" in
+    *[\$\#\"\\\`]*|*[[:space:]]) printf "'%s'" "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# A folder as a word of a command that can be pasted into a shell.
+for_shell() {
+  local quote="'\\''"
+  case "$1" in
+    *[\$\"\\\`!]*) printf "'%s'" "${1//\'/$quote}" ;;
+    *) printf '"%s"' "$1" ;;
+  esac
+}
+
+# Stops when the folder that .env spells out holds files and docker compose reads another one from it: no answer could keep them.
+check_misread_dir() {
+  local v
+  v="$(env_get HOST_DATA_DIR)"
+  case "$v" in
+    \"*) v="${v#\"}"; v="${v%%\"*}" ;;
+    *) v="${v%% #*}"; v="${v%"${v##*[![:space:]]}"}" ;;
+  esac
+  case "$v" in /*) : ;; *) return 0 ;; esac
+  [ -n "$(ls -A "$v" 2>/dev/null)" ] || return 0
+  local how="If $v is the data folder, write HOST_DATA_DIR='$v' in .env, with the single quotes, and run this script again. If it is not, rename $v first."
+  case "$v" in *\'*|*\\) how="A name that holds a single quote or ends in a backslash cannot be written there: rename the folder, write its new name in .env and run this script again." ;; esac
+  die "The folder $v holds files, but HOST_DATA_DIR in .env is not written so that docker compose reads exactly that folder from it. $how Nothing was changed."
+}
+
 # Stops when an earlier install keeps its data in another folder than the answer.
 check_data_dir() {
   local answer="$1" held="$2"
@@ -246,7 +292,7 @@ check_data_dir() {
     To move it:
       1. Open the manager (sudo ./dbm.sh) and stop every bot.
       2. sudo docker stop $MANAGER
-      3. sudo mkdir -p "$(dirname "$answer")" && sudo mv -T "$held" "$answer" && sudo ln -s "$answer" "$held"
+      3. sudo mkdir -p $(for_shell "$(dirname "$answer")") && sudo mv -T $(for_shell "$held") $(for_shell "$answer") && sudo ln -s $(for_shell "$answer") $(for_shell "$held")
          (the link stays: the bots' files are looked up under the old name)
       4. sudo ./setup.sh, answer $answer, then start the bots in the manager.
 EOF
@@ -322,7 +368,7 @@ lane_check() {
 write_env() {
   if [ "$WEB" -eq 1 ]; then
     cat > "$ENV_FILE" <<EOF
-HOST_DATA_DIR=$HOST_DATA_DIR
+HOST_DATA_DIR=$(env_folder "$HOST_DATA_DIR")
 AUTHELIA_HOST=$AUTHELIA_HOST
 COOKIE_DOMAIN=$COOKIE_DOMAIN
 ACME_EMAIL=$ACME_EMAIL
@@ -332,7 +378,7 @@ ACCESS_POLICY=$ACCESS_POLICY
 EOF
   else
     cat > "$ENV_FILE" <<EOF
-HOST_DATA_DIR=$HOST_DATA_DIR
+HOST_DATA_DIR=$(env_folder "$HOST_DATA_DIR")
 TZ=$TZ_VAL
 EOF
   fi || die "Could not write $ENV_FILE."
@@ -490,16 +536,23 @@ if [ "$WEB" -eq 1 ]; then
 fi
 
 # ── Data directory ────────────────────────────────────────────────────────────
-saved_data_dir="$(env_get HOST_DATA_DIR)"
+saved_data_dir="$(saved_data_dir_of_env)"
 manager_data_dir="$(running_data_dir)"
 # .env can name a folder that no manager was started on, so the container's folder goes first.
 data_dir_in_use="${manager_data_dir:-$saved_data_dir}"
-data_default="${data_dir_in_use:-$DEFAULT_DATA_DIR}"
+data_default="${data_dir_in_use:-$(env_get HOST_DATA_DIR)}"
+data_default="${data_default:-$DEFAULT_DATA_DIR}"
+[ -n "$data_dir_in_use" ] || check_misread_dir
 read -rp "Data directory [$data_default]: " HOST_DATA_DIR
 HOST_DATA_DIR="${HOST_DATA_DIR:-$data_default}"
 case "$HOST_DATA_DIR" in /*) : ;; *) die "Data directory must be an absolute path." ;; esac
-# docker compose reads these in .env as something else than the folder's name.
-case "$HOST_DATA_DIR" in *[\$\#\'\"\\\`]*) die "Data directory must not hold \$, #, a quote or a backslash: docker compose would read another folder from .env. Nothing was changed." ;; esac
+case "$HOST_DATA_DIR" in
+  "$manager_data_dir"|"$saved_data_dir")
+    # env_folder's single quotes hold every name but these: there \' stands for a quote.
+    case "$HOST_DATA_DIR" in *\'*|*\\) die "The data directory $HOST_DATA_DIR holds a single quote or ends in a backslash, and this script cannot write such a name into .env so that docker compose reads it back. Nothing was changed." ;; esac ;;
+  # docker compose reads these in .env as something else than the folder's name.
+  *[\$\#\'\"\\\`]*) die "Data directory must not hold \$, #, a quote or a backslash: docker compose would read another folder from .env. Nothing was changed." ;;
+esac
 check_data_dir "$HOST_DATA_DIR" "$data_dir_in_use"
 
 TZ_VAL="$(timedatectl show -p Timezone --value 2>/dev/null)"; [ -n "$TZ_VAL" ] || TZ_VAL="$(env_get TZ)"; [ -n "$TZ_VAL" ] || TZ_VAL="UTC"

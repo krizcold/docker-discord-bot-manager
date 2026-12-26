@@ -503,6 +503,17 @@ describe('NM2 L5 c: backupCheck survivors', () => {
     await run;
   });
 
+  it('NM174: a test whose running record could not be saved did not begin, so the cut-short one still waits and is recorded', async () => {
+    const { bc, bot, cutWork, mend } = await startedUnread({ main: RUNNING(NOW - 5) });
+    mend();
+    h.testSaveFails = () => true;
+    expect((await logged(() => bc.runTestRestore(bot(), 'main', FILE))).lines).toEqual(["[FleetBackup] The test restore of Bot a's main database did not start: its record could not be saved (disk full)"]);
+    h.testSaveFails = null;
+    expect(stored().fleetBackupTests?.main?.last).toMatchObject({ result: 'running', startedAt: NOW - 5 });
+    await cutWork.takeUpCutWork();
+    expect(stored().fleetBackupTests?.main?.last).toMatchObject({ result: 'interrupted', cutShort: 1, startedAt: NOW - 5 });
+  });
+
   it('a cut-short test is logged only when its record is refused', async () => {
     seedBot({ fleetDb: PRIMARY, fleetBackupTests: { main: { last: { file: FILE, startedAt: NOW, result: 'running' } } } });
     const { bc } = await load();

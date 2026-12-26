@@ -67,8 +67,8 @@ import * as dbLogin from '../../src/instance/dbLogin';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as maintenance from '../../src/instance/maintenance';
-import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, putBack } from '../../src/instance/keptData';
-import { damageTiming, noStartCause, prepareNewDatabase, readDamage } from '../../src/instance/setAside';
+import { deleteKept, keepKept, keptDate, KEPT_TEXT, KEPT_TIMING, keptTools, putBack } from '../../src/instance/keptData';
+import { damageTiming, noStartCause, prepareNewDatabase, readDamage, setAsideOffer } from '../../src/instance/setAside';
 import { StoreIdReader } from '../../src/instance/storeIdentity';
 import { findAppCapabilities } from '../../src/config/appCapabilities';
 import { docker, resetDocker } from './nm2-docker';
@@ -77,6 +77,7 @@ import { resetRun, run } from './nm31-run';
 import { answerDatabase, app, composePathOf, CONTAINER, dataDirOf, db, patchRegistry, resetSeed, seedMain, SMDB } from './nm31-seed';
 import { claimDb, resetClaimDb, writeDumpMeta } from './restore-fake';
 import { fenceOwners } from './fence-fake';
+import { breakAtLookup, breakRegistry, fault, mendRegistry, reason } from './nm165-registry';
 
 const FILE = 'daily-2026-12-20T04-00-00-000Z.dump';
 const PANIC = 'PANIC:  could not locate a valid checkpoint record';
@@ -413,7 +414,7 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     };
     const r = await restore({ setAside: true });
     run.beforeRename = null;
-    expect(r.error).toBe("The volume could not be recorded under Kept data (ENOSPC: no space left on device; the database's service could not be written back into the deployed compose either (EACCES: permission denied), and an Update of the bot writes it again), so it was not set aside and the bot's records name it as before");
+    expect(r.error).toBe("The volume could not be recorded under Kept data (ENOSPC: no space left on device; the database's service could not be written back into the deployed compose either (EACCES: permission denied), and an Update of the bot writes it again), so it was not set aside and the bot's records name it as before; its database container was stopped");
     expect(stored().fleetDb.volume).toBe(oldVolume);
     expect(stored().keptSets).toBeUndefined();
   });
@@ -1522,6 +1523,83 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(stored().fleetDb.volume).toBe(oldVolume);
   });
 
+  describe('NM174: a restore after a set-aside while the list of bots cannot be read', () => {
+    beforeEach(async () => {
+      upFails();
+      await restore({ setAside: true });
+      expect(stored().fleetRestoreError.aside).toBe(true);
+      run.execCalls.length = 0;
+    });
+    afterEach(() => mendRegistry());
+
+    it('stops with that reason before it touches anything, and the next one goes on', async () => {
+      const before = fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8');
+      breakAtLookup(() => containerManager.isBotBusy('a') !== null);
+      expect((await restore()).error).toBe(`${fault()} Nothing was changed.`);
+      expect(run.execCalls).toEqual([]);
+      expect(claimDb.dropSeen).toBe(false);
+      mendRegistry();
+      expect(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).toBe(before);
+      run.execOverrides.length = 0;
+      claimDb.tables = 'f|f|f|f|f';
+      expect((await restore()).success).toBe(true);
+    });
+
+    it('a list that does not read for one look only does not hide the open set-aside: the new database is brought up first', async () => {
+      const real = containerManager.getBot;
+      let done = false;
+      vi.spyOn(containerManager, 'getBot').mockImplementation(id => {
+        if (done || containerManager.isBotBusy('a') === null) return real(id);
+        done = true;
+        breakRegistry();
+        const none = real(id);
+        mendRegistry();
+        expect(none).toBeNull();
+        return none;
+      });
+      expect((await restore()).error).toBe(notReady('it did not start (Error: no space left on device)'));
+      expect(done).toBe(true);
+      expect(claimDb.dropSeen).toBe(false);
+    });
+
+    it('a list that stops reading once the new database is up: nothing is restored with the record from before, and the next restore goes on', async () => {
+      run.execOverrides.length = 0;
+      const real = maintenance.runOrderInOp;
+      const off = vi.spyOn(maintenance, 'runOrderInOp').mockImplementation(async (...a) => { const r = await real(...a); breakRegistry(); return r; });
+      expect((await restore()).error).toBe(`The list of bots stopped reading before the restore began, so nothing was restored: ${reason()}. Restore a dump again to go on`);
+      expect(claimDb.dropSeen).toBe(false);
+      off.mockRestore();
+      mendRegistry();
+      claimDb.tables = 'f|f|f|f|f';
+      expect((await restore()).success).toBe(true);
+    });
+
+    it('a bot that left the list meanwhile: nothing is restored, and the answer names no fault of the file', async () => {
+      run.execOverrides.length = 0;
+      const real = maintenance.runOrderInOp;
+      vi.spyOn(maintenance, 'runOrderInOp').mockImplementation(async (...a) => { const r = await real(...a); clearRegistry(); return r; });
+      expect((await restore()).error).toBe('The bot is no longer on record, so nothing was restored');
+      expect(claimDb.dropSeen).toBe(false);
+    });
+
+    it('stopped a step later: the reason is the file, and the answer still names the volume set aside', async () => {
+      let n = 0;
+      breakAtLookup(() => ++n === 2);
+      expect(await prepareNewDatabase('a', FILE, false, 'restore')).toBe(notReady(reason()));
+      expect(run.execCalls).toEqual([]);
+    });
+  });
+
+  it('NM174: no question while the list of bots cannot be read, and the answer says why', async () => {
+    breakRegistry();
+    try {
+      expect(await setAsideOffer('a', FILE)).toEqual({ why: fault() });
+    } finally {
+      mendRegistry();
+    }
+    expect(await setAsideOffer('none', FILE)).toBeNull();
+  });
+
   describe('NM152: a damaged database with replication enabled', () => {
     const REPLICATION = { role: 'smdb_join', password: '', hostPort: 15432, publicHost: 'pub.example', certHost: 'pub.example' };
     const SLOT = `fleet_standby_${'0'.repeat(32)}`;
@@ -1571,6 +1649,87 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       expect((await restore({ setAside: true })).error).toBe(refused(why));
       expect(stored().fleetDb.volume).toBe(oldVolume);
       expect(stored().keptSets).toBeUndefined();
+    });
+
+    describe('NM174: the list of bots stops reading while the volume is about to be set aside', () => {
+      const follower = () => {
+        seedBot({ sourceUrl: SMDB }, 'b');
+        patchRegistry('b', { fleetDbReplica: { containerName: 'c', volume: 'v', slot: SLOT, primaryHost: 'pub.example', primaryPort: 15432, certHost: 'c' } });
+      };
+      /** Runs `then` once, at the first docker call `at` picks. */
+      const whenCalled = (at: (a: string[]) => boolean, then: () => void) => {
+        let done = false;
+        docker.overrides.unshift({ match: a => { if (!done && at(a)) { done = true; then(); } return false; }, answer: { ok: true } });
+      };
+      const untouched = () => {
+        expect(docker.calls.filter(a => a[0] === 'stop')).toEqual([]);
+        expect(stored().fleetDb.volume).toBe(oldVolume);
+        expect(stored().keptSets).toBeUndefined();
+        expect(composeVolume()).toBe(oldVolume);
+      };
+      afterEach(() => mendRegistry());
+
+      it('while the log is read, and it reads again at the next docker call: refused, and the follower on record is not passed over', async () => {
+        follower();
+        whenCalled(a => a[0] === 'logs', breakRegistry);
+        whenCalled(slotRead, mendRegistry);
+        const { error } = await restore({ setAside: true });
+        expect(error).toBe(`${reason()}; nothing was changed`);
+        mendRegistry();
+        untouched();
+      });
+
+      it('while the slots are read: refused with the same reason', async () => {
+        whenCalled(slotRead, breakRegistry);
+        const { error } = await restore({ setAside: true });
+        expect(error).toBe(`${reason()}; nothing was changed`);
+        mendRegistry();
+        untouched();
+      });
+
+      it('a bot that is recorded as a follower while the slots are read is found before the database is stopped', async () => {
+        whenCalled(slotRead, follower);
+        expect((await restore({ setAside: true })).error).toBe(refused('Bot b on this manager is on record as one that follows it'));
+        untouched();
+      });
+
+      describe('while the database container is stopped, which can take a minute', () => {
+        const STOP = '; its database container was stopped, and nothing else was changed';
+        const asBefore = () => {
+          expect(stored().fleetDb.volume).toBe(oldVolume);
+          expect(stored().keptSets).toBeUndefined();
+          expect(composeVolume()).toBe(oldVolume);
+        };
+
+        it('a bot recorded as a follower meanwhile is found, and the volume is not set aside', async () => {
+          whenCalled(a => a[0] === 'stop', follower);
+          expect((await restore({ setAside: true })).error).toBe(refused('Bot b on this manager is on record as one that follows it').replace('; nothing was changed', STOP));
+          asBefore();
+        });
+
+        it('a list that stops reading meanwhile is the reason, and the stop is told', async () => {
+          whenCalled(a => a[0] === 'stop', breakRegistry);
+          expect((await restore({ setAside: true })).error).toBe(`${reason()}${STOP}`);
+          mendRegistry();
+          asBefore();
+        });
+      });
+
+      it('during the last check: refused with that reason, not with a volume name that is taken', async () => {
+        vi.spyOn(keptTools, 'sharersRefusal').mockImplementation(async () => { breakRegistry(); return null; });
+        const { error } = await restore({ setAside: true });
+        expect(error).toBe(`${reason()}; nothing was changed`);
+        mendRegistry();
+        untouched();
+      });
+
+      it('between the two reads of the bot: the reason is the file, not a missing database', async () => {
+        let n = 0;
+        breakAtLookup(() => ++n === 2);
+        expect(await prepareNewDatabase('a', FILE, true, 'restore')).toBe(`${fault()} Nothing was changed.`);
+        mendRegistry();
+        untouched();
+      });
     });
 
     it('without replication the slots are not read and the question is the plain one', async () => {

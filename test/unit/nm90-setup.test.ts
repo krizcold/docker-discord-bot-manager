@@ -45,7 +45,7 @@ inspect)
   case "$*" in
   '-f {{.State.StartedAt}} authelia'|'inspect -f {{.State.StartedAt}} authelia') cat "$FAKE/started" 2>/dev/null || echo 2099-01-01T00:00:00.123456789Z;;
   *State*) cat "$FAKE/state-$4" 2>/dev/null || echo 'running 2026-12-22T00:00:00Z';;
-  *) [ -s "$FAKE/manager-dir" ] || exit 1; echo "HOST_DATA_DIR=$(cat "$FAKE/manager-dir")";;
+  *) [ -s "$FAKE/manager-dir" ] || exit 1; printf 'HOST_DATA_DIR=%s\\n' "$(cat "$FAKE/manager-dir")";;
   esac;;
 exec)
   case "$*" in
@@ -269,6 +269,136 @@ describe('setup.sh and the folder that holds the data (M3)', () => {
     const other = setup(['', `${posix(data)}2`]);
     expect(other.status).not.toBe(0);
     expect(fs.existsSync(path.join(clone, '.env'))).toBe(false);
+  }, TIMEOUT);
+});
+
+describe('setup.sh run again on a folder whose name docker compose would change without quotes (NM174)', () => {
+  const REFUSED = 'Data directory must not hold $, #, a quote or a backslash';
+  const UNWRITABLE = 'holds a single quote or ends in a backslash, and this script cannot write such a name into .env';
+  const line = (): string => envFile().split('\n')[0];
+  const refusedAsItWas = (r: Result, text: string, before: string): void => {
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(text);
+    expect(envFile()).toBe(before);
+    expect(has(r, ' up -d')).toBe(false);
+  };
+  // Windows allows no " and no backslash in a folder's name.
+  const TAILS = process.platform === 'win32' ? ['$b', '#b', '`b', ' #b'] : ['$b', '#b', '`b', ' #b', '"b', '\\b'];
+
+  for (const web of [true, false]) {
+    it.each(TAILS)(`%s in single quotes: Enter keeps the folder and the quotes (${web ? 'with' : 'without'} web pages)`, (tail) => {
+      const dir = `${data}${tail}`;
+      installed(web ? WEB : LOCAL, dir);
+      const own = `HOST_DATA_DIR='${posix(dir)}'`;
+      saveEnv(web ? envFile().replace(/^HOST_DATA_DIR=.*$/m, () => own) : `${own}\nTZ=UTC\n`);
+      const r = setup(web ? KEEP : ['', '']);
+      expect(r.status, r.out).toBe(0);
+      expect(line()).toBe(own);
+      expect(r.out).toContain(`Data dir ready: ${posix(dir)} (`);
+      expect(fs.readdirSync(tmp).filter((f) => f.startsWith('data'))).toEqual([`data${tail}`]);
+    }, TIMEOUT);
+  }
+
+  it('the same with no manager container, by Enter and by its typed name', () => {
+    const dir = posix(`${data}$b`);
+    for (const answer of ['', dir]) {
+      saveEnv(`HOST_DATA_DIR='${dir}'\nTZ=UTC\n`);
+      const r = setup(['', answer]);
+      expect(r.status, r.out).toBe(0);
+      expect(line()).toBe(`HOST_DATA_DIR='${dir}'`);
+    }
+  }, TIMEOUT);
+
+  it('the folder of the manager container is kept when .env names none', () => {
+    installed(LOCAL, `${data}$b`);
+    const r = setup(['', '']);
+    expect(r.status, r.out).toBe(0);
+    expect(line()).toBe(`HOST_DATA_DIR='${posix(data)}$b'`);
+  }, TIMEOUT);
+
+  it('without quotes compose reads another folder: the one the container uses is kept, and with no container the name is refused', () => {
+    installed(LOCAL, data);
+    const before = `HOST_DATA_DIR=${posix(data)}$b\nTZ=UTC\n`;
+    saveEnv(before);
+    refusedAsItWas(setup(['', `${posix(data)}$b`]), REFUSED, before);
+    const kept = setup(['', '']);
+    expect(kept.status, kept.out).toBe(0);
+    expect(line()).toBe(`HOST_DATA_DIR=${posix(data)}`);
+    saveEnv(before);
+    set('manager-dir', '');
+    refusedAsItWas(setup(['', '']), REFUSED, before);
+    expect(fs.existsSync(`${data}$b`)).toBe(false);
+  }, TIMEOUT);
+
+  it.each([['without quotes', ''], ['in double quotes', '"']])('a name %s whose own folder holds files, with no container: stops whatever the answer, and says how .env keeps it', (_name, q) => {
+    const dir = `${posix(data)}$b`;
+    installed(LOCAL, `${data}$b`);
+    set('manager-dir', '');
+    const before = `HOST_DATA_DIR=${q}${dir}${q}  # mine\nTZ=UTC\n`;
+    saveEnv(before);
+    for (const answer of ['', `${posix(data)}2`]) refusedAsItWas(setup(['', answer]), `The folder ${dir} holds files, but HOST_DATA_DIR in .env is not written so that docker compose reads exactly that folder from it. If ${dir} is the data folder, write HOST_DATA_DIR='${dir}' in .env, with the single quotes,`, before);
+    expect(fs.existsSync(`${data}2`)).toBe(false);
+    saveEnv(`HOST_DATA_DIR='${dir}'\nTZ=UTC\n`);
+    const r = setup(['', '']);
+    expect(r.status, r.out).toBe(0);
+  }, TIMEOUT);
+
+  it('the same for a name with a single quote: the answer does not give a line that compose cannot read', () => {
+    const dir = `${posix(data)}'b$c`;
+    installed(LOCAL, `${data}'b$c`);
+    set('manager-dir', '');
+    const before = `HOST_DATA_DIR=${dir}\nTZ=UTC\n`;
+    saveEnv(before);
+    const r = setup(['', '']);
+    refusedAsItWas(r, 'A name that holds a single quote or ends in a backslash cannot be written there: rename the folder,', before);
+    expect(r.out).not.toContain("write HOST_DATA_DIR='");
+  }, TIMEOUT);
+
+  it('the commands that move such a folder name it so that a shell keeps the name', () => {
+    const dir = `${posix(data)}$b`, other = `${posix(data)}2`;
+    installed(LOCAL, `${data}$b`);
+    const before = `HOST_DATA_DIR='${dir}'\nTZ=UTC\n`;
+    saveEnv(before);
+    refusedAsItWas(setup(['', other]), `sudo mv -T '${dir}' "${other}" && sudo ln -s "${other}" '${dir}'`, before);
+    const text = fs.readFileSync(path.join(clone, 'setup.sh'), 'utf8');
+    const fn = text.slice(text.indexOf('for_shell() {'), text.indexOf('# Stops when the folder that .env spells out'));
+    const names = ['/srv/a b', '/srv/a$b', "/srv/a'$b", '/srv/a"b', '/srv/a\\b', '/srv/a`b', '/srv/a!b'];
+    fs.writeFileSync(path.join(clone, 'fns.sh'), `${fn}\nwhile IFS= read -r n; do eval "printf '%s\\n' $(for_shell "$n")"; done\n`);
+    expect(bash('fns.sh', [], `${names.join('\n')}\n`).out.trim().split('\n')).toEqual(names);
+  }, TIMEOUT);
+
+  it('another folder with such a name stays refused', () => {
+    installed(LOCAL, `${data}$b`);
+    const before = `HOST_DATA_DIR='${posix(data)}$b'\nTZ=UTC\n`;
+    saveEnv(before);
+    refusedAsItWas(setup(['', `${posix(data)}$c`]), REFUSED, before);
+  }, TIMEOUT);
+
+  it.each(["'b", 'b\\'])('a folder in use named with %s cannot be written, and the answer says so', (tail) => {
+    set('manager-dir', `${posix(data)}${tail}`);
+    const before = `HOST_DATA_DIR=${posix(data)}${tail}\nTZ=UTC\n`;
+    saveEnv(before);
+    refusedAsItWas(setup(['n', '']), `The data directory ${posix(data)}${tail} ${UNWRITABLE}`, before);
+  }, TIMEOUT);
+
+  it.each([
+    ['single quotes', "'DIR'", 'DIR'],
+    ['double quotes and a comment', '"DIR"  # mine', 'DIR'],
+    ['a blank inside', 'DIR two', 'DIR two'],
+    ['a comment and a blank at the end', 'DIR two # costs $5 ', 'DIR two'],
+  ])('a value with %s is read as compose reads it', (_name, value, folder) => {
+    const put = (text: string): string => text.replace('DIR', () => posix(data));
+    saveEnv(`HOST_DATA_DIR=${put(value)}\nTZ=UTC\n`);
+    const r = setup(['', '']);
+    expect(r.status, r.out).toBe(0);
+    expect(line()).toBe(`HOST_DATA_DIR=${put(folder)}`);
+  }, TIMEOUT);
+
+  it('a blank at the end of the name is kept by the quotes', () => {
+    const text = fs.readFileSync(path.join(clone, 'setup.sh'), 'utf8');
+    const fns = text.slice(text.indexOf('saved_data_dir_of_env() {'), text.indexOf('# Stops when an earlier install keeps'));
+    fs.writeFileSync(path.join(clone, 'fns.sh'), `env_get() { printf '%s\\n' "$V"; }\n${fns}\nV="'/srv/a '"; d="$(saved_data_dir_of_env)"; echo "[$d]"; env_folder "$d"\n`);
+    expect(bash('fns.sh', [], '').out).toBe("[/srv/a ]\n'/srv/a '");
   }, TIMEOUT);
 });
 

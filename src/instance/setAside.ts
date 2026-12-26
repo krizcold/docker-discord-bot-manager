@@ -19,6 +19,7 @@ import { machineNameOf, raiseSql } from './switchSql';
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const NOTHING = '; nothing was changed';
+const STOPPED = '; its database container was stopped, and nothing else was changed';
 const DOCKER_MS = 30_000;
 export const damageTiming = { tries: 10, gapMs: 1_000 };
 
@@ -155,7 +156,7 @@ export async function readDamage(db: Pick<FleetDbRecord, 'containerName' | 'volu
 }
 
 /** What on record points at another machine's or another bot's database that can hold this one's newer data; null when nothing does. */
-function otherOnRecord(inst: InstanceConfig): string | null {
+function otherOnRecord(inst: InstanceConfig, bots: InstanceConfig[]): string | null {
   const db = inst.fleetDb!;
   if (db.formerMain) return `${db.formerMain.machine} is on record as the main before this one`;
   if (db.mainConflict) return `${db.mainConflict.machine} is on record as a second main`;
@@ -163,7 +164,7 @@ function otherOnRecord(inst: InstanceConfig): string | null {
   if (inst.fleetJoin) return `this bot joined the main on ${inst.fleetJoin.machine}`;
   if (db.pushBroken?.copies?.length) return `live copies are on record (${db.pushBroken.copies.map(c => c.machine).join(', ')})`;
   const repl = db.replication;
-  const here = repl && containerManager.getAllBots().find(b => b.id !== inst.id && [
+  const here = repl && bots.find(b => b.id !== inst.id && [
     b.fleetDbReplica && { host: b.fleetDbReplica.primaryHost, port: b.fleetDbReplica.primaryPort },
     b.fleetDbReplicaSeed && { host: b.fleetDbReplicaSeed.primaryHost, port: b.fleetDbReplicaSeed.primaryPort },
     b.fleetJoin,
@@ -179,9 +180,19 @@ async function slotsInVolume(volume: string): Promise<{ slots: string[] } | { er
 }
 
 /** Why the volume stays in use while another machine may hold newer data, with the two ways on. */
-function copiesRefusal(inst: InstanceConfig, why: string): string {
+function copiesRefusal(inst: InstanceConfig, why: string, ending = NOTHING): string {
   return `Its volume is not set aside from here: ${why}, and a database elsewhere can hold newer data than a backup. A live copy becomes the main with Take over on its machine. `
-    + `If there is none to take over, a backup can be restored in a new instance of the bot on this manager: install it with a database of its own, copy the dump alone from backups/${inst.id}/fleet-postgres into backups/<new instance id>/fleet-postgres (both under the manager's data folder) under a name that does not end in .dump, rename it there to moved-<name>.dump, and restore it on the new instance's Database screen with that bot in Maintenance or Off. Keep this bot Off then, so that only one of the two runs${NOTHING}`;
+    + `If there is none to take over, a backup can be restored in a new instance of the bot on this manager: install it with a database of its own, copy the dump alone from backups/${inst.id}/fleet-postgres into backups/<new instance id>/fleet-postgres (both under the manager's data folder) under a name that does not end in .dump, rename it there to moved-<name>.dump, and restore it on the new instance's Database screen with that bot in Maintenance or Off. Keep this bot Off then, so that only one of the two runs${ending}`;
+}
+
+const unlistedRefusal = (ending = NOTHING): string => `${containerManager.faultReason('the list of bots could not be read')}${ending}`;
+
+/** Why the volume stays in use by what is on record now, or because the list of bots, which names its followers here, cannot be read. */
+function recordRefusal(inst: InstanceConfig, ending = NOTHING): string | null {
+  const bots = containerManager.listedBots();
+  if (!bots) return unlistedRefusal(ending);
+  const other = otherOnRecord(bots.find(b => b.id === inst.id && b.fleetDb) ?? inst, bots);
+  return other ? copiesRefusal(inst, other, ending) : null;
 }
 
 /** Why this bot's damaged volume is not set aside now, from its records, its Database URL, its replication slots and what docker runs; null when it may be. */
@@ -190,8 +201,8 @@ async function asideRefusal(inst: InstanceConfig): Promise<string | null> {
   if (inst.keptOp) return containerManager.keptOpOpenText(inst.keptOp);
   if (inst.lane) return `Its ${inst.lane.op} did not finish; finish it first${NOTHING}`;
   if (db.retiringAt) return `${containerManager.unfinishedRetireRefusal(db.retiringAt)}${NOTHING}`;
-  const other = otherOnRecord(inst);
-  if (other) return copiesRefusal(inst, other);
+  const other = recordRefusal(inst);
+  if (other) return other;
   const env = keptTools.storedEnv(inst);
   if ('error' in env) return env.error;
   if (isBackendUrlList(env.url)) return copiesRefusal(inst, 'its Database URL lists more than one database address');
@@ -205,6 +216,8 @@ async function asideRefusal(inst: InstanceConfig): Promise<string | null> {
   if (maintenance.maintenanceOf(inst).state !== 'off') {
     return `Its damaged volume can be set aside and a new database made for the restore, which needs the bot Off: choose Off on its State screen, then restore again${NOTHING}`;
   }
+  // appContainerRunning throws when the bot is not found.
+  if (!containerManager.listedBots()) return unlistedRefusal();
   const app = await containerManager.appContainerRunning(inst.id);
   if (app === null) return `Docker did not say whether the bot is running${NOTHING}; try again in a moment`;
   if (app) return `The bot's container runs although its State is Off; choose Off again to stop it, then restore again${NOTHING}`;
@@ -216,7 +229,10 @@ const REPLICATED = 'Replication is enabled on this database. The manager found n
 /** What a restore says of a database it could not start: the question that sets its volume aside, or why there is none. */
 export async function setAsideOffer(botId: string, file: string): Promise<{ question: string } | { why: string } | null> {
   const inst = containerManager.getBot(botId);
-  if (!inst?.fleetDb) return null;
+  if (!inst?.fleetDb) {
+    const fault = inst ? null : containerManager.registryFault();
+    return fault ? { why: fault } : null;
+  }
   const damage = await readDamage(inst.fleetDb);
   if (!damage.damaged) return damage.why ? { why: damage.why } : null;
   const refused = await asideRefusal(inst);
@@ -271,11 +287,14 @@ export const asideText = (inst: InstanceConfig): string => {
 async function setAside(botId: string, file: string): Promise<string | null> {
   const inst = containerManager.getBot(botId);
   const db = inst?.fleetDb;
-  if (!inst || !db) return `No fleet database record${NOTHING}`;
+  if (!inst || !db) return (!inst && containerManager.operationFault()) || `No fleet database record${NOTHING}`;
   const damage = await readDamage(db);
   if (!damage.damaged) return `The manager can't confirm that the volume ${db.volume} is damaged, so it was not set aside${damage.why ? `. ${damage.why}` : ''}${NOTHING}`;
   const refused = await asideRefusal(inst);
   if (refused) return refused;
+  // The reads of docker above take a while, so the records are read again; nothing is awaited from here to the stop.
+  const late = recordRefusal(inst);
+  if (late) return late;
   const env = keptTools.storedEnv(inst);
   if ('error' in env) return env.error;
   const names = newStartNames(inst, '', Date.now());
@@ -286,6 +305,9 @@ async function setAside(botId: string, file: string): Promise<string | null> {
   const stop = await containerManager.stopContainerExact(db.containerName, 60);
   if (!stop.ok) return `The database container did not stop (${stop.error}), so its volume was not set aside`;
   dbLogin.forgetManagerRole(db.containerName);
+  // The stop can take a minute, so what came on record meanwhile is looked for once more.
+  const since = recordRefusal(inst, STOPPED);
+  if (since) return since;
   const password = decodeURIComponent(new URL(env.url).password);
   try {
     containerManager.setFleetDbAside(botId, db.volume, stored => {
@@ -300,18 +322,20 @@ async function setAside(botId: string, file: string): Promise<string | null> {
       };
     });
   } catch (err) {
-    return `The volume could not be recorded under Kept data (${errText(err)}), so it was not set aside and the bot's records name it as before`;
+    return `The volume could not be recorded under Kept data (${errText(err)}), so it was not set aside and the bot's records name it as before; its database container was stopped`;
   }
   fleetBackup.forgetRestoreNotice(botId);
   console.log(`[KeptData] ${inst.displayName}: the volume ${db.volume} of a database that cannot start was set aside (set ${names.stamp})`);
   return null;
 }
 
+const NO_RECORD = 'the bot no longer has a database record';
+
 /** The new database up on its new volume with its roles, its generation and the bot's login blocked; every step may run again. */
 async function bringUp(botId: string, op: string): Promise<string | null> {
   const inst = containerManager.getBot(botId);
   const db = inst?.fleetDb;
-  if (!inst || !db) return 'the bot no longer has a database record';
+  if (!inst || !db) return inst ? NO_RECORD : containerManager.faultReason(NO_RECORD);
   // Compose refuses the container's name to a service other than the one it was made under.
   const written = await containerManager.writeFleetDbService(botId, db, await containerServiceKey(db.containerName) ?? undefined);
   if (!written.success) return `its service could not be written into the deployed compose (${written.error})`;
@@ -344,10 +368,18 @@ async function bringUp(botId: string, op: string): Promise<string | null> {
  * restore stopped after that, brings the new database up. Null when the restore may go on.
  */
 export async function prepareNewDatabase(botId: string, file: string, choose: boolean, op: string): Promise<string | null> {
-  if (!asideOpen(containerManager.getBot(botId))) {
+  let known = containerManager.getBot(botId);
+  if (!known) {
+    // The file may read again by now, so one read answers both whether it reads and whether it holds the bot.
+    const bots = containerManager.listedBots();
+    if (!bots) return containerManager.operationFault() ?? unlistedRefusal();
+    known = bots.find(b => b.id === botId) ?? null;
+  }
+  if (!asideOpen(known)) {
     if (!choose) return null;
     const failed = await setAside(botId, file);
     if (failed) return failed;
+    known = containerManager.getBot(botId);
   }
   let stopped: string | null;
   try {
@@ -356,7 +388,7 @@ export async function prepareNewDatabase(botId: string, file: string, choose: bo
     stopped = `an unexpected error (${errText(err)})`;
   }
   if (!stopped) return null;
-  const inst = containerManager.getBot(botId);
+  const inst = containerManager.getBot(botId) ?? known;
   const was = inst?.fleetRestoreError?.asWas;
   const last = setAsideState(inst, was);
   return `The volume ${last.name} was set aside and is ${last.kept ? 'unchanged' : 'no longer'} under Kept data, ${last.kept ? 'but' : 'and'} the new database is not ready: ${stopped}. No backup was changed and nothing was restored. Restore a dump again to go on${fleetBackup.orPutBack(inst)}; until then Running is refused${earlierText(was, inst)}`;

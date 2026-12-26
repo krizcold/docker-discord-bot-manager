@@ -220,7 +220,6 @@ export async function runTestRestore(instance: InstanceConfig, family: BackupFam
   if (!meta.ok) {
     record = { ...base, finishedAt: Date.now(), result: 'failed', text: `the counts recorded with this backup could not be read (${meta.error})` };
   } else {
-    cutWork.begun(CUT_TESTS[family], instance.id);
     const startError = saveTests(instance.id, family, { ...prior, last: base });
     if (startError) {
       unsavedTests.delete(testKey(instance.id, family));
@@ -228,6 +227,7 @@ export async function runTestRestore(instance: InstanceConfig, family: BackupFam
       console.error(`[FleetBackup] The test restore of ${familyText(instance, family)} did not start: its record could not be saved (${startError})`);
       return null;
     }
+    cutWork.begun(CUT_TESTS[family], instance.id);
     let verdict: Verdict;
     let note = '';
     try {

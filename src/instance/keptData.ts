@@ -29,6 +29,7 @@ import { generationBefore, GenRow, joinOwedText, parseRestoreState, RESTORE_STAT
 import { InstanceConfig, KeptDataSet, KeptOpRecord, KeptStep } from '../types';
 
 const NOTHING = '; nothing was changed';
+const UNDELETED = '; nothing was deleted';
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 // ─── Texts (section 10) ───
@@ -167,9 +168,9 @@ export const KEPT_TEXT = {
   cName: (user: string) => `the live copy's role name ${user} is not one the manager reads as, so it did not read the copy as that role`,
 
   // Delete
-  xCurrent: (v: string) => `The kept volume ${v} is the one this bot uses now; nothing was deleted`,
-  xInUse: (v: string, names: string) => `The kept volume ${v} is mounted by ${names}; nothing was deleted`,
-  xPath: (f: string) => `The kept folder ${f} is not beside the bot's data folder, so the manager does not delete it; nothing was deleted`,
+  xCurrent: (v: string, end = UNDELETED) => `The kept volume ${v} is the one this bot uses now${end}`,
+  xInUse: (v: string, names: string, end = UNDELETED) => `The kept volume ${v} is mounted by ${names}${end}`,
+  xPath: (f: string, end = UNDELETED) => `The kept folder ${f} is not beside the bot's data folder, so the manager does not delete it${end}`,
   xDropped: (v: string, folder: string | null) => ` The kept volume ${v} no longer exists (docker says no such volume), so the set now holds only ${folder ? `the folder ${folder}` : 'nothing'}.`,
   xDisk: (freeMb: number, needMb: number) => `The disk that holds Docker's volumes has ${freeMb} MB free, and a scratch copy of the kept database needs ${needMb} MB (its size, plus 1 GB kept free for the live database); nothing was deleted`,
   xDump: (err: string): string => `${KEPT_TEXT.xDumpFailed(err)} Run Delete again, or Keep it.`,
@@ -217,13 +218,23 @@ export const KEPT_TEXT = {
   xNoAbandon: 'Delete already began removing the kept data, so it can only be run again to finish',
   xOpen: (reason: string, done: string[], keepIt: boolean) => openText('Delete stopped before it finished', reason, done,
     keepIt ? 'Run it again to go on, or Keep it to stop here.' : 'Run it again to go on.'),
-  xShared: (v: string, reason: string) => `The kept volume ${v} is not only this kept data's: ${reason}; nothing was deleted`,
-  xPsUnknown: (v: string, err: string) => `Docker did not say which containers mount the kept volume ${v} (${err}); nothing was deleted; try again`,
+  xShared: (v: string, reason: string, end = UNDELETED) => `The kept volume ${v} is not only this kept data's: ${reason}${end}`,
+  xPsUnknown: (v: string, err: string, end = UNDELETED) => `Docker did not say which containers mount the kept volume ${v} (${err})${end}; try again`,
   xNoKeep: `This bot has no open Delete to stop${NOTHING}`,
-  xStays: (p: { dump?: string; archive?: string }) => {
+  /** `gone`: clauses on what an earlier run removed or may have removed, and what of the kept data stands. */
+  xStays: (p: { dump?: string; archive?: string; gone?: string[] }) => {
     const stay = [p.dump ? `the dump ${p.dump}` : '', p.archive ? `the archive ${p.archive}` : ''].filter(Boolean);
-    return `; nothing was deleted${stay.length ? `, and ${stay.join(' and ')} ${stay.length > 1 ? 'stay' : 'stays'} in the backups folder` : ''}`;
+    const clauses = p.gone?.length ? [...p.gone] : ['nothing was deleted'];
+    if (stay.length) clauses.push(`${stay.join(' and ')} ${stay.length > 1 ? 'stay' : 'stays'} in the backups folder`);
+    const last = clauses.pop()!;
+    return `; ${clauses.length ? `${clauses.join(', ')}, and ` : ''}${last}`;
   },
+  xVolumeGone: (v: string) => `the volume ${v} is already gone`,
+  xVolumeWasGone: (v: string) => `the volume ${v} was gone before an earlier run began to remove the folder`,
+  xVolumeMayBeGone: (v: string) => `an earlier run began to remove the kept data, so the volume ${v} may be gone`,
+  xFolderGone: (f: string) => `the folder ${f} is already gone`,
+  xFolderPart: (f: string) => `part of the folder ${f} may be gone`,
+  xFolderStands: (f: string) => `the folder ${f} still stands`,
   xDroppedDone: (v: string) => ` The kept volume ${v} no longer existed (docker said no such volume), so only the folder was deleted.`,
   xDroppedSet: (v: string) => `The kept volume ${v} no longer exists (docker says no such volume), and the set named nothing else, so it was removed from Kept data; nothing was deleted.`,
   xDoneEmpty: (date: string) => `Deleted the kept data of ${date}: it held no volume and no folder to remove.`,
@@ -1963,14 +1974,14 @@ const removeScratch = (n: ReturnType<typeof keptScratchNames>, helper: boolean) 
   removeExact(helper ? [n.helper, n.scratch] : [n.scratch], [n.scratch]);
 
 /** X0 and the guard before X8: the kept volume is not in use, not named elsewhere, and mounted by no container. */
-async function keptVolumeGuard(botId: string, inst: InstanceConfig, setId: string, volume: string): Promise<string | null> {
-  if (inst.fleetDb?.volume === volume || inst.fleetDbReplica?.volume === volume) return KEPT_TEXT.xCurrent(volume);
+async function keptVolumeGuard(botId: string, inst: InstanceConfig, setId: string, volume: string, end?: string): Promise<string | null> {
+  if (inst.fleetDb?.volume === volume || inst.fleetDbReplica?.volume === volume) return KEPT_TEXT.xCurrent(volume, end);
   const kept = containerManager.sharedVolumeReason(volume, botId, { exceptSet: setId });
-  if (kept) return KEPT_TEXT.xShared(volume, kept);
+  if (kept) return KEPT_TEXT.xShared(volume, kept, end);
   const ps = await runTool('docker', ['ps', '-a', '--filter', `volume=${volume}`, '--format', '{{.Names}}'], KEPT_TIMING.dockerMs);
-  if (!ps.ok) return KEPT_TEXT.xPsUnknown(volume, toolLine(ps.stderr));
+  if (!ps.ok) return KEPT_TEXT.xPsUnknown(volume, toolLine(ps.stderr), end);
   const names = ps.stdout.split('\n').map(l => l.trim()).filter(Boolean);
-  return names.length ? KEPT_TEXT.xInUse(volume, listText(names)) : null;
+  return names.length ? KEPT_TEXT.xInUse(volume, listText(names), end) : null;
 }
 
 /** X0 and X9: the kept folder is a data.kept-* or data.new-* folder beside the data folder, never the data folder. */
@@ -2317,7 +2328,20 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
   }
 
   // X7: the guards again, then 'removing'; the dump and archive are written by now
-  const stays = KEPT_TEXT.xStays({ ...(s.rec.dump ? { dump: s.rec.dump } : {}), ...(s.rec.archive ? { archive: s.rec.archive } : {}) });
+  /** What is gone and what stands of the kept data, from the step the removal began at; empty while nothing was removed. */
+  const goneNow = (read?: 'exists' | 'unknown'): string[] => {
+    if (!removing()) return [];
+    // A run begins to remove the folder only after docker said that the volume is gone.
+    const part = !!(s.rec.folderGoing || s.rec.folderPart);
+    const state = read ?? (store ? dockerClient.volumeState(store.volume) : 'exists');
+    const volume = !store || state === 'exists' ? null : state === 'absent' ? KEPT_TEXT.xVolumeGone(store.volume)
+      : part ? KEPT_TEXT.xVolumeWasGone(store.volume) : KEPT_TEXT.xVolumeMayBeGone(store.volume);
+    const files = !folder ? null : !folderToCheck ? KEPT_TEXT.xFolderGone(folder) : part ? KEPT_TEXT.xFolderPart(folder)
+      : volume ? KEPT_TEXT.xFolderStands(folder) : null;
+    return [volume, files].filter((x): x is string => !!x);
+  };
+  const stays = (gone: string[]) => KEPT_TEXT.xStays({ ...(s.rec.dump ? { dump: s.rec.dump } : {}), ...(s.rec.archive ? { archive: s.rec.archive } : {}), gone });
+  const guardEnd = (gone: string[]) => (gone.length ? stays(gone) : undefined);
   const inst = containerManager.getBot(botId);
   if (!inst) return containerManager.registryFault() ? s.open(containerManager.faultReason('Bot not found'), { status: 503 }) : refuse(404, 'Bot not found');
   if (folder) {
@@ -2325,10 +2349,10 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
     try {
       dataDir = await fleetReplica.instanceDataDir(inst);
     } catch (err) {
-      return s.open(KEPT_TEXT.aFolder(getDataPath(inst.id), errText(err), stays), { whole: true });
+      return s.open(KEPT_TEXT.aFolder(getDataPath(inst.id), errText(err), stays(goneNow())), { whole: true });
     }
     const now = (inst.keptSets || []).find(x => x.id === start.set);
-    const guard = now?.folder !== folder ? KEPT_TEXT.xPath(folder) : keptFolderGuard(folder, dataDir);
+    const guard = now?.folder !== folder || keptFolderGuard(folder, dataDir) ? KEPT_TEXT.xPath(folder, guardEnd(goneNow())) : null;
     if (guard) return s.open(guard, { whole: true });
     const stopped = await lookAgain();
     if (stopped) return stopped;
@@ -2336,9 +2360,9 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
   let volumeState: 'exists' | 'absent' | 'unknown' = 'absent';
   if (store) {
     volumeState = dockerClient.volumeState(store.volume);
-    if (volumeState === 'unknown') return s.open(KEPT_TEXT.aDocker(store.volume, stays), { whole: true });
+    if (volumeState === 'unknown') return s.open(KEPT_TEXT.aDocker(store.volume, stays(goneNow('unknown'))), { whole: true });
     if (volumeState === 'exists') {
-      const guard = await keptVolumeGuard(botId, inst, start.set, store.volume);
+      const guard = await keptVolumeGuard(botId, inst, start.set, store.volume, guardEnd(goneNow('exists')));
       if (guard) return s.open(guard, { whole: true });
     }
   }

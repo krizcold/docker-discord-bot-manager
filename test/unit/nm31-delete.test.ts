@@ -1226,6 +1226,88 @@ describe('nm31 delete: code review 6', () => {
   });
 });
 
+describe('NM174 Run it again on a Delete whose removal began says what is gone and what stands', () => {
+  const FILES = () => `the dump ${dumpName()} and the archive ${archiveName()} stay in the backups folder`;
+  const GONE = `the volume ${OLD} is already gone`;
+  const unreadable = () => { vi.spyOn(fleetReplica, 'instanceDataDir').mockRejectedValue(new Error('EACCES: permission denied')); };
+  const unread = (end: string) => `The bot's data folder ${dataDirOf('a')} could not be read (EACCES: permission denied); ${end}`;
+  const again = () => deleteKept('a', set(), { again: true });
+
+  /** The volume is removed, and the folder's removal fails each time. */
+  async function folderStuck(): Promise<void> {
+    await kept('main');
+    run.beforeRm = (target) => { if (target === keptDir()) throw new Error('EBUSY: resource busy or locked'); };
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    expect(run.volumes[OLD]).toBe('absent');
+  }
+  /** The manager stops right after the volume is removed. */
+  async function cutAfterVolume(): Promise<void> {
+    await kept('main');
+    h.remove.throws = true;
+    expect(await deleteKept('a', set())).toMatchObject({ success: false });
+    expect(run.volumes[OLD]).toBe('absent');
+  }
+
+  it('the folder\'s removal failed and the data folder is unreadable: the volume is gone and part of the folder may be', async () => {
+    await folderStuck();
+    unreadable();
+    openWith(await again(), unread(`${GONE}, part of the folder ${keptDir()} may be gone, and ${FILES()}`), 'removing');
+  });
+
+  it('the folder\'s removal failed and docker is silent: the volume was gone before that removal', async () => {
+    await folderStuck();
+    run.volumes[OLD] = 'unknown';
+    openWith(await again(), `Docker did not say whether the volume ${OLD} exists; the volume ${OLD} was gone before an earlier run began to remove the folder, part of the folder ${keptDir()} may be gone, and ${FILES()}; try again`, 'removing');
+  });
+
+  it('cut right after the volume was removed and the data folder is unreadable: the folder still stands', async () => {
+    await cutAfterVolume();
+    unreadable();
+    openWith(await again(), unread(`${GONE}, the folder ${keptDir()} still stands, and ${FILES()}`), 'removing');
+  });
+
+  it('cut right after the volume was removed and docker is silent: the volume may be gone', async () => {
+    await cutAfterVolume();
+    run.volumes[OLD] = 'unknown';
+    openWith(await again(), `Docker did not say whether the volume ${OLD} exists; an earlier run began to remove the kept data, so the volume ${OLD} may be gone, the folder ${keptDir()} still stands, and ${FILES()}; try again`, 'removing');
+  });
+
+  it('both gone and the end not recorded: both are named as gone', async () => {
+    await kept('main');
+    vi.spyOn(containerManager, 'closeKeptOp').mockImplementation(() => { throw new Error('ENOSPC: no space left on device'); });
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    expect(fs.existsSync(keptDir())).toBe(false);
+    unreadable();
+    openWith(await again(), unread(`${GONE}, the folder ${keptDir()} is already gone, and ${FILES()}`), 'removing');
+  });
+
+  it('a folder set whose removal failed: part of the folder may be gone', async () => {
+    await kept('folder');
+    run.beforeRm = (target) => { if (target === keptDir()) throw new Error('EBUSY: resource busy or locked'); };
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    unreadable();
+    openWith(await again(), unread(`part of the folder ${keptDir()} may be gone, and the archive ${archiveName()} stays in the backups folder`), 'removing');
+  });
+
+  it('docker refused the volume: nothing was deleted, and the text still says so', async () => {
+    await kept('main');
+    h.remove.fail = true;
+    expect(await deleteKept('a', set())).toMatchObject({ success: false, open: true });
+    unreadable();
+    openWith(await again(), unread(`nothing was deleted, and ${FILES()}`), 'removing');
+  });
+
+  it('a guard that stops the run after the removal began names what is gone', async () => {
+    await folderStuck();
+    const elsewhere = vi.spyOn(fleetReplica, 'instanceDataDir').mockResolvedValue(path.join(h.dir, 'elsewhere', 'data'));
+    openWith(await again(), KEPT_TEXT.xPath(keptDir(), `; ${GONE}, part of the folder ${keptDir()} may be gone, and ${FILES()}`), 'removing');
+    elsewhere.mockRestore();
+    run.volumes[OLD] = 'exists';
+    docker.overrides.unshift({ match: a => a[0] === 'ps' && a.includes(`volume=${OLD}`), answer: { ok: true, stdout: 'old-db\n' } });
+    openWith(await again(), `The kept volume ${OLD} is mounted by old-db; part of the folder ${keptDir()} may be gone, and ${FILES()}`, 'removing');
+  });
+});
+
 describe('NM165 Delete whose instances.json stops reading', () => {
   const second = () => { let n = 0; return () => ++n === 2; };
   afterEach(() => mendRegistry());

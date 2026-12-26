@@ -1997,7 +1997,7 @@ export async function decommissionFleetDb(
     // fresh snapshot INSIDE the lock, since callers hold a stale one.
     return await containerManager.withExternalBotOp(botId, 'decommission', async () => {
       const instance = containerManager.getBot(botId);
-      if (!instance?.fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
+      if (!instance?.fleetDb) return { success: false, error: (!instance && containerManager.operationFault()) || 'This instance hosts no managed fleet database' };
       const held = containerManager.keptOpRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId);
       if (held) return held;
       const refusal = capabilityRefusal(instance);

@@ -3082,7 +3082,11 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
         busy.delete(botId);
       }
       if (stopped) return { success: false, error: stopped, steps };
-      now = containerManager.getBot(botId) ?? instance;
+      const bots = containerManager.listedBots();
+      if (!bots) return { success: false, error: `The list of bots stopped reading before the restore began, so nothing was restored: ${containerManager.faultReason('it reads again now')}. Restore a dump again to go on`, steps };
+      const fresh = bots.find(b => b.id === botId);
+      if (!fresh) return { success: false, error: 'The bot is no longer on record, so nothing was restored', steps };
+      now = fresh;
     }
     const result = await restoreLocked(now, now.fleetDb ?? fleetDb, file, dumpPath, url, floorRead, metaRead.meta, steps, null, choices, setAside.asideOpen(now) ? setAside.asideText(now) : null);
     // The notice loses its aside mark just before the drop, so it still stands only when nothing was restored.

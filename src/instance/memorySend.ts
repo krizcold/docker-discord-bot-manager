@@ -1,6 +1,6 @@
 import * as containerManager from '../docker/containerManager';
 import * as dockerClient from '../docker/dockerClient';
-import { callAppHook, hasAppHooks } from './appHookClient';
+import { callAppHook, CUT_REASON, hasAppHooks } from './appHookClient';
 import { memoryReading, readHostMemory } from './memoryRoom';
 import { InstanceConfig } from '../types';
 
@@ -47,6 +47,7 @@ async function sendOne(instance: InstanceConfig, now: number): Promise<void> {
   const outcome: MemorySendOutcome = result.ok ? { kind: 'taken', at: now }
     : result.status === 404 ? { kind: 'no-hook', at: now }
     : result.unknown ? { kind: 'failed', at: now, unknown: true, error: `no answer within ${Math.round(MEMORY_SEND_TIMING.hookMs / 1000)} s` }
+    : result.cut ? { kind: 'failed', at: now, unknown: true, error: CUT_REASON }
     : { kind: 'failed', at: now, error: result.error ?? 'no answer' };
   const label = (o?: MemorySendOutcome) => o && (o.kind === 'failed' && o.unknown ? 'unknown' : o.kind);
   const last = label(e.outcome);

@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   body: '{"success":true}' as string,
   type: 'application/json',
   hold: null as null | Promise<void>,
+  cut: false,
   requests: [] as Array<{ method: string; path: string; token: string; body: any }>,
   containerId: 'c1' as string | null | undefined,
   startedAt: '2026-11-12T10:00:00.000Z' as string | null,
@@ -40,6 +41,7 @@ beforeAll(async () => {
     req.on('end', async () => {
       h.requests.push({ method: req.method!, path: req.url!, token: String(req.headers['x-bot-token']), body: raw ? JSON.parse(raw) : null });
       if (h.hold) await h.hold;
+      if (h.cut) { req.socket.destroy(); return; }
       res.writeHead(h.status, { 'content-type': h.type });
       res.end(h.body);
     });
@@ -54,7 +56,7 @@ let t0 = 1_000_000_000;
 beforeEach(() => {
   t0 += 100_000_000;
   bot.id = `b${t0}`;
-  h.status = 200; h.body = '{"success":true}'; h.type = 'application/json'; h.hold = null;
+  h.status = 200; h.body = '{"success":true}'; h.type = 'application/json'; h.hold = null; h.cut = false;
   h.requests = [];
   h.containerId = `c${t0}`;
   h.startedAt = '2026-11-12T10:00:00.000Z';
@@ -147,6 +149,15 @@ describe('NM12: the sender', () => {
     }
     expect(memorySendState(bot.id)).toEqual({ kind: 'failed', at: t0, unknown: true, error: 'no answer within 1 s' });
     expect(memLogs()).toEqual(["[Memory] Bot One: can't confirm the bot got the memory reading: no answer within 1 s"]);
+  });
+
+  it("NM179: a connection that ends without an answer: can't confirm, and it is sent again as a failed one is", async () => {
+    h.cut = true;
+    await runMemorySendTick(t0);
+    expect(memorySendState(bot.id)).toEqual({ kind: 'failed', at: t0, unknown: true, error: 'the connection ended before the bot answered' });
+    expect(memLogs()).toEqual(["[Memory] Bot One: can't confirm the bot got the memory reading: the connection ended before the bot answered"]);
+    await runMemorySendTick(t0 + 30_000);
+    expect(h.requests).toHaveLength(2);
   });
 
   it('three ticks with the inspect failing and a 404 print one log line', async () => {

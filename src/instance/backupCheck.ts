@@ -11,7 +11,7 @@ import { startProcess } from '../docker/processStart';
 import { keepStderr } from '../docker/childOutput';
 import * as containerManager from '../docker/containerManager';
 import { BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetBackupTests, InstanceConfig } from '../types';
-import { callAppHook, hasAppHooks } from './appHookClient';
+import { callAppHook, CUT_REASON, hasAppHooks } from './appHookClient';
 import * as cutWork from './cutWork';
 import { alertStep, ownerMessageKey, backupDir, DumpMeta, compareCounts, COUNTS_SQL, exitText, hourSlot, parseCountLines, parseDfFreeKb, validateDumpMeta } from './backupFiles';
 
@@ -345,6 +345,7 @@ export async function notifyOwner(instance: InstanceConfig, text: string, key: s
   // NM2's alerts retry an older bot's 404 hourly; NM5's owner messages read notFound as a build without the hook.
   if (r.status === 404) return { dm: 'failed', dmError: r.error || 'notify-owner returned 404', notFound: true };
   if (r.unknown) return r.status === undefined ? { dm: 'unknown', dmError: 'the bot did not answer within 30 s', noAnswer: true } : { dm: 'unknown', dmError: r.error || 'notify-owner did not answer' };
+  if (r.cut) return { dm: 'unknown', dmError: CUT_REASON };
   return { dm: 'failed', dmError: r.error || 'notify-owner failed' };
 }
 

@@ -21,7 +21,7 @@ vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
 import { laneDone, resumeMigrations, runMigration, setMigrateListener, MIGRATE_TIMING } from '../../src/instance/migrate';
-import { fastTiming, getJob, http, m, noAnswer, postJob, refusal, resetMigrate, seedBot, seedSharer, unknownPost, COMPANION_URL, EXTERNAL_URL, FLEET_DB, MG_DONE_OPEN, MG_DONE_UNSURE } from './migrate-fake';
+import { cutPost, fastTiming, getJob, http, m, noAnswer, postJob, refusal, resetMigrate, seedBot, seedSharer, unknownPost, COMPANION_URL, EXTERNAL_URL, FLEET_DB, MG_DONE_OPEN, MG_DONE_UNSURE } from './migrate-fake';
 
 const P_DB = 'Starting the managed database';
 const P_LOGIN = "Opening the bot's database login";
@@ -283,6 +283,12 @@ describe('M2 to M6: prepare', () => {
     await press();
     expect(last().text).toBe(UNSAVED_UNKNOWN('no answer within 30 seconds'));
   });
+  it('NM179: every try cut before an answer: MG-UNSAVED says that the connection ended', async () => {
+    seedBot();
+    for (let i = 0; i < 6; i++) m.saveAnswers.push({ ok: false, cut: true, error: 'maintenance unreachable: fetch failed (other side closed)' });
+    await press();
+    expect(last().text).toBe(UNSAVED_UNKNOWN('the connection ended before the bot answered'));
+  });
   it('a shutdown during the save of a move to JSON files: the other bots are not searched and no line is written', async () => {
     seedBot({ postgres: true });
     m.saveAnswers.push(() => { m.shuttingDown = true; return { ok: true, status: 200, body: { success: true, saved: true } }; });
@@ -363,6 +369,17 @@ describe('M7: the POST', () => {
     await press();
     const id = m.bot.posts[0].jobId;
     expect(lines).toContain(`log: [Migrate] B1: migration ${id} to postgres: the bot answered refused: the bot is busy`);
+  });
+  it.each([
+    ['the connection ends', cutPost()],
+    ['the bot is not reached', noAnswer()],
+  ])('NM179: the log line of a POST when %s does not say that the bot answered', async (_n, answer) => {
+    seedBot();
+    m.bot.postQueue.push(answer);
+    await press();
+    const id = m.bot.posts[0].jobId;
+    expect(lines).toContain(`log: [Migrate] B1: migration ${id} to postgres: no confirmed answer from the bot: ${answer.error}`);
+    expect(lines.filter(l => l.includes('answered refused'))).toEqual([]);
   });
   it('the log line of a POST to a bot with no hook says so', async () => {
     seedBot();

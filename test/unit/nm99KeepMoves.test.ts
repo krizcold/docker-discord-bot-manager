@@ -783,6 +783,46 @@ describe('NM149: a restore on a replaced main reads the other databases it knows
     expect((await ask()).ask).toContain(" The manager could not check everything: the list of this database's copies could not be read (");
   });
 
+  const STARTING = 'FATAL:  the database system is starting up';
+  it.each([
+    ['runs and does not answer yet', true],
+    ['is not told by docker as running or stopped', null],
+  ])('NM179: this database %s: its list fails up to the login check of the restore and is read again after it, and a copy that took over is refused by name', async (_n, runs) => {
+    const d = fake.dbs['a-pg'];
+    const silent = { 'own-peers': STARTING, 'copies-read': STARTING };
+    writeDump();
+    h.sidecar['a-pg'] = runs;
+    peers['copy.example'] = accepts(7, 'copy.example');
+    d.fail = silent;
+    const q = (await fleetBackup.restoreFleetBackup('a', DUMP)).confirm!;
+    expect(q.text).toContain(`the list of this database's copies could not be read (${STARTING})`);
+    const before = registryText();
+    // Every read of the list fails until the login check proves that the database answers.
+    d.beforeAnswer = () => { d.fail = h.events.includes('require-maintenance') ? {} : silent; };
+    const r = await fleetBackup.restoreFleetBackup('a', DUMP, { replaced: q.text });
+    expect(r.error).toMatch(new RegExp(`^The dump ${DUMP} was not restored, and nothing was changed: copy\\.example \\(copy\\.example:5434\\) accepts writes now with generation 7`));
+    expect(r.confirm).toBeUndefined();
+    expect(h.events.filter(e => e.startsWith('fence') || e.startsWith('stop-bot') || e.startsWith('dump'))).toEqual([]);
+    expect(registryText()).toBe(before);
+  });
+  it('NM179: the list does not read after the login check either: the yes, whose question said so, lets the restore go on', async () => {
+    const d = fake.dbs['a-pg'];
+    writeDump();
+    d.fail = { 'copies-read': 'ERROR:  permission denied for table copies' };
+    const q = (await fleetBackup.restoreFleetBackup('a', DUMP)).confirm!;
+    expect(q.text).toContain("the list of this database's copies could not be read (ERROR:  permission denied for table copies)");
+    const r = await fleetBackup.restoreFleetBackup('a', DUMP, { replaced: q.text });
+    expect(h.events).toContain('require-maintenance');
+    expect(r.confirm).toBeUndefined();
+    // The fake holds no pg_dump archive, so the restore ends at its next step, the read of the dump.
+    expect(r.error).toContain('it is not a pg_dump archive');
+  });
+  it('NM179: only a list that did not read is marked for another read', async () => {
+    expect(await ask()).not.toHaveProperty('unlisted');
+    fake.dbs['a-pg'].fail = { 'copies-read': STARTING };
+    expect(await ask()).toMatchObject({ unlisted: true });
+  });
+
   describe('this database is stopped', () => {
     const NOT_RUNNING = 'Error response from daemon: container a-pg is not running';
     const dbEvents = () => h.events.filter(e => e.startsWith('db-') || e === 'require-maintenance');
@@ -829,7 +869,7 @@ describe('NM149: a restore on a replaced main reads the other databases it knows
       const r = await restore(q.text);
       expect(r).toMatchObject({ success: false, error: `The dump ${DUMP} was not restored, and nothing was changed: ${TOOK_OVER}` });
       expect(r.confirm).toBeUndefined();
-      expect(dbEvents()).not.toContain('require-maintenance');
+      expect(dbEvents()).toEqual(['db-start', 'require-maintenance']);
       expect(registryText()).toBe(before);
     });
     it('b.example itself answers as the main, or this database has no replication: nothing is started', async () => {

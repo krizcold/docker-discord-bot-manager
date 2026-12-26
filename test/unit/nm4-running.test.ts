@@ -229,10 +229,10 @@ describe('M leaving maintenance: the bot answers whether it restarts (D14)', () 
     expect(r).toEqual({ settled: true, text });
   });
 
-  it('M7 no answer: NM1 text unchanged, no H clause', async () => {
+  it('M7 no answer: NM1 text, no H clause', async () => {
     h.hook = () => ({ ok: false, unknown: true, error: 'maintenance sent, no answer within 30 s' });
     const r = await order('running');
-    expect(r).toEqual({ settled: false, text: 'Running is not confirmed: its database login is restored, but the bot did not confirm it left maintenance (no answer within 30 seconds); it keeps answering with the maintenance message until it does. The manager sends the order again every 30 seconds while the bot runs.' });
+    expect(r).toEqual({ settled: false, text: 'Running is not confirmed: its database login is restored, but the bot did not confirm it left maintenance (no answer within 30 seconds), so it may still answer with the maintenance message. The manager sends the order again every 30 seconds while the bot runs.' });
   });
 
   it('M8 from Off: started, confirmed with restarting true', async () => {

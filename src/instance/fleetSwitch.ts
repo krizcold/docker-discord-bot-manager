@@ -2345,8 +2345,8 @@ async function keepRead(inst: InstanceConfig): Promise<{ ok: true; facts: KeepFa
   } };
 }
 
-/** The other databases of this bot that this one knows, none of them read yet; `unlisted`: what kept one from the list. */
-async function listOthers(inst: InstanceConfig): Promise<{ dbs: KeepDb[]; unlisted: string[] }> {
+/** The other databases of this bot that this one knows, none of them read yet; `unlisted`: what kept one from the list; `listFailed`: its list of copies did not read. */
+async function listOthers(inst: InstanceConfig): Promise<{ dbs: KeepDb[]; unlisted: string[]; listFailed: boolean }> {
   const db = inst.fleetDb!;
   const t = { container: db.containerName, user: db.user };
   const dbs: KeepDb[] = [];
@@ -2372,7 +2372,7 @@ async function listOthers(inst: InstanceConfig): Promise<{ dbs: KeepDb[]; unlist
     if (copies.ok) nameless.push(...copyNames(lastLineOrEmpty(copies.stdout)).filter(name => !dbs.some(d => machineText(d.machine) === name)));
     else listErrors.push(failText(copies));
   }
-  return { dbs, unlisted: [
+  return { dbs, listFailed: listErrors.length > 0, unlisted: [
     ...[...new Set(listErrors)].map(e => `the list of this database's copies could not be read (${e})`),
     ...nameless.map(name => `a copy on ${name} has no address this manager can read, so whether it took over is not known`),
   ] };
@@ -2390,14 +2390,14 @@ const uncheckedText = (unread: string[]) => `The manager could not check everyth
 /**
  * The other databases this one knows, for a press that makes this machine the main again after `gone` took over: the
  * refusal while one of them is a main at `gone`'s generation or above it; else `found`, what was read of them and what
- * was not, `since`, that a machine this one does not know can have taken over, and the highest generation on record or
- * read. `words`: `level` names that generation, `refused` continues the refusal after it. The copies are listed only
+ * was not, `since`, that a machine this one does not know can have taken over, the highest generation on record or read,
+ * and whether the list of copies did not read. `words`: `level` names that generation, `refused` continues the refusal after it. The copies are listed only
  * while this machine's database runs.
  */
 async function readOtherMains(
   inst: InstanceConfig, gone: { machine: string; host?: string; port?: number; generation: number },
   words: { level: string; refused: (machine: string) => string; again: string; follow: string; press: string },
-): Promise<{ refuse: string } | { found: string; since: string; above: number }> {
+): Promise<{ refuse: string } | { found: string; since: string; above: number; listFailed: boolean }> {
   const list = await listOthers(inst);
   const { host, port } = gone;
   const others = list.dbs.filter(d => !host || !port || !fleetJoin.sameAddress(d, { host, port }));
@@ -2417,6 +2417,7 @@ async function readOtherMains(
     found: `${seen}${unread.length ? ` ${uncheckedText(unread)}` : ''}`,
     since: ` Another machine can have taken over from ${gone.machine} since, with a higher generation. If one did, answer no and ${words.follow}: ${words.press} here makes a second main beside it, without what the bot saved there.`,
     above: Math.max(gone.generation, ...others.flatMap(d => [d.read?.generation ?? 0, d.record?.generation ?? 0])),
+    listFailed: list.listFailed,
   };
 }
 
@@ -2424,7 +2425,7 @@ async function readOtherMains(
  * What a restore meets while a replacement is recorded: the refusal while that machine, or one that took over from it,
  * answers as the main, else the question that names it, and the highest generation on record or read elsewhere. Null
  * when none is recorded. A stopped database runs only while its list of copies is read; `left`: it did not stop again;
- * `unlisted`: it did not start for that.
+ * `unlisted`: that list did not read, whatever the cause.
  */
 export async function replacedRestore(botId: string, file: string): Promise<({ refuse: string } | { ask: string; above: number; unlisted?: boolean }) & { left?: string } | null> {
   while (switchTickOn(botId)) await pause(100);
@@ -2459,10 +2460,9 @@ export async function replacedRestore(botId: string, file: string): Promise<({ r
   }
   const stands = left ? { left } : {};
   if ('refuse' in others) return { ...others, ...stands };
-  const since = p?.kind === 'writable' || p?.kind === 'in-recovery' ? '' : others.since;
   const above = Math.max(g, others.above);
   const pushed = inst.fleetDb!.pushBroken ? ' The machine whose push into this database did not finish is not on record here; it ran as the main, so what the bot saved there that is not in this dump is lost here too.' : '';
-  return { ...stands, ...(started?.failed ? { unlisted: true } : {}), above, ask: `${at} was recorded here on ${whenText(w.at)} as the main that replaced this database, with generation ${w.generation}, and ${found}.${others.found}${others.since} Restore ${file} here only if ${w.machine} is lost for good: this machine is then the main again, above generation ${above}, with what this dump holds. What the bot saved on ${w.machine} that is not in this dump is lost if this machine goes on.${pushed} If ${w.machine} comes back, two machines may run the bot until its manager reads this database or you choose Off for the bot there. Restore ${file}?` };
+  return { ...stands, ...(others.listFailed ? { unlisted: true } : {}), above, ask: `${at} was recorded here on ${whenText(w.at)} as the main that replaced this database, with generation ${w.generation}, and ${found}.${others.found}${others.since} Restore ${file} here only if ${w.machine} is lost for good: this machine is then the main again, above generation ${above}, with what this dump holds. What the bot saved on ${w.machine} that is not in this dump is lost if this machine goes on.${pushed} If ${w.machine} comes back, two machines may run the bot until its manager reads this database or you choose Off for the bot there. Restore ${file}?` };
 }
 
 /** The recorded move Keep leaves standing: its name, and what the question says of its machine. */

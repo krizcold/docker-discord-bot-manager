@@ -11,7 +11,7 @@ vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
-import { botGet, botPost, fastTiming, getJob, http, m, noAnswer, postJob, refusal, resetMigrate, seedBot, seedSharer, unknownPost, COMPANION_URL, EXTERNAL_URL, FLEET_DB, UNREADABLE } from './migrate-fake';
+import { botGet, botPost, cutPost, fastTiming, getJob, http, m, noAnswer, postJob, refusal, resetMigrate, seedBot, seedSharer, unknownPost, COMPANION_URL, EXTERNAL_URL, FLEET_DB, UNREADABLE } from './migrate-fake';
 
 const RS2 = "The bot process is still starting; can't confirm whether it boots in maintenance; try again once it has started";
 const S0S = "can't confirm; migration mgr-old's database session is still open; the database ends it once it notices the connection is gone; run the migration again once it no longer shows";
@@ -111,6 +111,19 @@ describe('C: the POST', () => {
     expect(new Set(ids).size).toBe(1);
     expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'following' });
     expect(rec().text).toMatch(/can't confirm whether migration .* started: the bot did not answer within 30 seconds, three times/);
+  });
+  it.each([
+    ['three times', () => [cutPost(), cutPost(), cutPost()], 'the connection ended before the bot answered, three times.'],
+    ['once, and two time limits', () => [unknownPost(), cutPost(), unknownPost()], 'the bot did not answer within 30 seconds or the connection ended before the bot answered, three times.'],
+  ])('NM179: the connection ends without an answer %s: the same jobId is asked for three times, then a park that says why', async (_n, answers, why) => {
+    seedBot();
+    m.bot.postQueue.push(...answers());
+    await press();
+    const ids = posts().map(p => p.jobId);
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(1);
+    expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'following' });
+    expect(rec().text).toBe(`The manager can't confirm whether migration ${ids[0]} started: ${why} The bot stays in Maintenance; press Migrate to ask again.`);
   });
   it('C9 unreachable: again within the window, then a park', async () => {
     seedBot();

@@ -1,6 +1,6 @@
 // A scripted contract 9 bot and the collaborators of migrate.ts, for the nm10 lane files. Each test file mocks the
 // modules with the factories below; `m` holds the state a row sets and the effects it reads back.
-type Result = { ok: boolean; status?: number; body?: any; error?: string; unknown?: boolean };
+type Result = { ok: boolean; status?: number; body?: any; error?: string; unknown?: boolean; cut?: boolean };
 /** A queue entry; a function is called when its turn comes, and the row settles the promise it returns (the hook mock awaits it). */
 type QueueEntry = Result | null | (() => Result | Promise<Result>);
 /** fact: contract 9's S0 class of a finished or stopped job (1 done, 2 past the switch and settled done, 3 not retired, 4 can't confirm). */
@@ -189,6 +189,7 @@ const ok = (body: any): Result => ({ ok: true, status: 200, body: { success: tru
 export const refusal = (error: string, status = 409): Result => ({ ok: false, status, body: { success: false, error }, error });
 export const noAnswer = (error = 'migrate unreachable: connect ECONNREFUSED'): Result => ({ ok: false, error });
 export const unknownPost = (): Result => ({ ok: false, unknown: true, error: 'migrate sent, no answer within 30 s' });
+export const cutPost = (): Result => ({ ok: false, cut: true, error: 'migrate unreachable: fetch failed (other side closed)' });
 export const http = (status: number, body: any = null): Result => ({ ok: false, status, body, error: body?.error || `migrate returned ${status}` });
 export const getJob = (job: Partial<FakeJob> | null): Result => ok({ job: job ? { startedAt: '2026-10-31T00:00:00.000Z', stage: 'checking', ...job } : null });
 export const postJob = (job: Partial<FakeJob>): Result => ok({ stage: 'checking', ...job });

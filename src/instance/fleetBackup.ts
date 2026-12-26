@@ -3113,7 +3113,7 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
   });
 }
 
-/** The other databases of a replaced main, read once the restore runs this one: it did not start for the question. */
+/** The other databases of a replaced main, read again once this one answers in the restore: its list of copies did not read for the question. */
 type ReadAgain = () => Promise<{ refuse: string } | { above: number } | null>;
 
 async function restoreLocked(
@@ -3269,12 +3269,20 @@ async function restoreLocked(
     return '';
   };
 
-  // The database does not come up: the question that sets its volume aside, or why there is none.
-  const cannotStart = async (error: string): Promise<RestoreResult> => {
+  // The database does not come up: the question that sets its volume aside, or why there is none. `began`: this lane
+  // started its container; `late`: that start only ran out of time.
+  const cannotStart = async (error: string, began: boolean, late = false): Promise<RestoreResult> => {
     const offer = isLane || aside ? null : await (await import('./setAside')).setAsideOffer(botId, file);
-    if (!offer) return { success: false, error, steps };
-    if ('why' in offer) return { success: false, error: `${error}. ${offer.why}`, steps };
-    return { success: false, error: `${error}. Nothing was changed`, steps, confirm: { kind: 'set-aside', text: offer.question } };
+    if (!offer) {
+      const restarts = late ? await dockerClient.containerRestarts(fleetDb.containerName) : null;
+      if (!restarts || !('ok' in restarts) || restarts.restarting || restarts.count > 0) return { success: false, error, steps };
+      return isLane ? { success: false, error: `${error}. Press Run the main here again in a few minutes`, steps, ...saysAgain }
+        : { success: false, error: `${error}. Its container still runs, so it may still come up: restore again in a few minutes`, steps };
+    }
+    // Not stopped here: a start that only takes long, such as one after a power cut, would begin anew each time.
+    const left = began && await dbLogin.sidecarState(fleetDb.containerName) !== 'stopped';
+    if ('why' in offer) return { success: false, error: `${error}. ${left ? (await import('./fleetSwitch')).withoutNothing(offer.why) : offer.why}`, steps };
+    return { success: false, error: `${error}. ${left ? 'Its container, which the manager started for this, was not stopped' : 'Nothing was changed'}`, steps, confirm: { kind: 'set-aside', text: offer.question } };
   };
 
   // A refusal before the fence: nothing but stopped instances and a sidecar started alone to bring back.
@@ -3319,27 +3327,26 @@ async function restoreLocked(
       const started = await asResult(isLane ? containerManager.startFleetDbSidecar(botId, { handedOver: true }) : containerManager.startFleetDbSidecar(botId));
       if (!started.success) {
         release();
-        const answer = await cannotStart(`Could not start the database for the restore: ${started.error}`);
-        // Not stopped here: a start that only takes long, such as one after a power cut, would begin anew each time.
-        if (await isContainerRunning(fleetDb.containerName)) answer.error = `${answer.error}. Its container still runs, so it may still come up: restore again in a few minutes`;
-        return answer;
+        return await cannotStart(`Could not start the database for the restore: ${started.error}`, true, started.error === containerManager.DB_START_LATE);
       }
       sidecarStartedAlone = true;
     }
-    const met = await readAgain?.();
-    if (met && 'refuse' in met) return await refuseBeforeFence(`The dump ${file} was not restored`, met.refuse);
-    if (met) above = Math.max(above, met.above);
 
     // 1. The bot is in maintenance, read under this lane's op lock, so no state change runs until the restore ends.
     const proof = await maintenance.requireMaintenance(botId, 'database');
     if (!proof.ok) {
       if (!isLane && await (await import('./setAside')).endsAtEveryStart(fleetDb)) {
         release();
-        return await cannotStart('The database keeps restarting, so nothing was restored');
+        return await cannotStart('The database keeps restarting, so nothing was restored', sidecarStartedAlone);
       }
       return await refuseBeforeFence('A restore runs only in maintenance, so it was refused', proof.error);
     }
     steps.botState = proof.state;
+
+    // Read only now: before the check above, a database that still starts up could leave its list unread again.
+    const met = await readAgain?.();
+    if (met && 'refuse' in met) return await refuseBeforeFence(`The dump ${file} was not restored`, met.refuse);
+    if (met) above = Math.max(above, met.above);
 
     // 2. The dump is read before anything stops: one the bot cannot run on is refused while nothing has changed.
     const toc = await readDumpToc(fleetDb.containerName, dumpPath);

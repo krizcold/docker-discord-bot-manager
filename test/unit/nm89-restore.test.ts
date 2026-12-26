@@ -977,6 +977,24 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(r.error).toBe('The database keeps restarting, so nothing was restored. Nothing was changed');
   });
 
+  it('NM179: beside the question of a restore that started the container itself, the answer says that it was not stopped', async () => {
+    const LEFT = 'Its container, which the manager started for this, was not stopped';
+    const start = vi.spyOn(containerManager, 'startFleetDbSidecar');
+    docker.running[CONTAINER] = false;
+    start.mockImplementationOnce(async () => { docker.running[CONTAINER] = true; return { success: false, error: containerManager.DB_START_LATE }; });
+    const late = await restore();
+    expect(late.confirm?.kind).toBe('set-aside');
+    expect(late.error).toBe(`Could not start the database for the restore: ${containerManager.DB_START_LATE}. ${LEFT}`);
+    docker.running[CONTAINER] = false;
+    start.mockImplementationOnce(async () => { docker.running[CONTAINER] = true; return { success: true }; });
+    const loops = await restore();
+    expect(loops.confirm?.kind).toBe('set-aside');
+    expect(loops.error).toBe(`The database keeps restarting, so nothing was restored. ${LEFT}`);
+    docker.running[CONTAINER] = false;
+    start.mockImplementationOnce(async () => ({ success: false, error: 'compose up failed' }));
+    expect((await restore()).error).toBe('Could not start the database for the restore: compose up failed. Nothing was changed');
+  });
+
   it('a Start is no longer refused while the question is prepared', async () => {
     const holds: unknown[] = [];
     docker.overrides.unshift({ match: (a) => { if (a[0] === 'logs') holds.push(containerManager.databaseHoldRefusal('a', 'Start')); return false; }, answer: { ok: true } });

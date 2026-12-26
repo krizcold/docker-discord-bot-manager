@@ -39,7 +39,7 @@ const NOW = Date.UTC(2026, 9, 27, 10, 30);
 const H = 3_600_000;
 type Call = { url: string; body: any; dmAtCall: unknown };
 let calls: Call[] = [];
-let answer: 'ok' | '404' | 'hang' | 'refused' = 'ok';
+let answer: 'ok' | '404' | 'hang' | 'refused' | 'cut' = 'ok';
 
 async function load() {
   await restartedManager();
@@ -64,7 +64,8 @@ beforeEach(() => {
     if (answer === 'hang') {
       return new Promise((_res, rej) => init.signal.addEventListener('abort', () => rej(init.signal.reason)));
     }
-    if (answer === 'refused') throw new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED') });
+    if (answer === 'refused') throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', syscall: 'connect' }) });
+    if (answer === 'cut') throw new TypeError('fetch failed', { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
     if (answer === '404') return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
     return new Response(JSON.stringify({ success: true }), { status: 200 });
   });
@@ -118,6 +119,17 @@ describe('NM2 C: the alert and its one DM', () => {
     const { step } = await load();
     await step(true);
     expect(stored().fleetBackupAlerts['main:test'].dm).toBe('unknown');
+    await step(true, 'Backups failed', NOW + 5 * H);
+    expect(calls.length).toBe(1);
+  });
+
+  it("NM179: a connection that ends without an answer: the bot may have posted it, so it is can't confirm with that reason and not sent again", async () => {
+    answer = 'cut';
+    const { step } = await load();
+    await step(true);
+    const a = stored().fleetBackupAlerts['main:test'];
+    expect(a).toMatchObject({ dm: 'unknown', dmError: 'the connection ended before the bot answered' });
+    expect((await import('../../src/instance/backupFiles')).dmOutcomeText(a)).toBe("Whether the owner was messaged can't be confirmed: the connection ended before the bot answered.");
     await step(true, 'Backups failed', NOW + 5 * H);
     expect(calls.length).toBe(1);
   });

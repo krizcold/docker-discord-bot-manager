@@ -20,6 +20,10 @@ const pg = vi.hoisted(() => ({
   sidecarStarts: [] as boolean[],
   /** The error of a failed start after which the container still runs. */
   lateStart: '',
+  /** How docker shows the database container beside running. */
+  ends: {} as { restarting?: boolean; restarts?: number; exit?: number },
+  /** What docker logs prints of it; null when docker does not answer. */
+  log: '' as string | null,
   shutdown: false,
   storeCorrupt: false,
   seed: null as unknown,
@@ -116,6 +120,12 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
   };
 });
 
+// volumeState asks docker through a call this file does not fake.
+vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
+  volumeState: () => (pg.volumeGone ? 'absent' : 'exists'),
+}));
+
 // A crash at a docker call: every docker call of the restore starts through processStart (NM20 part 5).
 vi.mock('../../src/docker/processStart', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../src/docker/processStart')>();
@@ -137,6 +147,7 @@ vi.mock('child_process', async (importOriginal) => {
   const { PassThrough } = require('stream') as typeof import('stream');
   const nodeFs = require('fs') as typeof import('fs');
   const nodePath = require('path') as typeof import('path');
+  const fakes = await import('./restore-fake');
   const ev = (name: string) => {
     pg.events.push(name);
     pg.at[name]?.();
@@ -147,12 +158,14 @@ vi.mock('child_process', async (importOriginal) => {
     const sql = args.join(' ');
     pg.sql.push(sql);
     const fail = (text: string) => cb(new Error(text), '', `ERROR:  ${text}`);
-    if (args[0] === 'inspect') return cb(null, args[args.length - 1] === 'bot-a-postgres' ? `${pg.sidecar}\n` : 'true\n', '');
+    if ((args[0] === 'inspect' || sql.startsWith('container inspect')) && args[args.length - 1] === 'bot-a-postgres') return cb(null, fakes.inspectAnswer(args, { running: pg.sidecar, ...pg.ends }), '');
+    if (args[0] === 'inspect') return cb(null, 'true\n', '');
     const readOnlyOn = ((globalThis as any).__fenceOwners as Map<string, string> | undefined)?.has('bot-a-postgres') === true;
     if (sql.includes('rolsuper')) return cb(null, 'true\n', '');
     if (sql.includes('ALTER ROLE') && !sql.includes('PGOPTIONS=-c default_transaction_read_only=off') && readOnlyOn) return fail('cannot execute ALTER ROLE in a read-only transaction');
     if (sql.endsWith("SELECT current_setting('default_transaction_read_only')")) return cb(null, readOnlyOn ? 'on\n' : 'off\n', '');
     if (args[0] === 'volume' && args[1] === 'inspect' && pg.volumeGone) return cb(new Error('exit 1'), '', `Error response from daemon: get ${args[2]}: no such volume`);
+    if (args[0] === 'logs') return pg.log === null ? fail('docker did not answer') : cb(null, '', pg.log);
     if (args[0] === 'stop') {
       pg.events.push(`docker-stop:${args[1]}`);
       for (const id of Object.keys(pg.live)) pg.live[id] = pg.live[id]?.filter(n => n !== args[1]) ?? null;
@@ -203,8 +216,7 @@ vi.mock('child_process', async (importOriginal) => {
     })();
     return child;
   });
-  const fakes = await import('./restore-fake');
-  const fencedExecFile = (await import('./fence-fake')).withFence(fakes.withRestoreFakes(execFile as any));
+  const fencedExecFile = fakes.withPromise((await import('./fence-fake')).withFence(fakes.withRestoreFakes(execFile as any)));
   const heldSpawn = (await import('./dump-fake')).withDumpHolder(fakes.withTocFake(spawn as any));
   return { ...real, execFile: fencedExecFile, exec, spawn: heldSpawn, default: { ...real, execFile: fencedExecFile, exec, spawn: heldSpawn } };
 });
@@ -215,6 +227,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import * as fleetBackupGuards from '../../src/instance/fleetBackupGuards';
 import * as maintenance from '../../src/instance/maintenance';
+import { damageTiming } from '../../src/instance/setAside';
 import { fenceOwners } from './fence-fake';
 import { claimDb, resetClaimDb, MAINTAINED, OFF, writeDumpMeta } from './restore-fake';
 
@@ -234,8 +247,9 @@ const registryA = () => JSON.parse(fs.readFileSync(REGISTRY, 'utf-8')).instances
 const floorFile = () => (fs.existsSync(FLOOR) ? JSON.parse(fs.readFileSync(FLOOR, 'utf-8')) : null);
 
 beforeEach(() => {
+  damageTiming.gapMs = 1;
   Object.assign(pg, {
-    sidecar: true, sidecarStarts: [], lateStart: '', shutdown: false, storeCorrupt: false, seed: null, exists: '1', existsFails: false, fenceFails: false,
+    sidecar: true, sidecarStarts: [], lateStart: '', ends: {}, log: '', shutdown: false, storeCorrupt: false, seed: null, exists: '1', existsFails: false, fenceFails: false,
     liftFails: false, dropFails: false, dumpCode: 0, restoreCode: 0, saveFails: false, clearFails: false, stopFails: {}, startFails: {},
     stopInOpFails: null, stopInOpNotRunning: false, throwLive: null, throwAt: null, restoreGate: null, at: {}, hooks: [], noticeAtDrop: undefined, floorAtDrop: null, volumeGone: false, showOn: false,
   });
@@ -300,6 +314,10 @@ const keptFenced = (r: any) => {
   expect(registryA().fleetRestoreError.text).toMatch(/^Restore of old\.dump failed: /);
 };
 
+const LATE = 'Could not start the database for the restore: database did not become ready within 30 seconds';
+const START = 'LOG:  starting PostgreSQL 16.4\n';
+const lateStart = () => { pg.sidecar = false; pg.sidecarStarts = [false]; pg.lateStart = containerManager.DB_START_LATE; };
+
 const ROWS: Row[] = [
   { id: 'C1 shutting down', setup: () => { pg.shutdown = true; }, check: r => { expect(r.error).toBe(containerManager.SHUTDOWN_REFUSAL); expect(pg.events).toEqual([]); } },
   { id: 'C2 bad name', file: '../x.dump', check: r => { expect(r.error).toBe('Invalid dump file name'); expect(pg.events).toEqual([]); } },
@@ -319,8 +337,38 @@ const ROWS: Row[] = [
     check: r => { expect(r.error).toBe('Could not start the database for the restore: port 5432 is in use'); noStopNoFence(); },
   },
   {
-    id: 'C7 sidecar comes up too late', setup: () => { pg.sidecar = false; pg.sidecarStarts = [false]; pg.lateStart = 'database did not become ready within 30 seconds'; },
-    check: r => { expect(r.error).toBe('Could not start the database for the restore: database did not become ready within 30 seconds. Its container still runs, so it may still come up: restore again in a few minutes'); noStopNoFence(); expect(pg.sidecar).toBe(true); },
+    id: 'C7 sidecar comes up too late: it runs with 0 restarts, and the answer says once to wait', setup: lateStart,
+    check: r => { expect(r.error).toBe(`${LATE}. Its container runs; after a power cut a database can take minutes to accept connections, so wait a few minutes and try again`); noStopNoFence(); expect(pg.sidecar).toBe(true); },
+  },
+  {
+    id: 'NM179 a late start that restarts, whose log names an error: the error alone', setup: () => { lateStart(); pg.ends = { restarting: true, restarts: 4, exit: 1 }; pg.log = `${START}FATAL:  could not load server certificate file "server.crt"\n`; },
+    check: r => {
+      expect(r.error).toBe(`${LATE}. Its log says: FATAL:  could not load server certificate file "server.crt". That does not say that its data is damaged, so its volume is not set aside; correct what the log names, then try again`);
+      noStopNoFence();
+    },
+  },
+  {
+    id: 'NM179 a late start that restarts on damaged data, the bot not Off: no answer that nothing was changed', setup: () => { lateStart(); pg.ends = { restarting: true, restarts: 4, exit: 1 }; pg.log = `${START}PANIC:  could not locate a valid checkpoint record\n`; },
+    check: r => {
+      expect(r.error).toBe(`${LATE}. The database ends with this error at every start: PANIC:  could not locate a valid checkpoint record. Its damaged volume can be set aside and a new database made for the restore, which needs the bot Off: choose Off on its State screen, then restore again`);
+      noStopNoFence();
+    },
+  },
+  {
+    id: 'NM179 a late start whose log docker does not give: it runs with 0 restarts, so it may still come up', setup: () => { lateStart(); pg.log = null; },
+    check: r => { expect(r.error).toBe(`${LATE}. Its container still runs, so it may still come up: restore again in a few minutes`); noStopNoFence(); },
+  },
+  {
+    id: 'NM179 the same with a container that has restarted: no word that it may come up', setup: () => { lateStart(); pg.ends = { restarts: 2 }; pg.log = null; },
+    check: r => { expect(r.error).toBe(LATE); noStopNoFence(); },
+  },
+  {
+    id: 'NM179 the same between two restarts', setup: () => { lateStart(); pg.ends = { restarting: true }; pg.log = null; },
+    check: r => { expect(r.error).toBe(LATE); noStopNoFence(); },
+  },
+  {
+    id: 'NM179 a start that failed for a reason of its own with the container up: the reason alone', setup: () => { lateStart(); pg.lateStart = 'compose up failed'; pg.log = null; },
+    check: r => { expect(r.error).toBe('Could not start the database for the restore: compose up failed'); noStopNoFence(); },
   },
   { id: 'C8 G1 state Running', setup: () => writeRegistry({}), check: r => guardRow(r, 'This bot is not in maintenance; put it into Maintenance or Off first') },
   {

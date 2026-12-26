@@ -10,7 +10,7 @@ import * as envManager from '../env/manager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { isBackendUrlList, isJoinCode } from '../config/joinCode';
 import { namesDatabaseOf, readDatabaseUrl, DatabaseUrlForm, URL_FORM } from '../config/databaseUrl';
-import { callAppHook, AppHookResult } from './appHookClient';
+import { callAppHook, AppHookResult, CUT_REASON } from './appHookClient';
 import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
 import * as fleetReplica from './fleetReplica';
@@ -132,7 +132,8 @@ export type HookAnswer =
   | { kind: 'refusal'; status: number; error: string }
   | { kind: 'cantconfirm'; status: number; error: string }
   | { kind: 'unusable'; status: number; error: string }
-  | { kind: 'noanswer'; error: string; unknown: boolean };
+  /** `unknown`: the bot may have acted; `cut`: because the connection ended, not for the time limit. */
+  | { kind: 'noanswer'; error: string; unknown: boolean; cut?: true };
 
 const STATES = ['running', 'done', 'failed', 'interrupted'];
 const CANT_CONFIRM = /can.t confirm which store holds the data/i;
@@ -146,7 +147,7 @@ function readableJob(job: unknown): boolean {
 
 /** Every hook answer by its status and its parsed body; only a timeout or a transport failure is no answer. */
 export function hookAnswer(r: AppHookResult, method: 'GET' | 'POST'): HookAnswer {
-  if (r.status === undefined || r.unknown) return { kind: 'noanswer', error: r.error || 'no answer', unknown: r.unknown === true };
+  if (r.status === undefined || r.unknown) return { kind: 'noanswer', error: r.error || 'no answer', unknown: r.unknown === true || r.cut === true, ...(r.cut ? { cut: true as const } : {}) };
   const status = r.status;
   const body = r.body && typeof r.body === 'object' ? (r.body as Record<string, any>) : null;
   const bodyError = body && typeof body.error === 'string' ? body.error : null;
@@ -448,7 +449,7 @@ const T = {
   retryCap: 'the manager has started it three times and does not ask again; press Migrate to go on',
   retryKeep: 'the manager asked five times and does not ask again; press Migrate to go on',
   noHookKept: (jobId: string) => `Migration ${jobId} is not finished, and the bot now answers that it has no migrate hook (404), so the manager can't confirm which store holds the data. The bot stays in Maintenance with the migration open, since closing it now could leave the bot set to a store the migration already retired; press Migrate to ask again.`,
-  unknownPost: (jobId: string) => `The manager can't confirm whether migration ${jobId} started: the bot did not answer within 30 seconds, three times. The bot stays in Maintenance; press Migrate to ask again.`,
+  unknownPost: (jobId: string, why: string) => `The manager can't confirm whether migration ${jobId} started: ${why}, three times. The bot stays in Maintenance; press Migrate to ask again.`,
   noAnswer: (jobId: string, span: string, err: string) => `The manager can't confirm how migration ${jobId} ends: the bot has not answered for ${span} (${err}). The bot stays in Maintenance with the migration open; press Migrate to ask again once the bot runs.`,
   unusable: (jobId: string, span: string, status: number, err: string) => `The manager can't confirm how migration ${jobId} ends: for ${span} the manager got no answer it could use (last: HTTP ${status}: ${err}). The bot stays in Maintenance with the migration open; press Migrate to ask again.`,
   otherJob: (jobId: string, other: string, x: string, state: string) => `The manager can't confirm the outcome of migration ${jobId}: the bot reports migration ${other} to ${x} (${state}). The bot stays in Maintenance; press Migrate to ask again.`,
@@ -1165,7 +1166,7 @@ class Lane {
       lastNo = null;
       lastUnknown = false;
       const detail = r.error || 'no reason given';
-      lastReason = r.unknown ? 'no answer within 30 seconds' : r.status !== undefined ? `the bot answered: ${detail}` : `the bot could not be reached: ${detail}`;
+      lastReason = r.unknown ? 'no answer within 30 seconds' : r.cut ? CUT_REASON : r.status !== undefined ? `the bot answered: ${detail}` : `the bot could not be reached: ${detail}`;
     }
     if (!saved) {
       if (await containerManager.appContainerRunning(this.botId) === false) return { go: 'close', text: T.prepStopped };
@@ -1239,6 +1240,7 @@ class Lane {
     emit(this.botId, T.pPost(this.rec.jobId));
     const windowEnd = carry ? carry.windowEnd : this.windowEnd > Date.now() ? this.windowEnd : Date.now() + MIGRATE_TIMING.windowMs;
     let unknown = 0;
+    const unanswered = new Set<string>();
     let sessionEnd = carry?.sessionEnd ?? 0;
     let unreachableSince = 0;
     for (;;) {
@@ -1248,7 +1250,7 @@ class Lane {
       const a = hookAnswer(await callAppHook(this.fresh(), 'migrate', 'POST', body, MIGRATE_TIMING.postMs), 'POST');
       const v = postVerdict(a, { ...this.rec, posted: sentBefore });
       sentBefore = true;
-      console.log(containerManager.scrubbedRecordText(this.botId, `[Migrate] ${this.name}: migration ${this.rec.jobId} to ${this.rec.to}: the bot answered ${a.kind === 'answer' ? String(a.body.state) : `refused: ${'error' in a ? a.error : 'no hook'}`}`));
+      console.log(containerManager.scrubbedRecordText(this.botId, `[Migrate] ${this.name}: migration ${this.rec.jobId} to ${this.rec.to}: ${a.kind === 'noanswer' ? `no confirmed answer from the bot: ${a.error}` : `the bot answered ${a.kind === 'answer' ? String(a.body.state) : `refused: ${'error' in a ? a.error : 'no hook'}`}`}`));
       switch (v.act) {
         case 'follow':
           if (!this.save({ ...this.addJob(v.jobId), ...(v.started ? { started: this.rec.started + 1 } : {}) })) return this.stop();
@@ -1273,7 +1275,8 @@ class Lane {
         case 'retry':
           if (v.why === 'unknown') {
             unknown++;
-            if (unknown >= MIGRATE_TIMING.unknownTries) return { go: 'park', resumeAt: 'following', text: T.unknownPost(this.rec.jobId) };
+            unanswered.add(a.kind === 'noanswer' && a.cut ? CUT_REASON : 'the bot did not answer within 30 seconds');
+            if (unknown >= MIGRATE_TIMING.unknownTries) return { go: 'park', resumeAt: 'following', text: T.unknownPost(this.rec.jobId, [...unanswered].join(' or ')) };
             await sleep(MIGRATE_TIMING.unknownPauseMs);
           } else if (v.why === 'unreachable') {
             if (!unreachableSince) unreachableSince = Date.now();

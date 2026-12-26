@@ -18,11 +18,14 @@ export interface AppHookResult<T = any> {
   error?: string;
   /** The request went out and no answer came back in time: the app may have acted. */
   unknown?: boolean;
-  /** The connection to the app was there and ended without an answer to a POST: the app may have acted. */
+  /** The connection to the app was there and ended before the whole answer to a POST was read: the app may have acted. */
   cut?: boolean;
-  /** The HTTP status, when a response came. */
+  /** The HTTP status, when an answer was read whole. */
   status?: number;
 }
+
+/** What a caller says of `cut`. */
+export const CUT_REASON = 'the connection ended before the bot answered';
 
 /** Long enough for a promote's own phases; past it the outcome is unknown, not failed. */
 const HOOK_TIMEOUT_MS = 180_000;
@@ -45,13 +48,24 @@ function causeOf(err: Error): string {
   return text ? ` (${text})` : '';
 }
 
+// For errors that name no syscall.
 const NOT_CONNECTED = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
-/** Whether a failed fetch never had a connection, so that nothing reached the app. */
-function neverConnected(err: unknown): boolean {
-  const cause = err instanceof Error ? err.cause : undefined;
-  const codes = [cause, ...(cause instanceof AggregateError ? cause.errors : [])].map(e => String((e as { code?: unknown } | undefined)?.code ?? '')).filter(Boolean);
-  return codes.length > 0 && codes.every(code => NOT_CONNECTED.has(code));
+/** Whether this error says that no connection existed; a name with several addresses gives one error for each. */
+function noConnection(err: unknown): boolean {
+  if (err instanceof AggregateError && err.errors.length > 0) return err.errors.every(noConnection);
+  const { code, syscall } = (err ?? {}) as { code?: unknown; syscall?: unknown };
+  return typeof syscall === 'string' ? syscall === 'connect' || syscall === 'getaddrinfo' : NOT_CONNECTED.has(String(code));
+}
+
+/** The body as JSON, null when it is none; throws when it could not be read whole. */
+async function readBody(res: Response): Promise<any> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -97,6 +111,7 @@ export async function callAppHook<T = any>(
   const resolved = resolveEndpoint(instance, action);
   if ('error' in resolved) return { ok: false, error: resolved.error };
 
+  let answered: number | undefined;
   try {
     const res = await fetch(resolved.url, {
       method,
@@ -109,7 +124,8 @@ export async function callAppHook<T = any>(
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const parsed: any = await res.json().catch(() => null);
+    answered = res.status;
+    const parsed = await readBody(res);
     if (!res.ok) {
       // The bot's can't-confirm is a 502 whose body says unknown (contracts 3, 5 and 7).
       return { ok: false, status: res.status, body: parsed as T, error: String(parsed?.error || `${action} returned ${res.status}`), ...(parsed?.unknown === true ? { unknown: true } : {}) };
@@ -130,7 +146,9 @@ export async function callAppHook<T = any>(
     // resolves to several addresses fails as an AggregateError whose own message
     // is empty and whose reasons are in `errors`, so read that before giving up.
     const detail = err instanceof Error ? `${err.message}${causeOf(err)}` : String(err);
-    return { ok: false, error: `${action} unreachable: ${detail}`, ...(method === 'POST' && !neverConnected(err) ? { cut: true } : {}) };
+    const error = answered === undefined ? `${action} unreachable: ${detail}` : `${action} answered ${answered}, but its answer could not be read whole: ${detail}`;
+    const connected = answered !== undefined || !noConnection(err instanceof Error ? err.cause : undefined);
+    return { ok: false, error, ...(method === 'POST' && connected ? { cut: true } : {}) };
   }
 }
 

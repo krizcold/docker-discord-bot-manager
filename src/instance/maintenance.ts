@@ -8,7 +8,7 @@ import * as containerManager from '../docker/containerManager';
 import * as envManager from '../env/manager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { readDatabaseUrl } from '../config/databaseUrl';
-import { callAppHook, AppHookResult } from './appHookClient';
+import { callAppHook, AppHookResult, CUT_REASON } from './appHookClient';
 import * as dbLogin from './dbLogin';
 import { postgresBackend } from './dataPlace';
 import * as fleetBackup from './fleetBackup';
@@ -210,7 +210,7 @@ type Stays = 'order' | 'login' | 'file';
 type HookOutcome =
   | { hook: 'confirmed'; restarting?: boolean | null; held?: MaintenanceHeld; stays?: Stays; unread?: string; starting?: true }
   | { hook: 'missing' }
-  | { hook: 'unconfirmed'; why: 'unknown' | 'unreachable' | 'refused'; reason: string; detail: string };
+  | { hook: 'unconfirmed'; why: 'unknown' | 'unreachable' | 'refused'; reason: string; detail: string; cut?: true };
 
 const countOf = (v: unknown): number => (Array.isArray(v) ? v.length : typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0);
 
@@ -244,6 +244,7 @@ function hookOutcome(r: AppHookResult, state?: 'running' | 'maintenance'): HookO
   if (r.status === 404) return { hook: 'missing' };
   const detail = r.error || 'no reason given';
   if (r.unknown) return { hook: 'unconfirmed', why: 'unknown', reason: 'no answer within 30 seconds', detail };
+  if (r.cut) return { hook: 'unconfirmed', why: 'unknown', reason: CUT_REASON, detail, cut: true };
   if (r.status !== undefined) return { hook: 'unconfirmed', why: 'refused', reason: `the bot answered: ${detail}`, detail };
   return { hook: 'unconfirmed', why: 'unreachable', reason: `the bot could not be reached: ${detail}`, detail };
 }
@@ -262,7 +263,7 @@ async function waitForHook(inst: InstanceConfig, to: BotRunState, message: strin
     if (outcome.hook !== 'unconfirmed') return outcome;
     if (Date.now() >= deadline) {
       const seconds = Math.round(MAINTENANCE_TIMING.hookWaitMs / 1000);
-      return outcome.why === 'unknown' ? { ...outcome, reason: `no answer within ${seconds} seconds of the start` } : outcome;
+      return outcome.why === 'unknown' && !outcome.cut ? { ...outcome, reason: `no answer within ${seconds} seconds of the start` } : outcome;
     }
     await pause(MAINTENANCE_TIMING.hookWaitPauseMs);
   }
@@ -493,11 +494,20 @@ function withStartWarnings(text: string, o: Outcome): string {
   return `${text} ${joined.charAt(0).toUpperCase()}${joined.slice(1)}${/[.!?]$/.test(joined) ? '' : '.'}`;
 }
 
+const NOT_TAKEN = 'the bot did not take the message';
+const CANT_TELL_TAKEN = "the manager can't confirm that the bot took the message";
+const capital = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+
+/** What an unconfirmed message is told as: one that got no answer can have arrived. */
+function notTaken(h: Extract<HookOutcome, { hook: 'unconfirmed' }>): string {
+  return `${h.why === 'unknown' ? CANT_TELL_TAKEN : NOT_TAKEN} (${h.reason})`;
+}
+
 function hookClause(h: HookOutcome | undefined): string {
   if (!h) return '';
   if (h.hook === 'confirmed') return 'The bot took the message. ';
   if (h.hook === 'missing') return 'The bot did not take the message (its build has no maintenance hook). ';
-  return `The bot did not take the message (${h.reason}). `;
+  return `${capital(notTaken(h))}. `;
 }
 
 const STAYS: Record<Stays, string> = {
@@ -549,7 +559,7 @@ function baseOrderText(o: Outcome): { text: string; reason?: string } {
         return { text: o.started ? 'Maintenance is on: the bot started and took the message, and its database login is blocked with no session open.' : 'Maintenance is on: the bot took the message, and its database login is blocked with no session open.' };
       }
       if (h.hook === 'missing') return { text: "Maintenance is on: the bot's database login is blocked with no session open. This bot's build has no maintenance hook (it answered 404), so it cannot show the message; update the bot to a build that has one.", reason: `the bot did not take the message (${hookReason})` };
-      return { text: `Maintenance is on: the bot's database login is blocked with no session open. The bot did not take the message (${h.reason}), so it answers with the last message it saved or its default text; the manager sends the message again every 30 seconds while the bot runs.`, reason: `the bot did not take the message (${h.reason})` };
+      return { text: `Maintenance is on: the bot's database login is blocked with no session open. ${capital(notTaken(h))}, so it ${h.why === 'unknown' ? 'may answer' : 'answers'} with the last message it saved or its default text; the manager sends the message again every 30 seconds while the bot runs.`, reason: notTaken(h) };
     }
     if (h?.hook === 'missing') {
       const noBlock = o.kind === 'json' ? 'the bot keeps its data in files' : 'its database login cannot be blocked from this manager';
@@ -564,7 +574,8 @@ function baseOrderText(o: Outcome): { text: string; reason?: string } {
     const tail = o.kind === 'copy' ? COPY_TAIL : o.kind === 'external' ? EXTERNAL_TAIL : '';
     if (h?.hook === 'confirmed' || !h && o.settled) return { text: `${o.started ? 'Maintenance is on: the bot started and took the message.' : 'Maintenance is on: the bot took the message.'}${tail}` };
     if (h?.hook === 'unconfirmed' && h.why === 'unknown') {
-      return { text: "Maintenance can't be confirmed: the order reached the bot's address, but no answer came within 30 seconds, so the bot may or may not be in maintenance. The manager sends it again every 30 seconds.", reason: h.reason };
+      const came = h.cut ? `the order was sent, but ${h.reason}` : "the order reached the bot's address, but no answer came within 30 seconds";
+      return { text: `Maintenance can't be confirmed: ${came}, so the bot may or may not be in maintenance. The manager sends it again every 30 seconds.`, reason: h.reason };
     }
     if (h?.hook === 'unconfirmed' && h.why === 'refused') {
       return { text: `Maintenance is not on yet: the bot refused the order (${h.detail}). The manager sends the order again every 30 seconds while the bot runs.`, reason: `the bot refused the order (${h.detail})` };
@@ -614,7 +625,8 @@ function baseOrderText(o: Outcome): { text: string; reason?: string } {
   }
   if (!o.settled) {
     const reason = hookReason ?? 'it did not answer';
-    return { text: `Running is not confirmed:${db ? ' its database login is restored, but' : ''} the bot did not confirm it left maintenance (${reason}); it keeps answering with the maintenance message until it does. The manager sends the order again every 30 seconds while the bot runs.`, reason: `the bot did not confirm it left maintenance (${reason})` };
+    const still = h?.hook === 'unconfirmed' && h.why === 'unknown' ? ', so it may still answer with the maintenance message' : '; it keeps answering with the maintenance message until it does';
+    return { text: `Running is not confirmed:${db ? ' its database login is restored, but' : ''} the bot did not confirm it left maintenance (${reason})${still}. The manager sends the order again every 30 seconds while the bot runs.`, reason: `the bot did not confirm it left maintenance (${reason})` };
   }
   if (o.app !== true && !o.started) {
     if (!o.hooks) return { text: `The state is Running${db ? ", and the bot's database login is restored" : ''}. The bot is stopped.` };
@@ -1339,7 +1351,7 @@ async function reconcileBot(listed: InstanceConfig): Promise<void> {
         if (h.hook === 'confirmed' && h.held) next.held = h.held;
         else delete next.held;
       }
-      if (h.hook === 'confirmed' && next.lastError?.startsWith('the bot did not take the message')) delete next.lastError;
+      if (h.hook === 'confirmed' && (next.lastError?.startsWith(NOT_TAKEN) || next.lastError?.startsWith(CANT_TELL_TAKEN))) delete next.lastError;
       containerManager.updateInstanceMaintenance(inst.id, next);
       if (h.hook === 'confirmed') console.log(`[Maintenance] ${inst.displayName}: the bot took the ${NAME[stored.state]} order on a retry`);
     }).catch(err => console.error(`[Maintenance] ${inst.displayName}: the hook retry failed: ${errText(err)}`));

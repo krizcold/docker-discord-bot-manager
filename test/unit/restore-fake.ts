@@ -360,6 +360,25 @@ function part5Child(failing: boolean, out: string, fed: (text: string) => void):
   return child;
 }
 
+/** What docker inspect prints for the format in `args`; a field not listed prints whether the container runs. */
+export function inspectAnswer(args: string[], c: { running: boolean; restarting?: boolean; restarts?: number; exit?: number }): string {
+  const fields: Record<string, unknown> = {
+    '.State.Running': c.running, '.State.Restarting': c.restarting ?? false, '.RestartCount': c.restarts ?? 0,
+    '.State.ExitCode': c.exit ?? 0, '.State.OOMKilled': false, '.State.Error': '',
+  };
+  const format = args.find(a => a.includes('{{')) ?? '';
+  if (!format || (format.match(/{{.*?}}/g) ?? []).some(f => !(f.slice(2, -2) in fields))) return `${c.running}\n`;
+  return `${format.replace(/{{(.*?)}}/g, (_m, f) => String(fields[f]))}\n`;
+}
+
+/** Gives a fake execFile the promise form that node's own has. */
+export function withPromise<F extends (...a: any[]) => any>(fake: F): F {
+  const run = (cmd: string, args: string[], opts?: any) => new Promise((resolve, reject) => {
+    fake(cmd, args, opts ?? {}, (err: Error | null, stdout: string, stderr: string) => (err ? reject(Object.assign(err, { stdout, stderr })) : resolve({ stdout, stderr })));
+  });
+  return Object.assign(fake, { [Symbol.for('nodejs.util.promisify.custom')]: run });
+}
+
 function part5Spawn(args: string[]): any | null {
   if (isMetaRead(args)) {
     claimDb.steps5.push('meta-read');

@@ -2382,8 +2382,7 @@ export async function startFleetDbSidecar(
     if (off) return off;
     return { success: false, error: `${unread}, so it was not dumped`, fence: 'files', ran: false };
   }
-  const late = 'database did not become ready within 30 seconds';
-  return (fenceWritten ? await offVolume(late) : null) ?? { success: false, error: late, ...fenced() };
+  return (fenceWritten ? await offVolume(DB_START_LATE) : null) ?? { success: false, error: DB_START_LATE, ...fenced() };
 }
 
 /** Stop only the managed database sidecar, by its compose service; the app service is left as it is. */
@@ -2409,6 +2408,7 @@ export async function stopFleetDbSidecar(botId: string): Promise<LaneResult> {
   return { success: true };
 }
 
+export const DB_START_LATE = 'database did not become ready within 30 seconds';
 export const START_DB_READY = { deadlineMs: 30_000, tryMs: 5_000, pauseMs: 1000 };
 
 /** A provisioning failure a later try within the start may clear: a step that failed, a missing database, a confirm. */

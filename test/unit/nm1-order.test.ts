@@ -157,6 +157,8 @@ function setup(kind: Kind, maintenance?: any): void {
 
 const HOOK_OK = () => ({ ok: true, status: 200, body: { success: true } });
 const HOOK_UNKNOWN = () => ({ ok: false, unknown: true, error: 'maintenance sent, no answer within 30 s' });
+const HOOK_CUT = () => ({ ok: false, cut: true, error: 'maintenance unreachable: fetch failed (other side closed)' });
+const CUT = 'the connection ended before the bot answered';
 const HOOK_UNREACHABLE = () => ({ ok: false, error: 'maintenance unreachable: fetch failed' });
 const HOOK_404 = () => ({ ok: false, status: 404, error: 'maintenance returned 404' });
 const HOOK_REFUSED = () => ({ ok: false, status: 200, body: { success: false, error: 'busy' }, error: 'busy' });
@@ -179,6 +181,7 @@ const order = (to: string, message = 'Back soon') => runMaintenanceOrder('b1', t
 
 const S_M_DB = 'Maintenance is on: the bot took the message, and its database login is blocked with no session open.';
 const NOHOOK = (reason: string) => `Maintenance is on: the bot's database login is blocked with no session open. The bot did not take the message (${reason}), so it answers with the last message it saved or its default text; the manager sends the message again every 30 seconds while the bot runs.`;
+const NOT_CONFIRMED = (reason: string) => `Maintenance is on: the bot's database login is blocked with no session open. The manager can't confirm that the bot took the message (${reason}), so it may answer with the last message it saved or its default text; the manager sends the message again every 30 seconds while the bot runs.`;
 const F_M_DB = (reason: string, clause = 'The bot took the message. ') => `Maintenance is not confirmed: ${reason}. ${clause}Choose Maintenance again to retry.`;
 const NOT_RECORDED = (err: string) => ` The manager could not record this (${err}); the record still holds the order as not confirmed, so the manager runs it again within 30 seconds, except that a retry never starts the bot or its database.`;
 
@@ -219,9 +222,22 @@ describe('order Maintenance, kind database', () => {
   it('M3 hook times out', async () => {
     h.hook = HOOK_UNKNOWN;
     const r = await order('maintenance');
-    expect(r).toEqual({ settled: true, text: NOHOOK('no answer within 30 seconds') });
+    expect(r).toEqual({ settled: true, text: NOT_CONFIRMED('no answer within 30 seconds') });
     expect(rec()).toMatchObject({ settled: true, hook: 'unconfirmed', login: 'blocked' });
     expect(h.events).toContain('block');
+  });
+  it('NM179: the connection ends without an answer: not told as a message that did not arrive, and the retry clears it', async () => {
+    h.hook = HOOK_CUT;
+    expect(await order('maintenance')).toEqual({ settled: true, text: NOT_CONFIRMED(CUT) });
+    expect(rec()).toMatchObject({ settled: true, hook: 'unconfirmed', hookError: CUT, lastError: `the manager can't confirm that the bot took the message (${CUT})` });
+    h.hook = HOOK_OK;
+    await reconcileMaintenance();
+    expect(rec().hook).toBe('confirmed');
+    expect(rec().lastError).toBeUndefined();
+  });
+  it('NM179: the connection ends without an answer and the block fails: the clause says so', async () => {
+    h.hook = HOOK_CUT; h.block = { ok: false, cls: 'other', error: 'denied' };
+    expect((await order('maintenance')).text).toBe(`Maintenance is not confirmed: the database login could not be blocked (denied). The manager can't confirm that the bot took the message (${CUT}). Choose Maintenance again to retry.`);
   });
   it('M4 hook unreachable', async () => {
     h.hook = HOOK_UNREACHABLE;
@@ -344,9 +360,14 @@ describe('order Maintenance, kind database', () => {
     h.app = false; h.hook = HOOK_UNKNOWN;
     MAINTENANCE_TIMING.hookWaitMs = 2000;
     const r = await order('maintenance');
-    expect(r).toEqual({ settled: true, text: NOHOOK('no answer within 2 seconds of the start') });
+    expect(r).toEqual({ settled: true, text: NOT_CONFIRMED('no answer within 2 seconds of the start') });
     expect(rec()).toMatchObject({ settled: true, hook: 'unconfirmed' });
     expect(h.hookBodies.length).toBeGreaterThan(1);
+  });
+  it('NM179: from Off: the last try of hook-wait ends with a cut connection, which is not told as a wait', async () => {
+    setup('database', settled('off'));
+    h.app = false; h.hook = HOOK_CUT;
+    expect(await order('maintenance')).toEqual({ settled: true, text: NOT_CONFIRMED(CUT) });
   });
   it('M28 a database lane hold: R5', async () => {
     h.hold = true;
@@ -460,6 +481,13 @@ describe('order Maintenance, kinds copy, external, json', () => {
     const r = await order('maintenance');
     expect(r).toEqual({ settled: false, text: "Maintenance can't be confirmed: the order reached the bot's address, but no answer came within 30 seconds, so the bot may or may not be in maintenance. The manager sends it again every 30 seconds." });
     expect(rec()).toMatchObject({ state: 'maintenance', settled: false, hook: 'unconfirmed' });
+  });
+  it('NM179: the connection ends without an answer: can\'t confirm, with the order sent again', async () => {
+    setup('json');
+    h.hook = HOOK_CUT;
+    const r = await order('maintenance');
+    expect(r).toEqual({ settled: false, text: `Maintenance can't be confirmed: the order was sent, but ${CUT}, so the bot may or may not be in maintenance. The manager sends it again every 30 seconds.` });
+    expect(rec()).toMatchObject({ state: 'maintenance', settled: false, hook: 'unconfirmed', lastError: CUT });
   });
   it('H3 hook unreachable: kept, unsettled', async () => {
     setup('json');
@@ -609,6 +637,7 @@ describe('order Running', () => {
     setup(kind, settled('off', kind === 'database' ? {} : { login: 'not-managed' }));
     h.db.canLogin = false; h.db.sessions = 0; h.app = false;
   };
+  const F_R_MAYBE = (reason: string, db = true) => `Running is not confirmed:${db ? ' its database login is restored, but' : ''} the bot did not confirm it left maintenance (${reason}), so it may still answer with the maintenance message. The manager sends the order again every 30 seconds while the bot runs.`;
   const F_R_HOOK = (reason: string, db = true) => `Running is not confirmed:${db ? ' its database login is restored, but' : ''} the bot did not confirm it left maintenance (${reason}); it keeps answering with the maintenance message until it does. The manager sends the order again every 30 seconds while the bot runs.`;
   it('R1 database, from maintenance, app running', async () => {
     fromMaint();
@@ -655,7 +684,7 @@ describe('order Running', () => {
     h.hook = HOOK_UNKNOWN;
     MAINTENANCE_TIMING.hookWaitMs = 2000;
     const r = await order('running');
-    expect(r).toEqual({ settled: false, text: F_R_HOOK('no answer within 2 seconds of the start') });
+    expect(r).toEqual({ settled: false, text: F_R_MAYBE('no answer within 2 seconds of the start') });
   });
   it('R10 hook 404', async () => {
     fromMaint();
@@ -669,11 +698,20 @@ describe('order Running', () => {
     const r = await order('running');
     expect(r).toEqual({ settled: true, text: "The bot is running normally: it took the order to leave maintenance. Whether it restarts is not confirmed (it answered that it can't confirm, or did not say). If a restore ran while it was in maintenance, restart the bot so it loads the restored data." });
   });
-  it('R12 json: hook fails', async () => {
+  it.each([
+    ['NM179: the time limit passes', HOOK_UNKNOWN, F_R_MAYBE('no answer within 30 seconds', false)],
+    ['NM179: the connection ends without an answer', HOOK_CUT, F_R_MAYBE(CUT, false)],
+    ['the bot could not be reached', HOOK_UNREACHABLE, F_R_HOOK('the bot could not be reached: maintenance unreachable: fetch failed', false)],
+    ['the bot refuses', HOOK_REFUSED, F_R_HOOK('the bot answered: busy', false)],
+  ])('R12 json: hook fails: %s', async (_n, hook, text) => {
     fromMaint('json');
-    h.hook = HOOK_UNKNOWN;
-    const r = await order('running');
-    expect(r).toEqual({ settled: false, text: F_R_HOOK('no answer within 30 seconds', false) });
+    h.hook = hook;
+    expect(await order('running')).toEqual({ settled: false, text });
+  });
+  it('NM179: database: the connection ends without an answer: not told as a bot that still answers with the message', async () => {
+    fromMaint();
+    h.hook = HOOK_CUT;
+    expect(await order('running')).toEqual({ settled: false, text: F_R_MAYBE(CUT) });
   });
   it('R13 none, from Off: start ok', async () => {
     fromOff('none');

@@ -18,6 +18,9 @@ const pg = vi.hoisted(() => ({
   live: {} as Record<string, string[] | null>,
   sidecar: true,
   sidecarStarts: [] as boolean[],
+  /** The error of a failed start after which the container still runs. */
+  lateStart: '',
+  ends: {} as { restarting?: boolean; restarts?: number; exit?: number },
   shutdown: false,
   storeCorrupt: false,
   seed: null as unknown,
@@ -79,7 +82,8 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
     startFleetDbSidecar: async () => {
       ev('sidecar-up');
       const ok = pg.sidecarStarts.length > 0 ? pg.sidecarStarts.shift()! : true;
-      if (!ok) return { success: false, error: 'port 5432 is in use' };
+      if (!ok && pg.lateStart) pg.sidecar = true;
+      if (!ok) return { success: false, error: pg.lateStart || 'port 5432 is in use' };
       pg.sidecar = true;
       return { success: true };
     },
@@ -125,6 +129,7 @@ vi.mock('child_process', async (importOriginal) => {
   const { PassThrough } = require('stream') as typeof import('stream');
   const nodeFs = require('fs') as typeof import('fs');
   const nodePath = require('path') as typeof import('path');
+  const fakes = await import('./restore-fake');
   const ev = (name: string) => {
     pg.events.push(name);
     pg.at[name]?.();
@@ -135,7 +140,8 @@ vi.mock('child_process', async (importOriginal) => {
     const sql = args.join(' ');
     pg.sql.push(sql);
     const fail = (text: string) => cb(new Error(text), '', `ERROR:  ${text}`);
-    if (args[0] === 'inspect') return cb(null, args[args.length - 1] === 'bot-a-postgres' ? `${pg.sidecar}\n` : 'true\n', '');
+    if ((args[0] === 'inspect' || sql.startsWith('container inspect')) && args[args.length - 1] === 'bot-a-postgres') return cb(null, fakes.inspectAnswer(args, { running: pg.sidecar, ...pg.ends }), '');
+    if (args[0] === 'inspect') return cb(null, 'true\n', '');
     const readOnlyOn = ((globalThis as any).__fenceOwners as Map<string, string> | undefined)?.has('bot-a-postgres') === true;
     if (sql.includes('rolsuper')) return cb(null, 'true\n', '');
     if (sql.includes('ALTER ROLE') && !sql.includes('PGOPTIONS=-c default_transaction_read_only=off') && readOnlyOn) return fail('cannot execute ALTER ROLE in a read-only transaction');
@@ -191,8 +197,7 @@ vi.mock('child_process', async (importOriginal) => {
     })();
     return child;
   });
-  const fakes = await import('./restore-fake');
-  const fencedExecFile = (await import('./fence-fake')).withFence(fakes.withRestoreFakes(execFile as any));
+  const fencedExecFile = fakes.withPromise((await import('./fence-fake')).withFence(fakes.withRestoreFakes(execFile as any)));
   const heldSpawn = (await import('./dump-fake')).withDumpHolder(fakes.withTocFake(spawn as any));
   return { ...real, execFile: fencedExecFile, exec, spawn: heldSpawn, default: { ...real, execFile: fencedExecFile, exec, spawn: heldSpawn } };
 });
@@ -225,7 +230,7 @@ const floorFile = () => (fs.existsSync(FLOOR) ? JSON.parse(fs.readFileSync(FLOOR
 
 beforeEach(() => {
   Object.assign(pg, {
-    sidecar: true, sidecarStarts: [], shutdown: false, storeCorrupt: false, seed: null, exists: '1', existsFails: false, fenceFails: false,
+    sidecar: true, sidecarStarts: [], lateStart: '', ends: {}, shutdown: false, storeCorrupt: false, seed: null, exists: '1', existsFails: false, fenceFails: false,
     liftFails: false, dropFails: false, dumpCode: 0, restoreCode: 0, saveFails: false, clearFails: false, stopFails: {}, startFails: {},
     stopInOpFails: null, stopInOpNotRunning: false, throwLive: null, throwAt: null, restoreGate: null, at: {}, hooks: [], noticeAtDrop: undefined, floorAtDrop: null, volumeGone: false, showOn: false, switchWriteFails: null,
   });
@@ -980,6 +985,18 @@ describe('NM169: a restore after a push that did not finish stays below the mach
     const r = await containerManager.withExternalBotOp('a', 'run-again', () => fleetBackup.restoreUnderLane('a', SAFETY, 'run-again'));
     expect(r.success, r.error).toBe(true);
     expect(claimDb.genWrites[0]).toMatch(raisedTo(3));
+  });
+
+  it.each([
+    ['runs with 0 restarts', {}, '. Press Run the main here again in a few minutes', true],
+    ['restarts', { restarting: true, restarts: 3, exit: 1 }, '', undefined],
+  ])('NM179: on that lane a database that does not come up in time and %s: only its own button is named', async (_n, ends, tail, saysAgain) => {
+    broken(1, { handover: { mode: 'stream', phase: 'stopped', at: '2026-10-29T10:00:00.000Z', slot: 'slot_c', machine: 'win.example', generation: 2 } });
+    Object.assign(pg, { sidecar: false, sidecarStarts: [false], lateStart: containerManager.DB_START_LATE, ends });
+    const r = await containerManager.withExternalBotOp('a', 'run-again', () => fleetBackup.restoreUnderLane('a', SAFETY, 'run-again'));
+    expect(r.error).toBe(`Could not start the database for the restore: ${containerManager.DB_START_LATE}${tail}`);
+    expect(r.saysAgain).toBe(saysAgain);
+    expect(pg.events).toEqual(['sidecar-up']);
   });
 
   it('the generation from before the push is not on record: refused with nothing run', async () => {

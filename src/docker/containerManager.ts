@@ -510,10 +510,12 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): (InstanceConf
   return out;
 }
 
+const REGISTRY_UNREAD = 'The instance registry (instances.json) cannot be read';
+
 /** Why instances.json cannot be read right now, or null when it reads (or is absent). */
 export function registryFault(): string | null {
   if (!brokenRegistryLoads.has(loadRegistry())) return null;
-  return `The instance registry (instances.json) cannot be read, so the bot list is unknown and every change is refused. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`;
+  return `${REGISTRY_UNREAD}, so the bot list is unknown and every change is refused. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`;
 }
 
 /**
@@ -552,11 +554,11 @@ export function noBot(step = false): { status: number; error: string } {
 }
 
 function refuseBrokenRegistry(registry: InstanceRegistry): void {
-  if (brokenRegistryLoads.has(registry)) throw new Error(registryFault() || `The instance registry (instances.json) cannot be read, so nothing was saved. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
+  if (brokenRegistryLoads.has(registry)) throw new Error(registryFault() || `${REGISTRY_UNREAD}, so nothing was saved. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
 }
 
 function brokenRegistryError(): Error {
-  return new Error(`The instance registry (instances.json) cannot be read, so nothing was saved: a save would erase every bot it lists. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
+  return new Error(`${REGISTRY_UNREAD}, so nothing was saved: a save would erase every bot it lists. Repair or replace instances.json (${corruptCopyNote(REGISTRY_FILE)}).`);
 }
 
 /** The record a set or clear changes (undefined: a clear has nothing to remove); throws on a broken registry or a set with no record. */
@@ -3402,10 +3404,14 @@ export function unsavedBy(what: string, err: unknown): Unsaved {
   return { text: `${what}: ${why}`, why };
 }
 
-/** `extra` as it is added to `text`: without its reason when the text has that already. The reason of a plain string is the unreadable registry. */
+/**
+ * `extra` as it is added to `text`: without its reason when the text has that already, for the unreadable registry in
+ * whichever sentence told it. The reason of a plain string is the unreadable registry.
+ */
 function untold(text: string | undefined, extra: string | Unsaved): string {
   const added = typeof extra === 'string' ? { text: extra, why: brokenRegistryError().message } : extra;
-  return added.why && text?.includes(added.why) ? added.text.split(`: ${added.why}`).join('') : added.text;
+  const told = added.why.startsWith(REGISTRY_UNREAD) ? REGISTRY_UNREAD : added.why;
+  return told && text?.includes(told) ? added.text.split(`: ${added.why}`).join('') : added.text;
 }
 
 export function joinTexts(text: string | undefined, extra: string | Unsaved): string {
@@ -6608,7 +6614,7 @@ function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['
   emit(`[Error] ${shown}`, 'error');
   if (!unsaved) return { success: false, error: shown };
   const added = untold(shown, unsaved);
-  return { success: false, error: `${shown} ${added}${added === unsaved.text ? '' : '.'}` };
+  return { success: false, error: `${shown}${/[.!?]$/.test(shown) ? '' : '.'} ${added}${added === unsaved.text ? '' : '.'}` };
 }
 
 /** An Update or Build of a bot whose database list is owed would author a deployment it must not start on. */

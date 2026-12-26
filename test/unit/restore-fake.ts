@@ -323,16 +323,19 @@ function tocChild(args: string[]): any {
   child.stderr = new PassThrough();
   child.stdin = new PassThrough();
   child.stdin.on('data', (d: Buffer) => { claimDb.tocInput += d.length; });
-  child.stdin.on('pipe', (src: { path?: unknown }) => { claimDb.tocPath = typeof src.path === 'string' ? src.path : null; });
+  let unread = false;
+  child.stdin.on('pipe', (src: { path?: unknown }) => { claimDb.tocPath = typeof src.path === 'string' ? src.path : null; unread = true; });
+  child.stdin.on('end', () => { unread = false; });
   child.kill = () => true;
   const failing = claimDb.fail === (manager ? 'managerToc' : 'toc');
   const full = claimDb.tocText ?? TOC[claimDb.toc];
   const out = failing ? '' : manager ? claimDb.managerTocText ?? managerTocOf(full) : full;
-  setTimeout(() => {
+  const answer = () => {
     child.stdout.end(out);
     child.stderr.end(failing ? 'pg_restore: error: input file does not appear to be a valid archive' : '');
     setImmediate(() => child.emit('close', failing ? claimDb.tocCode : 0));
-  }, 2);
+  };
+  setTimeout(() => { if (unread) child.stdin.once('end', answer); else answer(); }, 2);
   return child;
 }
 

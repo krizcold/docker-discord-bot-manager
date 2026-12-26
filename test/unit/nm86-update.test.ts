@@ -1505,6 +1505,7 @@ describe('NM133 instances.json stops reading while an operation runs', () => {
   const registryFile = path.join(h.dir, 'instances.json');
   /** The refusal of a change to instances.json while it does not read; the name of the kept copy differs per run. */
   const UNREAD = String.raw`The instance registry \(instances\.json\) cannot be read, so nothing was saved: a save would erase every bot it lists\. Repair or replace instances\.json \(the damaged bytes are kept beside it as instances\.json\.corrupt-[\w-]+\)\.`;
+  const UNLISTED = String.raw`The instance registry \(instances\.json\) cannot be read, so the bot list is unknown and every change is refused\. Repair or replace instances\.json \(the damaged bytes are kept beside it as instances\.json\.corrupt-[\w-]+\)`;
   const breakRegistry = () => fs.writeFileSync(registryFile, '{ not json');
   const asksRestarts = (args: string[]) => args.some(a => a.includes('.State.Restarting'));
   const listsProject = (args: string[]) => args[0] === 'ps' && args.includes('-q');
@@ -1587,10 +1588,22 @@ describe('NM133 instances.json stops reading while an operation runs', () => {
     fake.onBuild = breakRegistry;
     const r = await containerManager.pullAndRebuild('b1');
     expect(r.success).toBe(false);
-    expect(r.error).toMatch(new RegExp(`^Built bbbbbbb, but it was not started: ${UNREAD} ${RUNS_BEFORE} .* The manager could not record how the update ended\\.$`));
+    // CasaOS keeps the bot's folders under the data root on Linux, so its storage is checked against the bots of the list.
+    const storage = mode === 'casaos' && process.platform !== 'win32';
+    expect(r.error).toMatch(new RegExp(storage
+      ? `^The update to bbbbbbb failed while it was built; the deployed compose file was not changed\\. ${RUNS_BEFORE} Storage shared with another bot: the storage of the compose about to be written could not be checked against other bots \\(${UNLISTED}\\)\\. The manager could not record how the update ended\\.$`
+      : `^Built bbbbbbb, but it was not started: ${UNREAD} ${RUNS_BEFORE} .* The manager could not record how the update ended\\.$`));
     expect(r.error!.split('cannot be read')).toHaveLength(2);
     expect(app()).toBe(old);
   }, 40_000);
+
+  it('the unreadable registry is told once, whichever sentence told it', () => {
+    breakRegistry();
+    const said = `Its storage could not be checked (${containerManager.unlistedReason()})`;
+    const lost = containerManager.unsavedBy('The end could not be recorded', new Error('The instance registry (instances.json) cannot be read, so nothing was saved.'));
+    expect(containerManager.joinTexts(said, lost)).toBe(`${said}; The end could not be recorded`);
+    expect(containerManager.joinTexts('The disk is full', lost)).toBe(`The disk is full; ${lost.text}`);
+  });
 
   it('at the one moment the built commit of an Update is saved, and again from its up on: the answer names all that was not saved, with the reason once', async () => {
     await runningBot(false);

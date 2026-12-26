@@ -522,6 +522,8 @@ describe('m6 manager: the update view', () => {
     expect(f.opens).toBe(0);
     await v.press('m');
     await v.until('An update is running; following it.');
+    // The screen names the follow before its /ws is open, and a frame sent earlier reaches nobody.
+    await v.untilFn(() => f.live() === 1, 'the event stream open');
     f.emit('manager:log', { opId: 'op-7', line: 'Line of op-7', level: 'info' });
     f.emit('manager:log', { opId: 'op-1', line: 'Line of op-1', level: 'info' });
     await v.until('Line of op-7');

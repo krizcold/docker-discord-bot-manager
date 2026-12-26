@@ -1,5 +1,5 @@
 import { FieldKey, showField } from './field';
-import { wrap } from './install';
+import { MIN_COLUMNS, smallWindowLines, wrap } from './install';
 
 /** A code line's length: inside 70 columns with room to spare, and the same in every terminal. */
 export const CODE_LINE = 64;
@@ -70,7 +70,9 @@ export function codeScreen(shown: CodeShown, columns: number, rows: number): { l
   if (columns >= CODE_MIN_COLUMNS && lines.length <= rows - 1) return { lines, whole: true };
   const need = `Widen the window to show the code: it needs at least ${CODE_MIN_COLUMNS} columns and ${lines.length + 1} rows, and this `
     + `one has ${columns} columns and ${rows} rows.`;
-  return { lines: [top, '', ...wrap(need, width), '', 'Esc Close'], whole: false };
+  const answer = [top, '', ...wrap(need, width), '', 'Esc Close'];
+  const fits = columns >= MIN_COLUMNS && answer.length <= rows - 1;
+  return { lines: fits ? answer : smallWindowLines(columns, rows), whole: false };
 }
 
 /** A pasted or typed code without the whitespace and side bars a copy from a terminal can carry. */

@@ -705,25 +705,22 @@ export class ManagerScreen {
   view(width: number, room: number, notice?: string): { body: string[]; highlight?: number; keys: string; notice?: string } {
     const s = this.session;
     if ((this.stage === 'ask-update' || this.stage === 'ask-mode') && this.dialog) return { ...this.dialog.view(width, room), notice };
-    const long = !!notice && notice.length > width;
-    const tail = long ? ['', ...wrap(notice!, width)] : [];
-    const shown = long ? undefined : notice;
     if (this.stage === 'update') {
       const f = s.managerFollow;
-      if (!f) return { body: ['No manager update has run in this session.', ...tail], keys: 'Esc Back  Q Quit', notice: shown };
+      if (!f) return { body: ['No manager update has run in this session.'], keys: 'Esc Back  Q Quit', notice };
       const head = [...wrap(f.title, width), ''];
       const lines = f.lines.flatMap((l) => (l ? wrap(l, width) : ['']));
       const foot = f.end ? [] : ['', ...wrap(f.sending ? 'Waiting for the manager to answer the update request.' : 'The update runs on if you leave this view.', width)];
-      const space = Math.max(room - head.length - foot.length - tail.length, 1);
+      const space = Math.max(room - head.length - foot.length, 1);
       this.scrollTop = Math.max(lines.length - space, 0);
       const win = scrollWindow(lines, space, this.scroll);
-      return { body: [...head, ...win, ...foot, ...tail], keys: 'Up/Down Scroll  End Follow  Esc Back  Q Quit', notice: shown };
+      return { body: [...head, ...win, ...foot], keys: 'Up/Down Scroll  End Follow  Esc Back  Q Quit', notice };
     }
     if (this.stage === 'setting-mode') {
       return {
-        body: ['Deployment mode', '', ...wrap(`Asked the manager to set the deployment mode to ${this.settingMode ?? '?'}; waiting for the answer.`, width), ...tail],
+        body: ['Deployment mode', '', ...wrap(`Asked the manager to set the deployment mode to ${this.settingMode ?? '?'}; waiting for the answer.`, width)],
         keys: 'Esc Back',
-        notice: shown,
+        notice,
       };
     }
     if (this.stage === 'pick-mode') {
@@ -731,10 +728,10 @@ export class ManagerScreen {
       const head = ['Deployment mode', ''];
       const rows = DEPLOYMENT_MODES.map((m, i) => `${i === this.pick ? '>' : ' '} ${m}${m === cur ? '  (current)' : ''}`);
       return {
-        body: [...head, ...rows, ...tail],
+        body: [...head, ...rows],
         highlight: head.length + this.pick,
         keys: 'Enter Choose  Up/Down Pick  Esc Back  Q Quit',
-        notice: shown,
+        notice,
       };
     }
     const f = s.managerFollow;
@@ -749,7 +746,6 @@ export class ManagerScreen {
       '',
       ...imageLines(s.manager, this.hourDraft).flatMap((l) => wrap(l, width)),
       ...(followLine.length ? ['', ...followLine.flatMap((l) => wrap(l, width))] : []),
-      ...tail,
     ];
     const images = this.imagesShown();
     const keys = [
@@ -761,6 +757,6 @@ export class ManagerScreen {
       'Esc Back',
       'Q Quit',
     ].join('  ');
-    return { body, keys, notice: shown };
+    return { body, keys, notice };
   }
 }

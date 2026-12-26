@@ -24,7 +24,7 @@ import {
   keptAgainQuestion, keptDataLines, keptDeleteQuestion, keptDoing, keptKeepQuestion, keptOpName, keptOutcome, keptPutBackQuestion, keptStartQuestion,
 } from './dbtext';
 import { clock } from './format';
-import { wrap } from './install';
+import { noticeAtBottom, wrap } from './install';
 
 export interface DatabaseOptions {
   /** How often the screen reads its routes again. */
@@ -146,6 +146,8 @@ export class DatabaseScreen {
   top = 0;
   private follow = true;
   private lastTop = 0;
+  /** The first line of the newest draw; `top` itself moves only on a key, so a window made small and large again keeps its place. */
+  private drawnTop = 0;
   private room = 10;
   private seq: Record<Kind, number> = { state: 0, memory: 0, connections: 0, replica: 0, replication: 0, switch: 0, backups: 0 };
   private inFlight: Partial<Record<Kind, number>> = {};
@@ -1084,7 +1086,7 @@ export class DatabaseScreen {
     }
     const rows = this.backups().length;
     const scrollBy = (step: number) => {
-      this.top = Math.max(0, Math.min(Math.min(this.top, this.lastTop) + step, this.lastTop));
+      this.top = Math.max(0, Math.min(this.drawnTop + step, this.lastTop));
     };
     if (key.pageUp || key.pageDown) {
       this.follow = false;
@@ -1215,13 +1217,7 @@ export class DatabaseScreen {
 
   view(inner: number, room: number, outer?: string): DatabaseView {
     const notice = this.notice ?? (this.busy || this.confirm ? undefined : outer);
-    const long = notice && notice.length > inner ? wrap(notice, inner) : null;
-    if (!long) return this.screen(inner, room, notice ?? undefined);
-    const space = Math.max(room - long.length - 1, 3);
-    const v = this.screen(inner, space, undefined);
-    const body = v.body.slice(0, space);
-    while (body.length < space) body.push('');
-    return { ...v, body: [...body, '', ...long] };
+    return noticeAtBottom(notice, inner, room, (space, short) => this.screen(inner, space, short));
   }
 
   private screen(inner: number, room: number, notice: string | undefined): DatabaseView {
@@ -1271,15 +1267,17 @@ export class DatabaseScreen {
     const rows = this.backups().length;
     if (rows > 0) this.pick = Math.min(this.pick, rows - 1);
     const at = all.findIndex((l) => l.row === this.pick);
+    let from = this.top;
     if (this.follow && at >= 0) {
       let end = at;
       while (end + 1 < all.length && all[end + 1].row === undefined && all[end + 1].text.startsWith('    ')) end++;
-      if (end >= this.top + room) this.top = end - room + 1;
-      if (at < this.top) this.top = at;
+      if (end >= from + room) from = end - room + 1;
+      if (at < from) from = at;
     }
     // The frame may draw twice, the first time taller: the cap is kept beside the scroll, so the newest draw's counts.
     this.lastTop = Math.max(all.length - room, 0);
-    const top = Math.min(this.top, this.lastTop);
+    const top = Math.min(from, this.lastTop);
+    this.drawnTop = top;
     const shown = all.slice(top, top + room);
     const longer = all.length > room;
     const main = layoutOf(bot) === 'main';

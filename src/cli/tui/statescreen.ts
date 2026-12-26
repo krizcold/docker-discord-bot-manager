@@ -7,7 +7,7 @@ import {
 } from './dbtext';
 import { Dialog, DialogKey } from './dialog';
 import { editField, Field, field, FieldKey, showField } from './field';
-import { wrap } from './install';
+import { noticeAtBottom, wrap } from './install';
 
 export interface StateOptions {
   /** The time limit of each read. */
@@ -388,13 +388,7 @@ export class StateScreen {
 
   view(inner: number, room: number, outer?: string): StateView {
     const notice = this.notice ?? outer;
-    const long = notice && notice.length > inner ? wrap(notice, inner) : null;
-    const space = long ? Math.max(room - long.length - 1, 3) : room;
-    const v = this.screen(inner, space, long ? undefined : notice ?? undefined);
-    if (!long) return v;
-    const body = v.body.slice(0, space);
-    while (body.length < space) body.push('');
-    return { ...v, body: [...body, '', ...long] };
+    return noticeAtBottom(notice, inner, room, (space, short) => this.screen(inner, space, short));
   }
 
   private screen(inner: number, room: number, notice: string | undefined): StateView {

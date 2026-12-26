@@ -858,7 +858,7 @@ export function heldWarningText(bot: Bot | undefined, action: HeldAction): strin
 }
 
 export const KIND_NOTES: Record<string, string> = {
-  database: "The manager blocks the bot's database login and closes its open connections, so no process of this bot, on any machine, can write until Running.",
+  database: "Once Maintenance or Off is confirmed, the manager has blocked the bot's database login and closed its open connections, so no process of this bot, on any machine, can write until Running. When it cannot block the login (the database does not start, or has no dbm_admin role), the change stays not confirmed and the login may still be open.",
   copy: 'This machine holds a live copy of the database. Only the manager of the machine with the main database can block the login; here the bot is put into maintenance through its own answer.',
   external: "The bot's database is not run by this manager, so its login is not blocked; the bot is put into maintenance through its own answer.",
   json: 'The bot keeps its data in files, so it is put into maintenance through its own answer.',

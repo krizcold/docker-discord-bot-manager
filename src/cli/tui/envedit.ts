@@ -2,7 +2,7 @@ import { randomBytes } from 'crypto';
 import { Client } from '../client';
 import { BotEnv, EditorVar, EnvSaveAnswer, readBotEnv, saveBotEnv, validateDb } from './api';
 import { editField, Field, field, showField } from './field';
-import { matches, WizardKey, wrap } from './install';
+import { matches, noticeAtBottom, WizardKey, wrap } from './install';
 import { VaultPicker } from './vaultpick';
 
 export interface EditorView {
@@ -489,13 +489,7 @@ export class EnvEditor {
 
   /** The screen; a notice longer than the notice line is wrapped onto the last body lines instead of being cut. */
   view(inner: number, room: number): EditorView {
-    const long = this.notice !== null && this.notice.length > inner ? wrap(this.notice, inner) : null;
-    if (!long) return this.screenView(inner, room, this.notice ?? undefined);
-    const space = Math.max(room - long.length - 1, 3);
-    const v = this.screenView(inner, space, undefined);
-    const body = v.body.slice(0, space);
-    while (body.length < space) body.push('');
-    return { ...v, body: [...body, '', ...long] };
+    return noticeAtBottom(this.notice, inner, room, (space, notice) => this.screenView(inner, space, notice));
   }
 
   private screenView(inner: number, room: number, notice: string | undefined): EditorView {

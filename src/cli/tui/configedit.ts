@@ -2,7 +2,7 @@ import { Client } from '../client';
 import { BotConfig, ConfigSaveAnswer, readBotConfig, saveBotConfig } from './api';
 import { ConfigFileList, FileLine } from './configfiles';
 import { EditRequest } from './editbody';
-import { WizardKey, wrap } from './install';
+import { noticeAtBottom, WizardKey, wrap } from './install';
 
 export interface ConfigView {
   body: string[];
@@ -195,13 +195,7 @@ export class ConfigEditor {
 
   /** The screen; a notice longer than the notice line is wrapped onto the last body lines instead of being cut. */
   view(inner: number, room: number): ConfigView {
-    const long = this.notice !== null && this.notice.length > inner ? wrap(this.notice, inner) : null;
-    if (!long) return this.screenView(inner, room, this.notice ?? undefined);
-    const space = Math.max(room - long.length - 1, 3);
-    const v = this.screenView(inner, space, undefined);
-    const body = v.body.slice(0, space);
-    while (body.length < space) body.push('');
-    return { ...v, body: [...body, '', ...long] };
+    return noticeAtBottom(this.notice, inner, room, (space, notice) => this.screenView(inner, space, notice));
   }
 
   private screenView(inner: number, room: number, notice: string | undefined): ConfigView {

@@ -46,9 +46,10 @@ export class Dialog {
     return 'cancel';
   }
 
-  view(width: number, room: number): { body: string[]; keys: string } {
+  view(width: number, room: number): { body: string[]; keys: string; unseen: () => void } {
     const lines = this.text(width);
-    const space = Math.max(room - this.head.length, 1);
+    const head = this.head.slice(0, Math.max(room - 1, 0));
+    const space = Math.max(room - head.length, 1);
     this.room = space;
     this.total = lines.length;
     // A draw never moves the stored scroll: the frame's first, taller draw would otherwise leave the second one a line short.
@@ -59,6 +60,12 @@ export class Dialog {
     const keys = this.seenEnd || this.endShown
       ? [this.yes, ...(scrolls ? ['Up/Down Scroll'] : []), ...toggle, 'any other key Cancel'].join('  ')
       : ['Down More', ...toggle, 'any other key Cancel'].join('  ');
-    return { body: [...this.head, ...lines.slice(top, top + space)], keys };
+    return {
+      body: [...head, ...lines.slice(top, top + space)],
+      keys,
+      unseen: () => {
+        this.endShown = false;
+      },
+    };
   }
 }

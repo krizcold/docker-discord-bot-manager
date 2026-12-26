@@ -139,7 +139,8 @@ describe('m4 the State screen: reading', () => {
     await v.until('( ) Running The bot runs normally.');
     await v.until('> (*) Maintenance The bot stays online and answers every command with the message below');
     await v.until("( ) Off The bot is stopped. The manager also tries to block the bot's login in its database, and to keep the database running for backups and copies.");
-    await v.until("The manager blocks the bot's database login and closes its open connections");
+    await v.until("Once Maintenance or Off is confirmed, the manager has blocked the bot's database login and closed its open connections, so no process of this bot, on any machine, can write until Running. "
+      + 'When it cannot block the login (the database does not start, or has no dbm_admin role), the change stays not confirmed and the login may still be open.');
     await v.until('Maintenance message [Back at noon');
     await v.until('12 / 1500');
     await v.until("M Migrate to Postgres: copy this bot's data to Postgres and switch to it.");

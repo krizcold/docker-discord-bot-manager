@@ -89,18 +89,117 @@ function namePreview(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'unnamed';
 }
 
+/** A text in lines of the width; its own line breaks are kept. */
 export function wrap(text: string, width: number, indent = ''): string[] {
   const room = Math.max(width - indent.length, 10);
   const out: string[] = [];
-  let rest = text;
-  while (rest.length > room) {
-    const cut = rest.lastIndexOf(' ', room);
-    const at = cut > 0 ? cut : room;
-    out.push(indent + rest.slice(0, at));
-    rest = rest.slice(at).trimStart();
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    let rest = line;
+    while (rest.length > room) {
+      const cut = rest.lastIndexOf(' ', room);
+      const at = cut > 0 ? cut : room;
+      out.push(indent + rest.slice(0, at));
+      rest = rest.slice(at).trimStart();
+    }
+    out.push(indent + rest);
   }
-  out.push(indent + rest);
   return out;
+}
+
+/** The narrowest window a screen is drawn in: a frame of 20 columns, 16 of them inside. */
+export const MIN_COLUMNS = 21;
+
+const SMALL_TEXT = 'This window is too small. Make it larger.';
+const SMALL_SHORT = 'Too small: grow';
+
+/** What stands in for a screen that the window cannot hold, cut to the window. */
+export function smallWindowLines(columns: number, rows: number): string[] {
+  const width = Math.max(columns - 1, 1);
+  const lines = wrap(SMALL_TEXT, width);
+  const fits = lines.length <= rows - 1 && lines.every((l) => l.length <= width);
+  return fits ? lines : [SMALL_SHORT.slice(0, width)];
+}
+
+interface NoticeView {
+  body: string[];
+  highlight?: number;
+  cursor?: { line: number; col: number };
+  notice?: string;
+  /** The notice line holds the count of a notice already placed. */
+  placed?: boolean;
+}
+
+/** A notice in at most `most` lines; one cut short ends with the count of the lines left out. */
+export function noticeLines(notice: string, width: number, most: number): string[] {
+  const lines = wrap(notice.trim(), width);
+  if (lines.length <= most) return lines;
+  const kept = Math.max(most, 1) - 1;
+  return [...lines.slice(0, kept), `${lines.length - kept} lines hidden`];
+}
+
+interface NoticePlace {
+  space: number;
+  tail: string[];
+  /** The notice's last line, on the notice line. */
+  last?: string;
+}
+
+/**
+ * Where a notice that the one notice line cannot hold goes: `space` lines stay for the screen, 3 at least where the
+ * window has them. With fewer than 5 body lines the notice also takes the notice line.
+ */
+function placeNotice(notice: string | null | undefined, width: number, room: number): NoticePlace | null {
+  if (!notice || wrap(notice.trim(), width).length < 2) return null;
+  if (room < 5) {
+    const tail = noticeLines(notice, width, Math.max(room - 3, 0) + 1);
+    const last = tail.pop();
+    return { space: Math.max(room - tail.length, 0), tail, last };
+  }
+  const gap = room >= 6 ? [''] : [];
+  const lines = noticeLines(notice, width, room - 3 - gap.length);
+  return { space: room - gap.length - lines.length, tail: [...gap, ...lines] };
+}
+
+/** A view cut to `space` lines; a marked line past them stays in sight, as the last line under the title. */
+function shortened<V extends NoticeView>(v: V, space: number): V {
+  const mark = v.cursor?.line ?? v.highlight ?? 0;
+  const top = space >= 3 ? 1 : 0;
+  const skip = mark >= space && mark < v.body.length ? mark + 1 - space : 0;
+  const moved = (line: number): number | undefined => {
+    if (skip === 0 || line < top) return line < space ? line : undefined;
+    return line >= top + skip && line <= mark ? line - skip : undefined;
+  };
+  const cursorLine = v.cursor && moved(v.cursor.line);
+  return {
+    ...v,
+    body: skip === 0 ? v.body.slice(0, space) : [...v.body.slice(0, top), ...v.body.slice(top + skip, mark + 1)],
+    highlight: v.highlight === undefined ? undefined : moved(v.highlight),
+    cursor: v.cursor && cursorLine !== undefined ? { ...v.cursor, line: cursorLine } : undefined,
+  };
+}
+
+/** A screen with its notice; one that the notice line cannot hold takes the last body lines. */
+export function noticeAtBottom<V extends NoticeView>(notice: string | null | undefined, width: number, room: number, draw: (room: number, notice?: string) => V): V {
+  const at = placeNotice(notice, width, room);
+  if (!at) return draw(room, notice?.trim());
+  const v = shortened(draw(Math.max(at.space, 1)), at.space);
+  while (v.body.length < at.space) v.body.push('');
+  v.body.push(...at.tail);
+  return at.last === undefined ? v : { ...v, notice: at.last, placed: true };
+}
+
+/** A drawn screen whose own notice goes right under its body when the notice line cannot hold it. */
+export function noticeUnderBody<V extends NoticeView>(width: number, room: number, draw: (room: number) => V): V {
+  const v = draw(room);
+  if (v.placed) return v;
+  const at = placeNotice(v.notice, width, room);
+  if (!at) return v.notice ? { ...v, notice: v.notice.trim() } : v;
+  const drawn = v.body.length <= at.space ? v : draw(Math.max(at.space, 1));
+  // The notice line cannot take a second text once it holds the count of the first.
+  if (drawn.placed) return v;
+  const above = shortened(drawn, at.space);
+  const pad = at.last === undefined ? 0 : at.space - above.body.length;
+  return { ...above, body: [...above.body, ...Array<string>(pad).fill(''), ...at.tail], notice: at.last };
 }
 
 export function sameUrl(a: string | undefined, b: string): boolean {
@@ -896,13 +995,7 @@ export class InstallWizard {
 
   /** The screen; a notice longer than the notice line is wrapped onto the last body lines instead of being cut. */
   view(inner: number, room: number): WizardView {
-    const long = this.notice !== null && this.notice.length > inner ? wrap(this.notice, inner) : null;
-    if (!long) return this.screenView(inner, room, this.notice ?? undefined);
-    const space = Math.max(room - long.length - 1, 3);
-    const v = this.screenView(inner, space, undefined);
-    const body = v.body.slice(0, space);
-    while (body.length < space) body.push('');
-    return { ...v, body: [...body, '', ...long] };
+    return noticeAtBottom(this.notice, inner, room, (space, notice) => this.screenView(inner, space, notice));
   }
 
   private screenView(inner: number, room: number, notice: string | undefined): WizardView {

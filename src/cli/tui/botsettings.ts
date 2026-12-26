@@ -58,12 +58,6 @@ export function cantConfirmText(what: string, past: string, cause: string): stri
   return `Can't confirm whether ${what} was ${past}; read again (${bare(cause)}).`;
 }
 
-/** A notice longer than the notice line goes under the body, whole. */
-export function placeNotice(view: SettingsView, width: number): SettingsView {
-  if (!view.notice || view.notice.length <= width) return view;
-  return { ...view, body: [...view.body, '', ...wrap(view.notice, width)], notice: undefined };
-}
-
 export interface WriteSpec<T> {
   /** The line shown while it runs. */
   busy: string;
@@ -214,17 +208,17 @@ export class BotSettingsScreen {
   view(width: number, room: number, frameNotice?: string): SettingsView {
     if (this.current) {
       const v = this.current.view(width, room);
-      return placeNotice({ ...v, notice: v.notice ?? frameNotice }, width);
+      return { ...v, notice: v.notice ?? frameNotice };
     }
     const head = [`Bot settings of ${this.name}`, ''];
     const rows = this.sections.map((s, i) => `${i === this.pick ? '>' : ' '} ${s.title}`);
     const running = this.session.settingsBusy.get(this.botId);
     const body = [...head, ...rows, '', ...wrap(SETTINGS_ENV_LINE, width), ...(running ? ['', ...wrap(running, width)] : [])];
-    return placeNotice({
+    return {
       body,
       highlight: head.length + this.pick,
       keys: 'Enter Open  Up/Down Pick  Esc Back  Q Quit',
       notice: this.notice ?? frameNotice,
-    }, width);
+    };
   }
 }

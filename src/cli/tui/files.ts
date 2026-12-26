@@ -4,7 +4,7 @@ import { hostDataRoot } from './dbtext';
 import { Dialog, DialogKey } from './dialog';
 import { EditRequest, EditResult } from './editbody';
 import { editField, Field, field, FieldKey, showField } from './field';
-import { wrap } from './install';
+import { noticeAtBottom, wrap } from './install';
 import { runningContainers } from './shell';
 
 export interface FilesOptions {
@@ -673,13 +673,10 @@ export class FilesScreen {
   view(inner: number, room: number, outer?: string): FilesView {
     const busy = this.busy;
     const notice = (busy ? busy.text : null) ?? this.notice ?? outer;
-    const long = notice && notice.length > inner ? wrap(notice, inner) : null;
-    const space = long ? Math.max(room - long.length - 1, 3) : room;
-    const v = this.screen(inner, space, long ? undefined : notice ?? undefined);
-    if (!long) return v;
-    const body = v.body.slice(0, space);
-    while (body.length < space) body.push('');
-    return { ...v, body: [...body, '', ...long], notice: undefined };
+    return noticeAtBottom(notice, inner, room, (space, short) => {
+      const v = this.screen(inner, space, short);
+      return notice && short === undefined ? { ...v, notice: undefined } : v;
+    });
   }
 
   private screen(inner: number, room: number, notice: string | undefined): FilesView {

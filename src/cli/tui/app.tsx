@@ -19,7 +19,7 @@ import { StateExit, StateOptions, StateScreen } from './statescreen';
 import { EditRequest } from './editbody';
 import { EditorExit, EditorOptions, EnvEditor } from './envedit';
 import { FilesExit, FilesOptions, FilesScreen } from './files';
-import { InstallWizard, WizardExit, WizardOptions, wrap } from './install';
+import { InstallWizard, MIN_COLUMNS, noticeLines, noticeUnderBody, smallWindowLines, WizardExit, WizardOptions, wrap } from './install';
 import { ManagerExit, ManagerScreen } from './manager';
 import { Session } from './session';
 import { BotSettingsScreen, SettingsExit, SettingsOptions, startSettingsText } from './botsettings';
@@ -76,20 +76,23 @@ export interface View {
   cursor?: { line: number; col: number };
   keys: string;
   notice?: string;
+  /** Tells an open question that this view was not drawn. */
+  unseen?: () => void;
 }
 
 function fit(text: string, width: number): string {
-  return text.length > width ? text.slice(0, width) : text.padEnd(width);
+  // A tab or another control character moves the cursor by more or less than the column it is counted as; ESC starts a colour.
+  return text.replace(/\r\n|[\x00-\x1a\x1c-\x1f\x7f]/g, ' ').slice(0, width).padEnd(width);
 }
 
-/** Lines between the title bar and the notice line. */
+/** Lines between the title bar and the notice line, under a key bar of one line; below 1 the window holds no screen. */
 export function bodyRows(rows: number): number {
-  return Math.max(rows - 1, 10) - 4;
+  return rows - 5;
 }
 
 export function frameLines(machine: string, view: View, columns: number, rows: number): string[] {
   // One column short of the edge: some terminals wrap a line that fills the last column.
-  const width = Math.max(columns - 1, 20);
+  const width = columns - 1;
   const inner = width - 4;
   const titleText = `+ Bot Manager - ${machine} `;
   const top = fit(titleText + '-'.repeat(Math.max(width - titleText.length - 1, 0)), width - 1) + '+';
@@ -119,7 +122,7 @@ export function keyLines(keys: string, inner: number): string[] {
 }
 
 export function innerWidth(columns: number): number {
-  return Math.max(columns - 1, 20) - 4;
+  return Math.max(columns, MIN_COLUMNS) - 5;
 }
 
 /** A labelled value, wrapped at spaces onto lines indented under the value. */
@@ -156,14 +159,9 @@ export function scrollWindow(lines: string[], room: number, scroll: number): str
   return lines.slice(Math.max(0, end - room), end);
 }
 
-/** A text wrapped at the width, with its own line breaks kept. */
-function textLines(text: string, width: number): string[] {
-  return text.split(/\r?\n/).flatMap((l) => wrap(l, width));
-}
-
-/** The lines of a notice that the one notice line cannot hold; none for a notice that fits it. */
-function longNoticeLines(notice: string | undefined, width: number): string[] {
-  const lines = notice ? textLines(notice, width) : [];
+/** The lines of a notice that the one notice line cannot hold, `most` (2 at least) of them; none for a notice that fits it. */
+function longNoticeLines(notice: string | undefined, width: number, most: number): string[] {
+  const lines = notice ? noticeLines(notice, width, Math.max(most, 2)) : [];
   return lines.length > 1 ? lines : [];
 }
 
@@ -285,6 +283,8 @@ export function createApp(ink: InkApi) {
     const paste = useRef(new PasteReader());
     // The code on the code screen; it lives only while that screen shows, never in the Session.
     const codeShown = useRef<CodeShown | null>(null);
+    /** The last frame was the text for a window too small to show the screen. */
+    const screenHidden = useRef(false);
     const held = session.held;
     const wizard = { get current() { return held.install ?? null; }, set current(v: InstallWizard | null) { held.install = v ?? undefined; } };
     const editor = { get current() { return held.env ?? null; }, set current(v: EnvEditor | null) { held.env = v ?? undefined; } };
@@ -486,7 +486,6 @@ export function createApp(ink: InkApi) {
       go({ screen: 'action', kind });
     };
 
-    const fullRoom = bodyRows(size.rows);
     const run = state.botId ? session.runs.get(state.botId) : undefined;
     const logBegun = state.screen === 'action' && !!run?.progress && (run.progress.lines.length > 0 || run.progress.end !== null);
     useLayoutEffect(() => {
@@ -1038,7 +1037,11 @@ export function createApp(ink: InkApi) {
     // Ink registers a new handler after each commit; a key read in that gap would reach the previous screen's handler.
     const onInputRef = useRef(onInput);
     onInputRef.current = onInput;
-    useInput(useCallback((input: string, key: Ink.Key) => onInputRef.current(input, key), []));
+    useInput(useCallback((input: string, key: Ink.Key) => {
+      // Y would confirm a question that nobody could read.
+      if (screenHidden.current && /^y$/i.test(input)) return;
+      onInputRef.current(input, key);
+    }, []));
 
     const listKeys = (rows: boolean) =>
       [...(rows ? ['Enter Open'] : []), ...(canInstall ? ['I Install', 'V Vault', 'M Manager', 'N Sources'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Q Quit'].join('  ');
@@ -1110,8 +1113,8 @@ export function createApp(ink: InkApi) {
         if (readFailed) return { body: [readFailed], keys: listKeys(false), notice };
         if (session.list.readAt === null) return { body: ['Reading the bot list.'], keys: listKeys(false), notice };
         const orphans = orphanLines(session.orphans, hostDataRoot(databaseOptions?.env ?? process.env)).flatMap((l) => wrap(l, innerWidth(size.columns)));
-        // A notice longer than the notice line (a delete's outcome) goes under the rows, whole.
-        const longNotice = longNoticeLines(notice, innerWidth(size.columns));
+        // A notice longer than the notice line (a delete's outcome) goes under the rows, above the removed instances' dumps.
+        const longNotice = room < 5 ? [] : longNoticeLines(notice, innerWidth(size.columns), room - 4);
         if (longNotice.length) {
           orphans.unshift(...longNotice, ...(orphans.length ? [''] : []));
           notice = undefined;
@@ -1151,8 +1154,12 @@ export function createApp(ink: InkApi) {
         ].flatMap(([label, value]) => fieldLines(label, value, inner)));
         body.push(...wrap(statusCheckedText(bot, t), innerWidth(size.columns), '  '));
         if (readFailed) body.push('', readFailed, `The values above were read at ${clock(session.list.readAt ?? t)}.`);
-        // A route's text can be longer than the notice line; it goes under the values, whole, before the badge lines.
-        const longNotice = longNoticeLines(notice, innerWidth(size.columns));
+        const says = (free: number) => cutLines('Bot says', (max) => reportText(bot, max), (bot.report?.detail ?? '').length, inner, free);
+        const updatedIn = (free: number) => cutLines('Last update', (max) => lastUpdateText(bot, max), (bot.lastUpdate?.text ?? '').length + 30, inner, free);
+        // A route's text can be longer than the notice line; it goes under the values, before the badge lines, in the lines the values leave.
+        const least = head.length + body.length + says(0).length + updatedIn(0).length;
+        const longNotice = room < 5 ? [] : longNoticeLines(notice, innerWidth(size.columns), room - least - 1);
+        const values = body.length;
         if (longNotice.length) body.push('', ...longNotice);
         const when = timeIn(databaseOptions?.timeZone);
         const badges = [...botNoteBadges(bot, when), ...databaseBadges(bot, when)];
@@ -1161,11 +1168,16 @@ export function createApp(ink: InkApi) {
           body.push(`${b.danger ? '! ' : ''}${b.text}`);
           for (const part of b.title.split('\n')) if (part) body.push(...wrap(part, innerWidth(size.columns), '  '));
         }
-        const says = (free: number) => cutLines('Bot says', (max) => reportText(bot, max), (bot.report?.detail ?? '').length, inner, free);
         const free = room - head.length - body.length;
-        const updated = cutLines('Last update', (max) => lastUpdateText(bot, max), (bot.lastUpdate?.text ?? '').length + 30, inner, free - says(0).length);
+        const updated = updatedIn(free - says(0).length);
         body.splice(lastUpdateAt, 0, ...updated);
-        body.unshift(...head, ...says(free - updated.length));
+        const said = says(free - updated.length);
+        body.unshift(...head, ...said);
+        if (longNotice.length) {
+          const noticeAt = head.length + said.length + updated.length + values;
+          const over = Math.min(Math.max(noticeAt + 1 + longNotice.length - room, 0), noticeAt);
+          body.splice(noticeAt - over, over);
+        }
         const keys = botKeys(bot, session.busy(bot.id), !!run, canHandOff, session.deleting.has(bot.id));
         if (longNotice.length) return { body, keys };
         return { body, keys, notice };
@@ -1174,10 +1186,7 @@ export function createApp(ink: InkApi) {
         const w = innerWidth(size.columns);
         const list = shellPick.current?.botId === bot.id ? shellPick.current.list : [];
         const head = [...wrap(`Open a shell in a container of ${name}`, w), ''];
-        const longNotice = longNoticeLines(notice, w);
-        const tail = longNotice.length ? ['', ...longNotice] : [];
-        const shownNotice = longNotice.length ? undefined : notice;
-        if (list.length === 0) return { body: [...head, `${name} has no running containers.`, ...tail], keys: 'R Read again  Esc Back  Q Quit', notice: shownNotice };
+        if (list.length === 0) return { body: [...head, `${name} has no running containers.`], keys: 'R Read again  Esc Back  Q Quit', notice };
         const pick = Math.min(state.pick ?? 0, list.length - 1);
         const picked = state.container !== undefined && list[pick]?.name === state.container;
         const rows: string[] = [];
@@ -1192,13 +1201,13 @@ export function createApp(ink: InkApi) {
           }
           rows.push(...lines);
         });
-        const rowRoom = Math.max(room - head.length - tail.length, 1);
+        const rowRoom = Math.max(room - head.length, 1);
         const start = at + atLines > rowRoom ? at : 0;
         return {
-          body: [...head, ...rows.slice(start, start + rowRoom), ...tail],
+          body: [...head, ...rows.slice(start, start + rowRoom)],
           highlight: picked ? head.length + at - start : undefined,
           keys: [...(picked ? ['Enter Open shell'] : []), 'Up/Down Pick', 'R Read again', 'Esc Back', 'Q Quit'].join('  '),
-          notice: shownNotice,
+          notice,
         };
       }
       if (state.screen === 'confirm' && confirmDialog.current) return confirmDialog.current.view(innerWidth(size.columns), room);
@@ -1206,8 +1215,8 @@ export function createApp(ink: InkApi) {
         if (!run) return { body: ['No action has run on this bot in this session.'], keys: 'Esc Back  Q Quit' };
         const head = [`${KIND_LABEL[run.kind]} ${run.name}`, ''];
         const inner = innerWidth(size.columns);
-        const log = run.progress ? [...run.progress.lines, ...(run.progress.end ? ['', run.progress.end.text] : [])].flatMap((l) => textLines(l, inner)) : [];
-        const tail = [...(run.progress ? [''] : []), ...textLines(run.result ? run.result.text : waitingText(run.kind, run.name), inner)];
+        const log = run.progress ? [...run.progress.lines, ...(run.progress.end ? ['', run.progress.end.text] : [])].flatMap((l) => wrap(l, inner)) : [];
+        const tail = [...(run.progress ? [''] : []), ...wrap(run.result ? run.result.text : waitingText(run.kind, run.name), inner)];
         const space = room - head.length;
         const pinned = space - tail.length >= Math.min(log.length, ACTION_LOG_ROWS);
         const shown = pinned ? [...scrolled(log, space - tail.length), ...tail] : scrolled([...log, ...tail], space);
@@ -1229,10 +1238,9 @@ export function createApp(ink: InkApi) {
       const lines = [...s.lines, ...(s.end ? ['', s.end.text] : [])];
       if (state.screen === 'buildlogs') {
         const note = canDismissCut(bot) && bot.cutOp ? wrap(cutOpText(bot.cutOp, timeIn(databaseOptions?.timeZone)), innerWidth(size.columns)) : [];
-        const longNotice = longNoticeLines(notice, innerWidth(size.columns));
-        const tail = [...(note.length ? ['', ...note] : []), ...(longNotice.length ? ['', ...longNotice] : [])];
+        const tail = note.length ? ['', ...note] : [];
         const keys = canDismissCut(bot) ? `X Dismiss note  ${SCROLL_KEYS}` : SCROLL_KEYS;
-        return { body: [head, '', ...scrolled(lines, Math.max(room - 2 - tail.length, 1)), ...tail], keys, notice: longNotice.length ? undefined : notice };
+        return { body: [head, '', ...scrolled(lines, Math.max(room - 2 - tail.length, 1)), ...tail], keys, notice };
       }
       return { body: [head, '', ...scrolled(lines, room - 2)], keys: SCROLL_KEYS };
     };
@@ -1246,43 +1254,55 @@ export function createApp(ink: InkApi) {
       done();
     });
     if (state.screen === 'code') {
-      const lines = codeView ? codeView.lines : ['The code is no longer shown.', '', 'Esc Close'];
+      const gone = [...wrap('The code is no longer shown.', innerWidth(size.columns)), '', 'Esc Close'];
+      const fits = size.columns >= MIN_COLUMNS && gone.length <= size.rows - 1;
+      const lines = codeView ? codeView.lines : fits ? gone : smallWindowLines(size.columns, size.rows);
       return (
         <Box flexDirection="column">
-          {lines.map((line, i) => <Text key={i}>{line}</Text>)}
+          {lines.map((line, i) => <Text key={i} wrap="truncate">{line}</Text>)}
         </Box>
       );
     }
-    let view = buildView(fullRoom);
-    let extraKeys = 0;
-    const extraOf = (v: View) => keyLines(v.keys, innerWidth(size.columns)).length - 1;
-    // A view made shorter can start to scroll, and its scroll keys can take one more line.
-    while (extraOf(view) > extraKeys) {
-      extraKeys = extraOf(view);
-      view = buildView(fullRoom - extraKeys);
-    }
-
-    const lines = frameLines(machine, view, size.columns, size.rows);
-    const marked = view.highlight === undefined ? -1 : view.highlight + 1;
-    const cursorRow = view.cursor === undefined ? -1 : view.cursor.line + 1;
-    const cursorAt = view.cursor === undefined ? -1 : Math.min(view.cursor.col + 2, lines[0].length - 3);
+    /** The open screen's view, or null when the window cannot hold its frame, its keys, its notice and one body line. */
+    const drawView = (): View | null => {
+      const inner = innerWidth(size.columns);
+      let room = size.columns < MIN_COLUMNS ? 0 : bodyRows(size.rows);
+      let keyRows = 1;
+      let view: View | null = null;
+      while (room >= 1) {
+        view = noticeUnderBody(inner, room, buildView);
+        // A view made shorter can start to scroll, and its scroll keys can take one more line.
+        const more = keyLines(view.keys, inner).length - keyRows;
+        if (more <= 0) return view;
+        keyRows += more;
+        room -= more;
+      }
+      view?.unseen?.();
+      return null;
+    };
+    const view = drawView();
+    screenHidden.current = !view;
+    const lines = view ? frameLines(machine, view, size.columns, size.rows) : smallWindowLines(size.columns, size.rows);
+    const marked = view?.highlight === undefined ? -1 : view.highlight + 1;
+    const cursorRow = view?.cursor === undefined ? -1 : view.cursor.line + 1;
+    const cursorAt = view?.cursor === undefined ? -1 : Math.min(view.cursor.col + 2, lines[0].length - 3);
     return (
       <Box flexDirection="column">
         {lines.map((line, i) =>
           i === cursorRow ? (
-            <Text key={i}>
+            <Text key={i} wrap="truncate">
               {line.slice(0, cursorAt)}
               <Text inverse>{line.charAt(cursorAt)}</Text>
               {line.slice(cursorAt + 1)}
             </Text>
           ) : i === marked ? (
-            <Text key={i}>
+            <Text key={i} wrap="truncate">
               {line.slice(0, 2)}
               <Text inverse>{line.slice(2, line.length - 2)}</Text>
               {line.slice(line.length - 2)}
             </Text>
           ) : (
-            <Text key={i}>{line}</Text>
+            <Text key={i} wrap="truncate">{line}</Text>
           ),
         )}
       </Box>

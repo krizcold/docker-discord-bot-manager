@@ -49,6 +49,33 @@ describe('NM89: the restore asks on the Database screen', () => {
     expect(s.sent).toEqual([{ file: FILE }, { file: FILE, setAside: true }, { file: FILE, setAside: true, otherStore: true }]);
   });
 
+  it('NM151: the question about the machine that replaced this database is answered with its own text, and another text is asked again', async () => {
+    const q = (text: string) => ({ success: false, error: 'stopped', confirm: { kind: 'replaced', text } });
+    const s = await screen([q('It did not answer.'), q('It is a live copy now.'), { success: false, error: 'stopped', confirm: { kind: 'other-store', text: 'It comes from another install.' } }, q('It is a live copy now.')]);
+    press(s.db, '', { return: true });
+    await s.until(`Restore "${FILE}"?`);
+    press(s.db, 'y');
+    await s.until('It did not answer.');
+    expect(s.keys()).toBe('Y Restore it  any other key Cancel');
+    press(s.db, 'y');
+    await s.until('It is a live copy now.');
+    press(s.db, 'y');
+    await s.until('It comes from another install.');
+    press(s.db, 'y');
+    // The same question after its yes is shown as the refusal, never asked in a loop.
+    await vi.waitFor(() => expect(s.reports).toEqual([{ ok: false, text: 'stopped' }]), { timeout: TEST_WAIT_MS, interval: 5 });
+    expect(s.db.confirm).toBeNull();
+    expect(s.sent).toEqual([{ file: FILE }, { file: FILE, replaced: 'It did not answer.' }, { file: FILE, replaced: 'It is a live copy now.' }, { file: FILE, replaced: 'It is a live copy now.', otherStore: true }]);
+  });
+
+  it('NM151: a success says that the other machine is no longer recorded', async () => {
+    const s = await screen([{ success: true, steps: { generation: 10, replacedEnded: 'new.example' } }]);
+    press(s.db, '', { return: true });
+    await s.until(`Restore "${FILE}"?`);
+    press(s.db, 'y');
+    await s.until('The database\'s main generation is 10 now, above the dump\'s and the one it had before the restore. new.example is no longer recorded as the main that replaced this database');
+  });
+
   it('a cancel after the volume was set aside says so', async () => {
     const s = await screen([{ success: false, error: 'stopped', confirm: { kind: 'other-store', text: 'It comes from another install.', cancelled: 'Cancelled: the volume old-1 was set aside.' } }]);
     press(s.db, '', { return: true });

@@ -100,7 +100,8 @@ describe('O2 Cancel', () => {
     expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: true, text: "The push is cancelled. If srv's manager does not show the database as received, first press Stop receiving on srv; then choose Running on the State screen to start the bot here. The manager can't confirm whether srv took over as the main: it could not read srv's database (the record of the push holds no join code of that machine that this manager can read). The push changed none of the bot's data in this database." });
     expect(stored('a').fleetDb.handover).toBeUndefined();
     withMark({ mode: 'push', machine: 'srv', phase: 'done', at: 'x' });
-    expect((await cancelHandOver('a', true)).text).toBe('The push finished: srv is the main. Rejoin this machine as a copy instead.');
+    // No code on record, so nothing is read: a finished push asks (nm45 has its cases).
+    expect(await cancelHandOver('a', true)).toMatchObject({ success: false, needsConfirm: true, confirmRead: 'unread' });
     expect(stored('a').fleetDb.handover).toBeDefined();
   });
   it('X11: a file mark asks, then cancels', async () => {

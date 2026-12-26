@@ -178,7 +178,7 @@ describe('O6 Push', () => {
     expect(mark).toMatchObject({ mode: 'push', phase: 'done', pushId: PUSH_ID, generation: 4, rejoinError: REFUSED });
     expect(mark.rejoinTriedAt).toBeGreaterThanOrEqual(before);
     expect(mark.rejoinTriedAt).toBeLessThanOrEqual(Date.now());
-    expect(switchView(containerManager.getBot('a')!).lines).toEqual(['A move is recorded: a push to win.example.', REFUSED]);
+    expect(switchView(containerManager.getBot('a')!).lines).toEqual(["A move is recorded: a push to win.example. If win.example is lost for good, press Cancel the move, which makes this machine the main again.", REFUSED]);
   });
   it('NM85: a rebuild that throws is a failure to start, and the push stays finished in the reply', async () => {
     const spy = vi.spyOn(fleetReplica, 'reseedStalePrimary').mockRejectedValue(new Error('EMFILE'));

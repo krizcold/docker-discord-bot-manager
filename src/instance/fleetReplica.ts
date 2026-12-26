@@ -2079,6 +2079,12 @@ export async function decommissionFleetDb(
         return { success: false, error: containerManager.isShuttingDown() ? containerManager.SHUTDOWN_REFUSAL : 'A backup or restore operation is in progress on this database - wait for it to finish' };
       }
       try {
+        const h = instance.fleetDb.handover;
+        if (h?.mode === 'push' && h.phase !== 'done') {
+          // Imported here: fleetSwitch imports this module.
+          const steps = await (await import('./fleetSwitch')).stopPushSteps(instance);
+          if (steps) return { success: false, error: `The manager can't confirm that the push to ${h.machine || 'another machine'} stopped (${steps}), so the database was not decommissioned and nothing was destroyed; press Decommission again` };
+        }
         // A volume PROVEN absent has nothing to protect, and starting the
         // sidecar would MINT a fresh empty database whose dump would then
         // pose as the safety copy (a partial earlier attempt destroys the

@@ -978,7 +978,8 @@ export function restoreOutcome(file: string, r: Outcome<RestoreAnswer>): { ok: b
   const movedLine = typeof s.generation !== 'number' ? '' : file.startsWith('moved-')
     ? `. This machine is the main now (generation ${s.generation}); the Database screen shows whether the owner was sent a switch notice`
     : `. The database's main generation is ${s.generation} now, above the dump's and the one it had before the restore`;
-  const done = `Restore complete: ${s.preRestoreDump ? 'safety dump taken' : 'no safety dump (the database was missing)'}${counts}, ${claims}, ${bot}, stopped ${(s.stopped || []).length}, restarted ${(s.restarted || []).length}${movedLine}${res.note ? `. ${res.note}` : ''}`;
+  const ended = s.replacedEnded ? `. ${s.replacedEnded} is no longer recorded as the main that replaced this database` : '';
+  const done = `Restore complete: ${s.preRestoreDump ? 'safety dump taken' : 'no safety dump (the database was missing)'}${counts}, ${claims}, ${bot}, stopped ${(s.stopped || []).length}, restarted ${(s.restarted || []).length}${movedLine}${ended}${res.note ? `. ${res.note}` : ''}`;
   return { ok: true, text: res.warning ? `${done} Restore finished WITH A WARNING: ${res.warning}` : done };
 }
 

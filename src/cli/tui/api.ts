@@ -1912,6 +1912,7 @@ export interface RestoreSteps {
   stopped?: unknown[];
   restarted?: unknown[];
   generation?: number;
+  replacedEnded?: string;
 }
 
 export interface RestoreAnswer {
@@ -1924,9 +1925,10 @@ export interface RestoreAnswer {
   confirm?: { kind?: string; text?: string; cancelled?: string };
 }
 
-export interface RestoreChoices { setAside?: true; otherStore?: true }
+/** `replaced` is the text of the question it answers. */
+export interface RestoreChoices { setAside?: true; otherStore?: true; replaced?: string }
 
-/** POST /api/bots/:id/fleet-backups/restore {file, setAside?, otherStore?}: held until the restore ends, so no time limit. */
+/** POST /api/bots/:id/fleet-backups/restore {file, setAside?, otherStore?, replaced?}: held until the restore ends, so no time limit. */
 export async function restoreBackup(client: Client, botId: string, file: string, choices: RestoreChoices = {}): Promise<Outcome<RestoreAnswer>> {
   const r = await call(client, 'POST', `/api/bots/${botId}/fleet-backups/restore`, { file, ...choices });
   if (r.ok !== true) return r;

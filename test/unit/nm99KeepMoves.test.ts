@@ -36,7 +36,7 @@ import { backupDir } from '../../src/instance/backupFiles';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { MOVE_TIMING, moveOutByFile, push, receive, stopReceive } from '../../src/instance/fleetMove';
-import { cancelHandOver, handOver, keepThisMain, rejoinComposed, resetSwitchState, runAgain, SWITCH_TIMING, switchTick, switchTickOn, switchView, takeOverMain } from '../../src/instance/fleetSwitch';
+import { cancelHandOver, handOver, keepThisMain, rejoinComposed, replacedRestore, resetSwitchState, runAgain, SWITCH_TIMING, switchTick, switchTickOn, switchView, takeOverMain } from '../../src/instance/fleetSwitch';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { writeDumpMeta } from './restore-fake';
 import { COPY, COPY_PEM, copyFixture, fake, fakeJoin, freshDb, h, mainFixture, registryFile, resetHarness, seedDbs, stored, writeRegistry } from './switch-harness';
@@ -173,9 +173,12 @@ const UNFINISHED_ENDS = `Hand over again finishes it while slot_c's copy streams
 const ENDS = `move back (${BACK}), a Cancel the hand-over that slot_c's copy receives, or Run the main here again (if slot_c is lost for good) ends it`;
 const ENDS_BROKEN = `move back (${BACK}) or Run the main here again (if slot_c is lost for good; it restores the dump ${DUMP} first) ends it`;
 const PUSHING_ENDS = 'Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows srv';
+const PUSHING_ENDS_W = "Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows b.example, which is recorded here as the main that replaced this database, or srv with srv's join code";
 const BROKEN_ENDS = `restore of the dump ${DUMP}, or another push after Receive a main, ends it`;
 const RECORDED_W = 'b.example, which is recorded here as the main that replaced this database';
-const REJOIN_W = `Rejoin as a copy ends it: it follows ${RECORDED_W}`;
+const BROKEN_ENDS_W = `A restore of the dump ${DUMP} ends it, and so does Rejoin as a copy, which follows ${RECORDED_W}`;
+const DONE_ENDS = 'Rejoin as a copy ends it while srv is the main, and Cancel the move ends it when srv is lost for good';
+const LOST = ' If srv is lost for good, press Cancel the move, which makes this machine the main again.';
 
 type Way = [string, () => Promise<void>];
 /** The move is over and this machine is still a main: Keep asks now. */
@@ -196,6 +199,13 @@ const cancelAsked: Way = ['Cancel the move', async () => {
   peers['srv.example'] = accepts(2, 'srv', false);
   const q = await cancelHandOver('a');
   expect(q.needsConfirm).toBe(true);
+  expect((await cancelHandOver('a', true, q.confirmRead)).success).toBe(true);
+  expect(stored('a').fleetDb.handover).toBeUndefined();
+  await asks();
+}];
+const cancelLost: Way = ['Cancel the move, srv lost', async () => {
+  const q = await cancelHandOver('a');
+  expect(q).toMatchObject({ needsConfirm: true, confirmRead: 'unread' });
   expect((await cancelHandOver('a', true, q.confirmRead)).success).toBe(true);
   expect(stored('a').fleetDb.handover).toBeUndefined();
   await asks();
@@ -240,7 +250,8 @@ const dismiss: Way = ['dismiss the notice', async () => {
   await asks();
 }];
 
-interface Row { name: string; set: () => Promise<unknown>; text: string; replacedText?: string; ways: Way[]; replacedWays: Way[] }
+/** `kept`: beside a replacement Keep asks (NM149; its reply and what follows it are K10's rows). */
+interface Row { name: string; set: () => Promise<unknown>; text: string; replacedText?: string; kept?: true; ways: Way[]; replacedWays: Way[] }
 const RECEIVE_TEXT = refused('this database is waiting to receive a main from another machine', 'Stop receiving ends it');
 const ADDRESS_TEXT = (tail: string) => refused(`a hand-over to copy.example is recorded${tail}`, 'Cancel the hand-over ends it; when copy.example took over, Cancel is refused and this machine rejoins copy.example as a copy');
 const NO_ADDRESS = 'a hand-over to slot_c, which has no address for other machines, is recorded';
@@ -250,25 +261,25 @@ const NOTICE = `A restore of r.dump has not finished cleanly here (its notice is
 
 const ROWS: Row[] = [
   { name: 'a receive', set: receiving, text: RECEIVE_TEXT, ways: [stopReceiving], replacedWays: [stopReceiving] },
-  { name: 'a receive beside a no-address hand-over', set: async () => { await handedOver(false); await receiving(); }, text: RECEIVE_TEXT, ways: [], replacedWays: [] },
-  { name: 'an unfinished no-address hand-over', set: () => handOverUnfinished(false), text: refused(`${NO_ADDRESS} as not finished`, UNFINISHED_ENDS), replacedText: refused(`${NO_ADDRESS} as not finished`, REJOIN_W),
+  { name: 'a receive beside a no-address hand-over', set: async () => { await handedOver(false); await receiving(); }, text: RECEIVE_TEXT, kept: true, ways: [], replacedWays: [] },
+  { name: 'an unfinished no-address hand-over', set: () => handOverUnfinished(false), text: refused(`${NO_ADDRESS} as not finished`, UNFINISHED_ENDS), kept: true,
     ways: [handOverAgain, cancel, receiveBack, runHere], replacedWays: [rejoinsTo('b.example')] },
-  { name: 'a finished no-address hand-over', set: () => handedOver(false), text: refused(NO_ADDRESS, `The ${ENDS}`), replacedText: refused(NO_ADDRESS, REJOIN_W),
+  { name: 'a finished no-address hand-over', set: () => handedOver(false), text: refused(NO_ADDRESS, `The ${ENDS}`), kept: true,
     ways: [cancel, receiveBack, runHere], replacedWays: [rejoinsTo('b.example')] },
-  { name: 'a no-address hand-over, broken push', set: async () => { await handedOver(false); await brokenPush(); }, text: refused(NO_ADDRESS, `The ${ENDS_BROKEN}`), replacedText: refused(NO_ADDRESS, REJOIN_W),
+  { name: 'a no-address hand-over, broken push', set: async () => { await handedOver(false); await brokenPush(); }, text: refused(NO_ADDRESS, `The ${ENDS_BROKEN}`), kept: true,
     ways: [receiveBack, runHere], replacedWays: [rejoinsTo('b.example')] },
   { name: 'an unfinished hand-over with an address', set: () => handOverUnfinished(true), text: ADDRESS_TEXT(' as not finished'), ways: [cancel], replacedWays: [cancel] },
   { name: 'a finished hand-over with an address', set: () => handedOver(true), text: ADDRESS_TEXT(''), ways: [cancel, tookOver], replacedWays: [cancel, tookOver] },
   { name: 'a push not recorded as finished', set: () => pushed(false), text: refused(PUSHING, PUSHING_ENDS),
-    replacedText: refused(PUSHING, `Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows ${RECORDED_W}`),
+    replacedText: refused(PUSHING, PUSHING_ENDS_W),
     ways: [cancelAsked, pushTookOver('srv.example')], replacedWays: [cancelAsked, pushTookOver('b.example')] },
-  { name: 'a push that finished', set: () => pushed(true), text: refused('a push to srv is recorded as finished', 'Rejoin as a copy ends it: srv is the main'), replacedText: refused('a push to srv is recorded as finished', REJOIN_W),
-    ways: [rejoinsTo('srv.example')], replacedWays: [rejoinsTo('b.example')] },
+  { name: 'a push that finished', set: () => pushed(true), text: refused('a push to srv is recorded as finished', DONE_ENDS), kept: true,
+    ways: [rejoinsTo('srv.example'), cancelLost], replacedWays: [rejoinsTo('b.example')] },
   { name: 'a backup made for a move', set: movedByFile, text: refused('a backup made for a move is recorded', 'Cancel the move ends it'), ways: [cancelAsked], replacedWays: [cancelAsked] },
-  { name: 'a broken push into this database', set: brokenPush, text: refused(BROKEN, `A ${BROKEN_ENDS}`), replacedText: refused(BROKEN, REJOIN_W),
-    ways: [restoreDump, receiveBack], replacedWays: [rejoinsTo('b.example')] },
-  { name: 'a restore notice', set: noticed, text: `${NOTICE} Restore a dump again or dismiss the notice first.`, replacedText: `${NOTICE} Dismiss the notice first, or rejoin this machine as a copy of b.example.`,
-    ways: [restoreDump, dismiss], replacedWays: [dismiss, rejoinsTo('b.example')] },
+  { name: 'a broken push into this database', set: brokenPush, text: refused(BROKEN, `A ${BROKEN_ENDS}`), replacedText: refused(BROKEN, BROKEN_ENDS_W),
+    ways: [restoreDump, receiveBack], replacedWays: [restoreDump, rejoinsTo('b.example')] },
+  { name: 'a restore notice', set: noticed, text: `${NOTICE} Restore a dump again or dismiss the notice first.`, replacedText: `${NOTICE} Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of b.example.`,
+    ways: [restoreDump, dismiss], replacedWays: [restoreDump, dismiss, rejoinsTo('b.example')] },
 ];
 
 /** A press and a yes both refuse with this text, read nothing, change nothing, and never take the bot's op lock. */
@@ -292,7 +303,7 @@ describe('K9: while a move is recorded, Keep refuses on the records and names th
     await set();
     await refusedOnRecords(text);
   });
-  it.each(ROWS)('$name, beside a replacement: refused with the text whole', async ({ set, text, replacedText }) => {
+  it.each(ROWS.filter(r => !r.kept))('$name, beside a replacement: refused with the text whole', async ({ set, text, replacedText }) => {
     await set();
     mark({ replacedBy: REPLACED });
     await refusedOnRecords(replacedText ?? text);
@@ -304,10 +315,10 @@ describe('K9: while a move is recorded, Keep refuses on the records and names th
     expect(await keepThisMain('a')).not.toHaveProperty('needsConfirm');
     await run();
   });
-  it.each(ways(r => r.replacedWays))('$name, beside a replacement: the way out: $way', async ({ set, run }) => {
+  it.each(ways(r => r.replacedWays))('$name, beside a replacement: the way out: $way', async ({ name, set, run }) => {
     await set();
     mark({ replacedBy: REPLACED });
-    expect(await keepThisMain('a')).not.toHaveProperty('needsConfirm');
+    expect(!!(await keepThisMain('a')).needsConfirm).toBe(!!ROWS.find(r => r.name === name)!.kept);
     await run();
   });
 
@@ -339,7 +350,7 @@ describe('K9: while a move is recorded, Keep refuses on the records and names th
     expect(line()).toContain(' Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.');
     await noticed();
     mark({ replacedBy: REPLACED });
-    expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now, because a restore of r.dump has not finished cleanly here: dismiss its notice.');
+    expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now, because a restore of r.dump has not finished cleanly here: restore a dump again or dismiss its notice.');
     writeRegistry({ a: mainFixture({ maintenance: OFF }) });
     mark({ replacedBy: REPLACED, handover: { mode: 'file', file: 'x.dump', phase: 'done', at: AT } });
     expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now, because a backup made for a move is recorded: Cancel the move ends it.');
@@ -463,47 +474,58 @@ const HAND_OVER_Q = "The hand-over to slot_c stays recorded, and the bot does no
 const DONE_Q = 'The push to srv stays recorded, and the bot does not start here until that is ended. srv took over as the main with generation 4 and was not read now.';
 const PUSHING_Q = 'The push to srv stays recorded, and the bot does not start here until that is ended. srv was not read now; if the push finished there, srv is the main with generation 4 or higher.';
 const BROKEN_Q = 'The push into this database that did not finish stays recorded, and the bot does not start here until that is ended. The machine that pushed is not on record here and was not read; it ran as the main, so it can hold changes this database lacks.';
+const R_READ = `b.example (b.example:5450) accepts writes with generation 5. It was recorded here on ${WHEN} as the main that replaced this database, with generation 5.`;
+const R_SILENT = `b.example (b.example:5450) was recorded here on ${WHEN} as the main that replaced this database, with generation 5, and could not be read now: b.example did not answer.`;
+const STOPPED_AGAIN = ' This database, which the manager started for this, is stopped again.';
 const question = (w: string, missing: string, move: string, target: number) => `${LEAD} ${w} ${missing} ${move} Confirm to raise this database to generation ${target}. Nothing is copied from another database: what was saved only there stays there. To go on with b.example instead, answer no, make it the main in its own Bot Manager, and rejoin this machine as its copy.`;
 const PUSH_REFUSED = (from: string) => ` A push from ${from} into this database is refused while this database's generation is the higher one. Before that push, press Keep this machine as the main in that machine's manager, and again if the push is still refused for the generation.`;
 const W_MANAGER = "The manager can't confirm when b.example's manager reads this generation: it checks every 5 minutes while it can reach this machine, then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save.";
 const W_COPY = "To make b.example a copy of this database, press Rejoin as a copy in its manager, which keeps a dump of its database first. When that is refused because of the timelines of the two databases, decommission the database there, which also dumps it first, and add a live copy with this machine's join code.";
 const reply = (target: number, move: string, after: string, missing: string) => `This database holds generation ${target} now. ${move} ${after ? `${after.trim()} ` : ''}${W_MANAGER} ${W_COPY} ${missing}`;
 
-interface Beside { name: string; set: () => Promise<unknown>; w: 'read' | 'silent'; target: number; missing: string; move: string; still: string; push: string; replaced: string; then: () => Promise<void> }
+interface Beside { name: string; set: () => Promise<unknown>; w: 'read' | 'silent'; target: number; missing: string; move: string; still: string; push: string; replaced?: string; stopped?: true; then: (kept: number) => Promise<void> }
 const NO_ADDRESS_MISSING = unread(NOTICES, NO_ADDRESS_COPY);
 const RECEIVES = ' This database still waits to receive a main: for every way but the move back, press Stop receiving first.';
 const BESIDE: Beside[] = [
   { name: 'an unfinished no-address hand-over', set: () => handOverUnfinished(false), w: 'read', target: 5, missing: NO_ADDRESS_MISSING, move: HAND_OVER_Q,
-    still: `The hand-over to slot_c is still recorded: ${UNFINISHED_ENDS}.`, push: PUSH_REFUSED('slot_c'), replaced: refused(`${NO_ADDRESS} as not finished`, REJOIN_W),
-    then: async () => { await receiveBack[1](); expect((await stopReceive('a')).success).toBe(true); expect((await runAgain('a', true)).success).toBe(true); expect(gen()).toBe(6); } },
+    still: `The hand-over to slot_c is still recorded: ${UNFINISHED_ENDS}.`, push: PUSH_REFUSED('slot_c'), stopped: true,
+    then: async (kept) => { await receiveBack[1](); expect((await stopReceive('a')).success).toBe(true); expect((await runAgain('a', true)).success).toBe(true); expect(gen()).toBe(kept + 1); } },
   { name: 'a no-address hand-over and a receive', set: async () => { await handedOver(false); await receiving(); }, w: 'read', target: 5, missing: NO_ADDRESS_MISSING, move: HAND_OVER_Q,
-    still: `The hand-over to slot_c is still recorded: the ${ENDS}.${RECEIVES}`, push: PUSH_REFUSED('slot_c'), replaced: RECEIVE_TEXT,
-    then: async () => { await receiveBack[1](); expect((await stopReceive('a')).success).toBe(true); expect((await runAgain('a', true)).success).toBe(true); expect(gen()).toBe(6); } },
+    still: `The hand-over to slot_c is still recorded: the ${ENDS}.${RECEIVES}`, push: PUSH_REFUSED('slot_c'),
+    then: async (kept) => { await receiveBack[1](); expect((await stopReceive('a')).success).toBe(true); expect((await runAgain('a', true)).success).toBe(true); expect(gen()).toBe(kept + 1); } },
   { name: 'the same with a broken push as well', set: async () => { await handedOver(false); await brokenPush(); await receiving(); }, w: 'silent', target: 5, missing: NO_ADDRESS_MISSING, move: HAND_OVER_Q,
-    still: `The hand-over to slot_c is still recorded: the ${ENDS_BROKEN}.${RECEIVES}`, push: PUSH_REFUSED('slot_c'), replaced: RECEIVE_TEXT,
+    still: `The hand-over to slot_c is still recorded: the ${ENDS_BROKEN}.${RECEIVES}`, push: PUSH_REFUSED('slot_c'),
     then: async () => { await receiveBack[1](); expect((await stopReceive('a')).success).toBe(true); await runHere[1](); } },
   { name: 'a push recorded as finished', set: () => pushed(true), w: 'read', target: 5, missing: unread(NOTICES), move: DONE_Q,
-    still: 'The push to srv is still recorded: Rejoin as a copy ends it: srv is the main.', push: '', replaced: refused('a push to srv is recorded as finished', REJOIN_W),
+    still: `The push to srv is still recorded: ${DONE_ENDS}.`, push: '',
     then: rejoinsTo('srv.example')[1] },
+  { name: 'a push recorded as finished, srv lost too', set: () => pushed(true), w: 'silent', target: 5, missing: unread(NOTICES), move: DONE_Q,
+    still: `The push to srv is still recorded: ${DONE_ENDS}.`, push: '',
+    then: async (kept) => { peers = {}; await cancelLost[1](); expect(gen()).toBe(kept + 1); } },
   { name: "a push at 'pushing', srv took over", set: () => pushed(false), w: 'read', target: 5, missing: unread(NOTICES), move: PUSHING_Q,
-    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: refused(PUSHING, `Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows ${RECORDED_W}`),
+    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: refused(PUSHING, PUSHING_ENDS_W),
     then: pushTookOver('srv.example')[1] },
   { name: "a push at 'pushing', srv is below it", set: () => pushed(false), w: 'silent', target: 5, missing: unread(NOTICES), move: PUSHING_Q,
-    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: refused(PUSHING, `Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows ${RECORDED_W}`),
+    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: refused(PUSHING, PUSHING_ENDS_W),
     then: cancelAsked[1] },
   { name: 'a broken push into this database alone', set: brokenPush, w: 'silent', target: 4, missing: unread(NOTICES), move: BROKEN_Q,
-    still: `The push into this database that did not finish is still recorded: a ${BROKEN_ENDS}.`, push: PUSH_REFUSED('the machine that pushed'), replaced: refused(BROKEN, REJOIN_W),
+    still: `The push into this database that did not finish is still recorded: a ${BROKEN_ENDS}.`, push: PUSH_REFUSED('the machine that pushed'), replaced: refused(BROKEN, BROKEN_ENDS_W),
     then: async () => { await restoreDump[1](); await receiveBack[1](); } },
 ];
 
 describe('K10: a recorded second main beside a move that it blocks: Keep asks, raises, and leaves the move to its own lane', () => {
-  it.each(BESIDE)('$name', async ({ set, w, target, missing, move, still, push: pushSentence, then }) => {
+  const OTHERS = [
+    { other: 'a second main', record: { mainConflict: CONFLICT }, read: W_READ, silent: W_SILENT, above: 0 },
+    { other: 'a replacement', record: { replacedBy: REPLACED }, read: R_READ, silent: R_SILENT, above: 1 },
+  ];
+  it.each(OTHERS.flatMap(o => BESIDE.filter(b => !b.replaced || !o.record.replacedBy).map(b => ({ ...b, ...o, target: b.target + o.above }))))('$name, beside $other', async ({ set, w, target, missing, move, still, push: pushSentence, stopped, then, record, read, silent }) => {
     await set();
-    mark({ mainConflict: CONFLICT });
-    peers = { 'srv.example': accepts(4, 'srv', true), 'copy.example': accepts(9, 'copy.example'), ...(w === 'read' ? { 'b.example': accepts(3, 'b.example') } : {}) };
+    mark(record);
+    expect(h.sidecar['a-pg'] === false).toBe(!!stopped);
+    peers = { 'srv.example': accepts(4, 'srv', true), 'copy.example': accepts(9, 'copy.example'), ...(w === 'read' ? { 'b.example': accepts(record.replacedBy ? 5 : 3, 'b.example') } : {}) };
     const before = registryText();
     h.events.length = 0;
-    const text = question(w === 'read' ? W_READ : W_SILENT, missing, move, target);
+    const text = question(w === 'read' ? read : silent, missing, move, target);
     const q = await keepThisMain('a');
     expect(q).toEqual({ success: false, needsConfirm: true, status: 409, text, confirmRead: text });
     // The move's own machine is not read, and the press changes nothing.
@@ -511,19 +533,21 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     for (const e of ['raise', 'block', 'open', 'end-sessions']) expect(h.events).not.toContain(e);
     expect(registryText()).toBe(before);
     expect(gen()).toBe(3);
+    expect(h.events.filter(e => e.startsWith('db-'))).toEqual(stopped ? ['db-start:override', 'db-stop'] : []);
 
     // Read through the manager: the file's secrets are encrypted anew at every save.
-    const { mainConflict: _gone, ...rest } = structuredClone(containerManager.getBot('a')!.fleetDb!);
+    const { mainConflict: _gone, replacedBy: _ended, ...rest } = structuredClone(containerManager.getBot('a')!.fleetDb!);
     if (rest.handover?.mode === 'push') {
       delete rest.handover.rejoinOwed;
       delete rest.handover.rejoinTriedAt;
     }
-    expect(await keepThisMain('a', true, q.confirmRead)).toEqual({ success: true, text: reply(target, still, pushSentence, missing) });
+    expect(await keepThisMain('a', true, q.confirmRead)).toEqual({ success: true, text: `${reply(target, still, pushSentence, missing)}${stopped ? STOPPED_AGAIN : ''}` });
     expect(gen()).toBe(target);
     expect(h.events).not.toContain('open');
     expect(h.events).not.toContain('block');
     expect(containerManager.getBot('a')!.fleetDb).toEqual(rest);
-    await then();
+    expect(h.sidecar['a-pg'] === false).toBe(!!stopped);
+    await then(target);
   });
 
   it.each([
@@ -538,7 +562,7 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     expect(await keepThisMain('a', true, q.confirmRead)).toMatchObject({ success: true });
     expect(containerManager.getBot('a')!.fleetDb!.handover).toEqual(push);
     const lines = switchView(containerManager.getBot('a')!).lines;
-    expect(lines).toContain('A move is recorded: a push to srv.');
+    expect(lines).toContain(`A move is recorded: a push to srv.${LOST}`);
     expect(lines.filter(l => l.includes('The manager tries'))).toEqual([]);
     h.reseedCalls.length = 0;
     await switchTick(Date.now() + 60 * 60_000);
@@ -588,26 +612,115 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     expect(q.text).not.toContain('To go on with');
     const r = await keepThisMain('a', true, q.confirmRead);
     expect(r.success).toBe(true);
-    expect(r.text).toBe(`This database holds generation 5 now. The push to srv is still recorded: Rejoin as a copy ends it: srv is the main. ${unread(NOTICES)}`);
+    expect(r.text).toBe(`This database holds generation 5 now. The push to srv is still recorded: ${DONE_ENDS}. ${unread(NOTICES)}`);
   });
 
-  it.each(BESIDE)('$name, with a replacement in place of the second main: refused', async ({ set, replaced }) => {
+  it.each(BESIDE.filter(b => b.replaced))('$name, with a replacement in place of the second main: refused', async ({ set, replaced }) => {
     await set();
     mark({ replacedBy: REPLACED });
-    await refusedOnRecords(replaced);
+    await refusedOnRecords(replaced!);
   });
 
-  it('a finished hand-over whose database is stopped: Keep says what it could not read, and changes nothing', async () => {
+  describe.each([['a second main', { mainConflict: CONFLICT }, 5], ['a replacement', { replacedBy: REPLACED }, 6]])('NM150: a finished hand-over whose database is stopped, beside %s', (_n, record, target) => {
+    beforeEach(async () => {
+      await handedOver(false);
+      mark(record);
+      h.sidecar['a-pg'] = false;
+      h.events.length = 0;
+    });
+    const dbEvents = () => h.events.filter(e => e.startsWith('db-') || e === 'fence-read' || e === 'raise');
+
+    it('the press starts it for the read and stops it again; the yes raises it, and Run the main here again then ends the hand-over', async () => {
+      const q = await keepThisMain('a');
+      expect(q).toMatchObject({ success: false, needsConfirm: true, text: q.confirmRead });
+      expect(dbEvents()).toEqual(['db-start:override', 'fence-read', 'db-stop']);
+      expect(gen()).toBe(3);
+      h.events.length = 0;
+      const r = await keepThisMain('a', true, q.confirmRead);
+      expect(r.success).toBe(true);
+      expect(r.text.endsWith(STOPPED_AGAIN)).toBe(true);
+      expect(dbEvents()).toEqual(['db-start:override', 'fence-read', 'raise', 'db-stop']);
+      expect(gen()).toBe(target);
+      expect(stored('a').fleetDb).toMatchObject({ handover: { phase: 'stopped' } });
+      expect(stored('a').fleetDb.replacedBy ?? stored('a').fleetDb.mainConflict).toBeUndefined();
+      await runHere[1]();
+      expect(gen()).toBe(target + 1);
+      expect(h.sidecar['a-pg']).toBe(true);
+    });
+
+    it('a generation that does not read: refused, and the database is stopped again', async () => {
+      fake.dbs['a-pg'].fail['gen-read'] = 'FATAL:  the database system is starting up';
+      const before = registryText();
+      expect(await keepThisMain('a', true, 'an earlier question')).toEqual({ success: false, status: 409, text: 'The generation could not be raised (FATAL:  the database system is starting up); nothing was changed' });
+      expect(dbEvents()).toEqual(['db-start:override', 'fence-read', 'db-stop']);
+      expect(registryText()).toBe(before);
+    });
+
+    it('a start that fails: refused, nothing read; a container that came up is stopped again', async () => {
+      h.dbStart = { success: false, error: 'port 5432 is in use', ran: true };
+      expect(await keepThisMain('a')).toEqual({ success: false, status: 409, text: "This machine's database is stopped and did not start (port 5432 is in use), so this machine was not kept as the main and nothing was changed" });
+      expect(dbEvents()).toEqual(['db-start:override', 'db-stop']);
+    });
+
+    it('a stop that fails is told, after the question and after a refusal', async () => {
+      h.dbStop = { success: false, error: 'timeout' };
+      const LEFT = ' This database, which the manager started for this, still runs (timeout).';
+      const q = await keepThisMain('a');
+      expect(q.needsConfirm).toBe(true);
+      expect(q.text).toBe(`${q.confirmRead}${LEFT}`);
+      h.sidecar['a-pg'] = false;
+      h.dbStart = { success: false, error: 'x', ran: true };
+      expect((await keepThisMain('a')).text).toBe(`This machine's database is stopped and did not start (x), so this machine was not kept as the main.${LEFT}`);
+    });
+
+    it('a refusal after which the database still runs does not say that nothing was changed', async () => {
+      fake.dbs['a-pg'].fail['gen-read'] = 'FATAL:  the database system is starting up';
+      h.dbStop = { success: false, error: 'timeout' };
+      expect((await keepThisMain('a', true, 'an earlier question')).text).toBe('The generation could not be raised (FATAL:  the database system is starting up). This database, which the manager started for this, still runs (timeout).');
+    });
+
+    it('docker does not say whether it runs: nothing is started or stopped', async () => {
+      h.sidecar['a-pg'] = null;
+      await keepThisMain('a');
+      expect(h.events.filter(e => e.startsWith('db-'))).toEqual([]);
+    });
+  });
+
+  const FENCE_LEFT = ' This database is READ-ONLY under a write fence of a re-seed (started 2025-12-01 14:40 UTC), so Running is refused until that is lifted. To keep its data as it is, lift it by hand from inside the database container';
+  it.each([
+    ['a push that finished', () => pushed(true), ' End the push first: a restore is refused while it is recorded, and Cancel the move does not need the fence lifted.', cancelLost],
+    ['a hand-over to a machine without an address', () => handedOver(false), ' End the hand-over first: a restore is refused while it is recorded, and Run the main here again does not need the fence lifted.', runHere],
+  ] as Array<[string, () => Promise<void>, string, Way]>)('NM149: a write fence left on beside a replacement and %s, both machines lost: Keep raises past it and names it, and the move then ends', async (_n, set, first, end) => {
+    await set();
+    mark({ replacedBy: REPLACED });
+    h.fence = { ok: true, on: true, owner: 'reseed:1764600000000', persisted: true };
+    fake.dbs['a-pg'].readOnly = true;
+    const q = await keepThisMain('a');
+    expect(q.needsConfirm, q.text).toBe(true);
+    const r = await keepThisMain('a', true, q.confirmRead);
+    expect(r.success, r.text).toBe(true);
+    expect(r.text).toContain(FENCE_LEFT);
+    expect(r.text).toContain(first);
+    expect(gen()).toBe(6);
+    expect(stored('a').fleetDb.replacedBy).toBeUndefined();
+    // The way's own check asks Keep, which refuses for the fence once no move is recorded, so the fence ends with the move here.
+    const real = containerManager.updateInstanceFleetDbSwitch;
+    vi.spyOn(containerManager, 'updateInstanceFleetDbSwitch').mockImplementation(((id: string, p: any) => { real(id, p); if (p.handover === null) h.fence = { ok: true, on: false }; }) as any);
+    await end[1]();
+    expect(gen()).toBe(7);
+  });
+
+  it('NM149: beside those moves a write fence that does not read still refuses Keep', async () => {
+    await pushed(true);
+    mark({ replacedBy: REPLACED });
+    h.fence = { ok: false, cls: 'other', error: 'timeout' };
+    expect((await keepThisMain('a')).text).toBe("The manager could not read whether the bot's database is READ-ONLY (timeout), so this machine was not kept as the main and nothing was changed");
+  });
+
+  it('NM150: Run the main here again beside a replacement is refused, and its text names Keep', async () => {
     await handedOver(false);
-    mark({ mainConflict: CONFLICT });
-    const down = 'Error response from daemon: container a-pg is not running';
-    fake.dbs['a-pg'].fail['gen-read'] = down;
-    const before = registryText();
-    expect((await keepThisMain('a')).text).toBe(`The generation could not be raised (${down}); nothing was changed`);
-    h.fence = { ok: false, cls: 'other', error: down };
-    expect((await keepThisMain('a', true, 'an earlier question')).text).toBe(`The manager could not read whether the bot's database is READ-ONLY (${down}), so this machine was not kept as the main and nothing was changed`);
-    expect(h.events).not.toContain('raise');
-    expect(registryText()).toBe(before);
+    mark({ replacedBy: REPLACED });
+    expect((await runAgain('a', true)).text).toBe(`Another database replaced this one as the main; rejoin this machine as a copy instead, or press Keep this machine as the main first${NOTHING}`);
   });
 
   it('the exception passes neither a restore notice nor a write fence', async () => {
@@ -627,6 +740,142 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     await set();
     mark({ mainConflict: CONFLICT });
     await refusedOnRecords(text);
+  });
+});
+
+describe('NM149: a restore on a replaced main reads the other databases it knows, too', () => {
+  const SINCE = " Another machine can have taken over from b.example since, with a higher generation. If one did, answer no and press Rejoin as a copy with that machine's join code: a restore here makes a second main beside it, without what the bot saved there.";
+  const ask = async () => { const r = await replacedRestore('a', 'x.dump'); if (!r || !('ask' in r)) throw new Error(JSON.stringify(r)); return r; };
+  beforeEach(() => {
+    mark({ replacedBy: REPLACED });
+    fake.dbs['a-pg'].addresses[0].slot = 'fleet_standby_cccccccccccccccccccccccccccccccc';
+  });
+
+  it.each([5, 7])('b.example is lost and its copy took over at %i: refused, naming that machine', async (g) => {
+    peers['copy.example'] = accepts(g, 'copy.example');
+    expect(await replacedRestore('a', 'x.dump')).toEqual({ refuse: `copy.example (copy.example:5434) accepts writes now with generation ${g}, not below the 5 of b.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with copy.example's join code instead. If the bot is to go on here all the same, stop the bot on copy.example (S Stop on its bot screen there stops its database too), then restore again` });
+  });
+  it('neither answers: the question says what was not read and that another machine can be the main', async () => {
+    const r = await ask();
+    expect(r.above).toBe(5);
+    expect(r.ask).toContain(`it could not be read now: b.example did not answer. The manager could not check everything: copy.example did not answer. What it could not read can hold a higher generation.${SINCE} Restore x.dump here only if b.example is lost for good`);
+  });
+  it.each([
+    ['a copy above the recorded generation', follows(7), 7, ' copy.example (copy.example:5434) is a live copy with generation 7, above the 5 of b.example, so another database can be the main.'],
+    ['a main below it', accepts(4, 'copy.example'), 5, ' copy.example (copy.example:5434) accepts writes with generation 4, below 5.'],
+    ['a database that a push runs into', () => ({ ...(accepts(8, 'copy.example')() as object), receiveMark: true }), 8, ' copy.example (copy.example:5434) accepts writes with generation 8, but it is receiving a push, or holds one that did not finish.'],
+  ])('the other one answers as %s: the question says so, and the restore goes above it', async (_n, peer, above, says) => {
+    peers['copy.example'] = peer;
+    const r = await ask();
+    expect(r.above).toBe(above);
+    expect(r.ask).toContain(`${says}${SINCE} Restore x.dump here`);
+  });
+  it('b.example itself answers as a copy, so another one is the main: the question says that what the bot saved there is lost', async () => {
+    peers = { 'b.example': follows(6), 'copy.example': follows(5) };
+    const r = await ask();
+    expect(r.above).toBe(6);
+    expect(r.ask).toContain(` and b.example is a live copy with generation 6 now, so another database can be the main.${SINCE} Restore x.dump here`);
+    expect(r.ask).not.toContain('could not check everything');
+  });
+  it('the list of copies does not read: the question says so', async () => {
+    h.sidecar['a-pg'] = false;
+    delete (fake.dbs as Record<string, unknown>)['a-pg'];
+    expect((await ask()).ask).toContain(" The manager could not check everything: the list of this database's copies could not be read (");
+  });
+
+  describe('this database is stopped', () => {
+    const NOT_RUNNING = 'Error response from daemon: container a-pg is not running';
+    const dbEvents = () => h.events.filter(e => e.startsWith('db-') || e === 'require-maintenance');
+    const TOOK_OVER = "copy.example (copy.example:5434) accepts writes now with generation 7, not below the 5 of b.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with copy.example's join code instead. If the bot is to go on here all the same, stop the bot on copy.example (S Stop on its bot screen there stops its database too), then restore again";
+    const restore = (replaced?: string) => fleetBackup.restoreFleetBackup('a', DUMP, replaced === undefined ? {} : { replaced });
+    beforeEach(() => {
+      const d = fake.dbs['a-pg'];
+      d.beforeAnswer = () => { d.fail = h.sidecar['a-pg'] === false ? { 'own-peers': NOT_RUNNING, 'copies-read': NOT_RUNNING } : {}; };
+      h.sidecar['a-pg'] = false;
+      h.events.length = 0;
+      writeDump();
+    });
+
+    it.each([5, 7])('its copy took over at %i and answers as the main: started for the read, refused by name, stopped again', async (g) => {
+      peers['copy.example'] = accepts(g, 'copy.example');
+      expect(await replacedRestore('a', 'x.dump')).toEqual({ refuse: TOOK_OVER.replace('generation 7', `generation ${g}`) });
+      expect(dbEvents()).toEqual(['db-start:override', 'db-stop']);
+      expect(h.sidecar['a-pg']).toBe(false);
+    });
+    it.each([
+      ['a main below b.example', accepts(4, 'copy.example'), 5, ' copy.example (copy.example:5434) accepts writes with generation 4, below 5.'],
+      ['a copy above it', follows(7), 7, ' copy.example (copy.example:5434) is a live copy with generation 7, above the 5 of b.example, so another database can be the main.'],
+    ])('its copy answers as %s: named in the question, and the database is stopped again', async (_n, peer, above, says) => {
+      peers['copy.example'] = peer;
+      const r = await ask();
+      expect(r.above).toBe(above);
+      expect(r.ask).toContain(`${says}${SINCE} Restore x.dump here`);
+      expect(dbEvents()).toEqual(['db-start:override', 'db-stop']);
+    });
+    it('it does not start: the question says that the list could not be read, and the machine it could not name is not claimed', async () => {
+      h.dbStart = { success: false, error: 'port 5432 is in use' };
+      peers['copy.example'] = accepts(7, 'copy.example');
+      expect((await ask()).ask).toContain(` The manager could not check everything: the list of this database's copies could not be read (${NOT_RUNNING}). What it could not read can hold a higher generation.${SINCE}`);
+      expect(dbEvents()).toEqual(['db-start:override']);
+    });
+    it('it starts neither for the question nor for the yes, but for the restore: a copy that took over is read then, refused by name, and nothing ran', async () => {
+      const fails = () => vi.spyOn(containerManager, 'startFleetDbSidecar').mockResolvedValueOnce({ success: false, error: 'port 5432 is in use' } as any);
+      peers['copy.example'] = accepts(7, 'copy.example');
+      fails();
+      const q = (await restore()).confirm!;
+      expect(q.text).toContain("the list of this database's copies could not be read");
+      const before = registryText();
+      fails();
+      const r = await restore(q.text);
+      expect(r).toMatchObject({ success: false, error: `The dump ${DUMP} was not restored, and nothing was changed: ${TOOK_OVER}` });
+      expect(r.confirm).toBeUndefined();
+      expect(dbEvents()).not.toContain('require-maintenance');
+      expect(registryText()).toBe(before);
+    });
+    it('b.example itself answers as the main, or this database has no replication: nothing is started', async () => {
+      peers['b.example'] = accepts(5, 'b.example');
+      expect(await replacedRestore('a', 'x.dump')).toHaveProperty('refuse');
+      peers = {};
+      const { replication: _r, ...alone } = mainFixture().fleetDb as Record<string, unknown>;
+      writeRegistry({ a: mainFixture({ maintenance: OFF, fleetDb: { ...alone, replacedBy: REPLACED } }) });
+      await ask();
+      expect(dbEvents()).toEqual([]);
+    });
+    it('docker does not say whether it runs: nothing is started or stopped', async () => {
+      h.sidecar['a-pg'] = null;
+      await ask();
+      expect(dbEvents()).toEqual([]);
+    });
+    it('the yes reads again: a copy that took over since the question is refused before anything is written; else the restore starts the database itself', async () => {
+      const q = (await restore()).confirm!;
+      expect(q.kind).toBe('replaced');
+      expect(q).not.toHaveProperty('cancelled');
+      const before = registryText();
+      h.events.length = 0;
+      peers['copy.example'] = accepts(7, 'copy.example');
+      const r = await restore(q.text);
+      expect(r.error).toBe(`${TOOK_OVER} (nothing was changed)`);
+      expect(r.confirm).toBeUndefined();
+      expect(dbEvents()).toEqual(['db-start:override', 'db-stop']);
+      expect(registryText()).toBe(before);
+      peers = {};
+      h.events.length = 0;
+      h.proof = { ok: false, error: 'the login is open' };
+      expect((await restore(q.text)).error).toContain('A restore runs only in maintenance, so it was refused');
+      expect(dbEvents()).toEqual(['db-start:override', 'db-stop', 'db-start', 'require-maintenance']);
+    });
+    it('it does not stop again: the refusal, the answer to the question and its no say so, and the question itself stays the same', async () => {
+      const text = (await restore()).confirm!.text;
+      h.dbStop = { success: false, error: 'timeout' };
+      const LEFT = 'This database, which the manager started for this, still runs (timeout).';
+      h.sidecar['a-pg'] = false;
+      const q = await restore();
+      expect(q.error).toBe(`The dump ${DUMP} was not restored: b.example is recorded here as the main that replaced this database. ${LEFT}`);
+      expect(q.confirm).toEqual({ kind: 'replaced', text, cancelled: `Cancelled: nothing was restored. ${LEFT}` });
+      h.sidecar['a-pg'] = false;
+      peers['copy.example'] = accepts(7, 'copy.example');
+      expect((await restore()).error).toBe(`${TOOK_OVER}. ${LEFT}`);
+    });
   });
 });
 
@@ -676,7 +925,7 @@ describe("K20: after that Keep, the copy that took over: its manager's check, an
     expect(h.events).toContain('block');
     const code = await moveCodeHere();
     // The recorded replacement refuses the push before its generation is compared.
-    expect((await push('c', code)).text).toBe(`Another database replaced this one as the main; rejoin this machine as a copy instead${NOTHING}`);
+    expect((await push('c', code)).text).toBe(`Another database replaced this one as the main; rejoin this machine as a copy instead, or press Keep this machine as the main first${NOTHING}`);
     await keepThere(6);
     expect((await push('c', code)).text).toMatch(/^The database was pushed to main\.example and checked: 1 tables and 3 rows/);
   });

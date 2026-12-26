@@ -53,6 +53,9 @@ const st = vi.hoisted(() => ({
   volumeAfterRetire: [] as Array<'exists' | 'absent' | 'unknown'>,
   /** Docker does not answer the read of the container's mounts. */
   mountsFail: false,
+  /** Every container docker lists by name; null: it does not answer. rmStuck: docker rm removes none. */
+  containers: [] as string[] | null,
+  rmStuck: false,
 }));
 
 vi.mock('fs', async (importOriginal) => {
@@ -235,8 +238,20 @@ vi.mock('child_process', async (importOriginal) => {
     child.kill = () => true;
     const isDump = args.includes('pg_dump');
     if (isDump) st.log.push(`dump:${st.live.readOnly && st.live.hba ? 'fenced' : 'OPEN'}`);
-    const code = isDump && st.dumpFails ? 1 : 0;
+    const lists = args[0] === 'ps' && args.includes('{{.Names}}');
+    const code = (isDump && st.dumpFails) || (lists && !st.containers) ? 1 : 0;
+    const listed = lists ? (st.containers ?? []).map(n => `${n}\n`).join('') : '';
+    if (args[0] === 'rm') {
+      st.log.push(`rm:${args[args.length - 1]}`);
+      if (st.containers && !st.rmStuck) st.containers = st.containers.filter(n => n !== args[args.length - 1]);
+    }
     setTimeout(() => {
+      if (lists) {
+        child.stdout.end(listed);
+        child.stderr.end(code ? 'Cannot connect to the Docker daemon' : '');
+        setTimeout(() => child.emit('close', code), 5);
+        return;
+      }
       child.stdout.end(isDump && !st.dumpFails ? 'dump' : args.includes('SELECT pg_is_in_recovery()') ? 'f\n' : args.includes('IDENTIFY_SYSTEM') ? '7001|3|0/3000000|\n' : args.some(a => a.includes('smdb_manager.receive_mark')) ? '0\n' : '');
       child.stderr.end(code ? 'pg_dump: error: connection lost' : '');
       setTimeout(() => child.emit('close', code), 5);
@@ -294,7 +309,7 @@ beforeEach(() => {
     log: [], files: { PG_VERSION: '16\n', 'pg_hba.conf': MANAGED_HBA, 'postgresql.auto.conf': AUTO }, running: false, volume: 'exists',
     live: { readOnly: false, hba: false }, fenceWriteFails: false, upFails: false, readyFails: false, settingsFail: false, dumpFails: false, retireFails: false, identity: '7001|2',
     startIgnoresFiles: false, restarting: false, undoFails: false, mounts: ['volume bot-a-pgdata'], tcpInconclusive: 0, layersFail: false, databases: null, stopFails: false,
-    layersFailAt: [], layersReads: 0, volumeAfterRetire: [], mountsFail: false,
+    layersFailAt: [], layersReads: 0, volumeAfterRetire: [], mountsFail: false, containers: [], rmStuck: false,
   });
   fs.rmSync(DUMPS, { recursive: true, force: true });
   fs.mkdirSync(DUMPS, { recursive: true });
@@ -685,6 +700,50 @@ describe('NM50 decommission starts the database under the fence', () => {
     expect(st.log).toContain('retire');
   });
 
+  const recorded = (handover: Record<string, unknown>) => {
+    const all = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+    all.instances.a.fleetDb = { ...primary, handover };
+    fs.writeFileSync(REGISTRY, JSON.stringify(all, null, 2));
+  };
+  it.each(['done', 'pushing'])('NM149: a push recorded at %s, its database stopped: the decommission starts it under the fence, dumps it, then retires it', async (phase) => {
+    recorded({ mode: 'push', phase, machine: 'srv', host: 'srv.example', port: 5440, generation: 4, at: '2026-12-01T10:00:00.000Z' });
+    const r = await decommissionFleetDb('a');
+    expect(r.success, r.error).toBe(true);
+    expect(r.dumpFile).toMatch(/^pre-decommission-/);
+    expect(st.log.indexOf('dump:fenced')).toBeGreaterThan(at('up'));
+    expect(at('retire')).toBeGreaterThan(at('dump:fenced'));
+  });
+  const PUSHING = { mode: 'push', phase: 'pushing', machine: 'srv', host: 'srv.example', port: 5440, generation: 4, at: '2026-12-01T10:00:00.000Z' };
+  it('NM149: a step of the push that outlived the manager: removed before the database is started, then the dump and the retire', async () => {
+    recorded(PUSHING);
+    st.containers = ['a-fleet-move-other', 'bot-a-fleet-move-commit', 'bot-a-postgres'];
+    expect((await decommissionFleetDb('a')).success).toBe(true);
+    expect(st.log.filter(e => e.startsWith('rm:'))).toEqual(['rm:bot-a-fleet-move-commit']);
+    expect(at('rm:bot-a-fleet-move-commit')).toBeLessThan(at('fence-written(running=false)'));
+    expect(at('rm:bot-a-fleet-move-commit')).toBeGreaterThanOrEqual(0);
+    expect(at('retire')).toBeGreaterThan(at('dump:fenced'));
+  });
+  it.each([
+    ['a step does not go', () => { st.containers = ['bot-a-fleet-move-commit']; st.rmStuck = true; }, 'bot-a-fleet-move-commit could not be removed'],
+    ['docker does not list the containers', () => { st.containers = null; }, 'docker did not list the containers: Cannot connect to the Docker daemon'],
+  ])('NM149: %s: refused, nothing is started or destroyed, the push stays recorded', async (_n, set, why) => {
+    recorded(PUSHING);
+    set();
+    expect(await decommissionFleetDb('a')).toEqual({ success: false, error: `The manager can't confirm that the push to srv stopped (${why}), so the database was not decommissioned and nothing was destroyed; press Decommission again` });
+    expect(st.log.filter(e => !e.startsWith('rm:'))).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(REGISTRY, 'utf-8')).instances.a.fleetDb.handover).toMatchObject({ phase: 'pushing' });
+  });
+  it('NM149: a push that runs now refuses the decommission as before, and its steps are left alone', async () => {
+    recorded(PUSHING);
+    st.containers = ['bot-a-fleet-move-commit'];
+    let free!: () => void;
+    const held = containerManager.withExternalBotOp('a', 'push', () => new Promise<void>(r => { free = r; }));
+    expect((await decommissionFleetDb('a')).success).toBe(false);
+    free();
+    await held;
+    expect(st.log).toEqual([]);
+  });
+
   const unfenced = () => {
     expect(st.live).toEqual({ readOnly: false, hba: false });
     expect(st.files['pg_hba.conf']).toBe(MANAGED_HBA);
@@ -808,7 +867,7 @@ describe('NM152 decommission under a recorded move, and of a database that no lo
     if (stream) expect(text).toContain('; lift the fence first, since Cancel the hand-over fails while the database is READ-ONLY');
     else expect(text).not.toContain('Cancel the hand-over');
   };
-  const ENDS = ['Cancel the hand-over ends it; when other took over', "the move back (Receive a main here, then Push the main in other's manager), a Cancel the hand-over", 'Rejoin as a copy ends it: other is the main'];
+  const ENDS = ['Cancel the hand-over ends it; when other took over', "the move back (Receive a main here, then Push the main in other's manager), a Cancel the hand-over", 'Rejoin as a copy ends it while other is the main, and Cancel the move ends it when other is lost for good'];
 
   it.each(HANDOVERS.map(([name, handover], i) => [name, handover, ENDS[i]] as const))('H2: under %s a failed dump still refuses, with the fence left on and ways out that exist there', async (_name, handover, ends) => {
     record(handover);

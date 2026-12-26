@@ -1133,32 +1133,39 @@ export function recordedMoves(db: NonNullable<InstanceConfig['fleetDb']>): Recor
   const moves: RecordedMove[] = [];
   const h = db.handover;
   const w = db.replacedBy ? `${db.replacedBy.machine}, which is recorded here as the main that replaced this database` : null;
-  const rejoin = w && `Rejoin as a copy ends it: it follows ${w}`;
   if (db.receive) moves.push({ kind: 'receive', what: 'this database is waiting to receive a main from another machine', ends: 'Stop receiving ends it' });
   if (h) {
     const m = handoverMachine(h);
     if (handoverNoAddress(h)) {
       const open = unfinishedNoAddress(h);
-      moves.push({ kind: 'no-address', what: `a hand-over to ${m}, which has no address for other machines, is recorded${open ? ' as not finished' : ''}`, ends: rejoin ?? (open ? UNFINISHED_ENDS(h) : ENDS(h, db)) });
+      moves.push({ kind: 'no-address', what: `a hand-over to ${m}, which has no address for other machines, is recorded${open ? ' as not finished' : ''}`, ends: open ? UNFINISHED_ENDS(h) : ENDS(h, db) });
     } else if (h.mode === 'stream') {
       moves.push({ kind: 'hand-over', what: `a hand-over to ${m} is recorded${h.phase === 'waiting' ? ' as not finished' : ''}`, ends: `Cancel the hand-over ends it; when ${m} took over, Cancel is refused and this machine rejoins ${m} as a copy` });
     } else if (h.mode === 'push') {
       moves.push(h.phase === 'done'
-        ? { kind: 'push', what: `a push to ${m} is recorded as finished`, ends: rejoin ?? `Rejoin as a copy ends it: ${m} is the main` }
-        : { kind: 'push', what: `a push to ${m} is recorded as not finished`, ends: `Cancel the move ends it; when ${m} took over, Cancel is refused and Rejoin as a copy follows ${w ?? m}` });
+        ? { kind: 'push', what: `a push to ${m} is recorded as finished`, ends: `Rejoin as a copy ends it while ${m} is the main, and Cancel the move ends it when ${m} is lost for good` }
+        : { kind: 'push', what: `a push to ${m} is recorded as not finished`, ends: `Cancel the move ends it; when ${m} took over, Cancel is refused and Rejoin as a copy follows ${w ? `${w}, or ${m} with ${m}'s join code` : m}` });
     } else moves.push({ kind: 'backup', what: 'a backup made for a move is recorded', ends: 'Cancel the move ends it' });
   }
-  if (db.pushBroken) moves.push({ kind: 'push-here', what: 'a push into this database did not finish', ends: rejoin ?? `a restore of the dump ${db.pushBroken.safetyDump}, or another push after Receive a main, ends it` });
+  if (db.pushBroken) {
+    const restore = `a restore of the dump ${db.pushBroken.safetyDump}`;
+    moves.push({ kind: 'push-here', what: 'a push into this database did not finish', ends: w ? `${restore} ends it, and so does Rejoin as a copy, which follows ${w}` : `${restore}, or another push after Receive a main, ends it` });
+  }
   return moves;
 }
 
-/** The recorded move whose way out a recorded second main blocks: Keep is admitted beside it, and leaves it recorded. */
-export function moveBesideConflict(db: NonNullable<InstanceConfig['fleetDb']>): RecordedMove | null {
-  if (!db.mainConflict || db.replacedBy) return null;
+/**
+ * The recorded move whose way out a second main or a replacement blocks: Keep is admitted beside it, and leaves it
+ * recorded. Beside a replacement, a push that is not finished has its Cancel and a push into this database has a restore.
+ */
+export function moveBesideMain(db: NonNullable<InstanceConfig['fleetDb']>): RecordedMove | null {
+  if (!db.mainConflict && !db.replacedBy) return null;
   const moves = recordedMoves(db);
   const noAddress = moves.find(m => m.kind === 'no-address');
   if (noAddress) return noAddress;
-  return moves.length === 1 && (moves[0].kind === 'push' || moves[0].kind === 'push-here') ? moves[0] : null;
+  if (moves.length !== 1) return null;
+  const passes = db.replacedBy ? moves[0].kind === 'push' && db.handover?.phase === 'done' : moves[0].kind === 'push' || moves[0].kind === 'push-here';
+  return passes ? moves[0] : null;
 }
 
 /** A database list the bot is owed: 'pending' after a rebuild that has not joined, 'none' for a live copy with no join code at all. */

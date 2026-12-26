@@ -183,11 +183,11 @@ describe('m5 the Move rows', () => {
     expect(noHost[1]).toEqual({ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: false });
     const conflict = part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ mainConflict: { machine: 'yundera' } }) as Bot));
     expect(conflict).toEqual([
-      { kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: false },
+      { kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true, codeField: true },
       KEEP_ROW,
     ]);
     const replaced = part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } }) as Bot));
-    expect(replaced).toEqual([{ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true }, KEEP_ROW]);
+    expect(replaced).toEqual([{ kind: 'rejoin', label: 'Rejoin as a copy', machine: 'yundera', recorded: true, codeField: true }, KEEP_ROW]);
     expect(part4(actionRows('main', { switch: sw() as never }, mainLaneBot({ replacedBy: {} }) as Bot))[0]).toMatchObject({ machine: 'the main' });
     const stale = part4(actionRows('main', { switch: sw() as never }, mainLaneBot({}, { status: 'running' }) as Bot));
     expect(stale).toEqual([{ kind: 'stale', label: 'Rejoin as a copy (join code)', host: 'db.example.net', port: '15432', running: true }, KEEP_ROW]);

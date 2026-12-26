@@ -109,7 +109,7 @@ const ok = (stdout = ''): Answer => ({ code: 0, stdout, stderr: '' });
 const err = (stderr: string): Answer => ({ code: 1, stdout: '', stderr });
 
 /** The answer of one psql script against the fake database of a container. */
-export function answerSql(container: string, dbName: string, sql: string): Answer {
+export function answerSql(container: string, dbName: string, sql: string, exempt = false): Answer {
   const d = fake.dbs[container];
   if (!d) return err(`Error response from daemon: No such container: ${container}`);
   const failing = (step: string) => (d.fail[step] !== undefined ? { ...err(d.fail[step]), code: d.failCodes?.[step] ?? 1 } : null);
@@ -321,7 +321,7 @@ export function answerSql(container: string, dbName: string, sql: string): Answe
     emit('raise');
     const f = failing('raise');
     if (f) return f;
-    if (d.readOnly) return err('ERROR:  cannot execute INSERT in a read-only transaction');
+    if (d.readOnly && !exempt) return err('ERROR:  cannot execute INSERT in a read-only transaction');
     const m = /VALUES \(true, '([^']*)', (\d+), now\(\)\)/.exec(sql)!;
     const target = Number(m[2]);
     d.tables = true;
@@ -498,8 +498,9 @@ export function switchSpawn(cmd: string, args: string[], opts?: { env?: Record<s
   if (args[0] === 'exec' && args.includes('psql')) {
     const container = args[args.indexOf('psql') - 1];
     const db = args[args.indexOf('-d') + 1];
+    const exempt = args.some(a => a.includes('default_transaction_read_only=off'));
     let text = '';
-    return child(async () => { await fake.dbs[container]?.beforeAnswer?.(text); return answerSql(container, db, text); }, t => { text = t; entry.input = t; });
+    return child(async () => { await fake.dbs[container]?.beforeAnswer?.(text); return answerSql(container, db, text, exempt); }, t => { text = t; entry.input = t; });
   }
   if (args[0] === 'run') {
     let text = '';

@@ -641,10 +641,10 @@ describe('R1: each lane that rebuilds an old main ends joined', () => {
     expect(rawReg().fleetDb.handover).toMatchObject({ rejoinOwed: true, rejoinTriedAt: at + 30 * 60_000 });
     const asked = await rejoinComposed(ID);
     expect(asked).toMatchObject({ success: false, needsConfirm: true, confirmVolume: h.leftVolume });
-    expect(switchView(bot()).lines).toEqual(['A move is recorded: a push to yundera.', `Rejoining yundera as a copy did not start, because it needs your confirmation first: ${asked.error}. Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.`]);
+    expect(switchView(bot()).lines).toEqual(["A move is recorded: a push to yundera. If yundera is lost for good, press Cancel the move, which makes this machine the main again.", `Rejoining yundera as a copy did not start, because it needs your confirmation first: ${asked.error}. Press Rejoin as a copy, which asks for it. The manager never confirms it by itself: it looks again in 30 minutes, and starts only when there is nothing left to confirm.`]);
     h.snapshots.length = 0;
     expect(await rejoinComposed(ID, { confirmVolume: asked.confirmVolume })).toEqual({ success: true, started: true });
-    expect(switchView(bot()).lines).toEqual(['A move is recorded: a push to yundera.']);
+    expect(switchView(bot()).lines).toEqual(["A move is recorded: a push to yundera. If yundera is lost for good, press Cancel the move, which makes this machine the main again."]);
     await settled();
     expectJoined();
     expect(bot().fleetDbReplica?.volume).toBe(asked.confirmVolume);

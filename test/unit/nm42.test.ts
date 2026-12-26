@@ -708,12 +708,12 @@ describe('NM42 rows 10, 12, 24: start, maintenance, fence, slot, a throw', () =>
     unchanged(record, patches);
   });
 
-  it('10: the fence on: RA10, the stop-again form 2 when the stop fails, form 3 when docker does not answer', async () => {
+  it('10: a fence that does not read: RA10, the stop-again form 2 when the stop fails, form 3 when docker does not answer', async () => {
     const { record } = await handedOver();
-    h.fence = { ok: true, on: true, owner: null, persisted: true };
+    h.fence = { ok: false, cls: 'other', error: 'timeout' };
     const patches = trackSaves();
     const r = await runAgain('a', true);
-    expect(r.text).toMatch(/^The bot's database is READ-ONLY, and .*Running the main here again was refused and nothing was changed.* This database is stopped again\.$/);
+    expect(r.text).toBe("The manager could not read whether the bot's database is READ-ONLY (timeout), so running the main here again was refused and nothing was changed. This database is stopped again.");
     unchanged(record, patches);
     h.dbStop = { success: false, error: 'compose stop failed' };
     h.sidecar['a-pg'] = false;
@@ -727,6 +727,24 @@ describe('NM42 rows 10, 12, 24: start, maintenance, fence, slot, a throw', () =>
     expect(form3.text.endsWith(" The manager can't confirm that it stopped again (compose stop failed); the hand-over stays recorded.")).toBe(true);
     unchanged(record, patches);
     expect(isFleetBackupBusy('a')).toBe(false);
+  });
+
+  it.each([
+    ['read-only alone', NO_LAYERS, ''],
+    ['its pg_hba lines too', { ...NO_LAYERS, hba: true }, " This database still refuses the bot's connections: the lines of a write fence stand in its pg_hba.conf. Until they are lifted too, the bot cannot connect here,"],
+  ])('NM149: a fence that is on, %s: the raise passes it, the hand-over ends, and the reply names the fence and its lift', async (_n, layers, refuses) => {
+    await handedOver();
+    h.fence = { ok: true, on: true, owner: 'reseed:1764600000000', persisted: true };
+    fake.dbs['a-pg'].readOnly = true;
+    vi.spyOn(fleetBackup, 'fenceLayers').mockResolvedValue(layers as any);
+    const r = await runAgain('a', true);
+    expect(r.success, r.text).toBe(true);
+    expect(gen()).toBe(5);
+    expect(stored('a').fleetDb.handover).toBeUndefined();
+    expect(h.events).not.toContain('open');
+    expect(r.text).toContain(' This database is READ-ONLY under a write fence of a re-seed (started 2025-12-01 14:40 UTC), so Running is refused until that is lifted. To keep its data as it is, lift it by hand from inside the database container');
+    expect(r.text).toContain("but replaces the data with the dump's.");
+    expect(r.text).toContain(refuses);
   });
 
   it('10: the slot is held: SLOT_BUSY, no events', async () => {

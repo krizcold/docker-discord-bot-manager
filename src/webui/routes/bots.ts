@@ -1791,8 +1791,10 @@ export function createBotRoutes(wss: WebSocketServer): Router {
    * takes a pre-restore safety dump (refusing the restore if it fails), pg_restores, compares the restored
    * table counts with the dump's counts file, raises the claim numbers, starts the other instances unless
    * the counts differed. The bot keeps its state. An answer with `confirm` { kind, text, cancelled } stopped at a question
-   * before any data was replaced (cancelled: what a no leaves, once a volume was set aside): the same request with setAside (the database cannot start, so its volume is set aside) or
-   * otherStore (the dump comes from another install) true goes on.
+   * before any data was replaced (cancelled: what a no leaves, once a volume was set aside or when a database started for the question did not stop): the same request with setAside (the database cannot start, so its volume is set aside) or
+   * otherStore (the dump comes from another install) true goes on. For the kind replaced (another machine is recorded as
+   * the main that replaced this database), `replaced` carries the question's text back; the manager reads that machine again
+   * and asks again when the question is another one.
    */
   router.post('/:id/fleet-backups/restore', async (req: Request, res: Response) => {
     try {
@@ -1802,7 +1804,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const { file, setAside, otherStore } = req.body as { file?: string; setAside?: unknown; otherStore?: unknown };
+      const { file, setAside, otherStore, replaced } = req.body as { file?: string; setAside?: unknown; otherStore?: unknown; replaced?: unknown };
       if (!file || typeof file !== 'string') {
         res.status(400).json({ success: false, error: 'file is required' });
         return;
@@ -1812,7 +1814,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const result = await fleetBackup.restoreFleetBackup(req.params.id, file, { setAside: setAside === true, otherStore: otherStore === true });
+      const result = await fleetBackup.restoreFleetBackup(req.params.id, file, { setAside: setAside === true, otherStore: otherStore === true, ...(typeof replaced === 'string' ? { replaced } : {}) });
       res.json(result.success
         ? {
           success: true,

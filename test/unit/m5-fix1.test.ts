@@ -5,10 +5,10 @@ import { codeLines } from '../../src/cli/tui/codes';
 import { copyInText, moveOutText } from '../../src/cli/tui/dbtext';
 import { runTui } from '../../src/cli/tui/run';
 import { restoreKindOf } from '../../src/instance/switchSql';
-import { botList, fake, Reply } from './m2-fake';
+import { botList, fake, refused, Reply } from './m2-fake';
 import { replicaBody, switchBody } from './m4-fake';
 import {
-  CANCEL_PROOF_Q, CANCEL_STREAM_Q, copyNoRecord, copyOf, JOIN_CODE, joinCodeBody, JOINED, laneQuestion, laneRefused, MOVE_CODE, MOVE_CODE_2, MOVE_FILE, MOVE_TEXT,
+  CANCEL_PROOF_Q, CANCEL_STREAM_Q, copyNoRecord, copyOf, JOIN_CODE, joinCodeBody, JOINED, laneDone, laneQuestion, laneRefused, MOVE_CODE, MOVE_CODE_2, MOVE_FILE, MOVE_TEXT,
   PROVISION_RUNNING, provisionRefused, receivedBody, VOLUME, VOLUME_QUESTION, volumeQuestion,
 } from './m5-fake';
 import {
@@ -438,19 +438,27 @@ describe('m5 fix 2: a switch read sent before the move code was made (B4)', () =
 });
 
 describe('m5 fix 3: Cancel the move after a finished push (A4)', () => {
-  it('the dialog says the push finished, the other machine is the main and the cancel is refused; Y sends and shows the refusal', async () => {
-    const finished = 'The push finished: yundera is the main. Rejoin this machine as a copy instead.';
+  it('the dialog says that the manager reads the other machine first, refuses while it is the main and asks when it is lost; Y sends and shows the refusal, and the question of a lost one is answered', async () => {
+    const finished = "yundera is the main: its database answers as a main with generation 4 and holds the record of this push, so the push was not cancelled.";
+    const lost = "The push to yundera finished, so yundera became the main, and the manager could not read yundera's database now (connection refused). Cancel the push?";
+    let next: Reply = laneRefused(finished);
     const f = mainRoutes({ bot: mainLaneBot({ handover: { mode: 'push', phase: 'done', machine: 'yundera' } }) })
-      .on('DELETE', HANDOVER, laneRefused(finished));
+      .on('DELETE', HANDOVER, () => next).on('DELETE', `${HANDOVER}?confirm=1&confirmRead=unread`, laneDone('The push is cancelled'));
     const v = await toDb(f);
     await take(v, 'Cancel the move');
-    await v.until('The push to yundera finished: yundera is the main, so the manager refuses the cancel. Rejoin this machine as a copy instead.');
+    await v.until("The push to yundera finished, so yundera is the main. The manager first reads yundera's database; while it answers as the main, the cancel is refused, and Rejoin as a copy follows it. The cancel is also refused while another database that this one knows took over and answers as the main. When yundera is lost for good, the manager says that it could not read it and asks once more. This machine is then the main again, without what the bot saved on yundera since the push.");
     expect(flat(v.frame())).not.toContain("This machine's database stays the main");
-    expect(flat(v.frame())).not.toContain('asks once more');
     await v.until('Y Cancel the push');
     await v.press('y');
     await v.until(finished);
     expect(calls(f, 'DELETE', HANDOVER)).toHaveLength(1);
+    next = refused(409, { success: false, error: lost, needsConfirm: true, confirmRead: 'unread' });
+    await take(v, 'Cancel the move');
+    await v.until('Y Cancel the push');
+    await v.press('y');
+    await v.until(lost);
+    await v.press('y');
+    await v.until('The push is cancelled');
   });
 
   it('a push not finished keeps its text, and the row carries the phase', () => {

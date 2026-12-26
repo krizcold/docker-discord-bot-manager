@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TEST_WAIT_MS } from './wait';
 
 const tmp = vi.hoisted(() => {
@@ -202,10 +202,11 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import * as fleetBackupGuards from '../../src/instance/fleetBackupGuards';
+import * as fleetJoin from '../../src/instance/fleetJoin';
 import * as maintenance from '../../src/instance/maintenance';
 import { fenceOwners } from './fence-fake';
 import { claimDb, resetClaimDb, MAINTAINED, OFF, writeDumpMeta } from './restore-fake';
-import { COPY_PEM } from './join-fake';
+import { COPY_PEM, fakeJoinCode } from './join-fake';
 
 const REGISTRY = path.join(tmp.dir, 'instances.json');
 const OPS = path.join(tmp.dir, 'active-ops.json');
@@ -308,6 +309,188 @@ describe('S1, S4, S12, S16, S17: every restore raises the generation (D34)', () 
   });
 });
 
+describe('NM151: a restore while another main is recorded as the one that replaced this database', () => {
+  const W = { machine: 'new.example', host: 'new.example', port: 5434, generation: 9, own: 5, since: null, at: '2026-10-29T10:00:00.000Z', cert: COPY_PEM };
+  const SILENT = { kind: 'unreachable', reason: 'connection refused' };
+  const accepts = (generation: number, receiveMark: boolean | null = false) => ({ kind: 'writable', systemId: '7', timeline: 1, gen: { generation, machine: 'new.example', since: null }, receiveMark });
+  let peer: unknown = SILENT;
+  const replacedMain = (over: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
+    writeRegistry({ ...MAINTAINED, fleetLogin: { password: 'ownpass' }, fleetDb: { ...primary, password: 'pw', replacedBy: W, ...over }, ...extra });
+    claimDb.generation = LIVE;
+  };
+  beforeEach(() => {
+    peer = SILENT;
+    vi.spyOn(fleetJoin, 'mainCertificate').mockResolvedValue({ ok: true, pem: COPY_PEM } as any);
+    vi.spyOn(fleetJoin, 'ensureClientImage').mockResolvedValue(null);
+    vi.spyOn(fleetJoin, 'peerProbe').mockImplementation((async () => peer) as any);
+    replacedMain();
+  });
+  afterEach(() => vi.restoreAllMocks());
+  const go = (replaced?: string, file = 'old.dump') => fleetBackup.restoreFleetBackup('a', file, replaced === undefined ? {} : { replaced });
+  const yes = async (file = 'old.dump') => go((await go(undefined, file)).confirm!.text, file);
+  const recorded = () => registryA().fleetDb.replacedBy;
+  const ASK = (found: string, pushed = '', above = 9) => `new.example (new.example:5434) was recorded here on 2026-10-29 10:00 UTC as the main that replaced this database, with generation 9, and ${found}. Restore old.dump here only if new.example is lost for good: this machine is then the main again, above generation ${above}, with what this dump holds. What the bot saved on new.example that is not in this dump is lost if this machine goes on.${pushed} If new.example comes back, two machines may run the bot until its manager reads this database or you choose Off for the bot there. Restore old.dump?`;
+  const SINCE = `. Another machine can have taken over from new.example since, with a higher generation. If one did, answer no and press Rejoin as a copy with that machine's join code: a restore here makes a second main beside it, without what the bot saved there`;
+  const NO_ANSWER = `it could not be read now: new.example did not answer${SINCE}`;
+
+  it('that machine does not answer: one question names it, and nothing ran', async () => {
+    expect(await go()).toMatchObject({ success: false, error: 'The dump old.dump was not restored, and nothing was changed: new.example is recorded here as the main that replaced this database', confirm: { kind: 'replaced', text: ASK(NO_ANSWER) } });
+    expect(pg.events).toEqual([]);
+    expect(claimDb.genEvents).toEqual([]);
+    expect(recorded()).toMatchObject({ generation: 9 });
+  });
+  it('the yes: above the recorded generation, the record cleared after the fence, and a switch notice is owed', async () => {
+    const r = await yes();
+    expect(r.success, r.error).toBe(true);
+    expect(claimDb.genWrites).toHaveLength(1);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(10));
+    expect(r.steps).toMatchObject({ generation: 10, replacedEnded: 'new.example' });
+    expect(recorded()).toBeUndefined();
+    expect(notice()).toBeUndefined();
+    const ev = claimDb.genEvents;
+    expect(ev.indexOf('switch:replacedBy')).toBeGreaterThan(ev.indexOf('gen-write'));
+    expect(ev.indexOf('switch:replacedBy')).toBeGreaterThan(ev.indexOf('state-clear'));
+  });
+  it('this database or the dump above the recorded generation: above that', async () => {
+    claimDb.generation = { ...LIVE, generation: 12 };
+    expect((await yes()).steps?.generation).toBe(13);
+    replacedMain();
+    claimDb.dropSeen = false;
+    claimDb.restoredGeneration = { generation: 20, machine: 'x', since: null };
+    expect((await yes()).steps?.generation).toBe(21);
+  });
+  it.each([
+    ['accepts writes at the recorded generation', accepts(9), 'new.example (new.example:5434) replaced this database as the main and accepts writes now with generation 9'],
+    ['accepts writes above it, its receive mark unread', accepts(11, null), 'new.example (new.example:5434) replaced this database as the main and accepts writes now with generation 11'],
+    ['runs under a write fence', { kind: 'fenced', systemId: '7', reason: 'rejects' }, 'new.example (new.example:5434) replaced this database as the main, and its database runs there under a write fence (a restore or another step on new.example sets one)'],
+  ])('that machine %s: refused, also with a yes to an earlier question', async (_n, answer, found) => {
+    const asked = (await go()).confirm!.text;
+    peer = answer;
+    for (const said of [undefined, asked]) {
+      const r = await go(said);
+      expect(r).toMatchObject({ success: false, error: `${found}, so a restore here would make a second main; rejoin this machine as a copy instead. If the bot is to go on here all the same, stop the bot on new.example (S Stop on its bot screen there stops its database too), then restore again (nothing was changed)` });
+      expect(r.confirm).toBeUndefined();
+    }
+    expect(pg.events).toEqual([]);
+    expect(recorded()).toBeDefined();
+  });
+  it.each([
+    ['is a copy of another main now', { ...accepts(11), kind: 'in-recovery' }, 'new.example is a live copy with generation 11 now, so another database can be the main'],
+    ['is below the recorded generation', accepts(2), 'its database accepts writes with generation 2 now, below 9'],
+    ['holds a push that did not finish', accepts(9, true), 'its database accepts writes with generation 9 now, but it is receiving a push, or holds one that did not finish'],
+  ])('that machine %s: the question says so, and the restore goes above the higher of its generation and the recorded one', async (_n, answer, found) => {
+    peer = answer;
+    const top = Math.max(9, (answer as { gen: { generation: number } }).gen.generation);
+    expect((await go()).confirm?.text).toBe(ASK(`${found}${SINCE}`, '', top));
+    expect((await yes()).steps?.generation).toBe(top + 1);
+  });
+  it('the yes is bound to the question: another answer of that machine, or another record, asks again', async () => {
+    const asked = (await go()).confirm!.text;
+    peer = accepts(2);
+    expect((await go(asked)).confirm?.text).toBe(ASK(`its database accepts writes with generation 2 now, below 9${SINCE}`));
+    peer = SILENT;
+    replacedMain({ replacedBy: { ...W, machine: 'third.example' } });
+    expect((await go(asked)).confirm?.text).toMatch(/^third\.example \(new\.example:5434\) was recorded here/);
+    expect(pg.events).toEqual([]);
+  });
+  it('beside a push into this database that did not finish: the question names the machine that pushed, and the restore goes above every generation and ends both records', async () => {
+    replacedMain({ pushBroken: { at: '2026-10-28T09:00:00.000Z', safetyDump: 'pre-receive-x.dump', generation: 1 } });
+    claimDb.generation = { ...LIVE, generation: 11 };
+    expect((await go()).confirm?.text).toBe(ASK(NO_ANSWER, ' The machine whose push into this database did not finish is not on record here; it ran as the main, so what the bot saved there that is not in this dump is lost here too.'));
+    const r = await yes();
+    expect(r.success, r.error).toBe(true);
+    expect(r.steps?.generation).toBe(12);
+    expect(recorded()).toBeUndefined();
+    expect(registryA().fleetDb.pushBroken).toBeUndefined();
+  });
+  it('a push that did not finish with no generation on record, and its database gone: the restore still goes on, above the recorded generation', async () => {
+    replacedMain({ pushBroken: { at: '2026-10-28T09:00:00.000Z', safetyDump: 'pre-receive-x.dump' } });
+    pg.exists = '0';
+    claimDb.generation = null;
+    const r = await yes();
+    expect(r.success, r.error).toBe(true);
+    expect(r.steps?.generation).toBe(10);
+    expect(recorded()).toBeUndefined();
+  });
+  it('the notice and the fence of a restore that failed before: the next one is asked, lifts the fence and ends both', async () => {
+    replacedMain({}, { fleetRestoreError: { file: 'prev.dump', text: 'Restore of prev.dump failed: x', at: '2026-10-28T10:00:00.000Z', doubt: true } });
+    fenceOwners.set('bot-a-postgres', 'restore:1700000000000');
+    expect((await yes()).success).toBe(true);
+    expect(fenceOwners.has('bot-a-postgres')).toBe(false);
+    expect(registryA().fleetRestoreError).toBeUndefined();
+    expect(recorded()).toBeUndefined();
+  });
+
+  it('that machine is silent and another one took over from it: refused while that one answers as the main; once it is a copy the restore goes above it', async () => {
+    replacedMain({ formerMain: { machine: 'third.example', host: 'third.example', port: 5436, code: fakeJoinCode({ host: 'third.example', port: 5436, machine: 'third.example' }), generation: 4 } });
+    let third: unknown = { ...accepts(14), gen: { generation: 14, machine: 'third.example', since: null } };
+    vi.mocked(fleetJoin.peerProbe).mockImplementation((async (_i: unknown, code: { host: string }) => (code.host === 'third.example' ? third : SILENT)) as any);
+    const r = await go();
+    expect(r.error).toBe("third.example (third.example:5436) accepts writes now with generation 14, not below the 9 of new.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with third.example's join code instead. If the bot is to go on here all the same, stop the bot on third.example (S Stop on its bot screen there stops its database too), then restore again (nothing was changed)");
+    expect(r.confirm).toBeUndefined();
+    expect(pg.events).toEqual([]);
+    expect(recorded()).toBeDefined();
+    third = { ...accepts(14), kind: 'in-recovery' };
+    expect((await go()).confirm?.text).toContain(' third.example (third.example:5436) is a live copy with generation 14, above the 9 of new.example, so another database can be the main.');
+    expect((await yes()).steps?.generation).toBe(15);
+  });
+
+  const STAYS = '. new.example stays recorded as the main that replaced this database, and Running stays refused, until a restore ends without a notice or you dismiss the notice and press Keep this machine as the main';
+  it('a restore that fails, or is cut, keeps the record; the next one asks again and goes above', async () => {
+    pg.restoreCode = 1;
+    expect((await yes()).success).toBe(false);
+    expect(recorded()).toMatchObject({ generation: 9 });
+    pg.restoreCode = 0;
+    pg.exists = '0';
+    claimDb.dropSeen = false;
+    expect((await go()).confirm?.kind).toBe('replaced');
+    const r = await yes();
+    expect(r.success, r.error).toBe(true);
+    expect(r.steps?.generation).toBe(10);
+    expect(recorded()).toBeUndefined();
+  });
+  it('counts that could not be confirmed: raised, but the record stays, and the answer and the notice name Keep', async () => {
+    claimDb.fail = 'counts';
+    const r = await yes();
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(`or dismiss the notice to keep the restored data${STAYS}`);
+    expect(registryA().fleetRestoreError.text).toContain(`or dismiss this notice to keep the restored data${STAYS}`);
+    expect(claimDb.genWrites[0]).toMatch(raisedTo(10));
+    expect(recorded()).toMatchObject({ generation: 9 });
+    expect(r.steps?.replacedEnded).toBeUndefined();
+    expect(await fleetBackup.dismissRestoreNotice('a', registryA().fleetRestoreError.at)).toEqual({ dismissed: true });
+    const { keepRefusal } = await import('../../src/instance/fleetSwitch');
+    expect(keepRefusal('a')).toBeNull();
+  });
+  it.each([['counts that match', null], ['counts that could not be read', 'counts']] as const)('a fence that did not lift, %s: the record stays, and both texts say so', async (_n, fail) => {
+    claimDb.fail = fail;
+    pg.liftFails = true;
+    const r = await yes();
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(STAYS);
+    expect(registryA().fleetRestoreError.text).toContain(STAYS);
+    expect(recorded()).toBeDefined();
+  });
+  it('a notice that could not be cleared: the record stays, and the warning says so', async () => {
+    pg.clearFails = true;
+    const r = await yes();
+    expect(r).toMatchObject({ success: true, warning: `the notice that this restore had not finished could not be cleared (dismiss it on the Database screen)${STAYS}` });
+    expect(recorded()).toBeDefined();
+  });
+  it('the record itself could not be cleared: the warning names Keep', async () => {
+    const asked = (await go()).confirm!.text;
+    pg.switchWriteFails = 'ENOSPC';
+    const r = await go(asked);
+    expect(r).toMatchObject({ success: true, warning: 'new.example stays recorded as the main that replaced this database (ENOSPC), so Running stays refused: press Keep this machine as the main' });
+    expect(recorded()).toBeDefined();
+  });
+  it('a database that no other one replaced asks nothing and reads no other machine', async () => {
+    writeRegistry();
+    expect((await restore()).success).toBe(true);
+    expect(fleetJoin.peerProbe).not.toHaveBeenCalled();
+  });
+});
+
 describe('S2, S3, S5 to S11, S13 to S15: the rest of the restore lane', () => {
   const MOVED = 'moved-2026-10-30T10-00-00-000Z.dump';
   const withA = (fleet: Record<string, unknown>, extra: Record<string, unknown> = MAINTAINED) => writeRegistry({ ...extra, fleetDb: { ...primary, ...fleet } });
@@ -369,7 +552,6 @@ describe('S2, S3, S5 to S11, S13 to S15: the rest of the restore lane', () => {
     ['S9 (NM41) handover stream, stopped, no address', { handover: { ...HANDOVER, phase: 'stopped' } }, "This machine handed its main database to copy.example, which has no address for other machines; a restore is refused while the hand-over is recorded: the move back (Receive a main here, then Push the main in copy.example's manager), a Cancel the hand-over that copy.example's copy receives, or Run the main here again (if copy.example is lost for good) ends it (nothing was changed)"],
     ['S9 (NM41) the same beside a push that did not finish', { handover: { ...HANDOVER, phase: 'stopped' }, pushBroken: { at: '2026-10-29T10:00:00.000Z', safetyDump: 'pre-receive.dump' } }, "This machine handed its main database to copy.example, which has no address for other machines; a restore is refused while the hand-over is recorded: the move back (Receive a main here, then Push the main in copy.example's manager) or Run the main here again (if copy.example is lost for good; it restores the dump pre-receive.dump first) ends it (nothing was changed)"],
     ['S9 (NM41) handover stream, stopped, with an address', { handover: { ...HANDOVER, phase: 'stopped', host: 'copy.example', port: 5434, cert: 'x' } }, 'A move of this database is recorded (a hand-over to copy.example); Cancel it on the Database screen before restoring a dump (nothing was changed)'],
-    ['S10 replacedBy', { replacedBy: REPLACED }, 'new.example replaced this database as the main; rejoin this machine as a copy instead of restoring a dump (nothing was changed)'],
   ])('%s: refused at admission, nothing run', async (_n, fleet, text) => {
     withA(fleet);
     const r = await restore();
@@ -434,7 +616,7 @@ describe('S2, S3, S5 to S11, S13 to S15: the rest of the restore lane', () => {
     ['handover that did not finish, to a copy with no address,', { handover: HANDOVER }, 'cancel the hand-over, move the main back, or press Run the main here again, then run a restore again with the bot in Maintenance or Off to retry the lift'],
     ['handover to a copy with no address', { handover: { ...HANDOVER, phase: 'stopped' } }, 'move the main back, or press Run the main here again, then run a restore again with the bot in Maintenance or Off to retry the lift'],
     ['receive', { receive: RECEIVE }, 'stop receiving, then run a restore again with the bot in Maintenance or Off to retry the lift'],
-    ['replacedBy', { replacedBy: REPLACED }, 'rejoining this machine as a copy rebuilds the database without the fence'],
+    ['replacedBy', { replacedBy: REPLACED }, 'running a restore again with the bot in Maintenance or Off retries the lift'],
   ])('S15: a stuck restore fence under a %s mark names RS-STEP', async (_n, fleet, step) => {
     withA(fleet);
     pg.showOn = true;

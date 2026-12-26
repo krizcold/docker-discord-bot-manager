@@ -21,7 +21,8 @@ export type ActionRow =
   | { kind: 'runagain'; label: string; machine: string }
   | { kind: 'takeover'; label: string }
   | { kind: 'keep'; label: string }
-  | { kind: 'rejoin'; label: string; machine: string; recorded: boolean }
+  /** `codeField`: the main recorded here may have been replaced since, so its form also takes a join code. */
+  | { kind: 'rejoin'; label: string; machine: string; recorded: boolean; codeField?: true }
   | { kind: 'stale'; label: string; host: string; port: string; running: boolean }
   | { kind: 'receive'; label: string; safetyDump: string | null; takeBack?: string; unfinished?: boolean }
   | { kind: 'newcode'; label: string }
@@ -135,13 +136,15 @@ function mainSwitchRows(reads: ActionReads, bot: Bot | undefined): ActionRow[] {
     rows.push({ kind: 'moveout', label: 'Make a backup for a move' });
     rows.push({ kind: 'push', label: 'Push the main' });
   }
-  // Rejoin as a copy of a recorded main: with its address on record no code is asked.
+  // Rejoin as a copy of a recorded main: with its address on record no code is asked. A replacement and a second main also
+  // take a code, since a third machine may have taken over from that one.
   const pushed = db.handover?.mode === 'push';
   const stoppedHandover = !!db.handover && db.handover.mode === 'stream' && db.handover.phase === 'stopped';
   const recordedRejoin = !!db.replacedBy || !!db.mainConflict || stoppedHandover || pushed;
   if (recordedRejoin) {
     const machine = (db.replacedBy || db.mainConflict || db.handover)?.machine || 'the main';
-    rows.push({ kind: 'rejoin', label: 'Rejoin as a copy', machine, recorded: !!db.replacedBy || (!!db.handover?.host && (!pushed || db.handover.hasCode === true)) });
+    const other = !!db.replacedBy || !!db.mainConflict;
+    rows.push({ kind: 'rejoin', label: 'Rejoin as a copy', machine, recorded: other || (!!db.handover?.host && (!pushed || db.handover.hasCode === true)), ...(other ? { codeField: true } : {}) });
   }
   // The stale-primary rejoin with a pasted code: while replication is on and no main is recorded.
   if (db.replication && !recordedRejoin) {
@@ -596,12 +599,12 @@ export function cancelQuestion(mode: string, machine: string, file: string, phas
       yes: 'Y Cancel the hand-over',
     };
   }
-  // pushMain records phase done once the push finished; cancelMove then refuses.
+  // pushMain records phase done once the push finished (cancelFinishedPush).
   if (mode === 'push' && phase === 'done') {
     return {
       lines: [
         `Cancel the push to ${machine}?`,
-        `The push to ${machine} finished: ${machine} is the main, so the manager refuses the cancel. Rejoin this machine as a copy instead.`,
+        `The push to ${machine} finished, so ${machine} is the main. The manager first reads ${machine}'s database; while it answers as the main, the cancel is refused, and Rejoin as a copy follows it. The cancel is also refused while another database that this one knows took over and answers as the main. When ${machine} is lost for good, the manager says that it could not read it and asks once more. This machine is then the main again, without what the bot saved on ${machine} since the push. ${after}`,
       ],
       yes: 'Y Cancel the push',
     };
@@ -661,8 +664,16 @@ export const rejoinQuestion = (machine: string, coded: boolean) => [
   `A dump of it is kept with the backups first; it holds every change this machine has that ${machine} lacks.`,
 ];
 
+/** A code pasted where a main is recorded. */
+export const REJOIN_CODE_QUESTION = [
+  "Rebuild this machine's database as a copy of the main in the pasted join code?",
+  'A dump of it is kept with the backups first; it holds every change this machine has that the other main lacks.',
+];
+
 // rejoinFleet's prompt.
-export const rejoinPrompt = (machine: string) => `Paste ${machine}'s join code to rebuild this machine's database as its copy. A dump of it is kept with the backups first; it holds every change this machine has that ${machine} lacks.`;
+export const rejoinPrompt = (machine: string, recorded = false) => recorded
+  ? `${machine} is recorded here as a main. Leave this empty to rebuild this machine's database as a copy of ${machine}. When another machine took over from ${machine} since, paste that machine's join code to follow it instead. A dump of this database is kept with the backups first.`
+  : `Paste ${machine}'s join code to rebuild this machine's database as its copy. A dump of it is kept with the backups first; it holds every change this machine has that ${machine} lacks.`;
 
 export function rejoinOutcome(r: Outcome<CopyAnswer>): Said {
   if (r.ok === null) return { ok: null, text: noAnswerText('rejoin', r.text) };
@@ -713,7 +724,7 @@ export class JoinForm {
   focus = 0;
 
   /** `machine` names the main for Rejoin; `host` and `port` start the stale rejoin's fields at the replication settings. */
-  constructor(readonly kind: FormKind, hooks: { onEnter: () => void; onEscape: () => void }, readonly opts: { machine?: string; host?: string; port?: string } = {}) {
+  constructor(readonly kind: FormKind, hooks: { onEnter: () => void; onEscape: () => void }, readonly opts: { machine?: string; recorded?: boolean; host?: string; port?: string } = {}) {
     this.code = new CodeField(hooks);
     this.host = field(opts.host ?? '');
     this.port = field(opts.port ?? '');
@@ -751,6 +762,7 @@ export class JoinForm {
   /** The body to send, or a refusal; nothing is sent then. */
   body(): ProvisionBody | { refusal: string } {
     const joinCode = this.code.text;
+    if (this.kind === 'rejoin' && this.opts.recorded && !joinCode) return {};
     if (this.kind === 'join' || this.kind === 'rejoin') return joinCode ? { joinCode } : { refusal: NO_CODE_TEXT };
     if (this.kind === 'push') return joinCode ? { joinCode } : { refusal: NO_MOVE_CODE_TEXT };
     const host = this.host.text.trim();
@@ -769,7 +781,7 @@ export class JoinForm {
     out.push(`${label(0, this.kind === 'push' ? 'Move code' : 'Join code')} ${masked}`);
     const codeTip = this.kind === 'push' ? 'Paste the move code from the receiving machine (Receive a main in its manager).' : this.kind === 'add'
       ? "Paste the join code from the main's manager, or leave it empty to use the code this bot joined with."
-      : this.kind === 'rejoin' ? rejoinPrompt(this.opts.machine || 'the main')
+      : this.kind === 'rejoin' ? rejoinPrompt(this.opts.machine || 'the main', this.opts.recorded)
         : "Paste the join code from the main's manager.";
     out.push(...wrap(note || codeTip, width, TIP_INDENT));
     if (this.kind === 'add' || this.kind === 'stale') {

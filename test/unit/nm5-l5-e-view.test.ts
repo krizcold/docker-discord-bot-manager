@@ -43,8 +43,20 @@ describe('L5 e: the switch view texts', () => {
   });
   it('a push move done: the recorded line, its error, and the handed-over badge', () => {
     const v = switchView(base({ handover: { mode: 'push', phase: 'done', machine: 'copy.example', generation: 4, at: AT, lastError: 'the push broke' } }));
-    expect(v.lines).toEqual(['A move is recorded: a push to copy.example.', 'the push broke']);
+    expect(v.lines).toEqual(["A move is recorded: a push to copy.example. If copy.example is lost for good, press Cancel the move, which makes this machine the main again.", 'the push broke']);
     expect(v.badges).toEqual([{ text: 'Handed over', title: 'a push to copy.example', danger: false }]);
+  });
+  it('NM149 a push move done beside another main: Cancel is not named, since it needs Keep first', () => {
+    const other = { machine: 'b.example', host: 'b.example', port: 5450, generation: 5, at: AT };
+    for (const db of [{ replacedBy: { ...other, own: 3, since: null } }, { mainConflict: other }]) {
+      const v = switchView(base({ handover: { mode: 'push', phase: 'done', machine: 'copy.example', generation: 4, at: AT }, ...db }));
+      expect(v.lines[0]).toBe('A move is recorded: a push to copy.example.');
+    }
+  });
+  it('NM149 a broken push here: Receive is named, and beside a replacement, which refuses Receive, the rejoin', () => {
+    const line = (db: Record<string, unknown>) => switchView(base({ pushBroken: { at: AT, safetyDump: 'pre.dump' }, ...db })).lines.find(l => l.startsWith('A push replaced this database'))!;
+    expect(line({})).toMatch(/Restore the dump pre\.dump \(taken before receiving\) with the bot in Maintenance or Off, or press Receive again so the other machine can push again\.$/);
+    expect(line({ replacedBy: { machine: 'b.example', host: 'b.example', port: 5450, generation: 5, own: 3, since: null, at: AT } })).toMatch(/with the bot in Maintenance or Off, or rejoin this machine as a copy of b\.example\.$/);
   });
   it('a push move waiting: not finished, and a danger badge', () => {
     const v = switchView(base({ handover: { mode: 'push', phase: 'waiting', machine: 'copy.example', generation: 4, at: AT } }));

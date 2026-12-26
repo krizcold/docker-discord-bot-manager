@@ -18,6 +18,8 @@ const pg = vi.hoisted(() => ({
   live: {} as Record<string, string[] | null>,
   sidecar: true,
   sidecarStarts: [] as boolean[],
+  /** The error of a failed start after which the container still runs. */
+  lateStart: '',
   shutdown: false,
   storeCorrupt: false,
   seed: null as unknown,
@@ -78,7 +80,8 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
     startFleetDbSidecar: async () => {
       ev('sidecar-up');
       const ok = pg.sidecarStarts.length > 0 ? pg.sidecarStarts.shift()! : true;
-      if (!ok) return { success: false, error: 'port 5432 is in use' };
+      if (!ok && pg.lateStart) pg.sidecar = true;
+      if (!ok) return { success: false, error: pg.lateStart || 'port 5432 is in use' };
       pg.sidecar = true;
       return { success: true };
     },
@@ -232,7 +235,7 @@ const floorFile = () => (fs.existsSync(FLOOR) ? JSON.parse(fs.readFileSync(FLOOR
 
 beforeEach(() => {
   Object.assign(pg, {
-    sidecar: true, sidecarStarts: [], shutdown: false, storeCorrupt: false, seed: null, exists: '1', existsFails: false, fenceFails: false,
+    sidecar: true, sidecarStarts: [], lateStart: '', shutdown: false, storeCorrupt: false, seed: null, exists: '1', existsFails: false, fenceFails: false,
     liftFails: false, dropFails: false, dumpCode: 0, restoreCode: 0, saveFails: false, clearFails: false, stopFails: {}, startFails: {},
     stopInOpFails: null, stopInOpNotRunning: false, throwLive: null, throwAt: null, restoreGate: null, at: {}, hooks: [], noticeAtDrop: undefined, floorAtDrop: null, volumeGone: false, showOn: false,
   });
@@ -314,6 +317,10 @@ const ROWS: Row[] = [
   {
     id: 'C7 sidecar does not start', setup: () => { pg.sidecar = false; pg.sidecarStarts = [false]; },
     check: r => { expect(r.error).toBe('Could not start the database for the restore: port 5432 is in use'); noStopNoFence(); },
+  },
+  {
+    id: 'C7 sidecar comes up too late', setup: () => { pg.sidecar = false; pg.sidecarStarts = [false]; pg.lateStart = 'database did not become ready within 30 seconds'; },
+    check: r => { expect(r.error).toBe('Could not start the database for the restore: database did not become ready within 30 seconds. Its container still runs, so it may still come up: restore again in a few minutes'); noStopNoFence(); expect(pg.sidecar).toBe(true); },
   },
   { id: 'C8 G1 state Running', setup: () => writeRegistry({}), check: r => guardRow(r, 'This bot is not in maintenance; put it into Maintenance or Off first') },
   {

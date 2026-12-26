@@ -62,6 +62,8 @@ describe('POST /:id/fleet-backups/restore, the two questions (NM89)', () => {
     [{ otherStore: true }, { ...NO, otherStore: true }],
     [{ setAside: true, otherStore: true }, { setAside: true, otherStore: true }],
     [{ setAside: 'yes', otherStore: 1 }, NO],
+    [{ replaced: 'the question it answers' }, { ...NO, replaced: 'the question it answers' }],
+    [{ replaced: true }, NO],
   ])('hands the answers %j to the restore', async (answers, choices) => {
     h.result = { success: true, steps: STEPS };
     h.calls.length = 0;

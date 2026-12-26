@@ -149,9 +149,14 @@ describe('m5 Take over', () => {
 describe('m5 Rejoin as a copy', () => {
   const REJOIN_TEXT = "Rebuild this machine's database as a copy of yundera? A dump of it is kept with the backups first; it holds every change this machine has that yundera lacks.";
 
+  /** A hand-over with an address: its rejoin takes no code. */
+  const recordedBot = () => mainLaneBot({ handover: { mode: 'stream', phase: 'stopped', machine: 'yundera', host: 'y.example.net' } });
+  /** A push whose stored join code does not read: its rejoin needs one. */
+  const codeBot = () => mainLaneBot({ handover: { mode: 'push', phase: 'done', machine: 'yundera', host: 'y.example.net', hasCode: false } });
+
   it('recorded: the dialog, Y once with {replaced: true}, the outcome texts', async () => {
     let next: Reply = rejoinStarted();
-    const f = mainRoutes({ bot: mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } }) }).on('POST', RESEED_STALE, () => next);
+    const f = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, () => next);
     const v = await toDb(f);
     await take(v, 'Rejoin as a copy');
     await v.until(REJOIN_TEXT);
@@ -175,7 +180,7 @@ describe('m5 Rejoin as a copy', () => {
   });
 
   it('recorded, no answer: the no-answer text, then the check refuses a second rejoin until it ends', async () => {
-    const f = mainRoutes({ bot: mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } }) }).on('POST', RESEED_STALE, () => noAnswer());
+    const f = mainRoutes({ bot: recordedBot() }).on('POST', RESEED_STALE, () => noAnswer());
     const v = await toDb(f, { check: { reads: 20, everyMs: 300 } });
     await take(v, 'Rejoin as a copy');
     await v.until('Y Rejoin');
@@ -195,7 +200,7 @@ describe('m5 Rejoin as a copy', () => {
 
   it('with a pasted code: the prompt, Enter opens the dialog with no code in it, Y sends {joinCode}; a refusal keeps the code', async () => {
     let next: Reply = ok({ success: false, error: OWN_CODE });
-    const f = mainRoutes({ bot: mainLaneBot({ mainConflict: { machine: 'yundera' } }) }).on('POST', RESEED_STALE, () => next);
+    const f = mainRoutes({ bot: codeBot() }).on('POST', RESEED_STALE, () => next);
     const v = await toDb(f);
     await take(v, 'Rejoin as a copy');
     await v.until("Paste yundera's join code to rebuild this machine's database as its copy.");
@@ -220,7 +225,48 @@ describe('m5 Rejoin as a copy', () => {
     noCodeAnywhere(v);
   });
 
-  const recordedBot = () => mainLaneBot({ replacedBy: { machine: 'yundera', generation: 5 } });
+  describe.each([['a replacement', { replacedBy: { machine: 'yundera', generation: 5 } }], ['a second main', { mainConflict: { machine: 'yundera' } }]])('NM155: beside %s the form takes a join code', (_n, db_) => {
+    it('left empty, it follows the recorded machine: the dialog names it, Y sends {replaced: true}, and a question keeps the form', async () => {
+      const answers: Reply[] = [staleVolume(), rejoinStarted()];
+      const f = mainRoutes({ bot: mainLaneBot(db_) }).on('POST', RESEED_STALE, () => answers.shift()!);
+      const v = await toDb(f);
+      await take(v, 'Rejoin as a copy');
+      await v.until("yundera is recorded here as a main. Leave this empty to rebuild this machine's database as a copy of yundera. When another machine took over from yundera since, paste that machine's join code to follow it instead.");
+      await v.press(ENTER);
+      await v.until(REJOIN_TEXT);
+      await v.press('n');
+      await v.until('Cancelled: nothing was started.');
+      expect(calls(f, 'POST', RESEED_STALE)).toEqual([]);
+      await v.press(ENTER);
+      await v.until('Y Rejoin');
+      await v.press('y');
+      await v.until(`Clear ${VOLUME} and rejoin?`);
+      await v.press('y');
+      await v.until('Rejoining as a copy; the Database screen shows its progress');
+      expect(calls(f, 'POST', RESEED_STALE).map((c) => c.body)).toEqual([{ replaced: true }, { replaced: true, confirmVolume: VOLUME }]);
+      expect(db(v).joinForm).toBeNull();
+    });
+    it('a pasted code is sent alone, and the dialog names neither the code nor the recorded machine; a refusal keeps it', async () => {
+      let next: Reply = ok({ success: false, error: OWN_CODE });
+      const f = mainRoutes({ bot: mainLaneBot(db_) }).on('POST', RESEED_STALE, () => next);
+      const v = await toDb(f);
+      await take(v, 'Rejoin as a copy');
+      await v.until('yundera is recorded here as a main.');
+      await paste(v);
+      await v.until("Rebuild this machine's database as a copy of the main in the pasted join code? A dump of it is kept with the backups first; it holds every change this machine has that the other main lacks.");
+      expect(db(v).confirm).not.toBeNull();
+      await v.press('y');
+      await v.until(OWN_CODE);
+      expect(db(v).joinForm?.code.text).toBe(JOIN_CODE);
+      next = rejoinStarted();
+      await v.press(ENTER);
+      await v.until('Y Rejoin');
+      await v.press('y');
+      await v.until('Rejoining as a copy; the Database screen shows its progress');
+      expect(calls(f, 'POST', RESEED_STALE).map((c) => c.body)).toEqual([{ joinCode: JOIN_CODE }, { joinCode: JOIN_CODE }]);
+      noCodeAnywhere(v);
+    });
+  });
 
   it('NM84, recorded: each question is shown, another key starts nothing, and each Y sends what was asked', async () => {
     const answers: Reply[] = [staleVolume(), staleVolume(), staleSameHost(), rejoinStarted()];
@@ -263,7 +309,7 @@ describe('m5 Rejoin as a copy', () => {
 
   it('NM84, a pasted code: the question keeps the code, and Y sends it again with the yes', async () => {
     const answers: Reply[] = [staleVolume(), rejoinStarted()];
-    const f = mainRoutes({ bot: mainLaneBot({ mainConflict: { machine: 'yundera' } }) }).on('POST', RESEED_STALE, () => answers.shift()!);
+    const f = mainRoutes({ bot: codeBot() }).on('POST', RESEED_STALE, () => answers.shift()!);
     const v = await toDb(f);
     await take(v, 'Rejoin as a copy');
     await v.until("Paste yundera's join code");

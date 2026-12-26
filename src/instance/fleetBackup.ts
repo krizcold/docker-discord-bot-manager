@@ -2154,6 +2154,8 @@ type RestoreSteps = {
   stopped: string[]; preRestoreDump: string | null; restored: boolean; claimFloor: number | null; guildsRaised: string[] | null; claimRaisedTo: number | null;
   shardClaimsRaised: number | null; shardClaimsExpired: number | null; botState: 'maintenance' | 'off' | null; restarted: string[]; generation: number | null;
   counts: RestoreCounts | null;
+  /** The machine that is no longer recorded as the main that replaced this database, since this restore ended well. */
+  replacedEnded?: string;
 };
 
 /** The restored tables, counted right after pg_restore: compared with the dump's counts file (fromFile: counts read from a moved- dump itself, which has no counts file), or unrecorded when its rows could not be counted. */
@@ -2279,9 +2281,8 @@ function restoreAdmissionBlock(instance: InstanceConfig, lane = false): { refusa
   }
   if (db?.handover && !noAddress) return { refusal: `A move of this database is recorded (${moveModeText(db.handover)}); Cancel it on the Database screen before restoring a dump`, step: 'cancel the move' };
   if (db?.receive) return { refusal: 'This database is waiting to receive a main pushed from another machine; Stop receiving before restoring a dump', step: 'stop receiving' };
-  if (db?.replacedBy) {
-    return { refusal: `${db.replacedBy.machine} replaced this database as the main; rejoin this machine as a copy instead of restoring a dump`, step: 'rejoining this machine as a copy rebuilds the database without the fence', whole: true };
-  }
+  // A restore by the operator asks about that machine first (replacedRestore); Run the main here again is refused before its restore.
+  if (db?.replacedBy && lane) return { refusal: `${db.replacedBy.machine} replaced this database as the main; rejoin this machine as a copy instead of restoring a dump`, step: 'rejoin this machine as a copy' };
   return null;
 }
 
@@ -2950,13 +2951,13 @@ export async function restoreFleetBackup(
   };
 }
 
-/** What the operator said yes to: setting the volume of a database that cannot start aside, and restoring a dump of another store. */
-export type RestoreChoices = { setAside?: boolean; otherStore?: boolean };
+/** What the operator said yes to: setting the volume of a database that cannot start aside, restoring a dump of another store, and the question about the machine that replaced this database (its text, so that a yes counts only for what it said). */
+export type RestoreChoices = { setAside?: boolean; otherStore?: boolean; replaced?: string };
 /**
  * The question a restore stopped at before it replaced any data; the same restore with its choice goes on. cancelled: what
- * a no leaves, when a damaged volume was already set aside.
+ * a no leaves, when a damaged volume was already set aside or a database started for the question did not stop.
  */
-export type RestoreQuestion = { kind: 'set-aside' | 'other-store'; text: string; cancelled?: string };
+export type RestoreQuestion = { kind: 'set-aside' | 'other-store' | 'replaced'; text: string; cancelled?: string };
 
 /**
  * refusedAs, on the lane only: 'read' when the dump's counts file or table of contents could not be used, 'shape' when
@@ -3052,7 +3053,7 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
 
   const admission = restoreAdmissionRefusal(instance, lane !== null);
   if (admission) return { success: false, error: `${admission} (nothing was changed)`, steps };
-  if (lane === null && restoreKindOf(file) === 'ordinary' && fleetDb.pushBroken && fleetDb.pushBroken.generation === undefined) {
+  if (lane === null && restoreKindOf(file) === 'ordinary' && fleetDb.pushBroken && fleetDb.pushBroken.generation === undefined && !fleetDb.replacedBy) {
     return { success: false, error: "A push into this database did not finish, and the generation this database had before it is not on record, so the manager can't confirm that a restore leaves this machine below the one that kept the main; press Receive a main again so that machine can push again (nothing was changed)", steps };
   }
 
@@ -3069,9 +3070,26 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
   const op = containerManager.isBotBusy(botId);
   if (op) return { success: false, error: `Operation '${op}' is running on this bot; wait for it before restoring a dump (nothing was changed)`, steps };
   return containerManager.withExternalBotOp(botId, RESTORE_OP, async () => {
+    let now = containerManager.getBot(botId) ?? instance;
+    let above = 0;
+    let readAgain: ReadAgain | null = null;
+    if (now.fleetDb?.replacedBy) {
+      // Imported here: fleetSwitch imports this module.
+      const met = await (await import('./fleetSwitch')).replacedRestore(botId, file);
+      if (met && 'refuse' in met) return { success: false, error: met.left ? `${met.refuse}. ${met.left}` : `${met.refuse} (nothing was changed)`, steps };
+      if (met && choices.replaced !== scrubbed(botId, met.ask)) {
+        const why = `${now.fleetDb.replacedBy.machine} is recorded here as the main that replaced this database`;
+        return {
+          success: false, error: met.left ? `The dump ${file} was not restored: ${why}. ${met.left}` : `The dump ${file} was not restored, and nothing was changed: ${why}`, steps,
+          confirm: { kind: 'replaced', text: met.ask, ...(met.left ? { cancelled: `Cancelled: nothing was restored. ${met.left}` } : {}) },
+        };
+      }
+      if (met) above = met.above;
+      if (met?.unlisted) readAgain = async () => (await import('./fleetSwitch')).replacedRestore(botId, file);
+      now = containerManager.getBot(botId) ?? now;
+    }
     // Imported here: setAside imports this module.
     const setAside = await import('./setAside');
-    let now = instance;
     if (choices.setAside || setAside.asideOpen(instance)) {
       if (busy.has(botId)) return { success: false, error: 'A backup operation is already in progress', steps };
       busy.add(botId);
@@ -3088,12 +3106,15 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
       if (!fresh) return { success: false, error: 'The bot is no longer on record, so nothing was restored', steps };
       now = fresh;
     }
-    const result = await restoreLocked(now, now.fleetDb ?? fleetDb, file, dumpPath, url, floorRead, metaRead.meta, steps, null, choices, setAside.asideOpen(now) ? setAside.asideText(now) : null);
+    const result = await restoreLocked(now, now.fleetDb ?? fleetDb, file, dumpPath, url, floorRead, metaRead.meta, steps, null, choices, setAside.asideOpen(now) ? setAside.asideText(now) : null, above, readAgain);
     // The notice loses its aside mark just before the drop, so it still stands only when nothing was restored.
     const after = containerManager.getBot(botId);
     return after && !result.success && setAside.asideOpen(after) ? { ...result, error: `${result.error}. ${setAside.asideText(after)}` } : result;
   });
 }
+
+/** The other databases of a replaced main, read once the restore runs this one: it did not start for the question. */
+type ReadAgain = () => Promise<{ refuse: string } | { above: number } | null>;
 
 async function restoreLocked(
   instance: InstanceConfig,
@@ -3106,7 +3127,9 @@ async function restoreLocked(
   steps: RestoreSteps,
   lane: string | null = null,
   choices: RestoreChoices = {},
-  aside: string | null = null
+  aside: string | null = null,
+  above = 0,
+  readAgain: ReadAgain | null = null
 ): Promise<RestoreResult> {
   const botId = instance.id;
   // With a volume just set aside, the caller adds that to the answer instead.
@@ -3147,6 +3170,9 @@ async function restoreLocked(
   const layersHeld = noneHeld();
   // The notice that stood before this lane, put back by an exit before the drop whose lift ended lifted.
   const priorNotice = containerManager.getBot(botId)?.fleetRestoreError ?? null;
+  // The replacement the operator's yes named: the restored database goes above it, and a clean end clears its record.
+  const replaced = isLane ? null : instance.fleetDb?.replacedBy ?? null;
+  const stillReplaced = replaced ? `. ${replaced.machine} stays recorded as the main that replaced this database, and Running stays refused, until a restore ends without a notice or you dismiss the notice and press Keep this machine as the main` : '';
   const priorUnsaved = unsavedRestoreErrors.get(botId) ?? null;
   // A standing notice that leaves the data in doubt is a restore that did not finish; the restore record's upsert
   // below is the second way to learn of one, read only when no notice stood. Its dump, not this lane's, holds the
@@ -3293,10 +3319,16 @@ async function restoreLocked(
       const started = await asResult(isLane ? containerManager.startFleetDbSidecar(botId, { handedOver: true }) : containerManager.startFleetDbSidecar(botId));
       if (!started.success) {
         release();
-        return await cannotStart(`Could not start the database for the restore: ${started.error}`);
+        const answer = await cannotStart(`Could not start the database for the restore: ${started.error}`);
+        // Not stopped here: a start that only takes long, such as one after a power cut, would begin anew each time.
+        if (await isContainerRunning(fleetDb.containerName)) answer.error = `${answer.error}. Its container still runs, so it may still come up: restore again in a few minutes`;
+        return answer;
       }
       sidecarStartedAlone = true;
     }
+    const met = await readAgain?.();
+    if (met && 'refuse' in met) return await refuseBeforeFence(`The dump ${file} was not restored`, met.refuse);
+    if (met) above = Math.max(above, met.above);
 
     // 1. The bot is in maintenance, read under this lane's op lock, so no state change runs until the restore ends.
     const proof = await maintenance.requireMaintenance(botId, 'database');
@@ -3506,7 +3538,8 @@ async function restoreLocked(
     const receiveUndo = shape === 'none' && pushBroken?.safetyDump === file;
     let floor: number | null = receiveUndo ? null : floorRead.claim;
     // The row in the database is the pushing machine's: the generation from before the push is written back, and the restore record keeps the pushed one, so Run the main here again and a moved- dump go above both.
-    const beforePush = !isLane && restoreKindOf(file) === 'ordinary' ? pushBroken?.generation ?? null : null;
+    // Under a recorded replacement this machine is to be the main again, so it goes above both and above that one.
+    const beforePush = !isLane && !replaced && restoreKindOf(file) === 'ordinary' ? pushBroken?.generation ?? null : null;
     const rowBeforePush: GenRow | null = !isLane && pushBroken?.generation ? { generation: pushBroken.generation, machine: machineNameOf(instance), since: null } : null;
     let liveGen = rowBeforePush;
     let ownCopies: JoinAddress[] = [];
@@ -3573,7 +3606,8 @@ async function restoreLocked(
     if (keptFloor === undefined) {
       return await refuse("The database's generation could not be kept before the drop, so the restore was refused", scrubbed(botId, kept.ok ? `it answered '${kept.stdout.trim().split('\n').pop()}'` : lastLine(kept.stderr)));
     }
-    const genBefore = beforePush === null ? generationBefore(liveGen, keptFloor) : rowBeforePush;
+    const genHere = beforePush === null ? generationBefore(liveGen, keptFloor) : rowBeforePush;
+    const genBefore = replaced ? generationBefore(genHere, { generation: Math.max(replaced.generation, above), machine: replaced.machine, since: replaced.since }) : genHere;
     const recordBefore = parseRestoreStateBefore(kept.stdout);
     recordToPutBack = { before: recordBefore };
     if (!standing && recordBefore?.pending && unclearedRecords.get(botId) !== recordBefore.file) earlierRestore = { file: recordBefore.file, asWas: undefined };
@@ -3836,10 +3870,10 @@ async function restoreLocked(
         // A8, A12: the next press asks only once the notice that gates it is in the registry.
         pushCleared = saved && await clearPushBrokenMark(botId);
       } else {
-        keepNotice(botId, file, `Restore of ${file} ran, but ${countsText}. The bot's login stays blocked, so the bot writes nothing${stoppedClause}. Running is refused until you restore a dump again (${doubtBack}) or dismiss this notice to keep the restored data`, true, { asWas: asWas(), ...pushUndone });
+        keepNotice(botId, file, `Restore of ${file} ran, but ${countsText}. The bot's login stays blocked, so the bot writes nothing${stoppedClause}. Running is refused until you restore a dump again (${doubtBack}) or dismiss this notice to keep the restored data${stillReplaced}`, true, { asWas: asWas(), ...pushUndone });
       }
     } else if (doubtful) {
-      keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} ran (${countsText})`, lift, layersHeld, fleetDb.volume, true, false, doubtBack, laneFile), true, { asWas: asWas(), ...pushUndone });
+      keepNotice(botId, file, `${restoreLiftNotice(`Restore of ${file} ran (${countsText})`, lift, layersHeld, fleetDb.volume, true, false, doubtBack, laneFile)}${stillReplaced}`, true, { asWas: asWas(), ...pushUndone });
     } else if (lift === 'lifted') {
       unsavedRestoreErrors.delete(botId);
       let cleared = true;
@@ -3863,9 +3897,17 @@ async function restoreLocked(
         }
         const left = await endPushBroken(botId, beforePush === null ? undefined : genWrite.generation);
         if (left && !isLane) pushWarning = `; the push that did not finish stays recorded (${left}), so Running stays refused: restore ${file} again`;
-      }
+        else if (replaced) {
+          try {
+            containerManager.updateInstanceFleetDbSwitch(botId, { replacedBy: null });
+            steps.replacedEnded = replaced.machine;
+          } catch (err) {
+            pushWarning = `; ${replaced.machine} stays recorded as the main that replaced this database (${err instanceof Error ? err.message : String(err)}), so Running stays refused: press Keep this machine as the main`;
+          }
+        }
+      } else noticeWarning += stillReplaced;
     } else {
-      keepNotice(botId, file, restoreLiftNotice(`Restore of ${file} ran`, lift, layersHeld, fleetDb.volume, true, false, undefined, laneFile), lift === 'gone', lift === 'gone' ? { asWas: asWas() } : pushUndone);
+      keepNotice(botId, file, `${restoreLiftNotice(`Restore of ${file} ran`, lift, layersHeld, fleetDb.volume, true, false, undefined, laneFile)}${stillReplaced}`, lift === 'gone', lift === 'gone' ? { asWas: asWas() } : pushUndone);
     }
 
     if (doubtful) {
@@ -3874,14 +3916,14 @@ async function restoreLocked(
         const self = steps.botState === 'off' ? 'The bot stays off' : 'The bot stays in maintenance';
         if (isLane && !pushCleared) return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running stays refused while the hand-over is recorded. ${stillBroken}${handStart}`, steps, saysAgain: true };
         if (isLane) return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running and Run the main here again are refused while the notice on the Database screen stands: dismiss it to keep the restored data (${doubtBack}), then press Run the main here again, which ends the hand-over without restoring again. To restore ${file} again or another dump instead, do the same, then restore with the bot in Maintenance or Off${handStart}`, steps };
-        return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running is refused while the notice on the Database screen stands: restore a dump again (${doubtBack}), or dismiss the notice to keep the restored data${handStart}`, steps };
+        return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running is refused while the notice on the Database screen stands: restore a dump again (${doubtBack}), or dismiss the notice to keep the restored data${stillReplaced}${handStart}`, steps };
       }
       const keep = isLane ? `${againText} (${doubtBack})` : `restore a dump again (${doubtBack}), or dismiss the notice on the Database screen to keep the restored data`;
       const way = lift === 'stripped' ? `Restart the instance, then ${keep}`
         : lift === 'held' ? `Once the fence is lifted, ${keep}`
         : lift === 'gone' ? (isLane ? `Press Run the main here again, which restores ${file} again` : 'With the bot in Maintenance or Off, restore a dump again')
         : isLane ? `Press Run the main here again, which restores ${file} again (${doubtBack})` : `Restore a dump again (${doubtBack})`;
-      return { success: false, error: `${lift === 'gone' ? 'The restore ran' : 'Restored'}, but ${countsText}, and ${restoreLiftClause(lift, layersHeld, fleetDb.volume, true, retryLift)} (see manager logs). ${way}${handStart}`, steps, ...saysAgain };
+      return { success: false, error: `${lift === 'gone' ? 'The restore ran' : 'Restored'}, but ${countsText}, and ${restoreLiftClause(lift, layersHeld, fleetDb.volume, true, retryLift)} (see manager logs). ${way}${stillReplaced}${handStart}`, steps, ...saysAgain };
     }
 
     // 12. Start the other instances stopped in step 3; the bot itself keeps its state.
@@ -3897,7 +3939,7 @@ async function restoreLocked(
     }
     const startWarning = unstarted.length > 0 ? `; these instances were stopped and could not be restarted: ${unstarted.join(', ')} (start them by hand)` : '';
 
-    if (lift !== 'lifted') return { success: false, error: `${lift === 'gone' ? 'The restore ran' : 'Restored'}, but ${restoreLiftClause(lift, layersHeld, fleetDb.volume, true, retryLift)} (see manager logs)${startWarning}`, steps, ...liftSaysAgain(lift) };
+    if (lift !== 'lifted') return { success: false, error: `${lift === 'gone' ? 'The restore ran' : 'Restored'}, but ${restoreLiftClause(lift, layersHeld, fleetDb.volume, true, retryLift)} (see manager logs)${startWarning}${stillReplaced}`, steps, ...liftSaysAgain(lift) };
     const warning = `${earlierRestore ? `; ${doubtBack}` : ''}${noticeWarning}${pushWarning}${startWarning}`;
     return { success: true, ...(warning ? { warning: warning.slice(2) } : {}), steps };
   } finally {
@@ -3913,8 +3955,8 @@ async function restoreLocked(
 /**
  * O9's write after the restore, in the session exempt from the fence: a raise above both the generation the database
  * had before the drop and the restored row, with this machine's name. An ordinary backup owes no switch notice, which
- * is recorded before the raise; a backup made for a move also cuts the address rows to this machine's own. With
- * replication, every kind writes this machine's own address row with cert, read before the fence (Q2, P1).
+ * is recorded before the raise, except where another database had replaced this one: the main moves back then. A backup
+ * made for a move also cuts the address rows to this machine's own. With replication, every kind writes this machine's own address row with cert, read before the fence (Q2, P1).
  * `beforePush` is the generation this database had before a push that did not finish: a dump at or below it is written at that
  * generation and not one above, because the machine that kept the main can hold the very next one.
  */
@@ -3933,10 +3975,12 @@ async function writeRestoredGeneration(instance: InstanceConfig, fleetDb: Restor
   const own = `${repl && cert ? addressTableSql(repl.publicHost, repl.hostPort, cert, machine) : ''}${orderId ? restoreOrderSql({ user: fleetDb.user, orderId, message: instance.maintenance?.message ?? '' }) : ''}`;
   let sql: string;
   if (kind === 'ordinary') {
-    try {
-      containerManager.updateInstanceFleetDbSwitch(instance.id, { switchNotice: { generation: target.generation, machine, since: null, state: 'not-owed' } });
-    } catch (err) {
-      console.error(`[Switch] ${instance.displayName}: the manager could not record that this restore owes no switch notice (${err instanceof Error ? err.message : String(err)}); the bot may post one for generation ${target.generation}`);
+    if (!instance.fleetDb?.replacedBy) {
+      try {
+        containerManager.updateInstanceFleetDbSwitch(instance.id, { switchNotice: { generation: target.generation, machine, since: null, state: 'not-owed' } });
+      } catch (err) {
+        console.error(`[Switch] ${instance.displayName}: the manager could not record that this restore owes no switch notice (${err instanceof Error ? err.message : String(err)}); the bot may post one for generation ${target.generation}`);
+      }
     }
     sql = raiseSql(machine, target.generation, own);
   } else {

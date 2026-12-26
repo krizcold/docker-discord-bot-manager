@@ -29,9 +29,9 @@ import * as containerManager from '../../src/docker/containerManager';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { push } from '../../src/instance/fleetMove';
 import { metaTransactionSql } from '../../src/instance/fleetBackup';
-import { ensureGenerationSql, GENERATION_SCHEMA_SQL, raiseSql, SAVE_ORDER_DDL } from '../../src/instance/switchSql';
+import { ensureGenerationSql, GENERATION_SCHEMA_SQL, raiseSql, SAVE_ORDER_DDL, switchStateRefusal } from '../../src/instance/switchSql';
 import { cancelHandOver, PUSH_STEPS, rejoinComposed, resetSwitchState, switchTick, switchView } from '../../src/instance/fleetSwitch';
-import { COPY_PEM, fake, fakeJoin, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
+import { COPY_PEM, fake, fakeJoin, freshDb, h, mainFixture, resetHarness, stored, writeRegistry, RUNNING } from './switch-harness';
 
 const FILE = 'pre-push-2026-10-28T12-00-00-000Z.dump';
 const JOIN = fakeJoin({ host: 'srv.example', port: 5440, machine: 'srv', db: 'app', repl: { user: 'smdb_join', password: 'joinpw' }, app: { user: 'app', password: 'apppw' } });
@@ -48,6 +48,7 @@ const ASK_UNREAD = (why: string, login = '') => `The push to srv did not finish 
 const LOGIN = " This machine's login smdb_copy_a stands on srv's database until it is removed on the Database screen there.";
 const DONE_BELOW = `The push is cancelled. To push again with the same code, leave Receive on there and press Push the main. Otherwise first press Stop receiving on srv; then choose Running on the State screen to start the bot here. srv's database answered with generation 3, below the 4 this push writes. The push changed none of the bot's data in this database.${LOGIN}`;
 const DONE_UNREAD = (why: string, login = '') => `The push is cancelled. If srv's manager does not show the database as received, first press Stop receiving on srv; then choose Running on the State screen to start the bot here. The manager can't confirm whether srv took over as the main: it could not read srv's database (${why}). The push changed none of the bot's data in this database.${login}`;
+const PUSHED = "A move is recorded: a push to srv. If srv is lost for good, press Cancel the move, which makes this machine the main again.";
 const NO_CODE = 'the record of the push holds no join code of that machine that this manager can read';
 
 beforeEach(() => {
@@ -131,6 +132,240 @@ describe('NM45: Cancel of a push reads the receiver first', () => {
 });
 
 const ASK_UNPROVEN = `The push to srv did not finish here. srv's database answers with generation 4, and this push writes 4, but it holds no record that this push finished there. A restore on srv or another push into it leaves it so, also after this push finished, so the manager can't confirm whether srv holds this machine's data. Cancel only if the bot will not run on srv: otherwise two machines would each run the bot as the main.${LOGIN} Cancelling keeps this machine's database as the main. Cancel the push?`;
+
+describe('NM149: Cancel of a push that finished', () => {
+  const HERE = `If the bot is to run here again all the same, stop the bot on srv (S Stop on its bot screen there stops its database too), then press Cancel the move again: once the manager cannot read that database, it asks.${LOGIN}`;
+  const LOST_ON = "Cancel only if srv is lost for good. What the bot saved on srv since the push is not in this machine's database, and it is lost if this machine goes on. If srv comes back, two machines may run the bot, and srv's manager may not find this database: choose Off for the bot there then.";
+  const AFTER = "Cancelling makes this machine the main again, with a generation above the 4 the push gave srv; the bot's state here does not change until you choose Running. Cancel the push?";
+  const SINCE = " Another machine can have taken over from srv since, with a higher generation. If one did, answer no and decommission this database and add a live copy with that machine's join code: a Cancel here makes a second main beside it, without what the bot saved there.";
+  const ASK = (found: string, login = LOGIN, others = '', after = AFTER) => `The push to srv finished, so srv became the main, and ${found}.${others}${SINCE} ${LOST_ON}${login} ${after}`;
+  const UNREAD = "the manager could not read srv's database now (connection refused)";
+  const DONE = (g: number, fenced = '') => `The push is cancelled: this machine is the main again, and its database holds generation ${g}, above the 4 the push gave srv. The bot's state here did not change; choose Running on the State screen, then press Start on the bot screen if the bot is still stopped.${fenced} What the bot saved on srv since the push is not here. If srv comes back, choose Off for the bot in its manager: until then two machines may run the bot.${LOGIN}`;
+  const gen = () => fake.dbs['a-pg'].generation?.generation;
+  const record = () => stored('a').fleetDb.handover;
+  const kept = () => { expect(record()).toMatchObject({ mode: 'push', phase: 'done' }); expect(gen()).toBe(3); expect(h.events).not.toContain('raise'); };
+  beforeEach(() => {
+    resetSwitchState();
+    withMark({ phase: 'done', rejoinOwed: true, rejoinTriedAt: 1 });
+    h.app = false;
+    h.sidecar['a-pg'] = false;
+  });
+
+  it.each([[false, ''], [true, 'unread'], [true, 'below']])('the receiver answers as the main with the push: refused, confirm %s %s, and nothing is started or changed', async (confirm, read) => {
+    h.peer = answers('writable', 4);
+    expect(await cancelHandOver('a', confirm, read)).toEqual({ success: false, status: 409, text: `srv is the main: its database answers as a main with generation 4 (since 2026-12-01 10:05 UTC) and holds the record of this push, so the push was not cancelled. To follow it, stop the bot here if it runs, then press Rejoin as a copy: it dumps this database, then replaces it with a copy of srv's. ${HERE}` });
+    expect(h.events).toEqual(['mint:srv.example:smdb_join', `probe:srv.example:${ID}`]);
+    kept();
+  });
+  it.each([
+    ['a main above it without the push (a restore there)', answers('writable', 6, false, false), 'srv\'s database answers as a main with generation 6, not below the 4 the push gave it'],
+    ['a main whose record of the push does not read', answers('writable', 4, false, null), 'srv\'s database answers as a main with generation 4, not below the 4 the push gave it'],
+    ['one that another push goes into', answers('writable', 5, true), "srv's database answers as a main with generation 5, not below the 4 the push gave it, and it is receiving a push, or holds one that did not finish"],
+    ['a live copy of another database', answers('in-recovery', 5), "srv's database answers as a live copy of another database with generation 5, not below the 4 the push gave it"],
+    ['one under a write fence', () => ({ kind: 'fenced', systemId: '9009', reason: 'pg_hba rejects' }) as any, "srv's database runs there under a write fence (a restore or another step on srv sets one)"],
+  ])('the receiver is not lost, it answers as %s: refused, also after a yes, and a copy names how to follow its main', async (_n, peer, found) => {
+    h.peer = peer;
+    const follow = found.includes('as a live copy') ? "To follow the main that srv follows, decommission this database and add a live copy with that main's join code. " : '';
+    for (const args of [[false, ''], [true, 'unread'], [true, 'below']] as Array<[boolean, string]>) {
+      expect(await cancelHandOver('a', ...args)).toEqual({ success: false, status: 409, text: `The push to srv finished, and ${found}, so the push was not cancelled. ${follow}${HERE}` });
+    }
+    kept();
+  });
+
+  it('the receiver does not answer: the question says what is lost, and changes nothing; the stopped database runs only for the read', async () => {
+    expect(await cancelHandOver('a')).toEqual({ success: false, needsConfirm: true, status: 409, confirmRead: 'unread', text: ASK(UNREAD) });
+    expect(h.events.filter(e => e.startsWith('db-'))).toEqual(['db-start:override', 'db-stop']);
+    expect(h.sidecar['a-pg']).toBe(false);
+    kept();
+  });
+
+  describe('the other databases this one knows, when the receiver itself does not refuse', () => {
+    const at = (kind: 'writable' | 'in-recovery', generation: number, receiveMark: boolean | null = false) => ({ kind, systemId: '7001', timeline: 2, gen: { generation, machine: 'copy.example', since: null }, receiveMark }) as any;
+    const SILENT = { kind: 'unreachable', reason: 'connection refused' } as any;
+    const BELOW = answers('writable', 1)();
+    let copy: any;
+    let srv: any;
+    beforeEach(() => {
+      const d = fake.dbs['a-pg'];
+      d.addresses = [{ host: 'copy.example', port: 5434, slot: 'fleet_standby_cccccccccccccccccccccccccccccccc', machine: 'copy.example', cert: COPY_PEM }];
+      // A stopped database answers no list.
+      d.beforeAnswer = () => { d.fail = h.sidecar['a-pg'] === false ? { 'own-peers': 'Error response from daemon: container a-pg is not running', 'copies-read': 'Error response from daemon: container a-pg is not running' } : {}; };
+      copy = SILENT;
+      srv = SILENT;
+      h.peer = (host: string) => (host === 'srv.example' ? srv : copy);
+    });
+    const RECEIVERS: Array<[string, () => void, string, string]> = [
+      ['the receiver silent', () => { srv = SILENT; }, 'unread', UNREAD],
+      ['the receiver below the push', () => { srv = BELOW; }, 'below', "srv's database answers with generation 1 now, below the 4 the push gave it, so it is no longer the database the push left there"],
+    ];
+    const cases = <T,>(rows: T[]) => RECEIVERS.flatMap(([name, set, read, found]) => rows.map(row => ({ name, set, read, found, row })));
+
+    it.each(cases([4, 7]))('$name, and a copy of this machine took over at $row: refused by name, also after a yes, nothing raised, the database stopped again', async ({ set, read, row }) => {
+      set();
+      for (const args of [[false, ''], [true, read]] as Array<[boolean, string]>) {
+        copy = at('writable', row);
+        h.events.length = 0;
+        expect(await cancelHandOver('a', ...args)).toEqual({ success: false, status: 409, text: `copy.example (copy.example:5434) accepts writes now with generation ${row}, not below the 4 the push gave srv, so the push was not cancelled. To follow it, decommission this database and add a live copy with copy.example's join code. If the bot is to go on here all the same, stop the bot on copy.example (S Stop on its bot screen there stops its database too), then press Cancel the move again.` });
+        expect(h.events.filter(e => e.startsWith('db-'))).toEqual(['db-start:override', 'db-stop']);
+        kept();
+      }
+    });
+    it.each(cases([
+      { peer: at('in-recovery', 7), says: ' copy.example (copy.example:5434) is a live copy with generation 7, above the 4 the push gave srv, so another database can be the main.', above: 7 },
+      { peer: at('writable', 3), says: ' copy.example (copy.example:5434) accepts writes with generation 3, below 4.', above: 4 },
+      { peer: at('writable', 6, true), says: ' copy.example (copy.example:5434) accepts writes with generation 6, but it is receiving a push, or holds one that did not finish.', above: 6 },
+      { peer: SILENT, says: ' The manager could not check everything: copy.example did not answer. What it could not read can hold a higher generation.', above: 4 },
+    ]))('$name, and the copy answers: $row.says The question says so, and the yes goes above every generation read', async ({ set, read, found, row }) => {
+      set();
+      copy = row.peer;
+      const q = await cancelHandOver('a');
+      expect(q).toEqual({ success: false, needsConfirm: true, status: 409, confirmRead: `${read}${row.says}`, text: ASK(found, LOGIN, row.says, row.above > 4 ? AFTER.replace('the 4 the push gave srv', `${row.above}, the highest the manager read`) : AFTER) });
+      expect(h.sidecar['a-pg']).toBe(false);
+      kept();
+      expect((await cancelHandOver('a', true, q.confirmRead)).text).toBe(DONE(row.above + 1));
+      expect(gen()).toBe(row.above + 1);
+      expect(record()).toBeUndefined();
+    });
+    it('a copy that changed between the question and the yes: a main is refused, another answer asks again', async () => {
+      const q = await cancelHandOver('a');
+      copy = at('writable', 5);
+      expect((await cancelHandOver('a', true, q.confirmRead)).text).toMatch(/^copy\.example \(copy\.example:5434\) accepts writes now with generation 5, /);
+      copy = at('in-recovery', 5);
+      expect(await cancelHandOver('a', true, q.confirmRead)).toMatchObject({ success: false, needsConfirm: true });
+      kept();
+    });
+    it('a receiver that this database also lists as a copy is read once', async () => {
+      fake.dbs['a-pg'].addresses[0].host = 'srv.example';
+      fake.dbs['a-pg'].addresses[0].port = 5440;
+      expect((await cancelHandOver('a')).text).toBe(ASK(UNREAD));
+      expect(h.events.filter(e => e.startsWith('probe:'))).toEqual([`probe:srv.example:${ID}`]);
+    });
+  });
+  it('the yes: the stopped database is started and stays up, raised above the push, the record goes, and the login and the state stay', async () => {
+    const before = stored('a').maintenance;
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: true, text: DONE(5) });
+    expect(gen()).toBe(5);
+    expect(record()).toBeUndefined();
+    expect(stored('a').maintenance).toEqual(before);
+    expect(h.sidecar['a-pg']).toBe(true);
+    for (const e of ['db-stop', 'open', 'block', 'reseed']) expect(h.events).not.toContain(e);
+    expect(h.events.filter(e => e.startsWith('order:'))).toEqual([]);
+    expect(switchStateRefusal(containerManager.getBot('a')!, 'running')).toBeNull();
+  });
+  it('after it: no rebuild is tried when the receiver is back, and the owner gets the switch notice of the new generation', async () => {
+    expect((await cancelHandOver('a', true, 'unread')).success).toBe(true);
+    h.peer = answers('writable', 4);
+    h.app = true;
+    writeRegistry({ a: { ...stored('a'), maintenance: { ...RUNNING } } });
+    await switchTick(Date.now() + 60 * 60_000);
+    expect(h.reseedCalls).toEqual([]);
+    expect(h.hookCalls).toEqual([{ action: 'switch-notice', body: expect.objectContaining({ generation: 5 }) }]);
+    expect(lines()).toEqual([expect.stringMatching(/^The owner was sent a switch notice for generation 5 /)]);
+  });
+  const lines = () => switchView(containerManager.getBot('a')!).lines;
+  it('a database already above the push goes above itself', async () => {
+    fake.dbs['a-pg'].generation!.generation = 7;
+    expect((await cancelHandOver('a', true, 'unread')).text).toBe(DONE(8));
+  });
+  it.each([[false, ''], [true, ', and it is receiving a push, or holds one that did not finish']])('a receiver below the push holds another database now: the question says so (receive mark %s)', async (mark, tail) => {
+    h.peer = answers('writable', 1, mark);
+    expect(await cancelHandOver('a')).toEqual({ success: false, needsConfirm: true, status: 409, confirmRead: 'below', text: ASK(`srv's database answers with generation 1 now, below the 4 the push gave it${tail}, so it is no longer the database the push left there`) });
+    expect((await cancelHandOver('a', true, 'below')).text).toBe(DONE(5));
+  });
+  it.each([
+    ['a record without a code', { code: undefined }, NO_CODE],
+    ['a record whose code lost its key', { code: '' }, NO_CODE],
+  ])('%s: the question says why it was not read, and the yes goes on', async (_n, over, why) => {
+    withMark({ phase: 'done', ...over });
+    h.peer = answers('writable', 4);
+    expect((await cancelHandOver('a')).text).toBe(ASK(`the manager could not read srv's database now (${why})`, ''));
+    expect((await cancelHandOver('a', true, 'unread')).success).toBe(true);
+    expect(gen()).toBe(5);
+  });
+  it.each([
+    ['unread, then below', 'unread', answers('writable', 1), 'below'],
+    ['below, then unread', 'below', () => ({ kind: 'unreachable', reason: 'timeout' }) as any, 'unread'],
+    ['a yes that names nothing', '', () => ({ kind: 'unreachable', reason: 'timeout' }) as any, 'unread'],
+  ])('the yes is bound to what was read: %s asks again', async (_n, read, peer, want) => {
+    h.peer = peer;
+    expect(await cancelHandOver('a', true, read)).toMatchObject({ success: false, needsConfirm: true, confirmRead: want });
+    kept();
+  });
+
+  it.each([
+    ['the raise did not run', { raise: 3 }, "This database's generation could not be raised to 5 (ERROR:  permission denied), so the push was not cancelled and nothing was changed"],
+    ['the raise gave no answer', { raise: 2 }, "The manager can't confirm whether this database's generation was raised to 5 (ERROR:  permission denied), so the push to srv stays recorded and the bot does not start here. Press Cancel the move again: it reads srv and asks again."],
+  ])('%s: the record stands, and the database it started is stopped again', async (_n, failCodes, text) => {
+    Object.assign(fake.dbs['a-pg'], { fail: { raise: 'ERROR:  permission denied' }, failCodes });
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: false, status: 409, text });
+    expect(record()).toMatchObject({ phase: 'done' });
+    expect(h.events.filter(e => e.startsWith('db-'))).toEqual(['db-start:override', 'db-stop']);
+  });
+  it('the generation, or the fence, does not read: refused, nothing raised', async () => {
+    fake.dbs['a-pg'].fail['gen-read'] = 'FATAL:  starting up';
+    expect((await cancelHandOver('a', true, 'unread')).text).toBe("This database's generation could not be read (FATAL:  starting up), so the push was not cancelled and nothing was changed");
+    fake.dbs['a-pg'].fail = {};
+    h.fence = { ok: false, cls: 'other', error: 'timeout' };
+    expect((await cancelHandOver('a', true, 'unread')).text).toBe("The manager could not read whether the bot's database is READ-ONLY (timeout), so the push was not cancelled and nothing was changed");
+    kept();
+  });
+  it('cut after the raise (the record could not be saved): the push stays recorded and nothing rebuilds this database; the next press finishes', async () => {
+    h.failSwitchWrite = 'disk full';
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: false, status: 500, text: 'This database holds generation 5 now, but the manager could not record that the push is cancelled (disk full), so the push to srv stays recorded and the bot does not start here. Press Cancel the move again to finish recording it.' });
+    h.failSwitchWrite = null;
+    expect(record()).toMatchObject({ phase: 'done' });
+    expect(switchStateRefusal(containerManager.getBot('a')!, 'running')).toContain('handed its main database to srv');
+    h.sidecar['a-pg'] = true;
+    h.peer = answers('writable', 4);
+    await switchTick(Date.now() + 60 * 60_000);
+    expect(h.reseedCalls).toEqual([]);
+    h.peer = () => ({ kind: 'unreachable', reason: 'connection refused' });
+    expect((await cancelHandOver('a', true, 'unread')).text).toBe(DONE(6));
+    expect(record()).toBeUndefined();
+  });
+  it('a write fence that a rebuild left on: the raise passes it, and the reply names it and what lifts it', async () => {
+    h.fence = { ok: true, on: true, owner: 'reseed:1764600000000', persisted: true };
+    fake.dbs['a-pg'].readOnly = true;
+    const r = await cancelHandOver('a', true, 'unread');
+    expect(r.success).toBe(true);
+    expect(r.text).toContain(' This database is READ-ONLY under a write fence of a re-seed (started 2025-12-01 14:40 UTC), so Running is refused until that is lifted. To keep its data as it is, lift it by hand from inside the database container');
+    expect(r.text).toContain("a restore of a dump with the bot in Maintenance or Off also lifts the fence when it ends, but replaces the data with the dump's. What the bot saved on srv");
+    expect(gen()).toBe(5);
+    expect(record()).toBeUndefined();
+  });
+  it('a write fence of no known step: the restore is named', async () => {
+    h.fence = { ok: true, on: true, owner: null, persisted: true };
+    expect((await cancelHandOver('a', true, 'unread')).text).toBe(DONE(5, " This database is READ-ONLY, and this manager cannot tell which step left it so, so Running is refused until that is lifted. A restore of a dump with the bot in Maintenance or Off lifts it, and replaces the data with the dump's."));
+  });
+
+  it('the database does not start: refused, the record stands', async () => {
+    h.dbStart = { success: false, error: 'port 5432 is in use' };
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: false, status: 409, text: "This machine's database is stopped and did not start (port 5432 is in use), so the push was not cancelled and nothing was changed" });
+    kept();
+  });
+  it.each([
+    ['a replacement', { replacedBy: { machine: 'b.example', host: 'b.example', port: 5450, generation: 5, own: 3, since: null, at: 'x', cert: COPY_PEM } }, 'the main that replaced this database'],
+    ['a second main', { mainConflict: { machine: 'b.example', host: 'b.example', port: 5450, generation: 3, at: 'x', cert: COPY_PEM } }, 'a second main'],
+  ])('beside %s: refused before anything is read, and Keep is named', async (_n, db, as) => {
+    writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), ...db, handover: { ...MARK, phase: 'done' } } }) });
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: false, status: 409, text: `b.example is recorded here as ${as}, so the push was not cancelled and nothing was changed. Press Keep this machine as the main first, which says what it finds of b.example and asks; then press Cancel the move again. To follow a main that runs, press Rejoin as a copy.` });
+    expect(h.events).toEqual([]);
+    kept();
+  });
+  it('an unfinished removal of this database: refused, nothing is started', async () => {
+    writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), retiringAt: '2026-12-01T11:00:00Z', handover: { ...MARK, phase: 'done' } } }) });
+    expect((await cancelHandOver('a', true, 'unread')).text).toMatch(/^The fleet database of this instance was being removed .*; nothing was changed$/);
+    expect(h.events).toEqual([]);
+  });
+  it.each([
+    ['another push', { at: '2026-12-02T10:00:00.000Z' }, {}],
+    ['a replacement', {}, { replacedBy: { machine: 'b', host: 'b.example', port: 1, generation: 9, own: 3, since: null, at: 'x', cert: COPY_PEM } }],
+  ])('%s recorded while the receiver was read: nothing is raised', async (_n, over, db) => {
+    h.peer = () => { writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), ...db, handover: { ...MARK, phase: 'done', ...over } } }) }); return { kind: 'unreachable', reason: 'x' } as any; };
+    expect((await cancelHandOver('a', true, 'unread')).text).toBe('The record of the push to srv changed while the manager read that machine, so the push was not cancelled; press Cancel the move again.');
+    kept();
+  });
+});
 
 describe('NM45 fix round 1: the generation without the push', () => {
   const restored = answers('writable', 4, false, false);
@@ -321,7 +556,7 @@ describe('NM85: the switch check tries the rebuild of a finished push again', ()
     warn.mockRestore();
     const text = 'Rejoining srv as a copy did not start: the disk is full. The manager tries again in 30 minutes, or press Rejoin as a copy.';
     expect(mark()).toMatchObject({ phase: 'done', pushId: ID, rejoinError: text, rejoinTriedAt: T0 + 31 * MIN });
-    expect(lines()).toEqual(['A move is recorded: a push to srv.', text]);
+    expect(lines()).toEqual([PUSHED, text]);
     expect(warned).toEqual([`[Switch] A: ${text}`]);
     resetSwitchState();
     await switchTick(T0 + 60 * MIN);
@@ -395,18 +630,18 @@ describe('NM85: the switch check tries the rebuild of a finished push again', ()
     const text = "The manager can't rebuild this machine as a copy of srv by itself: the join code recorded with the push is missing or no longer decrypts. Copy srv's join code and paste it into Rejoin as a copy.";
     expect(h.events).toEqual([]);
     expect(warned).toEqual([`[Switch] A: ${text}`]);
-    expect(lines()).toEqual(['A move is recorded: a push to srv.', text]);
+    expect(lines()).toEqual([PUSHED, text]);
     failed({ rejoinError: text });
     await switchTick(T0 + 120 * MIN);
     expect(h.reseedCalls).toHaveLength(1);
   });
   it('a rebuild that was owed and never tried is refused: the reason takes the place of the line that it has not started', async () => {
     withMark({ phase: 'done', rejoinOwed: true, rejoinTriedAt: T0 });
-    expect(lines()).toEqual(['A move is recorded: a push to srv.', 'The rebuild of this machine as a copy of srv has not started. The manager tries it once 30 minutes have passed since the push finished, or press Rejoin as a copy.']);
+    expect(lines()).toEqual([PUSHED, 'The rebuild of this machine as a copy of srv has not started. The manager tries it once 30 minutes have passed since the push finished, or press Rejoin as a copy.']);
     h.reseed = { success: false, error: 'the disk is full' };
     await switchTick(T0 + 30 * MIN);
     expect(h.reseedCalls).toHaveLength(1);
-    expect(lines()).toEqual(['A move is recorded: a push to srv.', 'Rejoining srv as a copy did not start: the disk is full. The manager tries again in 30 minutes, or press Rejoin as a copy.']);
+    expect(lines()).toEqual([PUSHED, 'Rejoining srv as a copy did not start: the disk is full. The manager tries again in 30 minutes, or press Rejoin as a copy.']);
   });
   it('a cancelled push: nothing is read or rebuilt', async () => {
     withMark({ rejoinError: OLD, rejoinTriedAt: T0 });

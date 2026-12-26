@@ -63,7 +63,7 @@ describe('O1 Hand over', () => {
     admit('copy here', { fleetDbReplica: { containerName: 'x', volume: 'y', slot: 's', primaryHost: 'p', primaryPort: 1, certHost: 'x' } }, `This instance also holds a live copy; remove it first${NOTHING}`),
     admit('seed record', { fleetDbReplicaSeed: { purpose: 'provision', phase: 'seeding', startedAt: 1, updatedAt: 1, primaryHost: 'p', primaryPort: 1, slot: 's' } }, `A live copy seed is recorded on this instance; wait for it or dismiss it first${NOTHING}`),
     admit('receive', { receive: { startedAt: 'x', expiresAt: 'y', safetyDump: 'z' } }, `This database is waiting to receive a main from another machine; Stop receiving first${NOTHING}`),
-    admit('replaced', { replacedBy: { machine: 'b', host: 'b', port: 1, generation: 5, own: 3, since: null, at: 'x' } }, `Another database replaced this one as the main; rejoin this machine as a copy instead${NOTHING}`),
+    admit('replaced', { replacedBy: { machine: 'b', host: 'b', port: 1, generation: 5, own: 3, since: null, at: 'x' } }, `Another database replaced this one as the main; rejoin this machine as a copy instead, or press Keep this machine as the main first${NOTHING}`),
     admit('conflict', { mainConflict: { machine: 'b', host: 'b', port: 1, generation: 3, at: 'x' } }, `Two databases accept writes as the main; choose one first${NOTHING}`),
     admit('a push mark', { handover: { mode: 'push', machine: 'srv', phase: 'pushing', at: 'x' } }, `A move of this database is already recorded (a push to srv); finish it or Cancel it first${NOTHING}`),
     admit('a file mark', { handover: { mode: 'file', phase: 'done', at: 'x', file: 'f.dump' } }, `A move of this database is already recorded (a backup made for a move); finish it or Cancel it first${NOTHING}`),

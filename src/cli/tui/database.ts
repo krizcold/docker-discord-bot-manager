@@ -9,7 +9,7 @@ import {
   ActionRow, actionRows, boundOutcome, SeedCancelAnswer, boundReadFailure, DISABLE_QUESTION, disableOutcome, dropOutcome, dropQuestion, EnableForm, enableOutcome,
   SEED_CHANGED_TEXT, SEED_ROUNDS, seedCancelOutcome, addQuestion, CHECKING_REFUSAL, CHECKING_TEXT, CopyAnswer, JoinForm, joinOutcome, joinQuestion,
   NO_SEED_TEXT, PROVISION_ROUNDS, provisionOutcome, provisionQuestion, removeOutcome, removeQuestion, RESEED_QUESTION, reseedOutcome, retireOutcome,
-  handOverQuestion, LANE_LIMIT_MS, LANE_NOT_CONFIRMED, RUN_AGAIN_LIMIT_MS, LaneOp, laneOutcome, rejoinOutcome, rejoinQuestion, STALE_QUESTION, STALE_RUNNING,
+  handOverQuestion, LANE_LIMIT_MS, LANE_NOT_CONFIRMED, RUN_AGAIN_LIMIT_MS, LaneOp, laneOutcome, rejoinOutcome, REJOIN_CODE_QUESTION, rejoinQuestion, STALE_QUESTION, STALE_RUNNING,
   STALE_TIP, staleOutcome, takeOverQuestion, workingText, MOVE_CODE_SHOWN_TEXT, MOVE_OUT_QUESTION, moveCodeReadyText, newCodeQuestion, PUSH_LIMIT_MS,
   pushQuestion, receiveQuestion, joinedFirst, cancelQuestion, stopReceiveQuestion, LoginAnswer, removeLoginOutcome, RENEW_QUESTION, renewNoCodeText,
   renewOutcome,
@@ -387,11 +387,13 @@ export class DatabaseScreen {
       const r = await restoreBackup(this.client, this.botId, file, choices);
       const out = restoreOutcome(file, r);
       const q = r.ok === true && r.value.success !== true ? r.value.confirm : undefined;
-      const choice = q?.kind === 'set-aside' ? 'setAside' : q?.kind === 'other-store' ? 'otherStore' : null;
-      if (!q?.text || !choice || choices[choice]) return out;
+      const next: RestoreChoices | null = q?.kind === 'set-aside' ? { setAside: true } : q?.kind === 'other-store' ? { otherStore: true }
+        : q?.kind === 'replaced' && q.text ? { replaced: q.text } : null;
+      // A choice sent and asked for again is not asked in a loop; the question about the other machine comes again only with another text.
+      if (!q?.text || !next || (Object.keys(next) as Array<keyof RestoreChoices>).every((k) => choices[k] === next[k])) return out;
       const { text, cancelled } = q;
       return {
-        ask: () => this.ask([text], choice === 'setAside' ? 'Y Set aside and restore' : 'Y Restore it', () => this.sendRestore(file, { ...choices, [choice]: true }), cancelled || 'Cancelled: nothing was restored.'),
+        ask: () => this.ask([text], next.setAside ? 'Y Set aside and restore' : 'Y Restore it', () => this.sendRestore(file, { ...choices, ...next }), cancelled || 'Cancelled: nothing was restored.'),
         lost: { ok: false, text: `${out.text}. The restore needs an answer: open the Database screen and restore ${file} again.` },
       };
     });
@@ -532,9 +534,11 @@ export class DatabaseScreen {
     const name = bot ? botName(bot) : this.botId;
     if (form.kind === 'rejoin') {
       const machine = form.opts.machine || 'the main';
-      const joinCode = body.joinCode ?? '';
-      this.ask(rejoinQuestion(machine, true), 'Y Rejoin', () => {
-        if (!this.refuseWhileChecking()) this.rejoin({ joinCode }, form, 0);
+      const { joinCode } = body;
+      // A code pasted where a main is recorded can be another machine's, so the question names the recorded one only without a code.
+      const question = !joinCode ? rejoinQuestion(machine, false) : form.opts.recorded ? REJOIN_CODE_QUESTION : rejoinQuestion(machine, true);
+      this.ask(question, 'Y Rejoin', () => {
+        if (!this.refuseWhileChecking()) this.rejoin(joinCode ? { joinCode } : { replaced: true }, form, 0);
       }, 'Cancelled: nothing was started.');
       return;
     }
@@ -753,7 +757,7 @@ export class DatabaseScreen {
     });
   }
 
-  private openForm(kind: 'join' | 'add' | 'rejoin' | 'stale' | 'push', opts: { machine?: string; host?: string; port?: string } = {}): void {
+  private openForm(kind: 'join' | 'add' | 'rejoin' | 'stale' | 'push', opts: { machine?: string; recorded?: boolean; host?: string; port?: string } = {}): void {
     this.notice = null;
     this.joinForm = new JoinForm(kind, {
       onEnter: () => {
@@ -868,8 +872,8 @@ export class DatabaseScreen {
     }
     if (row.kind === 'rejoin') {
       if (this.refuseWhileChecking()) return;
-      if (!row.recorded) {
-        this.openForm('rejoin', { machine: row.machine });
+      if (!row.recorded || row.codeField) {
+        this.openForm('rejoin', { machine: row.machine, recorded: row.recorded });
         return;
       }
       this.ask(rejoinQuestion(row.machine, false), 'Y Rejoin', () => {

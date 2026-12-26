@@ -31,7 +31,7 @@ vi.mock('child_process', async (o) => {
       entry.input = sql;
       const container = args[args.indexOf('psql') - 1];
       const db = args[args.indexOf('-d') + 1];
-      let a: { code: number; stdout: string; stderr: string };
+      let a: { code: number | null; stdout: string; stderr: string };
       if (sql.includes('-- nx5:read')) {
         tmp.reads++;
         a = tmp.readFail ? { code: 1, stdout: '', stderr: tmp.readFail } : { code: 0, stdout: `${JSON.stringify(tmp.rows)}\n`, stderr: '' };

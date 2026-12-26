@@ -38,7 +38,8 @@ export interface FakeDb {
   /** A step name (see the answer function) mapped to the stderr it fails with. */
   fail: Record<string, string>;
   /** A failing step's exit code when it is not 1 (psql exits 2 when its connection is lost). */
-  failCodes?: Record<string, number>;
+  /** null: a signal ended the docker process. */
+  failCodes?: Record<string, number | null>;
   roles: Record<string, { password: string; until: string; canLogin?: boolean }>;
   /** The cluster's other role names (copyGroupEnsureSql adds to it). */
   clusterRoles: string[];
@@ -104,7 +105,7 @@ const NO_TABLE = (t: string) => `ERROR:  relation "smdb_manager.${t}" does not e
 const lsnNum = (l: string) => { const [a, b] = l.split('/'); return (BigInt(`0x${a}`) << 32n) + BigInt(`0x${b}`); };
 const genLine = (g: GenFake | null) => (g ? `${g.generation}|${g.machine}|${g.since ?? ''}` : '0||');
 
-type Answer = { code: number; stdout: string; stderr: string; fault?: Error };
+type Answer = { code: number | null; stdout: string; stderr: string; fault?: Error };
 const ok = (stdout = ''): Answer => ({ code: 0, stdout, stderr: '' });
 const err = (stderr: string): Answer => ({ code: 1, stdout: '', stderr });
 
@@ -112,7 +113,7 @@ const err = (stderr: string): Answer => ({ code: 1, stdout: '', stderr });
 export function answerSql(container: string, dbName: string, sql: string, exempt = false): Answer {
   const d = fake.dbs[container];
   if (!d) return err(`Error response from daemon: No such container: ${container}`);
-  const failing = (step: string) => (d.fail[step] !== undefined ? { ...err(d.fail[step]), code: d.failCodes?.[step] ?? 1 } : null);
+  const failing = (step: string) => (d.fail[step] !== undefined ? { ...err(d.fail[step]), code: d.failCodes?.[step] === undefined ? 1 : d.failCodes[step] } : null);
   const out: string[] = [];
   const memberLogins = () => d.members ?? d.addresses.map(a => (a.slot ? MACHINE_SLOT.exec(a.slot)?.[1] : undefined)).filter((x): x is string => !!x).map(x => `smdb_copy_${x}`);
   if (sql.includes("r.usename IS DISTINCT FROM 'smdb_copy_'")) {

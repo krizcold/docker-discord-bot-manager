@@ -60,8 +60,8 @@ const END_AGAIN = 'Press Run the main here again to end it.';
 
 // ─── Process starts ───
 
-/** `timedOut`: the call ended on its time limit, so what the server did is not known. */
-export type Guarded = { ok: boolean; code: number | null; stdout: string; stderr: string; error?: string; timedOut?: true };
+/** `timedOut`: the call ended on its time limit, so what the server did is not known. `unstarted`: the process never ran. */
+export type Guarded = { ok: boolean; code: number | null; stdout: string; stderr: string; error?: string; timedOut?: true; unstarted?: true };
 
 /**
  * One process start, guarded for Node 24's fork faults: a synchronous throw (ENOMEM) and a child with no stdio that
@@ -71,7 +71,7 @@ export function runGuarded(cmd: string, args: string[], opts: { input?: string; 
   return new Promise(resolve => {
     const started = startProcess(cmd, args, opts.env ? { env: opts.env } : {});
     if (!started.child) {
-      resolve({ ok: false, code: null, stdout: '', stderr: '', error: started.error });
+      resolve({ ok: false, code: null, stdout: '', stderr: '', error: started.error, unstarted: true });
       return;
     }
     const child = started.child;
@@ -90,7 +90,7 @@ export function runGuarded(cmd: string, args: string[], opts: { input?: string; 
         finish({ ok: false, code: null, ...out, error: `no answer within ${Math.round(opts.timeoutMs! / 1000)} seconds`, timedOut: true });
       }, opts.timeoutMs);
     }
-    child.on('error', err => finish({ ok: false, code: null, ...out, error: `${cmd} failed (${errText(err)})` }));
+    child.on('error', err => finish({ ok: false, code: null, ...out, error: `${cmd} failed (${errText(err)})`, ...(child.pid === undefined ? { unstarted: true as const } : {}) }));
     child.on('close', code => finish({ ok: code === 0, code, ...out, ...(code === 0 ? {} : { error: errorOf(out.stderr) }) }));
     child.stdin?.on('error', () => { /* EPIPE when the child ends first; close answers */ });
     if (opts.inputPath && child.stdin) {
@@ -140,8 +140,8 @@ export function rowSecurityRefusal(stderr: string, copy: { container: string; db
 }
 
 const failText = (r: Guarded) => r.error || errorOf(r.stderr);
-/** psql stops a script at its first error with 3 (ON_ERROR_STOP) and docker exec with 125 to 127 when psql never ran; a null code without a timeout is a process that did not start. */
-const nothingCommitted = (r: Guarded) => r.code === 3 || (r.code !== null && r.code >= 125 && r.code <= 127) || (r.code === null && !r.timedOut);
+/** psql stops a script at its first error with 3 (ON_ERROR_STOP) and docker exec with 125 to 127 when psql never ran. A docker process that a signal ended may have run the script. */
+const nothingCommitted = (r: Guarded) => r.code === 3 || (r.code !== null && r.code >= 125 && r.code <= 127) || r.unstarted === true;
 
 const HBA_REJECTS = 'pg_hba.conf rejects connection';
 

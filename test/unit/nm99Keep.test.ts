@@ -501,7 +501,8 @@ describe('K13: the raise does not answer as done', () => {
     [126, NOT_RAISED],
     [127, NOT_RAISED],
     [137, UNSURE],
-  ])('NM180 docker exec ends with %i: 125 to 127 say that psql never ran, any other code can\'t confirm', async (code, text) => {
+    [null, UNSURE],
+  ])('NM180 docker exec ends with %s: 125 to 127 say that psql never ran, any other code, or none after a signal, can\'t confirm', async (code, text) => {
     const q = await press();
     db().fail.raise = 'docker exec failed';
     db().failCodes = { raise: code };

@@ -63,7 +63,7 @@ describe('runGuarded', () => {
   });
   it('a synchronous throw answers empty output and the reason', async () => {
     sp.queue = [{ throws: true }];
-    expect(await runGuarded('docker', ['ps'])).toEqual({ ok: false, code: null, stdout: '', stderr: '', error: 'docker could not start (spawn ENOMEM)' });
+    expect(await runGuarded('docker', ['ps'])).toEqual({ ok: false, code: null, stdout: '', stderr: '', error: 'docker could not start (spawn ENOMEM)', unstarted: true });
   });
   it('a success answers no error key, and stdin gets an empty end without input', async () => {
     sp.queue = [{ stdout: ['1\n'] }];

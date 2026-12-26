@@ -366,6 +366,23 @@ describe('K7: the notice this database itself posted', () => {
     expect((await press()).text).toBe(K1_QUESTION.join(' '));
     expect(h.noticeReads).toBe(1);
   });
+  it("NM180 a newer notice names this machine by the row's name and by its present one, beside another machine: only the other one is offered", async () => {
+    setOwn(2, 'earlier-name.example');
+    h.notice = notice(3, ['earlier-name.example', 'main.example', 'b.example']);
+    await keeps([
+      'Make this machine the main of A? This database has generation 2.',
+      'The newest switch notice, dated 2026-12-02 09:30 UTC, names earlier-name.example and main.example and b.example as the main with generation 3.',
+      'Confirm to raise this database to generation 4.', RUNNING_Q, NOTHING_COPIED, goOn('b.example'),
+    ], 4, ["This database holds generation 4 now, and the bot's login is open here.", itsManager('b.example'), makeCopy('b.example')]);
+  });
+  it('NM180 a newer notice names two other machines: the question offers one or the other', async () => {
+    h.notice = notice(3, ['b.example', 'c.example']);
+    expect((await press()).text).toBe([
+      'Make this machine the main of A? This database has generation 2.',
+      'The newest switch notice, dated 2026-12-02 09:30 UTC, names b.example and c.example as the main with generation 3.',
+      'Confirm to raise this database to generation 4.', RUNNING_Q, NOTHING_COPIED, goOn('b.example or c.example'),
+    ].join(' '));
+  });
 });
 
 describe('K8: the lower bound and the notice record', () => {
@@ -476,6 +493,25 @@ describe('K13: the raise does not answer as done', () => {
     expect(r).toMatchObject({ success: false, text: 'The generation could not be raised (ERROR:  disk full); nothing was changed' });
     expect(h.events).not.toContain('open');
     expect(stored('a')).toEqual(registry);
+  });
+  const NOT_RAISED = (why: string) => `The generation could not be raised (${why}); nothing was changed`;
+  const UNSURE = (why: string) => `The manager can't confirm whether this database's generation was raised to 3 (${why}); the bot's login and the records here were not changed. Press Keep this machine as the main again: it reads the generation and asks again.`;
+  it.each([
+    [125, NOT_RAISED],
+    [126, NOT_RAISED],
+    [127, NOT_RAISED],
+    [137, UNSURE],
+  ])('NM180 docker exec ends with %i: 125 to 127 say that psql never ran, any other code can\'t confirm', async (code, text) => {
+    const q = await press();
+    db().fail.raise = 'docker exec failed';
+    db().failCodes = { raise: code };
+    expect(await answer(q.confirmRead)).toMatchObject({ success: false, text: text('docker exec failed') });
+  });
+  it('NM180 the docker process of the raise does not start: nothing was changed', async () => {
+    const q = await press();
+    db().beforeAnswer = sql => { if (isRaise(sql)) throw new Error('spawn docker EMFILE'); };
+    expect(await answer(q.confirmRead)).toMatchObject({ success: false, text: NOT_RAISED('docker failed (spawn docker EMFILE)') });
+    expect(db().generation?.generation).toBe(2);
   });
   it.each([
     ['raised', 3],

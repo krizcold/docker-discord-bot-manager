@@ -627,6 +627,24 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     expect(r.text).toBe(`This database holds generation 5 now. The push to srv is still recorded: ${DONE_ENDS}. ${unread(NOTICES)}`);
   });
 
+  it('NM180 a push whose machine is only in the list of copies: the push names it, and only the other copy is told as unread', async () => {
+    await pushed(true);
+    mark({ mainConflict: CONFLICT });
+    const listed = { port: 5440, cert: COPY_PEM };
+    fake.dbs['a-pg'].addresses = [
+      { ...listed, host: 'srv.example', machine: 'srv', slot: 'fleet_standby_cccccccccccccccccccccccccccccccc' },
+      { ...listed, host: 'd.example', machine: 'd.example', slot: 'fleet_standby_dddddddddddddddddddddddddddddddd' },
+    ];
+    expect((await keepThisMain('a')).text).toBe(question(W_SILENT, unread(NOTICES, 'd.example did not answer'), DONE_Q, 5));
+  });
+
+  it('NM180 a hand-over recorded with neither a machine nor a generation: the question says that they are not on record', async () => {
+    mark({ mainConflict: CONFLICT, handover: { mode: 'stream', phase: 'stopped', slot: 'slot_c', at: AT } });
+    const move = "The hand-over to another machine stays recorded, and the bot does not start here until that is ended. another machine has no address for other machines, so the manager cannot read it and can't confirm whether it took over. A take-over there writes a generation that is not on record here, and what another machine saved after it is not here. If another machine is a main with a lower generation than this database's new one, its manager stops the bot there once it reads this database.";
+    const text = (await keepThisMain('a')).text;
+    expect(text).toContain(` ${move} Confirm to raise this database to generation 4.`);
+  });
+
   it.each(BESIDE.filter(b => b.replaced))('$name, with a replacement in place of the second main: refused', async ({ set, replaced }) => {
     await set();
     mark({ replacedBy: REPLACED });

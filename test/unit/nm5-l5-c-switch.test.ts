@@ -329,6 +329,12 @@ describe('L5 c: Take over', () => {
     expect((await takeOverMain('c')).text).toContain(' The bot did not start (The file cannot be read); press Start.');
   });
 
+  it('NM180 a start whose error names a file: only the full stop at its end goes', async () => {
+    h.app = false;
+    h.start = { success: false, error: 'compose.yml cannot be read.' };
+    expect((await takeOverMain('c')).text).toContain(' The bot did not start (compose.yml cannot be read); press Start.');
+  });
+
   it('a start that throws', async () => {
     h.app = false;
     Object.defineProperty(h, 'start', { configurable: true, get() { throw new Error('docker gone'); } });
@@ -400,6 +406,8 @@ describe('L5 c: the switch notice', () => {
     [{ ...N, state: 'sent', tie: true }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: no reason given. The manager does not ask again for that generation.'],
     [{ ...N, state: 'sent', tie: true, error: 'E.', channel: 'posted', pinned: false, note: 'N.' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. A copy is in the owner messages channel. The manager asks again every hour while this database holds that generation. N.'],
     [{ ...N, state: 'sent', tie: true, error: 'E', channel: 'already', pinned: true, note: 'N.' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager does not ask again for that generation. N.'],
+    [{ ...N, state: 'sent', tie: true, error: 'E', channel: 'failed', pinned: true }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager asks again every hour while this database holds that generation.'],
+    [{ ...N, state: 'sent', tie: true, error: 'E', channel: 'posted', pinned: true, note: 'N.' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. A copy is in the owner messages channel. The manager does not ask again for that generation. N.'],
     [{ ...N, state: 'sent', tie: true, error: 'E', note: 'N.', again: { at: 0 } }, "The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager asks again every hour while this database holds that generation. N. The manager's last request was on 1970-01-01 00:00 UTC (no answer is recorded)."],
     [{ ...N, state: 'unknown', tie: true, error: 'E', channel: 'failed', note: 'N.' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager asks again every hour while this database holds that generation. N.'],
     [{ ...N, state: 'refused', tie: true, error: 'E', channel: 'none' }, 'The bot answered the request for a switch notice for generation 4 on an unknown date: E. The manager asks again every hour while this database holds that generation.'],

@@ -21,7 +21,7 @@ export interface FakeDb {
   dbOid: string;
   /** The LSN the hand-over row's delete answers; the current LSN when unset. */
   deleteLsn: string | null;
-  /** Awaited before each psql answer: a row holds the lane at a known step until it resolves. */
+  /** Awaited before each psql answer: a row holds the lane at a known step until it resolves. A throw is a docker process that did not start. */
   beforeAnswer: ((sql: string) => Promise<void> | void) | null;
   addresses: AddressFake[];
   restoreState: { pending: boolean; file: string; at: string; generation: number; machine: string; since: string | null } | null;
@@ -104,7 +104,7 @@ const NO_TABLE = (t: string) => `ERROR:  relation "smdb_manager.${t}" does not e
 const lsnNum = (l: string) => { const [a, b] = l.split('/'); return (BigInt(`0x${a}`) << 32n) + BigInt(`0x${b}`); };
 const genLine = (g: GenFake | null) => (g ? `${g.generation}|${g.machine}|${g.since ?? ''}` : '0||');
 
-type Answer = { code: number; stdout: string; stderr: string };
+type Answer = { code: number; stdout: string; stderr: string; fault?: Error };
 const ok = (stdout = ''): Answer => ({ code: 0, stdout, stderr: '' });
 const err = (stderr: string): Answer => ({ code: 1, stdout: '', stderr });
 
@@ -458,6 +458,7 @@ function child(answer: () => Answer | Promise<Answer>, onInput?: (text: string) 
     onInput?.(input);
     const a = await answer.call(null);
     setImmediate(() => {
+      if (a.fault) { c.emit('error', a.fault); return; }
       c.stdout.end(a.stdout);
       c.stderr.end(a.stderr);
       setImmediate(() => c.emit('close', a.code));
@@ -500,7 +501,10 @@ export function switchSpawn(cmd: string, args: string[], opts?: { env?: Record<s
     const db = args[args.indexOf('-d') + 1];
     const exempt = args.some(a => a.includes('default_transaction_read_only=off'));
     let text = '';
-    return child(async () => { await fake.dbs[container]?.beforeAnswer?.(text); return answerSql(container, db, text, exempt); }, t => { text = t; entry.input = t; });
+    return child(async () => {
+      try { await fake.dbs[container]?.beforeAnswer?.(text); } catch (e) { return { ...err(''), fault: e as Error }; }
+      return answerSql(container, db, text, exempt);
+    }, t => { text = t; entry.input = t; });
   }
   if (args[0] === 'run') {
     let text = '';

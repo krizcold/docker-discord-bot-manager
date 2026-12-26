@@ -232,6 +232,7 @@ describe('noticeState (D30)', () => {
   it.each([
     ['posted true', { ...tie, posted: true, channel: 'posted' }, { state: 'sent', tie: true, error: 'tie text', channel: 'posted', present: true, pinned: true }, false],
     ['posted true and the copy or the tie notice missing', { ...tie, posted: true, channel: 'failed', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'failed', note: 'n', present: true, pinned: true }, true],
+    ['posted true and no word on whether it is still there', { ...tie, present: undefined, posted: true, channel: 'failed', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'failed', note: 'n', present: true, pinned: true }, true],
     ['posted true and the pin missing', { ...tie, posted: true, pinned: false, channel: 'posted', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'posted', note: 'n', present: true, pinned: false }, true],
     ['posted true, no channel and a note', { ...tie, posted: true, channel: 'none', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'none', note: 'n', present: true, pinned: true }, true],
     ['posted true and only a note on a copy the bot cannot see', { ...tie, posted: true, channel: 'already', note: 'n' }, { state: 'sent', tie: true, error: 'tie text', channel: 'already', note: 'n', present: true, pinned: true }, false],

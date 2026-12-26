@@ -1514,12 +1514,62 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(stored().fleetDb.volume).toBe(oldVolume);
   });
 
-  it('a database that sends live copies is not set aside', async () => {
-    patchRegistry('a', { fleetDb: { ...stored().fleetDb, replication: { role: 'smdb_join', password: '', hostPort: 15432, publicHost: 'pub.example', certHost: 'pub.example' } } });
-    const r = await restore({ setAside: true });
-    expect(r.confirm).toBeUndefined();
-    expect(r.error).toMatch(/live copies/);
-    expect(stored().keptSets).toBeUndefined();
+  describe('NM152: a damaged database with replication enabled', () => {
+    const REPLICATION = { role: 'smdb_join', password: '', hostPort: 15432, publicHost: 'pub.example', certHost: 'pub.example' };
+    const SLOT = `fleet_standby_${'0'.repeat(32)}`;
+    const slotRead = (a: string[]) => a[0] === 'run' && a.includes('/pgdata/pg_replslot');
+    const slots = (answer: { ok: boolean; stdout?: string; stderr?: string }) => { docker.overrides.unshift({ match: slotRead, answer }); };
+    const record = (over: Record<string, unknown>) => patchRegistry('a', { fleetDb: { ...stored().fleetDb, ...over } });
+    const refused = (why: string) => `Its volume is not set aside from here: ${why}, and a database elsewhere can hold newer data than a backup. A live copy becomes the main with Take over on its machine. `
+      + "If there is none to take over, a backup can be restored in a new instance of the bot on this manager: install it with a database of its own, copy the dump alone from backups/a/fleet-postgres into backups/<new instance id>/fleet-postgres (both under the manager's data folder) under a name that does not end in .dump, rename it there to moved-<name>.dump, and restore it on the new instance's Database screen with that bot in Maintenance or Off. Keep this bot Off then, so that only one of the two runs; nothing was changed";
+    beforeEach(() => { record({ replication: REPLICATION }); });
+
+    it('nothing points at a copy: the question of a database without replication, and what was looked at', async () => {
+      const r = await restore();
+      expect(r.confirm?.kind).toBe('set-aside');
+      expect(r.confirm.text).toMatch(/this screen says where it stopped\. Replication is enabled on this database\. The manager found no live copy and no former main on record, no other address in the Database URL and no replication slot; /);
+      expect(docker.calls.filter(slotRead)).toEqual([['run', '--rm', '--network', 'none', '-v', `${oldVolume}:/pgdata:ro`, '--entrypoint', 'ls', 'postgres:16-alpine', '-A', '/pgdata/pg_replslot']]);
+    });
+
+    it('after the yes the volume is kept with its replication record, and the new database has none', async () => {
+      claimDb.tables = 'f|f|f|f|f';
+      const r = await restore({ setAside: true });
+      expect(r.error).toBeUndefined();
+      expect(r.success).toBe(true);
+      expect(stored().keptSets).toMatchObject([{ by: 'restore', db: { volume: oldVolume, replication: { publicHost: 'pub.example' } } }]);
+      expect(stored().fleetDb.volume).not.toBe(oldVolume);
+      expect(stored().fleetDb.replication).toBeUndefined();
+      expect(deleting()).toEqual([]);
+    });
+
+    it.each([
+      ['a replication slot', () => slots({ ok: true, stdout: `${SLOT}\n` }), `its files hold the place of a live copy (replication slot ${SLOT})`],
+      ['slots that cannot be read', () => slots({ ok: false, stderr: 'ls: /pgdata/pg_replslot: No such file or directory\n' }), "replication is enabled on it, and the manager can't confirm that no live copy follows it, because its replication slots could not be read (ls: /pgdata/pg_replslot: No such file or directory)"],
+      ['a former main', () => record({ formerMain: { code: 'x', slot: 's', machine: 'old-main', host: 'old.example', port: 15432, generation: 1, at: 'x' } }), 'old-main is on record as the main before this one'],
+      ['a second main', () => record({ mainConflict: { machine: 'other-main', host: 'o.example', port: 15432, generation: 1, at: 'x' } }), 'other-main is on record as a second main'],
+      ['a live copy of its own', () => patchRegistry('a', { fleetDbReplica: { containerName: 'c', volume: 'v', slot: SLOT, primaryHost: 'm.example', primaryPort: 15432, certHost: 'c' } }), 'this bot also has a live copy on record'],
+      ['a joined main', () => patchRegistry('a', { fleetJoin: { code: 'x', host: 'm.example', port: 15432, db: 'smdb', fp: 'x', machine: 'joined-main', joinedAt: 'x' } }), 'this bot joined the main on joined-main'],
+      ['the copies an unfinished push left on record', () => record({ pushBroken: { at: 'x', safetyDump: 'pre-receive-x.dump', copies: [{ host: 'c.example', port: 15432, slot: SLOT, cert: 'x', machine: 'copy-machine' }] } }), 'live copies are on record (copy-machine)'],
+      ['a Database URL with a second address', () => envManager.setEnvVars('a', { DATA_BACKEND_URL: `${envManager.getEnvVars('a').DATA_BACKEND_URL},postgresql://smdb:x@copy.example:15432/smdb` }), 'its Database URL lists more than one database address'],
+      ['another bot of this manager that copies it', () => {
+        seedBot({ sourceUrl: SMDB }, 'b');
+        patchRegistry('b', { fleetDbReplica: { containerName: 'c', volume: 'v', slot: SLOT, primaryHost: 'PUB.example', primaryPort: 15432, certHost: 'c' } });
+      }, 'Bot b on this manager is on record as one that follows it'],
+    ] as Array<[string, () => void, string]>)('%s: no question and no set-aside, and the refusal names both ways on', async (_name, setup, why) => {
+      setup();
+      const r = await restore();
+      expect(r.confirm).toBeUndefined();
+      expect(r.error).toBe(`The database keeps restarting, so nothing was restored. The database ends with this error at every start: ${PANIC}. ${refused(why)}`);
+      expect((await restore({ setAside: true })).error).toBe(refused(why));
+      expect(stored().fleetDb.volume).toBe(oldVolume);
+      expect(stored().keptSets).toBeUndefined();
+    });
+
+    it('without replication the slots are not read and the question is the plain one', async () => {
+      record({ replication: undefined });
+      expect((await restore()).confirm.text).toMatch(/this screen says where it stopped\.$/);
+      expect(docker.calls.filter(slotRead)).toEqual([]);
+    });
   });
 });
 

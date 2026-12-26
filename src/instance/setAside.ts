@@ -8,6 +8,7 @@ import * as containerManager from '../docker/containerManager';
 import * as dockerClient from '../docker/dockerClient';
 import { execFileGuarded } from '../docker/processStart';
 import { BotRunState, FleetDbRecord, FleetRestoreNotice, InstanceConfig } from '../types';
+import { isBackendUrlList } from '../config/joinCode';
 import { containerServiceKey, keptRecord } from './dbImagePin';
 import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
@@ -153,17 +154,52 @@ export async function readDamage(db: Pick<FleetDbRecord, 'containerName' | 'volu
   return { damaged: true, reason };
 }
 
-/** Why this bot's damaged volume is not set aside now, from its records and what docker runs; null when it may be. */
+/** What on record points at another machine's or another bot's database that can hold this one's newer data; null when nothing does. */
+function otherOnRecord(inst: InstanceConfig): string | null {
+  const db = inst.fleetDb!;
+  if (db.formerMain) return `${db.formerMain.machine} is on record as the main before this one`;
+  if (db.mainConflict) return `${db.mainConflict.machine} is on record as a second main`;
+  if (inst.fleetDbReplica || inst.fleetDbReplicaSeed) return 'this bot also has a live copy on record';
+  if (inst.fleetJoin) return `this bot joined the main on ${inst.fleetJoin.machine}`;
+  if (db.pushBroken?.copies?.length) return `live copies are on record (${db.pushBroken.copies.map(c => c.machine).join(', ')})`;
+  const repl = db.replication;
+  const here = repl && containerManager.getAllBots().find(b => b.id !== inst.id && [
+    b.fleetDbReplica && { host: b.fleetDbReplica.primaryHost, port: b.fleetDbReplica.primaryPort },
+    b.fleetDbReplicaSeed && { host: b.fleetDbReplicaSeed.primaryHost, port: b.fleetDbReplicaSeed.primaryPort },
+    b.fleetJoin,
+  ].some(at => at && at.host.toLowerCase() === repl.publicHost.toLowerCase() && at.port === repl.hostPort));
+  return here ? `${here.displayName} on this manager is on record as one that follows it` : null;
+}
+
+/** The replication slots in the volume's own files, read with no server: a copy follows its main through one, and the server drops it only when told to. */
+async function slotsInVolume(volume: string): Promise<{ slots: string[] } | { error: string }> {
+  const r = await docker(['run', '--rm', '--network', 'none', '-v', `${volume}:/pgdata:ro`, '--entrypoint', 'ls', 'postgres:16-alpine', '-A', '/pgdata/pg_replslot']);
+  if (!r.ok) return { error: r.stderr.trim().split('\n').pop() || 'docker did not answer' };
+  return { slots: r.stdout.split('\n').map(l => l.trim()).filter(Boolean) };
+}
+
+/** Why the volume stays in use while another machine may hold newer data, with the two ways on. */
+function copiesRefusal(inst: InstanceConfig, why: string): string {
+  return `Its volume is not set aside from here: ${why}, and a database elsewhere can hold newer data than a backup. A live copy becomes the main with Take over on its machine. `
+    + `If there is none to take over, a backup can be restored in a new instance of the bot on this manager: install it with a database of its own, copy the dump alone from backups/${inst.id}/fleet-postgres into backups/<new instance id>/fleet-postgres (both under the manager's data folder) under a name that does not end in .dump, rename it there to moved-<name>.dump, and restore it on the new instance's Database screen with that bot in Maintenance or Off. Keep this bot Off then, so that only one of the two runs${NOTHING}`;
+}
+
+/** Why this bot's damaged volume is not set aside now, from its records, its Database URL, its replication slots and what docker runs; null when it may be. */
 async function asideRefusal(inst: InstanceConfig): Promise<string | null> {
   const db = inst.fleetDb!;
   if (inst.keptOp) return containerManager.keptOpOpenText(inst.keptOp);
   if (inst.lane) return `Its ${inst.lane.op} did not finish; finish it first${NOTHING}`;
   if (db.retiringAt) return `${containerManager.unfinishedRetireRefusal(db.retiringAt)}${NOTHING}`;
-  if (db.replication || inst.fleetDbReplica || inst.fleetDbReplicaSeed || db.formerMain || db.mainConflict) {
-    return `This database is set up for live copies on other machines, so its volume is not set aside from here: a live copy holds newer data than a backup, so make that copy the main with Take over on its machine${NOTHING}`;
-  }
+  const other = otherOnRecord(inst);
+  if (other) return copiesRefusal(inst, other);
   const env = keptTools.storedEnv(inst);
   if ('error' in env) return env.error;
+  if (isBackendUrlList(env.url)) return copiesRefusal(inst, 'its Database URL lists more than one database address');
+  if (db.replication) {
+    const read = await slotsInVolume(db.volume);
+    if ('error' in read) return copiesRefusal(inst, `replication is enabled on it, and the manager can't confirm that no live copy follows it, because its replication slots could not be read (${read.error})`);
+    if (read.slots.length > 0) return copiesRefusal(inst, `its files hold the place of a live copy (replication slot ${read.slots.join(', ')})`);
+  }
   const url = keptTools.urlRefusal(db, env.url);
   if (url) return url;
   if (maintenance.maintenanceOf(inst).state !== 'off') {
@@ -174,6 +210,8 @@ async function asideRefusal(inst: InstanceConfig): Promise<string | null> {
   if (app) return `The bot's container runs although its State is Off; choose Off again to stop it, then restore again${NOTHING}`;
   return keptTools.sharersRefusal(inst, env.url);
 }
+
+const REPLICATED = 'Replication is enabled on this database. The manager found no live copy and no former main on record, no other address in the Database URL and no replication slot; if a machine still holds a copy of it, that copy can hold newer data than the backup, and Take over there makes it the main. Replication is off on the new database until you enable it there.';
 
 /** What a restore says of a database it could not start: the question that sets its volume aside, or why there is none. */
 export async function setAsideOffer(botId: string, file: string): Promise<{ question: string } | { why: string } | null> {
@@ -186,7 +224,8 @@ export async function setAsideOffer(botId: string, file: string): Promise<{ ques
   return {
     question: `The database cannot start; its log says: ${damage.reason}. The restore can go on in a new database. Its volume ${inst.fleetDb.volume} is then set aside unchanged and listed under Kept data; nothing is deleted. `
       + `A new empty database with the same login is made on a new volume, and ${file} is restored into it. What the bot saved after that backup was taken will not be in the new database. `
-      + 'If a step fails, the volume set aside and the backups stay as they are, and this screen says where it stopped.',
+      + 'If a step fails, the volume set aside and the backups stay as they are, and this screen says where it stopped.'
+      + (inst.fleetDb.replication ? ` ${REPLICATED}` : ''),
   };
 }
 

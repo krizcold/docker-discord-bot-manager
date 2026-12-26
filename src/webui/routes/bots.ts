@@ -1825,8 +1825,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
   /**
    * POST /api/bots/:id/fleet-db/decommission - Destroy the managed fleet
    * database (B4m-2c, dump-gated destroy). The only permit is a fresh
-   * pre-decommission dump; the refusals are the manager's own records, never
-   * app facts.
+   * pre-decommission dump, or the server's answer that it holds no database; the
+   * refusals are the manager's own records, never app facts.
    */
   router.post('/:id/fleet-db/decommission', async (req: Request, res: Response) => {
     if (refusedWhileMigrating(res, req.params.id, 'db')) return;

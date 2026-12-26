@@ -320,7 +320,7 @@ describe('NM51 (a) a restarting container gets the TCP probe', () => {
     st.restartBeforeHba = true;
     const r = await containerManager.startFleetDbSidecar('a', { fence: OWNER });
     expect(r).toEqual({
-      success: false, fence: 'files',
+      success: false, fence: 'files', ran: false,
       error: `the database started, but the write fence written into the volume bot-a-pgdata did not read back in force (${READ_BACK}, but a TCP login was not refused by them), so it was not dumped`,
     });
     expect(st.log.slice(0, 2)).toEqual(['fence-written(running=true)', 'up']);

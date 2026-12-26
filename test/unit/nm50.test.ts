@@ -42,6 +42,17 @@ const st = vi.hoisted(() => ({
   tcpInconclusive: 0,
   /** The fence-layer read fails (fenceLayers answers null). */
   layersFail: false,
+  /** The server's answer to which databases it holds, or why it did not answer; null: the bot's own. */
+  databases: null as string | Error | null,
+  /** docker stop fails and the container runs on. */
+  stopFails: false,
+  /** Which fence-layer reads of the row fail, counted from 1. */
+  layersFailAt: [] as number[],
+  layersReads: 0,
+  /** What docker answers about the volume after a retire, one read each; then st.volume again. */
+  volumeAfterRetire: [] as Array<'exists' | 'absent' | 'unknown'>,
+  /** Docker does not answer the read of the container's mounts. */
+  mountsFail: false,
 }));
 
 vi.mock('fs', async (importOriginal) => {
@@ -61,7 +72,7 @@ vi.mock('../../src/env/manager', async (importOriginal) => ({
 vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
   volumeState: (name: string) => (name.endsWith('-replica-data') ? 'absent' : st.volume),
-  containerMounts: () => ({ ok: true as const, mounts: st.mounts }),
+  containerMounts: () => (st.mountsFail ? { error: 'docker did not answer' } : { ok: true as const, mounts: st.mounts }),
 }));
 vi.mock('../../src/docker/containerManager', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../src/docker/containerManager')>();
@@ -121,11 +132,15 @@ vi.mock('child_process', async (importOriginal) => {
       st.live = load();
       return '';
     }
-    if (sql.includes('regexp_split_to_table') && sql.includes("current_setting('default_transaction_read_only')") && st.layersFail) throw new Error('FATAL:  sorry, too many clients already');
+    if (sql.includes('regexp_split_to_table') && sql.includes("current_setting('default_transaction_read_only')") && (st.layersFail || st.layersFailAt.includes(++st.layersReads))) throw new Error('FATAL:  sorry, too many clients already');
     if (sql.includes('regexp_split_to_table') && sql.includes("current_setting('default_transaction_read_only')")) return `${ro()}|${fenceLines().length}|${ownerFile()}|${owners()}\n`;
     if (sql.includes("current_setting('default_transaction_read_only') || '|' ||")) return `${ro()}|${ownerFile()}\n`;
     if (sql.includes('SELECT pg_reload_conf()')) { st.live = load(); return ''; }
     if (sql.includes('rolsuper')) return 'true\n';
+    if (sql.includes("'databases|'")) {
+      if (st.databases instanceof Error) throw st.databases;
+      return `${st.databases ?? 'databases|1|app'}\n`;
+    }
     if (sql.includes('FROM pg_database WHERE datname')) return '1\n';
     if (sql.includes('pg_control_system()')) return `${st.identity}\n`;
     return '';
@@ -146,13 +161,15 @@ vi.mock('child_process', async (importOriginal) => {
       }
       if (args[0] === 'stop' && args[args.length - 1] === 'bot-a-postgres') {
         st.log.push('stop');
+        if (st.stopFails) return done(false, '', 'Error response from daemon: cannot stop container');
         st.running = false;
         st.live = { readOnly: false, hba: false };
         return done(true, 'bot-a-postgres\n');
       }
       if (args[0] === 'volume' && args[1] === 'inspect') {
         if (args[args.length - 1].endsWith('-replica-data')) return done(false, '', 'Error: No such volume');
-        return st.volume === 'exists' ? done(true, '[]') : done(false, '', st.volume === 'absent' ? 'Error: No such volume' : 'daemon down');
+        const volume = (st.log.includes('retire') ? st.volumeAfterRetire.shift() : undefined) ?? st.volume;
+        return volume === 'exists' ? done(true, '[]') : done(false, '', volume === 'absent' ? 'Error: No such volume' : 'daemon down');
       }
       if (args[0] === 'run' && args.includes('--entrypoint') && line.includes(':/pgdata')) {
         const isStartFence = args[args.length - 1].includes('PG_VERSION');
@@ -276,7 +293,8 @@ beforeEach(() => {
   Object.assign(st, {
     log: [], files: { PG_VERSION: '16\n', 'pg_hba.conf': MANAGED_HBA, 'postgresql.auto.conf': AUTO }, running: false, volume: 'exists',
     live: { readOnly: false, hba: false }, fenceWriteFails: false, upFails: false, readyFails: false, settingsFail: false, dumpFails: false, retireFails: false, identity: '7001|2',
-    startIgnoresFiles: false, restarting: false, undoFails: false, mounts: ['volume bot-a-pgdata'], tcpInconclusive: 0, layersFail: false,
+    startIgnoresFiles: false, restarting: false, undoFails: false, mounts: ['volume bot-a-pgdata'], tcpInconclusive: 0, layersFail: false, databases: null, stopFails: false,
+    layersFailAt: [], layersReads: 0, volumeAfterRetire: [], mountsFail: false,
   });
   fs.rmSync(DUMPS, { recursive: true, force: true });
   fs.mkdirSync(DUMPS, { recursive: true });
@@ -511,7 +529,7 @@ describe('NM50 startFleetDbSidecar with a fence', () => {
   it("F8: a started database that answers without the fence (it read other files) is refused with what it read: 'files'", async () => {
     st.startIgnoresFiles = true;
     expect(await containerManager.startFleetDbSidecar('a', { fence: OWNER })).toEqual({
-      success: false, fence: 'files',
+      success: false, fence: 'files', ran: false,
       error: "the database started, but the write fence written into the volume bot-a-pgdata did not read back in force (read-only off, owner file 'decommission:1796000000000', pg_hba fence lines of decommission:1796000000000), so it was not dumped",
     });
   });
@@ -755,6 +773,385 @@ describe('NM50 decommission starts the database under the fence', () => {
   });
 });
 
+describe('NM152 decommission under a recorded move, and of a database that no longer exists', () => {
+  const HANDOVERS: Array<[string, Record<string, unknown>]> = [
+    ['a hand-over', { mode: 'stream', phase: 'stopped', at: '2026-12-20T00:00:00.000Z', slot: 'fleet_standby_x', machine: 'other', host: 'other.invalid', port: 15432, cert: 'cert', generation: 2 }],
+    ['a hand-over to a copy without an address', { mode: 'stream', phase: 'stopped', at: '2026-12-20T00:00:00.000Z', slot: 'fleet_standby_x', machine: 'other', generation: 2 }],
+    ['a push', { mode: 'push', phase: 'done', at: '2026-12-20T00:00:00.000Z', machine: 'other', host: 'other.invalid', port: 15432, generation: 2 }],
+  ];
+  const record = (handover: Record<string, unknown>) => {
+    const reg = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+    reg.instances.a.fleetDb.handover = handover;
+    fs.writeFileSync(REGISTRY, JSON.stringify(reg, null, 2));
+  };
+  const dumps = () => st.log.filter(e => e.startsWith('dump:'));
+
+  it.each(HANDOVERS)('H1: under %s the database starts under the fence, is dumped and is retired', async (_name, handover) => {
+    record(handover);
+    const r = await decommissionFleetDb('a');
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+    expect(r.dumpFile).toMatch(/^pre-decommission-/);
+    expect(st.log.slice(0, 2)).toEqual(['fence-written(running=false)', 'up']);
+    expect(connectionsFenced().every(e => e.endsWith(':fenced'))).toBe(true);
+    expect(dumps()).toEqual(['dump:fenced']);
+    expect(at('retire')).toBeGreaterThan(at('dump:fenced'));
+    expect({ provisions, generations }).toEqual({ provisions: 0, generations: 0 });
+  });
+
+  /** The remedy under a recorded move names no restore and no start the move refuses, and what ends the move. */
+  const moveRemedy = (text: string | null | undefined, ends: string, stream = true) => {
+    expect(text).not.toMatch(/also lifts the fence|A restore starts the database itself/);
+    expect(text).toContain('lift it by hand from inside the database container');
+    expect(text).toMatch(/start the database first when it is stopped \(docker start bot-a-postgres, since Start is refused while a (hand-over|push) to other\b[^)]* is recorded/);
+    expect(text).toContain(`A restore of a dump is refused too until that ends: ${ends}`);
+    if (stream) expect(text).toContain('; lift the fence first, since Cancel the hand-over fails while the database is READ-ONLY');
+    else expect(text).not.toContain('Cancel the hand-over');
+  };
+  const ENDS = ['Cancel the hand-over ends it; when other took over', "the move back (Receive a main here, then Push the main in other's manager), a Cancel the hand-over", 'Rejoin as a copy ends it: other is the main'];
+
+  it.each(HANDOVERS.map(([name, handover], i) => [name, handover, ENDS[i]] as const))('H2: under %s a failed dump still refuses, with the fence left on and ways out that exist there', async (_name, handover, ends) => {
+    record(handover);
+    st.dumpFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(FENCE_STAYS);
+    moveRemedy(r.error, ends, handover.mode === 'stream');
+    moveRemedy(fleetBackup.getFleetFenceStuck('a'), ends, handover.mode === 'stream');
+    expect(st.log).not.toContain('retire');
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+  });
+
+  it.each([
+    ['its server did not load the fence', () => { st.startIgnoresFiles = true; }],
+    ['its fence settings could not be read', () => { st.layersFail = true; }],
+  ])('H4: under a hand-over a stopped database is started and %s: stopped again, then the fence is removed from its volume', async (_name, set) => {
+    record(HANDOVERS[0][1]);
+    set();
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/did not read back in force .*, so it was not dumped; the container bot-a-postgres, which this start brought up, was stopped again; the write fence written into the volume bot-a-pgdata was removed from it again$/);
+    expect(st.running).toBe(false);
+    expect(dumps()).toEqual([]);
+    expect(st.log.slice(at('stop') + 1)).toEqual([]);
+    expect(st.files['pg_hba.conf']).toBe(MANAGED_HBA);
+    expect(st.files['smdb-fence-owner']).toBeUndefined();
+  });
+
+  it('H5: the same, and the stop fails: the fence is not lifted, and the answer says the database still runs', async () => {
+    record(HANDOVERS[0][1]);
+    st.layersFail = true;
+    st.stopFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/stopping the container bot-a-postgres, which this start brought up, failed \(.*cannot stop container\), so it (still runs|may still run), and the manager can't confirm that the write fence is in force on it; /);
+    expect(r.error).toMatch(FENCE_IN_VOLUME);
+    moveRemedy(r.error, ENDS[0]);
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  /** A handed-over main a failed rejoin left running under its fence. */
+  const rejoinLeft = () => {
+    record(HANDOVERS[0][1]);
+    st.running = true;
+    st.files['smdb-fence-owner'] = 'reseed:1';
+    st.files['postgresql.auto.conf'] = `${AUTO}default_transaction_read_only = 'on'\n`;
+    st.files['pg_hba.conf'] = `host replication all all reject # smdb-fence-owner=reseed:1 # smdb-write-fence\nhost all all all reject # smdb-fence-owner=reseed:1 # smdb-write-fence\n${MANAGED_HBA}`;
+    st.live = { readOnly: true, hba: true };
+  };
+
+  it.each([
+    ['the dump fails', () => { st.dumpFails = true; }, FENCE_STAYS],
+    ['the teardown fails', () => { st.retireFails = true; }, FENCE_IN_VOLUME],
+  ])("H6: a handed-over database that runs under a rejoin's fence, and %s: the fence stays on", async (_name, set, text) => {
+    rejoinLeft();
+    set();
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(text);
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  it('H7: the same, and the fence is not applied whole: what stands is left on, and the answer claims no more', async () => {
+    rejoinLeft();
+    st.tcpInconclusive = 100_000;
+    const saved = fleetBackup.fenceTiming.probeDeadlineMs;
+    fleetBackup.fenceTiming.probeDeadlineMs = 300;
+    try {
+      const r = await decommissionFleetDb('a');
+      expect(r.success).toBe(false);
+      expect(r.error).toMatch(/so no dump was taken; the database may be READ-ONLY or refuse the bot's connections: the write fence of a decommission was not applied whole, and what stands of it was left on; running the decommission again/);
+      moveRemedy(r.error, ENDS[0]);
+    } finally {
+      fleetBackup.fenceTiming.probeDeadlineMs = saved;
+    }
+    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/^The database may be READ-ONLY or refuse the bot's connections: /);
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+  });
+
+  it('H8 (the control): a handed-over database that already ran open gets its fence lifted after a failed dump', async () => {
+    record(HANDOVERS[0][1]);
+    st.running = true;
+    st.dumpFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).not.toMatch(/stays (on|written)/);
+    expect(st.live).toEqual({ readOnly: false, hba: false });
+  });
+
+  const MAY_STAND = /; the database may be READ-ONLY or refuse the bot's connections: the write fence of a decommission was written into its volume but not read back in force, and what stands of it was left on; running the decommission again/;
+  const keptFenced = () => {
+    expect(st.log).not.toContain('retire');
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+    fencedFiles(/^decommission:\d+$/);
+  };
+
+  it.each([
+    ['its start fails', () => { st.upFails = true; }],
+    ['it is not ready in time', () => { st.readyFails = true; }],
+  ])("H10: a handed-over database an earlier decommission left fenced, decommissioned again, and %s: the fence stays on", async (_name, set) => {
+    record(HANDOVERS[0][1]);
+    st.dumpFails = true;
+    expect((await decommissionFleetDb('a')).error).toMatch(FENCE_STAYS);
+    st.dumpFails = false;
+    set();
+    const later = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => later(fn, ms === 1000 ? 1 : ms)) as unknown as typeof setTimeout);
+    const r = await decommissionFleetDb('a').finally(() => spy.mockRestore());
+    expect(r.success).toBe(false);
+    expect(st.log).toContain('fence-written(running=true)');
+    expect(r.error).toMatch(MAY_STAND);
+    moveRemedy(r.error, ENDS[0]);
+    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/^The database may be READ-ONLY or refuse the bot's connections: /);
+    keptFenced();
+  });
+
+  const earlierDecommission = () => {
+    rejoinLeft();
+    for (const name of ['smdb-fence-owner', 'pg_hba.conf']) st.files[name] = st.files[name].replaceAll('reseed:1', 'decommission:1');
+  };
+
+  it.each([
+    ['the read before the first write fails, then the start', [1], () => { st.upFails = true; }, MAY_STAND],
+    ['the read after the start fails, then the dump', [3], () => { st.dumpFails = true; }, FENCE_STAYS],
+    ['the read after the start fails, then the teardown', [3], () => { st.retireFails = true; }, FENCE_IN_VOLUME],
+  ])('H11: the same, and %s: the fence stays on', async (_name, failAt, set, text) => {
+    earlierDecommission();
+    st.layersFailAt = failAt;
+    set();
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(st.log).toContain('fence-written(running=true)');
+    expect(r.error).toMatch(text);
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  it('H12: a handed-over database whose files hold no fence but that still refuses TCP logins is not read as open', async () => {
+    record(HANDOVERS[0][1]);
+    st.running = true;
+    st.live = { readOnly: false, hba: true };
+    st.upFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.error).toMatch(MAY_STAND);
+    expect(st.live.hba).toBe(true);
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  it.each([
+    ['is read', []],
+    ['cannot be read', [1]],
+  ])('H16: a handed-over database that is only read-only and lets TCP logins in, and that state %s: a start that fails lifts nothing', async (_name, failAt) => {
+    earlierDecommission();
+    st.live = { readOnly: true, hba: false };
+    st.layersFailAt = failAt;
+    st.upFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.error).toMatch(MAY_STAND);
+    expect(st.live).toEqual({ readOnly: true, hba: false });
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  it('H13 (the control): a handed-over database that already ran open and whose start fails gets its fence lifted', async () => {
+    record(HANDOVERS[0][1]);
+    st.running = true;
+    st.upFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).not.toMatch(/stays (on|written)|may be READ-ONLY/);
+    expect(st.live).toEqual({ readOnly: false, hba: false });
+    expect(st.files['pg_hba.conf']).toBe(MANAGED_HBA);
+  });
+
+  it.each([
+    ['does not answer', 'unknown' as const, /but the teardown failed: volume busy; whether the database is still fenced \(read-only or refusing the bot's connections\) could not be confirmed \(docker did not answer\)$/],
+    ['answers that it is gone', 'absent' as const, /but the teardown failed: volume busy$/],
+  ])('H14: under a hand-over the teardown fails and docker %s about the volume, then says it exists: nothing is lifted', async (_name, answer, text) => {
+    record(HANDOVERS[0][1]);
+    st.retireFails = true;
+    st.volumeAfterRetire = [answer, 'exists'];
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(text);
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  it.each([
+    ['its volume held an earlier fence', () => {}, ['volume bot-a-pgdata']],
+    ['its volume held an earlier fence, and it runs from another volume', () => {}, ['volume bot-a-other']],
+    ["its volume's settings could not be read before", () => {
+      st.files = { PG_VERSION: '16\n', 'pg_hba.conf': MANAGED_HBA };
+    }, ['volume bot-a-pgdata']],
+  ])('H15: under a hand-over a stopped database is started without its fence, and %s: stopped again, and the fence stays in the volume', async (_name, set, mounts) => {
+    earlierDecommission();
+    st.running = false;
+    st.live = { readOnly: false, hba: false };
+    set();
+    st.startIgnoresFiles = true;
+    st.mounts = mounts;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/the container bot-a-postgres, which this start brought up, was stopped again; the write fence of a decommission stays written in the volume bot-a-pgdata/);
+    expect(r.error).not.toMatch(/was removed from it/);
+    moveRemedy(r.error, ENDS[0]);
+    expect(st.running).toBe(false);
+    expect(dumps()).toEqual([]);
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  it.each([['under a hand-over', true], ['with no move recorded', false]])('L1: a stopped database %s that the start brings up on another volume and that is not ready in time: stopped again, not dumped', async (_name, moved) => {
+    if (moved) earlierDecommission();
+    st.running = false;
+    st.live = { readOnly: false, hba: false };
+    st.startIgnoresFiles = true;
+    st.readyFails = true;
+    st.mounts = ['volume bot-a-other'];
+    const later = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => later(fn, ms === 1000 ? 1 : ms)) as unknown as typeof setTimeout);
+    const r = await decommissionFleetDb('a').finally(() => spy.mockRestore());
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/database did not become ready within 30 seconds, and docker shows its data folder on volume bot-a-other, not the volume bot-a-pgdata, so it was not dumped; the container bot-a-postgres, which this start brought up, was stopped again/);
+    expect(st.running).toBe(false);
+    expect(dumps()).toEqual([]);
+    expect(st.log).not.toContain('retire');
+    if (moved) fencedFiles(/^decommission:\d+$/);
+    else expect(st.files['smdb-fence-owner']).toBeUndefined();
+  });
+
+  it.each([
+    ['another volume, with no move recorded', false, ['volume bot-a-other'], 'on volume bot-a-other, not on the recorded volume bot-a-pgdata'],
+    ['another volume, under a hand-over', true, ['volume bot-a-other'], 'on volume bot-a-other, not on the recorded volume bot-a-pgdata'],
+    ['no mount', false, [], 'on no mount, not on the recorded volume bot-a-pgdata'],
+    ['a mount docker did not name', false, null, "docker did not show which volume the running container bot-a-postgres has its data folder on, so the manager can't confirm"],
+  ])('V1: a database that already runs on %s: refused before anything is written, dumped or removed', async (_name, moved, mounts, text) => {
+    if (moved) record(HANDOVERS[0][1]);
+    st.running = true;
+    if (mounts) st.mounts = mounts;
+    else st.mountsFail = true;
+    const before = { ...st.files };
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^Refused, nothing was destroyed: no dump was taken: docker /);
+    expect(r.error).toContain(text);
+    expect(r.error).toContain('nothing was written');
+    expect(st.log.filter(e => /^(fence-written|up|dump|stop|retire)/.test(e))).toEqual([]);
+    expect(st.files).toEqual(before);
+    expect(st.running).toBe(true);
+  });
+
+  it("H9: a decommission's fence found under a hand-over at the manager's start names the same ways out", async () => {
+    st.running = true;
+    await fleetBackup.liftLaneFence('a', primary, 'decommission:5', 'a decommission', 'x');
+    expect(fleetBackup.getFleetFenceStuck('a')).toBeNull();
+    rejoinLeft();
+    for (const name of ['smdb-fence-owner', 'pg_hba.conf']) st.files[name] = st.files[name].replaceAll('reseed:1', 'decommission:1');
+    const spy = vi.spyOn(globalThis, 'setInterval').mockImplementation((() => 0) as unknown as typeof setInterval);
+    fleetBackup.startFleetBackupScheduler();
+    spy.mockRestore();
+    fleetBackup.stopFleetBackupScheduler();
+    await vi.waitFor(() => expect(fleetBackup.getFleetFenceStuck('a')).not.toBeNull(), TEST_WAIT_MS);
+    moveRemedy(fleetBackup.getFleetFenceStuck('a'), ENDS[0]);
+  });
+
+  it('H3: under a hand-over a teardown that fails leaves the fence on the database the hand-over had stopped, and says so', async () => {
+    record(HANDOVERS[0][1]);
+    st.retireFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/but the teardown failed: volume busy; /);
+    expect(r.error).toMatch(FENCE_IN_VOLUME);
+    moveRemedy(r.error, ENDS[0]);
+    moveRemedy(fleetBackup.getFleetFenceStuck('a'), ENDS[0]);
+    expect(st.live).toEqual({ readOnly: true, hba: true });
+    fencedFiles(/^decommission:\d+$/);
+  });
+
+  it('M1: the server answers that it holds no database: no dump, retired, and the answer says it', async () => {
+    st.databases = 'databases|0|';
+    const r = await decommissionFleetDb('a');
+    expect(r).toMatchObject({ success: true, noDatabase: true });
+    expect(r.dumpFile).toBeUndefined();
+    expect(dumps()).toEqual([]);
+    expect(fs.readdirSync(DUMPS)).toEqual([]);
+    expect(st.log).toContain('retire');
+    expect(connectionsFenced().every(e => e.endsWith(':fenced'))).toBe(true);
+  });
+
+  it('M2: a database that exists is never answered as missing', async () => {
+    const r = await decommissionFleetDb('a');
+    expect(r.noDatabase).toBeUndefined();
+    expect(dumps()).toEqual(['dump:fenced']);
+  });
+
+  it.each([
+    ['the server is starting', new Error('FATAL:  the database system is starting up')],
+    ['the server refuses the login', new Error('FATAL:  role "dbm_admin" does not exist')],
+    ['the answer is empty', ''],
+    ['the answer has another form', 'databases|0'],
+    ['the answer has a line before it', 'WARNING\ndatabases|0|'],
+  ])('M3: %s: the dump stays the permit, and one that fails refuses', async (_name, answer) => {
+    st.databases = answer;
+    st.dumpFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^Refused, nothing was destroyed: the pre-decommission dump failed: /);
+    expect(dumps()).toEqual(['dump:fenced']);
+    expect(st.log).not.toContain('retire');
+  });
+
+  it.each(['App', 'app_restoring, other'])('M4: no database of that name but another one (%s): refused by name, nothing dumped or retired', async (others) => {
+    st.databases = `databases|0|${others}`;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain(`Refused, nothing was destroyed: the server holds no database named app, but it holds ${others}, which a dump of app would leave out, so no dump was taken. In psql as dbm_admin in the database container (docker exec -it bot-a-postgres psql -U dbm_admin -d postgres), run SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE, then rename the one that holds the bot's data to app, or drop what is not needed, then decommission again`);
+    expect(dumps()).toEqual([]);
+    expect(r.error).toMatch(FENCE_STAYS);
+    expect(st.log).not.toContain('retire');
+  });
+
+  it.each([['another volume', ['volume bot-a-other']], ['no mount', []]])('M5: a server docker shows on %s proves nothing about the recorded volume', async (_name, mounts) => {
+    st.databases = 'databases|0|';
+    st.mounts = mounts;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain("docker did not show that it runs on the volume bot-a-pgdata, so the manager can't confirm that this volume holds none");
+    expect(st.log).not.toContain('retire');
+  });
+
+  it('M6: a teardown that fails after no dump says why there was none, and lifts the fence', async () => {
+    st.databases = 'databases|0|';
+    st.retireFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toBe('The server holds no database of that name, so there was nothing to dump, but the teardown failed: volume busy');
+    expect(st.live).toEqual({ readOnly: false, hba: false });
+    expect(st.files['smdb-fence-owner']).toBeUndefined();
+  });
+});
+
 describe('NM50 the rejoin (stale-primary re-seed) starts the old main under the fence', () => {
   /** The lane runs those sh scripts too, so the waits of one row together end by its start plus its limit, less TEST_WAIT_MS so the wait's own error shows first. */
   let end = 0;
@@ -789,6 +1186,22 @@ describe('NM50 the rejoin (stale-primary re-seed) starts the old main under the 
     expect(st.live).toEqual({ readOnly: true, hba: true });
     fencedFiles(/^reseed:\d+$/);
     expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/a re-seed stopped and left its write fence on/);
+  });
+
+  it('R7 (NM152): a rejoin still needs its dump when the server holds no database of that name', async () => {
+    st.databases = 'databases|0|';
+    st.dumpFails = true;
+    expect(await start()).toMatchObject({ success: true });
+    expect((await settled()).fleetDbReplicaSeed?.lastError).toMatch(/the safety dump failed, so nothing was destroyed/);
+    expect(st.log).not.toContain('retire');
+  });
+
+  it('R8 (NM152): an old main that already runs on another volume than the recorded one is not dumped and not retired', async () => {
+    st.running = true;
+    st.mounts = ['volume bot-a-other'];
+    expect(await start()).toMatchObject({ success: true });
+    expect((await settled()).fleetDbReplicaSeed?.lastError).toMatch(/no safety dump was taken, so nothing was destroyed: docker shows the data folder of the running container bot-a-postgres on volume bot-a-other/);
+    expect(st.log.filter(e => /^(fence-written|up|dump|retire)/.test(e))).toEqual([]);
   });
 
   it('R3: a start that fails after the write parks the seed and names the fence in the volume', async () => {

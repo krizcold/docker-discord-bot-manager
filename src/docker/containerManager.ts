@@ -2192,11 +2192,13 @@ const DB_DATA_MOUNT = '/var/lib/postgresql/data';
  * running before, and the reply says what became of it (`containerTold`). `fence` answers what stands: 'held',
  * both layers in force; 'volume', a stopped container's start failed after the write, so the layers stand in its volume
  * unread; 'files', the layers are in the volume of a database that did not load them (a running one, or one that
- * answered without them), so the lane lifts them. The start's role provisioning and generation write are skipped:
- * they write, and the lane only dumps.
+ * answered without them), so the lane lifts them; `ran` false says that this start brought that database up. The start's
+ * role provisioning and generation write are skipped: they write, and the lane only dumps. A running container that
+ * docker does not show on the recorded volume is refused with `mount` before anything is written: its dump would hold
+ * another volume's data. keepFence: the volume held a fence before this start, or may have, so nothing strips it.
  */
 export async function startFleetDbSidecar(
-  botId: string, opts: { retireRetry?: boolean; handedOver?: boolean; dataVolume?: string; fence?: string } = {},
+  botId: string, opts: { retireRetry?: boolean; handedOver?: boolean; dataVolume?: string; fence?: string; keepFence?: boolean } = {},
 ): Promise<LaneResult & { mount?: DataMountStop; started?: boolean; ran?: boolean | null; fence?: 'held' | 'files' | 'volume'; containerTold?: boolean }> {
   const instance = getBot(botId);
   const fleetDb = instance?.fleetDb;
@@ -2245,6 +2247,27 @@ export async function startFleetDbSidecar(
   let stateBefore: 'running' | 'restarting' | 'stopped' | null = null;
   // A stopped container that fails to come up holds the fence in its volume unread; a running one never loaded it.
   const fenced = () => (fenceWritten ? { fence: keepRunning ? 'files' as const : 'volume' as const } : {});
+  /** After a start with a fence: the answer when docker shows the container on another volume, where no lift reaches the recorded volume's files; else null. */
+  const offVolume = async (what: string): Promise<Awaited<ReturnType<typeof startFleetDbSidecar>> | null> => {
+    const mount = dataMountStop(dockerClient.containerMounts(fleetDb.containerName, DB_DATA_MOUNT), fleetDb.volume);
+    if (!mount || 'error' in mount) return null;
+    const gone = 'gone' in mount;
+    const where = gone ? 'its container is gone' : `docker shows its data folder on ${mount.mounts.join(', ') || 'no mount'}, not the volume ${fleetDb.volume}`;
+    const name = fleetDb.containerName;
+    let left = '';
+    // A restarting container that compose recreated on another volume was brought up by this start too.
+    if (!gone && stateBefore !== 'running') {
+      const stop = await stopContainerOutcome(name, 60);
+      left = stop.ok ? `; the container ${name}, which this start brought up, was stopped again`
+        : `; stopping the container ${name}, which this start brought up, failed (${stop.error}), so it ${stop.stillRuns ? 'still runs' : 'may still run'} without the write fence`;
+    } else if (!gone) {
+      left = `; the container ${name} was running before this start and still runs, without the write fence`;
+    }
+    const told = `${what}, and ${where}, so it was not dumped${left}`;
+    if (opts.keepFence || opts.fence === undefined) return { success: false, error: told, containerTold: true, fence: 'volume' };
+    const strip = await (await import('../instance/fleetBackup')).stripStartFenceFromVolume(fleetDb, opts.fence);
+    return { success: false, error: `${told}; ${strip.text}`, containerTold: true, ...(strip.removed ? {} : { fence: 'volume' as const }) };
+  };
   if (opts.fence !== undefined) {
     // Imported here: dbLogin reaches this module through fleetReplication.
     const state = await (await import('../instance/dbLogin')).sidecarState(fleetDb.containerName);
@@ -2256,6 +2279,14 @@ export async function startFleetDbSidecar(
     const volume = dockerClient.volumeState(fleetDb.volume);
     if (volume !== 'exists') {
       return { success: false, error: volume === 'absent' ? `the volume ${fleetDb.volume} does not exist, so nothing was started` : `docker did not say whether the volume ${fleetDb.volume} exists, so the write fence was not written and nothing was started` };
+    }
+    const mount = running ? dataMountStop(dockerClient.containerMounts(fleetDb.containerName, DB_DATA_MOUNT), fleetDb.volume) : null;
+    if (mount) {
+      const name = fleetDb.containerName;
+      const error = 'mounts' in mount
+        ? `docker shows the data folder of the running container ${name} on ${mount.mounts.join(', ') || 'no mount'}, not on the recorded volume ${fleetDb.volume}, so a dump of it would not hold what that volume holds, and nothing was written. Check which one holds the bot's data. When it is ${fleetDb.volume}, remove the container (docker rm -f ${name}, which keeps its volumes) and try again: the database is then started from the deployed compose file`
+        : `docker did not show which volume the running container ${name} has its data folder on, so the manager can't confirm that a dump of it would hold what the volume ${fleetDb.volume} holds, and nothing was written; try again`;
+      return { success: false, error, mount, containerTold: true };
     }
     // Imported here: fleetBackup imports this module.
     const fleetBackup = await import('../instance/fleetBackup');
@@ -2325,27 +2356,12 @@ export async function startFleetDbSidecar(
     const read = !layers ? 'its fence settings could not be read'
       : `read-only ${layers.readOnly ? 'on' : 'off'}, owner file '${layers.ownerFile}', ${layers.hba ? `pg_hba fence lines of ${layers.hbaOwner ?? 'no single lane'}` : 'no pg_hba fence lines'}${own ? ', but a TCP login was not refused by them' : ''}`;
     const unread = `the database started, but the write fence written into the volume ${fleetDb.volume} did not read back in force (${read})`;
-    // A container on another volume: a lift through it never reaches the recorded volume's files.
-    const mount = dataMountStop(dockerClient.containerMounts(fleetDb.containerName, DB_DATA_MOUNT), fleetDb.volume);
-    if (mount && !('error' in mount)) {
-      const gone = 'gone' in mount;
-      const where = gone ? 'its container is gone' : `docker shows its data folder on ${mount.mounts.join(', ') || 'no mount'}, not the volume ${fleetDb.volume}`;
-      const name = fleetDb.containerName;
-      let left = '';
-      // A restarting container that compose recreated on another volume was brought up by this start too.
-      if (!gone && stateBefore !== 'running') {
-        const stop = await stopContainerOutcome(name, 60);
-        left = stop.ok ? `; the container ${name}, which this start brought up, was stopped again`
-          : `; stopping the container ${name}, which this start brought up, failed (${stop.error}), so it ${stop.stillRuns ? 'still runs' : 'may still run'} without the write fence`;
-      } else if (!gone) {
-        left = `; the container ${name} was running before this start and still runs, without the write fence`;
-      }
-      const strip = await fleetBackup.stripStartFenceFromVolume(fleetDb, opts.fence);
-      return { success: false, error: `${unread}, and ${where}, so it was not dumped${left}; ${strip.text}`, containerTold: true, ...(strip.removed ? {} : { fence: 'volume' as const }) };
-    }
-    return { success: false, error: `${unread}, so it was not dumped`, fence: 'files' };
+    const off = await offVolume(unread);
+    if (off) return off;
+    return { success: false, error: `${unread}, so it was not dumped`, fence: 'files', ran: false };
   }
-  return { success: false, error: 'database did not become ready within 30 seconds', ...fenced() };
+  const late = 'database did not become ready within 30 seconds';
+  return (fenceWritten ? await offVolume(late) : null) ?? { success: false, error: late, ...fenced() };
 }
 
 /** Stop only the managed database sidecar, by its compose service; the app service is left as it is. */

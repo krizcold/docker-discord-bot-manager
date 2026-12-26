@@ -1752,7 +1752,7 @@ export async function reseedStalePrimary(
           if (!started.success) {
             const note = started.fence === 'volume' ? fleetBackup.keptLaneFence(instance.id, fleetDb, 'a re-seed', RESEED_LIFT_REMEDY, true)
               : started.fence === 'files' ? await liftFenceLeftStanding(instance.id, fleetDb, fenceOwner, 'a re-seed', RESEED_LIFT_REMEDY) : '';
-            throw new Error(`the database did not come up for the safety dump, so nothing was destroyed: ${started.error}${note}`);
+            throw new Error(`${started.mount ? 'no safety dump was taken' : 'the database did not come up for the safety dump'}, so nothing was destroyed: ${started.error}${note}`);
           }
           const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-reseed-', 'a re-seed', RESEED_LIFT_REMEDY, fenceOwner, started.fence);
           if (!dump.success) throw new Error(`the safety dump failed, so nothing was destroyed: ${dump.error}`);
@@ -1906,7 +1906,6 @@ async function pushReceiverRefusal(instance: InstanceConfig, dsn: ParsedDsn, tar
 // A re-seed or a decommission run again takes a fence over and deletes the database; it never lifts the fence.
 const RESEED_LIFT_REMEDY = fleetBackupGuards.destroyLaneWayOut('reseed');
 const RESEED_BUSY_REFUSAL = "A dump, restore or replication change is running on this instance's database, so the re-seed was refused and nothing was changed; wait for it to finish, then re-seed again";
-const DECOMMISSION_LIFT_REMEDY = fleetBackupGuards.destroyLaneWayOut('decommission');
 
 /**
  * Lift a lane's write fence after its destroy was refused. The volume is asked
@@ -1916,8 +1915,32 @@ const DECOMMISSION_LIFT_REMEDY = fleetBackupGuards.destroyLaneWayOut('decommissi
 async function liftFenceLeftStanding(botId: string, fleetDb: NonNullable<InstanceConfig['fleetDb']>, owner: string, lane: string, remedy: string): Promise<string> {
   const volState = await dockerVolumeState(fleetDb.volume);
   if (volState === 'absent') return '';
-  if (volState === 'unknown') return '; whether the database is still fenced (read-only or refusing the bot\'s connections) could not be confirmed (docker did not answer)';
+  if (volState === 'unknown') return FENCE_UNCONFIRMED;
   return fleetBackup.liftLaneFence(botId, fleetDb, owner, lane, remedy);
+}
+
+const FENCE_UNCONFIRMED = "; whether the database is still fenced (read-only or refusing the bot's connections) could not be confirmed (docker did not answer)";
+
+/**
+ * A database a recorded move had stopped, started by a decommission that could not read its fence back: stopped again,
+ * then the fence is removed from its volume. When the stop is not confirmed, or the volume held a fence before this run
+ * or may have (keepFence), the fence stays.
+ */
+async function stopMovedAgain(botId: string, fleetDb: NonNullable<InstanceConfig['fleetDb']>, owner: string, remedy: string, keepFence: boolean): Promise<string> {
+  const name = fleetDb.containerName;
+  const stop = await containerManager.stopContainerOutcome(name, 60);
+  const kept = () => fleetBackup.keptLaneFence(botId, fleetDb, 'a decommission', remedy, 'move');
+  if (!stop.ok) return `; stopping the container ${name}, which this start brought up, failed (${stop.error}), so it ${stop.stillRuns ? 'still runs' : 'may still run'}, and the manager can't confirm that the write fence is in force on it${kept()}`;
+  const stopped = `; the container ${name}, which this start brought up, was stopped again`;
+  if (keepFence) return `${stopped}${kept()}`;
+  const strip = await fleetBackup.stripStartFenceFromVolume(fleetDb, owner);
+  return `${stopped}; ${strip.text}${strip.removed ? '' : kept()}`;
+}
+
+/** After a teardown that failed under a recorded move: the fence is left on, and the clause says what the volume's state lets it say. */
+async function keptAfterTeardown(botId: string, fleetDb: NonNullable<InstanceConfig['fleetDb']>, remedy: string): Promise<string> {
+  const volState = await dockerVolumeState(fleetDb.volume);
+  return volState === 'exists' ? fleetBackup.keptLaneFence(botId, fleetDb, 'a decommission', remedy, 'move') : volState === 'absent' ? '' : FENCE_UNCONFIRMED;
 }
 
 /**
@@ -1927,12 +1950,12 @@ async function liftFenceLeftStanding(botId: string, fleetDb: NonNullable<Instanc
  * running (the B4m-2a record), so no app fact gates anything here. The ONLY
  * permit is a fresh pre-decommission dump, taken under the write fence, that
  * SUCCEEDS: a wrong click then costs downtime, not data, because the dump
- * restores through the restore lane into a re-provisioned sidecar. The refusals below are the manager's
- * OWN records exclusively.
+ * restores through the restore lane into a re-provisioned sidecar. Only a server that answers under that fence that it
+ * holds no database at all (`noDatabase`) needs none. The refusals below are the manager's OWN records exclusively.
  */
 export async function decommissionFleetDb(
   botId: string
-): Promise<{ success: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string }> {
+): Promise<{ success: boolean; error?: string; dumpFile?: string; noDatabase?: true; warning?: string; envNote?: string }> {
   try {
     // The bot op lock is held for the whole lane so a concurrent Start cannot
     // boot the instance onto the database mid-destroy; the guards re-read a
@@ -1972,6 +1995,12 @@ export async function decommissionFleetDb(
         // An unanswerable probe refuses: skipping the gate on a guess is the
         // destroy-without-dump hole this whole design exists to close.
         let dumpFile: string | undefined;
+        let noDatabase = false;
+        let keepFence = false;
+        const dbName = instance.fleetDb.db;
+        const moved = !!instance.fleetDb.handover;
+        const inVolume = moved ? 'move' : true;
+        const remedy = fleetBackup.decommissionRemedy(instance);
         const fenceOwner = fleetBackup.newFenceOwner('decommission');
         const volState = await dockerVolumeState(instance.fleetDb.volume);
         if (volState === 'unknown') {
@@ -1984,23 +2013,35 @@ export async function decommissionFleetDb(
           // compose project, so it comes back up alone to be dumped at all.
           // Under the write fence from its first connection, so a writer this manager cannot see (another machine's
           // worker) cannot land a row the dump misses.
-          const started = await containerManager.startFleetDbSidecar(instance.id, { retireRetry: true, fence: fenceOwner });
+          // Under a recorded move the fence is lifted only from a database that ran open before this run wrote anything.
+          const before = moved ? await fleetBackup.fenceBefore(instance.fleetDb) : 'open';
+          keepFence = before !== 'open';
+          const started = await containerManager.startFleetDbSidecar(instance.id, { retireRetry: true, handedOver: true, fence: fenceOwner, keepFence: before === 'closed' });
           if (!started.success) {
-            const note = started.fence === 'volume' ? fleetBackup.keptLaneFence(instance.id, instance.fleetDb, 'a decommission', DECOMMISSION_LIFT_REMEDY, true)
-              : started.fence === 'files' ? await liftFenceLeftStanding(instance.id, instance.fleetDb, fenceOwner, 'a decommission', DECOMMISSION_LIFT_REMEDY) : '';
-            return { success: false, error: `Refused, nothing was destroyed: the database did not come up for the pre-decommission dump: ${started.error}${note}${started.containerTold ? '' : '. If its container started, it was left running alone for inspection'}` };
+            const stopAgain = moved && started.fence === 'files' && started.ran === false;
+            const note = started.fence === 'volume' ? fleetBackup.keptLaneFence(instance.id, instance.fleetDb, 'a decommission', remedy, inVolume)
+              : stopAgain ? await stopMovedAgain(instance.id, instance.fleetDb, fenceOwner, remedy, before === 'closed')
+              : started.fence !== 'files' ? ''
+              : keepFence ? fleetBackup.keptUnprovenFence(instance.id, instance.fleetDb, 'a decommission', remedy, 'was written into its volume but not read back in force')
+              : await liftFenceLeftStanding(instance.id, instance.fleetDb, fenceOwner, 'a decommission', remedy);
+            return { success: false, error: `Refused, nothing was destroyed: ${started.mount ? 'no dump was taken' : 'the database did not come up for the pre-decommission dump'}: ${started.error}${note}${started.containerTold || stopAgain ? '' : '. If its container started, it was left running alone for inspection'}` };
           }
-          const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-decommission-', 'a decommission', DECOMMISSION_LIFT_REMEDY, fenceOwner, started.fence);
+          const dump = await fleetBackup.fencedSafetyDump(instance, 'pre-decommission-', 'a decommission', remedy, fenceOwner, started.fence, { missingOk: true, keepFence });
           if (!dump.success) {
-            return { success: false, error: `Refused, nothing was destroyed: the pre-decommission dump failed: ${dump.error}. The database was left running alone for inspection` };
+            return { success: false, error: `Refused, nothing was destroyed: ${dump.noDump ? '' : 'the pre-decommission dump failed: '}${dump.error}. The database was left running alone for inspection` };
           }
-          dumpFile = dump.file;
+          if ('missing' in dump) noDatabase = true;
+          else dumpFile = dump.file;
         }
 
         const retired = await containerManager.retireFleetDbSidecar(instance.id);
         if (!retired.success) {
-          const note = dumpFile && !retired.volumeRemoved ? await liftFenceLeftStanding(instance.id, instance.fleetDb, fenceOwner, 'a decommission', DECOMMISSION_LIFT_REMEDY) : '';
-          return { success: false, error: `${dumpFile ? `The safety dump succeeded (${dumpFile}) but the teardown failed` : 'The teardown failed'}: ${retired.error}${note}`, dumpFile };
+          const note = !(dumpFile || noDatabase) || retired.volumeRemoved ? ''
+            : keepFence ? await keptAfterTeardown(instance.id, instance.fleetDb, remedy)
+            : await liftFenceLeftStanding(instance.id, instance.fleetDb, fenceOwner, 'a decommission', remedy);
+          const lead = dumpFile ? `The safety dump succeeded (${dumpFile}) but the teardown failed`
+            : noDatabase ? 'The server holds no database of that name, so there was nothing to dump, but the teardown failed' : 'The teardown failed';
+          return { success: false, error: `${lead}: ${retired.error}${note}`, dumpFile };
         }
         let warning: string | undefined;
         let envNote: string | undefined;
@@ -2022,7 +2063,8 @@ export async function decommissionFleetDb(
         if (warning) console.error(`[FleetReplica] ${instance.id}: ${warning}`);
         fleetBackup.clearClaimFloor(instance.id);
         fleetBackup.forgetRestoreNotice(instance.id);
-        return { success: true, dumpFile, ...(warning ? { warning } : {}), ...(envNote ? { envNote } : {}) };
+        if (noDatabase) console.log(`[FleetReplica] ${instance.id}: decommissioned with no dump, since the server held no database named ${dbName}`);
+        return { success: true, dumpFile, ...(noDatabase ? { noDatabase: true as const } : {}), ...(warning ? { warning } : {}), ...(envNote ? { envNote } : {}) };
       } finally {
         fleetBackupGuards.releaseFleetBackupBusy(instance.id);
       }

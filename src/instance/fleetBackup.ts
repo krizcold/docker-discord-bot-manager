@@ -18,6 +18,7 @@ import type { ChildProcess } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
 import { feedStdin } from '../docker/childStdin';
 import * as containerManager from '../docker/containerManager';
+import * as dockerClient from '../docker/dockerClient';
 import * as envManager from '../env/manager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
@@ -36,7 +37,7 @@ import { addressTableSql } from './fleetReplication';
 import { parseAddressRows, readCopyCert, validAddress } from './fleetJoin';
 import {
   ADDRESS_DDL_SQL, COPY_GROUP, copiesInsertSql, copyGroupEnsureSql, cutAddressesSql, GENERATION_SCHEMA_SQL, GEN_READ_SQL, MetaParse, MetaRowsReader, OWN_COPIES_READ_SQL, GenRow, generationAfterRestore, generationBefore, handoverNoAddress, machineNameOf, missingTable, moveModeText, noAddressRestoreRefusal, parseGenRow, parseRestoreStateBefore, restoreStateBackSql,
-  raiseSql, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET,
+  raiseSql, recordedMoves, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET,
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import * as maintenance from './maintenance';
@@ -698,18 +699,41 @@ export function startFenceMayWrite(layers: FenceState | null, owner: string): bo
 
 /**
  * A lane's fence that stays on after it stopped: the stuck-fence warning, and the clause the lane's reply ends with.
- * inVolume: written into the volume of a database whose start failed, so nothing read it back in force.
+ * inVolume: written into the volume of a database whose start failed, so nothing read it back in force; 'move' when a
+ * recorded move also refuses a restore.
  */
-export function keptLaneFence(botId: string, fleetDb: RestoreFleetDb, lane: string, remedy: string, inVolume = false): string {
+export function keptLaneFence(botId: string, fleetDb: RestoreFleetDb, lane: string, remedy: string, inVolume: boolean | 'move' = false): string {
   if (inVolume) {
     const fenced = "it is READ-ONLY and refuses every connection but the manager's, so the bot cannot reach it";
-    const started = '. A restore starts the database itself';
+    const started = inVolume === 'move' ? '' : '. A restore starts the database itself';
     setStuck(botId, fleetDb, `Whenever the database runs from the volume ${fleetDb.volume}, ${fenced}: ${lane} stopped and left its write fence written there; ${remedy}${started}`, 'left');
     return `; the write fence of ${lane} stays written in the volume ${fleetDb.volume}: whenever the database runs from it, ${fenced}; ${remedy}${started}`;
   }
   const state = "the database is READ-ONLY and refuses every connection but the manager's, so the bot cannot reach it";
   setStuck(botId, fleetDb, `${capitalized(state)}: ${lane} stopped and left its write fence on; ${remedy}`, 'left');
   return `; the write fence of ${lane} stays on, so ${state}; ${remedy}`;
+}
+
+/** A lane's fence left on where the manager did not see both layers in force: the stuck-fence warning, and the reply's clause. */
+export function keptUnprovenFence(botId: string, fleetDb: RestoreFleetDb, lane: string, remedy: string, why: string): string {
+  const state = `the database may be READ-ONLY or refuse the bot's connections: the write fence of ${lane} ${why}, and what stands of it was left on`;
+  setStuck(botId, fleetDb, `${capitalized(state)}; ${remedy}`, 'may-have-left');
+  return `; ${state}; ${remedy}`;
+}
+
+/**
+ * What a database had in force before a lane wrote anything. 'open': it runs, neither layer stands and a TCP login is
+ * not refused. 'stopped': it does not run and its volume's files hold no layer. 'closed': a layer stands, or a read
+ * failed. The volume has to exist, since the read of a stopped one mounts it.
+ */
+export async function fenceBefore(fleetDb: RestoreFleetDb): Promise<'open' | 'stopped' | 'closed'> {
+  const state = await dbLogin.sidecarState(fleetDb.containerName);
+  if (state === null) return 'closed';
+  if (state === 'running') return noLayer(await fenceLayers(fleetDb)) && await tcpOpen(fleetDb) ? 'open' : 'closed';
+  // grep answers 1 only for a file it read that holds no such line.
+  const script = `grep -q '^default_transaction_read_only' /pgdata/postgresql.auto.conf; [ $? -eq 1 ] || exit 3; grep -q '${WRITE_FENCE_MARK}$' /pgdata/pg_hba.conf; [ $? -eq 1 ] || exit 3; echo no-fence`;
+  const read = await readDocker(['run', '--rm', '--network', 'none', '-v', `${fleetDb.volume}:/pgdata:ro`, '--entrypoint', 'sh', 'postgres:16-alpine', '-c', script]);
+  return read.ok && read.stdout.trim() === 'no-fence' ? 'stopped' : 'closed';
 }
 
 /**
@@ -1081,6 +1105,26 @@ function liftNote(result: FenceLift, volume: string, remedy = 'running a restore
 }
 
 /**
+ * True only when the server on the recorded volume answers that it holds no database of the recorded name and no other
+ * one; a text when it lacks the name but the volume is still not proven empty. False sends the lane to its dump, also
+ * when the answer does not read.
+ */
+async function databaseMissing(fleetDb: RestoreFleetDb): Promise<boolean | string> {
+  const name = `'${fleetDb.db.replace(/'/g, "''")}'`;
+  const read = await readDocker(dbLogin.clusterPsql(fleetDb.containerName,
+    `SELECT 'databases|' || (SELECT count(*) FROM pg_catalog.pg_database WHERE datname = ${name}) || '|' || coalesce((SELECT string_agg(datname::text, ', ' ORDER BY datname) FROM pg_catalog.pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1')), '')`).args);
+  const m = read.ok ? /^databases\|0\|([^\n]*)$/.exec(read.stdout.trim()) : null;
+  if (!m) return false;
+  if (m[1]) {
+    return `the server holds no database named ${fleetDb.db}, but it holds ${m[1]}, which a dump of ${fleetDb.db} would leave out, so no dump was taken. In psql as dbm_admin in the database container (docker exec -it ${fleetDb.containerName} psql -U dbm_admin -d postgres), run SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE, then rename the one that holds the bot's data to ${fleetDb.db}, or drop what is not needed, then decommission again`;
+  }
+  if (containerManager.dataMountStop(dockerClient.containerMounts(fleetDb.containerName, FENCE_PGDATA), fleetDb.volume)) {
+    return `the server holds no database named ${fleetDb.db}, but docker did not show that it runs on the volume ${fleetDb.volume}, so the manager can't confirm that this volume holds none, and no dump was taken`;
+  }
+  return true;
+}
+
+/**
  * The safety dump a lane that destroys the database takes first (the B7-O19 order): the write fence, then the dump
  * under it, so the dump holds every write the destroy removes. A failed fence or dump lifts the fence and refuses.
  * The caller has stopped the writers it can see and brought the database up alone. The fence takes over any layer
@@ -1088,8 +1132,13 @@ function liftNote(result: FenceLift, volume: string, remedy = 'running a restore
  * startFleetDbSidecar answered for its fence. 'held': the database runs under this owner's fence, so a failed fence or
  * dump leaves it on and its clause says so. 'files': the layers stand in the volume of a database that did not load
  * them, so a fence refused before it changed anything lifts them too. ('volume' comes only with a failed start.)
+ * missingOk: a server that answers under the fence that it holds no database of that name and none of another needs no
+ * dump, and `missing` is answered with the fence left on; `noDump` marks a refusal from that answer, before any dump.
+ * keepFence: the database did not run open before this lane, so nothing here lifts a layer.
  */
-export async function fencedSafetyDump(instance: InstanceConfig, prefix: string, lane: string, remedy: string, owner: string, started?: 'held' | 'files' | 'volume'): Promise<{ success: true; file: string } | { success: false; error: string }> {
+export async function fencedSafetyDump(instance: InstanceConfig, prefix: string, lane: string, remedy: string, owner: string, started: 'held' | 'files' | 'volume' | undefined, opts: { missingOk: true; keepFence: boolean }): Promise<{ success: true; file: string } | { success: true; missing: true } | { success: false; error: string; noDump?: true }>;
+export async function fencedSafetyDump(instance: InstanceConfig, prefix: string, lane: string, remedy: string, owner: string, started?: 'held' | 'files' | 'volume'): Promise<{ success: true; file: string } | { success: false; error: string }>;
+export async function fencedSafetyDump(instance: InstanceConfig, prefix: string, lane: string, remedy: string, owner: string, started?: 'held' | 'files' | 'volume', opts?: { missingOk: true; keepFence: boolean }): Promise<{ success: true; file: string } | { success: true; missing: true } | { success: false; error: string; noDump?: true }> {
   const fleetDb = instance.fleetDb;
   if (!fleetDb) return { success: false, error: 'No fleet database record' };
   const fence = await applyWriteFence(fleetDb, owner, 'any');
@@ -1097,17 +1146,23 @@ export async function fencedSafetyDump(instance: InstanceConfig, prefix: string,
   const keep = () => keptLaneFence(instance.id, fleetDb, lane, remedy);
   if (kept && (!fence.ok || !fence.changed)) return { success: false, error: `the write fence could not be applied (${lastLine(fence.stderr)}), so no dump was taken${keep()}` };
   if (!fence.changed && started !== 'files') return { success: false, error: `the write fence could not be applied (${lastLine(fence.stderr)}), so no dump was taken` };
+  if (!fence.ok && opts?.keepFence) {
+    return { success: false, error: `the write fence could not be applied (${lastLine(fence.stderr)}), so no dump was taken${keptUnprovenFence(instance.id, fleetDb, lane, remedy, 'was not applied whole')}` };
+  }
   if (!fence.ok) {
     const held = noneHeld();
     const lifted = await liftAndTrack(instance.id, fleetDb, owner, lane, remedy, BOTH_LAYERS, held);
     return { success: false, error: `the write fence could not be applied (${lastLine(fence.stderr)}), so no dump was taken${liftNote(lifted, fleetDb.volume, remedy, held, lane)}` };
   }
-  const dump = await runFleetDump(instance, prefix);
+  const missing = opts?.missingOk ? await databaseMissing(fleetDb) : false;
+  if (missing === true) return { success: true, missing: true };
+  const dump: Awaited<ReturnType<typeof runFleetDump>> = missing === false ? await runFleetDump(instance, prefix) : { success: false, error: missing };
   if (dump.success && dump.file) return { success: true, file: dump.file };
-  if (kept) return { success: false, error: `${dump.error || 'unknown reason'}${keep()}` };
+  const noDump = missing === false ? {} : { noDump: true as const };
+  if (kept || opts?.keepFence) return { success: false, error: `${dump.error || 'unknown reason'}${keep()}`, ...noDump };
   const held = noneHeld();
   const lifted = await liftAndTrack(instance.id, fleetDb, owner, lane, remedy, BOTH_LAYERS, held);
-  return { success: false, error: `${dump.error || 'unknown reason'}${liftNote(lifted, fleetDb.volume, remedy, held, lane)}` };
+  return { success: false, error: `${dump.error || 'unknown reason'}${liftNote(lifted, fleetDb.volume, remedy, held, lane)}`, ...noDump };
 }
 
 /** Lift a lane's fence, the layers that name owner, from a database its destroy left standing; the text names a fence left on. */
@@ -1212,7 +1267,7 @@ async function seededFenceRemedy(instance: InstanceConfig, db: RestoreFleetDb, l
     const lane = fenceOwnerLane(owner);
     // A restore takes over any layer, so it also lifts one no lane owns.
     if (lane === 'restore' || !lane) return restoreRetryRemedy(instance);
-    return holderRemedy(owner);
+    return lane === 'decommission' ? decommissionRemedy(instance) : holderRemedy(owner);
   })));
   const lane = `${ownersText(layers)}, and ${remedies.join('; ')}`;
   if (layers.hba) return `its pg_hba lines are saved in pg_hba.conf, so a restart keeps it on; ${lane}`;
@@ -2217,6 +2272,16 @@ export function restoreRetryRemedy(instance: InstanceConfig): string {
   const block = restoreAdmissionBlock(instance);
   if (block?.whole) return block.step;
   return block ? `${block.step}, then run a restore again with the bot in Maintenance or Off to retry the lift` : RESTORE_RETRY_LIFT;
+}
+
+/** The ways out of a fence a decommission left on; a recorded hand-over or push refuses the restore and the start of the database, so they name what ends it. */
+export function decommissionRemedy(instance: InstanceConfig): string {
+  const db = instance.fleetDb;
+  const move = db?.handover && recordedMoves(db).find(m => m.kind !== 'receive' && m.kind !== 'push-here');
+  if (!move) return destroyLaneWayOut('decommission');
+  const first = db.handover!.mode === 'stream'
+    ? '; lift the fence first, since Cancel the hand-over fails while the database is READ-ONLY (it makes a removed database container again before it fails)' : '';
+  return `running the decommission again takes it over and deletes this database once its dump is taken; to keep its data as it is, ${HAND_LIFT} (docker start ${db.containerName}, since Start is refused while ${move.what}). A restore of a dump is refused too until that ends: ${move.ends}${first}`;
 }
 
 const RESTORE_RETRY_LIFT = 'running a restore again with the bot in Maintenance or Off retries the lift';

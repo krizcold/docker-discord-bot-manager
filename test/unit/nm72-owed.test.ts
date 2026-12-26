@@ -32,6 +32,7 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
     checkDockerConnection: async () => true,
     imageState: async () => 'present',
     volumeState: (v: string) => (h.fenced ? 'exists' : real.volumeState(v)),
+    containerMounts: (...a: Parameters<typeof real.containerMounts>) => (h.fenced ? { ok: true as const, mounts: ['volume b1-fleet-postgres-data'] } : real.containerMounts(...a)),
   };
 });
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));

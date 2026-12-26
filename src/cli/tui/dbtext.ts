@@ -1020,22 +1020,24 @@ export function dbImageOutcome(r: Outcome<{ success?: boolean; error?: string; m
 // decommissionFleetDb's question.
 export const DECOMMISSION_LINES = [
   'Decommission this database?',
-  "The database container and its volume on this machine are DESTROYED. A fresh safety dump is taken first under a write fence (while it runs, the database refuses every connection but the manager's, is read-only and has its sessions closed) and kept with the backups; if the fence or the dump fails, nothing is destroyed. If anything still uses this database, it goes down until you restore that dump into a re-provisioned database, and a copy streaming from it on another machine loses its source.",
+  "The database container and its volume on this machine are DESTROYED. A fresh safety dump is taken first under a write fence (while it runs, the database refuses every connection but the manager's, is read-only and has its sessions closed) and kept with the backups; if the fence or the dump fails, nothing is destroyed. No dump is taken when the server itself answers that it holds no database of that name and no other one, since there is nothing to dump. If anything still uses this database, it goes down until you restore that dump into a re-provisioned database, and a copy streaming from it on another machine loses its source.",
   'The instance must be stopped first.',
 ];
 
 // decommissionFleetDb's outcomes.
-export function decommissionOutcome(r: Outcome<{ success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string }>): { ok: boolean | null; text: string } {
+export function decommissionOutcome(r: Outcome<{ success?: boolean; error?: string; dumpFile?: string; noDatabase?: boolean; warning?: string; envNote?: string }>): { ok: boolean | null; text: string } {
   if (r.ok === null) return { ok: null, text: 'No answer from the manager; the decommission may still be running. Check its state before trying again.' };
-  const res: { success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string } = r.ok === true ? r.value : { success: false, error: r.text };
+  const res: { success?: boolean; error?: string; dumpFile?: string; noDatabase?: boolean; warning?: string; envNote?: string } = r.ok === true ? r.value : { success: false, error: r.text };
   if (res.success !== true) return { ok: false, text: res.error || 'Decommission refused' };
   const note = res.envNote ? ` ${res.envNote}` : '';
+  const none = res.noDatabase ? '; the server held no database of that name, so there was nothing to dump' : '';
   const warningEnd = note && res.warning && !/[.!?]$/.test(res.warning) ? '.' : '';
-  if (res.warning) return { ok: false, text: `Database decommissioned${res.dumpFile ? `; safety dump kept: ${res.dumpFile}` : ''}. ${res.warning}${warningEnd}${note}` };
+  if (res.warning) return { ok: false, text: `Database decommissioned${res.dumpFile ? `; safety dump kept: ${res.dumpFile}` : none}. ${res.warning}${warningEnd}${note}` };
   return {
     ok: true,
     text: (res.dumpFile
       ? `Database decommissioned; safety dump kept: ${res.dumpFile}.`
+      : none ? `Database decommissioned${none}.`
       : "Database decommissioned; no dump was taken (its volume no longer existed - an earlier attempt's dump, if any, is in the backups list).") + note,
   };
 }

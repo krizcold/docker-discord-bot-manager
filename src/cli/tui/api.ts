@@ -1982,10 +1982,10 @@ export function keptKeep(client: Client, botId: string): Promise<Outcome<KeptAns
 }
 
 /** POST /api/bots/:id/fleet-db/decommission, decommissionFleetDb. */
-export async function decommissionDb(client: Client, botId: string): Promise<Outcome<{ success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string }>> {
+export async function decommissionDb(client: Client, botId: string): Promise<Outcome<{ success?: boolean; error?: string; dumpFile?: string; noDatabase?: boolean; warning?: string; envNote?: string }>> {
   const r = await call(client, 'POST', `/api/bots/${botId}/fleet-db/decommission`, {});
   if (r.ok !== true) return r;
-  return { ok: true, value: r.value as { success?: boolean; error?: string; dumpFile?: string; warning?: string; envNote?: string } };
+  return { ok: true, value: r.value as { success?: boolean; error?: string; dumpFile?: string; noDatabase?: boolean; warning?: string; envNote?: string } };
 }
 
 export type DbImagePreview = { success?: boolean; error?: string; container?: string; from?: { image: string; version: string | null }; to?: { image: string; version: string | null }; same?: boolean; bots?: string[]; copiesFirst?: boolean };

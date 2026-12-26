@@ -525,8 +525,12 @@ export function noBotText(): string {
   return registryFault() ?? 'Bot not found';
 }
 
-/** The same as a reason inside another sentence. */
-const noBotReason = () => noBotText().replace(/\.$/, '');
+/** Why a lookup came back empty, as a reason inside another sentence: `otherwise` only when the registry reads. */
+export function faultReason(otherwise: string): string {
+  return registryFault()?.replace(/\.$/, '') ?? otherwise;
+}
+
+const noBotReason = () => faultReason('Bot not found');
 
 /** The refusal of an operation whose bot was not found: 503 while instances.json cannot be read. */
 export function noBot(step = false): { status: number; error: string } {
@@ -633,6 +637,12 @@ export function storedStatus(inst: InstanceConfig): InstanceConfig['status'] {
 export function getAllBots(): InstanceConfig[] {
   const registry = loadRegistry();
   return Object.values(registry.instances).map(servedStatus);
+}
+
+/** Every bot, or null while instances.json cannot be read: the same read gives both, so unreadable never looks like none. */
+export function listedBots(): InstanceConfig[] | null {
+  const registry = loadRegistry();
+  return brokenRegistryLoads.has(registry) ? null : Object.values(registry.instances).map(servedStatus);
 }
 
 export function getBot(botId: string): InstanceConfig | null {
@@ -1920,7 +1930,7 @@ export function broadcastBotUpdated(botId: string): void {
  */
 export async function applyFleetDbReplicaService(botId: string): Promise<LaneResult> {
   const instance = getBot(botId);
-  if (!instance?.fleetDbReplica) return { success: false, error: 'No standby record' };
+  if (!instance?.fleetDbReplica) return { success: false, error: faultReason('No standby record') };
   if (instance.fleetDb?.retiringAt) return { success: false, error: unfinishedRetireRefusal(instance.fleetDb.retiringAt) };
   const appName = resolveAppName(botId);
   const composePath = resolveComposePath(botId, appName);
@@ -2202,7 +2212,7 @@ export async function startFleetDbSidecar(
 ): Promise<LaneResult & { mount?: DataMountStop; started?: boolean; ran?: boolean | null; fence?: 'held' | 'files' | 'volume'; containerTold?: boolean }> {
   const instance = getBot(botId);
   const fleetDb = instance?.fleetDb;
-  if (!instance || !fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
+  if (!instance || !fleetDb) return { success: false, error: faultReason('This instance hosts no managed fleet database') };
   if (fleetDb.retiringAt && !opts.retireRetry) return { success: false, error: unfinishedRetireRefusal(fleetDb.retiringAt) };
   const handedOver = opts.handedOver ? null : switchDbStartRefusal(instance);
   if (handedOver) return { success: false, error: handedOver };
@@ -2368,7 +2378,7 @@ export async function startFleetDbSidecar(
 export async function stopFleetDbSidecar(botId: string): Promise<LaneResult> {
   const instance = getBot(botId);
   const fleetDb = instance?.fleetDb;
-  if (!instance || !fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
+  if (!instance || !fleetDb) return { success: false, error: faultReason('This instance hosts no managed fleet database') };
   const appName = resolveAppName(botId);
   const composePath = resolveComposePath(botId, appName);
   if (!fs.existsSync(composePath)) return { success: false, error: 'Deployed compose not found' };
@@ -2456,7 +2466,7 @@ export async function databaseReady(fleetDb: { containerName: string; user: stri
 export async function retireFleetDbSidecar(botId: string, rejoin?: FleetJoinRecord): Promise<LaneResult & { volumeRemoved?: boolean }> {
   const instance = getBot(botId);
   const fleetDb = instance?.fleetDb;
-  if (!instance || !fleetDb) return { success: false, error: 'This instance hosts no managed fleet database' };
+  if (!instance || !fleetDb) return { success: false, error: faultReason('This instance hosts no managed fleet database') };
   const shared = sharedVolumeReason(fleetDb.volume, botId);
   if (shared) return { success: false, error: `database volume ${fleetDb.volume} kept: ${shared}; nothing was removed` };
   const composePath = resolveComposePath(botId, resolveAppName(botId));
@@ -6669,7 +6679,7 @@ async function buildBotImpl(botId: string, opts: BuildOptions = {}): Promise<Bui
 
 async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotReason() };
 
   const sourceType = instance.sourceType || 'git';
   const log = logCollectors.get(botId);
@@ -7525,7 +7535,7 @@ async function buildGitInstanceHeld(
 
 export async function getBotLogs(botId: string, tail = 100): Promise<{ success: boolean; logs?: string[]; notes?: string[]; error?: string; unanswered?: true }> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotText() };
 
   // The recorded ids keep a stopped container's logs; docker adds the ones an
   // in-place apply or an external recreate started since.
@@ -7599,7 +7609,7 @@ export async function getAppMemory(instance: InstanceConfig): Promise<AppMemory>
 
 export async function getBotStats(botId: string): Promise<{ success: boolean; stats?: { cpuPercent: number; memoryUsageMB: number; memoryLimitMB: number }; error?: string; unanswered?: true }> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotText() };
 
   // Docker, not the record, says whether the app runs: a 'building' record
   // may be serving, and a 'running' one may have crashed.

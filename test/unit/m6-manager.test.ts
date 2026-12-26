@@ -127,6 +127,16 @@ describe('m6 manager: the version read', () => {
     expect(keyBar(v.frame())).not.toContain('U Update manager');
   });
 
+  it('NM165: what waits for the list of bots is shown, and goes once a read no longer has it', async () => {
+    const waiting = "While the list of bots cannot be read, the manager can't confirm whether its restart cut a data migration, the seed of a database copy or the test restore of a backup.";
+    const state = { body: versionBody({ waiting }) };
+    const v = await toManager(routes({ version: () => state.body }));
+    await v.until(waiting);
+    state.body = versionBody();
+    await v.press('r');
+    await v.untilFn(() => !flat(v.frame()).includes('While the list of bots'), 'the line is gone');
+  });
+
   it('an unstamped build names the checkout', async () => {
     const v = await toManager(routes({ version: versionBody({ stamped: false, buildCommit: '', currentCommit: 'abc1234', repoCommit: 'def5678' }) }));
     await v.until('Version: unstamped build (the checkout is at def5678)');

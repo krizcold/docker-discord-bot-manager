@@ -599,7 +599,7 @@ export function enableFleetReplication(
 ): Promise<EnableResult> {
   return inReplicationLane<EnableResult>(instance.id, 'Enable', async () => {
     const fresh = containerManager.getBot(instance.id);
-    if (!fresh) return { success: false, error: 'Bot not found (nothing was changed)' };
+    if (!fresh) return { success: false, error: `${containerManager.faultReason('Bot not found')} (nothing was changed)` };
     const refused = opts.admit ? await opts.admit(fresh) : null;
     if (refused) return { success: false, error: refused };
     return enableInLane(fresh, publicHost, hostPort, slotWalKeepMb, opts);
@@ -837,7 +837,7 @@ export function disableFleetReplication(
 ): Promise<DisableResult> {
   return inReplicationLane<DisableResult>(instance.id, 'Disable', async () => {
     const fresh = containerManager.getBot(instance.id);
-    if (!fresh) return { success: false, error: 'Bot not found (nothing was changed)' };
+    if (!fresh) return { success: false, error: `${containerManager.faultReason('Bot not found')} (nothing was changed)` };
     const refused = opts.admit ? await opts.admit(fresh) : null;
     if (refused) return { success: false, error: refused };
     return disableInLane(fresh);
@@ -1383,7 +1383,7 @@ type RenewResult = { success: boolean; error?: string; text?: string };
 export function renewJoinCode(instance: InstanceConfig): Promise<RenewResult> {
   return inReplicationLane<RenewResult>(instance.id, 'New join code', async () => {
     const fresh = containerManager.getBot(instance.id);
-    if (!fresh) return { success: false, error: 'Bot not found (nothing was changed)' };
+    if (!fresh) return { success: false, error: `${containerManager.faultReason('Bot not found')} (nothing was changed)` };
     return renewInLane(fresh);
   });
 }
@@ -1543,7 +1543,7 @@ async function removeQuestion(container: string, db: string, login: string, slot
 export function removeCopyLogin(instance: InstanceConfig, login: string, confirm: boolean): Promise<RemoveResult> {
   return inReplicationLane<RemoveResult>(instance.id, 'Remove', async () => {
     const fresh = containerManager.getBot(instance.id);
-    if (!fresh) return { success: false, error: 'Bot not found (nothing was changed)' };
+    if (!fresh) return { success: false, error: `${containerManager.faultReason('Bot not found')} (nothing was changed)` };
     return removeInLane(fresh, login, confirm);
   });
 }

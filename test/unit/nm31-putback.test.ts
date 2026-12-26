@@ -37,6 +37,7 @@ import * as maintenance from '../../src/instance/maintenance';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { KEPT_TEXT, KEPT_TIMING, keptDate, keptRunningOp, putBackDone } from '../../src/instance/keptData';
 import { fakeJoinRecord } from './join-fake';
+import { breakAtLookup, breakRegistry, fault, mendRegistry, reason, thenBreak } from './nm165-registry';
 import { addFleetPostgresService } from '../../src/templates/pcsProcessing';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, registryPath, seedBot } from './nm2-harness';
@@ -794,5 +795,92 @@ describe('nm31 put back: code review 6', () => {
     expect(rec.lastError).toBe('an unexpected error (boom)');
     expect(openLine(rec).startsWith('Put back stopped before it finished: an unexpected error (boom). Done so far: ')).toBe(true);
     expect(keptRunningOp('a')).toBeNull();
+  });
+});
+
+describe('NM165 Put back whose instances.json stops reading', () => {
+  const realCreate = containerManager.createKeptOpIf;
+  const openAt = (done: string[], over: { undo?: boolean; status?: number } = {}) => ({ success: false, status: over.status ?? 503, open: true, error: KEPT_TEXT.pOpen(reason(), done, !!over.undo) });
+  const OUT = ['the database in use was stopped', 'its service was taken out of the compose'];
+  const SWAPPED = 'the kept data was recorded as in use and the data in use as kept';
+  afterEach(() => mendRegistry());
+
+  /** An open put-back record at 'recorded': the database in use did not stop. */
+  async function stoppedAtFirst(): Promise<void> {
+    await keptAfterStart('main');
+    docker.overrides.unshift({ match: a => a[0] === 'stop', answer: { ok: false, stderr: 'daemon busy' } });
+    docker.overrides.unshift({ match: a => a[0] === 'inspect' && a.includes(CONTAINER), answer: { ok: true, stdout: 'true\n' } });
+    expect(await pressBack()).toMatchObject({ success: false, open: true });
+    expect(stored().keptOp.step).toBe('recorded');
+    docker.overrides.splice(0, 2);
+  }
+
+  it('under its lock, before anything is read: 503 with the registry\'s sentence', async () => {
+    await keptAfterStart('main');
+    breakAtLookup(() => containerManager.isBotBusy('a') === 'put-back');
+    expect(await pressBack()).toEqual({ success: false, status: 503, error: `${fault()} Nothing was changed.` });
+  });
+
+  it('right after its record was made: the record stays open and the answer names the file', async () => {
+    await keptAfterStart('main');
+    vi.spyOn(containerManager, 'createKeptOpIf').mockImplementation(thenBreak(realCreate));
+    expect(await pressBack()).toEqual(openAt([]));
+    mendRegistry();
+    expect(stored().keptOp).toMatchObject({ op: 'put-back', step: 'recorded' });
+  });
+
+  it('before the swap: the kept data is not called gone', async () => {
+    await keptAfterStart('main');
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave, (_i, _k, patch) => patch.step === 'db-out'));
+    expect(await pressBack()).toEqual(openAt(OUT));
+  });
+
+  it('after the swap: no data folder is renamed', async () => {
+    await keptAfterStart('main');
+    const data = treeOf(dataDirOf('a'));
+    vi.spyOn(containerManager, 'swapKeptData').mockImplementation(thenBreak(realSwap));
+    expect(await pressBack()).toEqual(openAt([...OUT, SWAPPED], { status: 409 }));
+    expect(treeOf(dataDirOf('a'))).toEqual(data);
+    expect(fs.existsSync(fwd().outDir)).toBe(true);
+    expect(fs.existsSync(asideDir())).toBe(false);
+  });
+
+  it('at its end: the end that could not be recorded is told', async () => {
+    await keptAfterStart('main');
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave, (_i, _k, patch) => patch.step === 'settled'));
+    const answer = await pressBack();
+    expect(answer).toMatchObject({ success: false, status: 500, open: true });
+    expect((answer as { error: string }).error).toContain('the end could not be recorded (The instance registry (instances.json) cannot be read, ');
+  });
+
+  it('its reverse, before it knows what was swapped: stopped for the file, the record kept', async () => {
+    await stoppedAtFirst();
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave, (_i, _k, patch) => patch.undo === true));
+    expect(await pressBack(undefined, { reverse: true })).toEqual(openAt([], { undo: true }));
+    mendRegistry();
+    expect(stored().keptOp).toMatchObject({ undo: true, step: 'recorded' });
+  });
+
+  it('its reverse whose file reads again right after: it does not go on as if nothing was swapped', async () => {
+    await stoppedAtFirst();
+    let after = -1;
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => { const r = realSave(id, key, patch); if (patch.undo === true) after = 0; return r; });
+    const real = containerManager.getBot;
+    vi.spyOn(containerManager, 'getBot').mockImplementation(id => {
+      if (after >= 0 && ++after === 1) breakRegistry();
+      else if (after === 2) mendRegistry();
+      return real(id);
+    });
+    expect(await pressBack(undefined, { reverse: true })).toMatchObject({ success: false, status: 503, open: true });
+    mendRegistry();
+    expect(stored().keptOp).toMatchObject({ undo: true, step: 'recorded' });
+  });
+
+  it('its reverse of a run that swapped nothing: the same', async () => {
+    await stoppedAtFirst();
+    let after = -1;
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => { const r = realSave(id, key, patch); if (patch.undo === true) after = 0; return r; });
+    breakAtLookup(() => after >= 0 && ++after === 2);
+    expect(await pressBack(undefined, { reverse: true })).toEqual(openAt([], { undo: true }));
   });
 });

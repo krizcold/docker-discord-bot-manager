@@ -35,6 +35,7 @@ import * as maintenance from '../../src/instance/maintenance';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { KEPT_TEXT, keptDate, keptRunningOp, putBackDone } from '../../src/instance/keptData';
 import type { KeptOpRecord } from '../../src/types';
+import { mendRegistry, reason, thenBreak } from './nm165-registry';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, registryPath } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
@@ -527,5 +528,18 @@ describe('nm34 put back: the copy note when the copy has no dbm_admin', () => {
     const { answer } = await copyBack();
     expect(answer.text).toBe(expected({ unknown: probeText(stderr) }));
     expect(owner.calls).toEqual([]);
+  });
+});
+
+describe('NM165 Put back on a cluster with no dbm_admin', () => {
+  it('instances.json stops reading before the re-check: the database is not called gone, and is not stopped', async () => {
+    await naKept();
+    clearCalls();
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave));
+    const answer = await pressBack();
+    expect(answer).toEqual({ success: false, status: 503, open: true, error: KEPT_TEXT.pOpen(reason(), []) });
+    mendRegistry();
+    expect(stored().keptOp).toMatchObject({ step: 'recorded', noAdminOff: bot().maintenance!.orderedAt });
+    expect(docker.calls.filter(a => a[0] === 'stop')).toEqual([]);
   });
 });

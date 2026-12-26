@@ -14,6 +14,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../docker/containerManager';
+import * as cutWork from './cutWork';
 import * as dockerClient from '../docker/dockerClient';
 import * as envManager from '../env/manager';
 import * as fleetBackup from './fleetBackup';
@@ -684,6 +685,7 @@ function startProvisioning(
   } catch (err) {
     return { success: false, error: `The seed did not start: its record could not be saved (${errorText(err)}); nothing was cleared or stopped` };
   }
+  cutWork.begun(CUT_SEEDS, instance.id);
   heldSeeds.delete(instance.id);
   heldReplicaClears.delete(instance.id);
   seedNotes.delete(instance.id);
@@ -2312,7 +2314,7 @@ export async function adoptPromotedReplica(
     }
   }
   const live = containerManager.getBot(instance.id);
-  if (!live) return { success: false, error: 'Bot not found after adopting the record' };
+  if (!live) return { success: false, flipped: true, error: `The database was adopted, but the steps after that did not run (enable replication from the Replication section): ${containerManager.faultReason('Bot not found')}` };
 
   // BEFORE the enable, deliberately (B6 map F18/B13): the promoted copy still
   // carries what its seed and its old primary wrote. primary_conninfo and
@@ -2544,46 +2546,77 @@ async function seedCancelQuestion(botId: string, seed: FleetReplicaSeedRecord): 
  * Boot: a seed the previous manager process owned has no runner any more and
  * its pg_basebackup cannot be re-attached, so it is parked (kept for display,
  * Retry or Dismiss) and its helper containers are removed by name; a seed
- * nobody will finish only holds the volume and the primary's walsender.
+ * nobody will finish only holds the volume and the primary's walsender. While
+ * the list of bots cannot be read, also when it stops reading during this
+ * pass, cutWork does what is left once it reads.
  */
 export async function parkInterruptedReplicaSeeds(): Promise<void> {
-  for (const instance of containerManager.getAllBots()) {
-    const seed = instance.fleetDbReplicaSeed;
-    if (!seed || seed.parked) continue;
-    const withdrawn = seed.cancelRequested === true;
-    // Caught after the refile: the copy is whole and on record, and only the
-    // service start the run was awaiting is left, so that is what runs now.
-    const rebuilt = !withdrawn && seed.phase === 'starting' && seedBuiltRecord(instance.fleetDbReplica, seed);
-    console.log(`[FleetReplica] ${instance.displayName} was seeding (${seed.phase}) when the manager stopped - ${withdrawn ? 'settling the cancel the operator had filed' : rebuilt ? 'its copy is complete and on record, so its standby is started again' : 'parking it'}`);
-    for (const name of seedHelperNames(instance)) {
-      const result = await dockerRmForce(name);
-      // Best effort by design: the record must be parked even with the daemon
-      // wedged, and every later path re-runs this removal by name.
-      if (!rmSettled(result)) console.warn(`[FleetReplica] Could not remove ${name}: ${result.stderr.trim().split('\n').pop()}`);
-    }
-    // The runner that would have answered the operator's cancel is gone, and
-    // an unanswered instruction is still theirs: this is the other end of a
-    // run, so it settles the same way rather than reading as an interruption
-    // that anything may resume.
-    if (withdrawn) {
-      settleCancelledSeed(instance.id, seed.purpose, seed.committed === true, seed.auto === true);
-      continue;
-    }
-    if (rebuilt) {
-      const apply = await containerManager.applyFleetDbReplicaService(instance.id)
-        .catch((err: unknown) => ({ success: false, error: err instanceof Error ? err.message : String(err) }));
-      if (apply.success) {
-        if (seed.purpose === 'provision') await containerManager.markPendingApplyIfRunning(instance.id);
-        if (seedRecord(instance.id)?.startedAt === seed.startedAt) endBuiltSeed(instance.id, seed.startedAt, () => clearSeed(instance.id));
-        continue;
-      }
-      const failed = `the manager restarted while the standby was starting, and starting it again failed: ${apply.error}`;
-      saveSeed(instance.id, { parked: true, lastError: failed });
-      continue;
-    }
-    const message = `the manager restarted during the seed (phase ${seed.phase})`;
-    saveSeed(instance.id, { parked: true, lastError: message });
+  const bots = containerManager.listedBots();
+  if (!bots) { cutWork.waitForList(CUT_SEEDS); return; }
+  let passed = false;
+  try {
+    for (const instance of bots) await parkCutSeed(instance);
+    passed = true;
+  } finally {
+    const now = containerManager.listedBots();
+    // No request is served yet, so a seed still unparked is one the list hid from this pass, even if it reads again.
+    if (!now || (passed && now.some(b => cutSeedOf(b)))) cutWork.waitForList(CUT_SEEDS);
   }
+}
+
+const cutSeedOf = (instance: InstanceConfig | null): FleetReplicaSeedRecord | null => {
+  const seed = instance?.fleetDbReplicaSeed;
+  return seed && !seed.parked ? seed : null;
+};
+
+const CUT_SEEDS: cutWork.CutWork = {
+  mark: instance => cutSeedOf(instance)?.startedAt ?? null,
+  // Requests are served by then, so the bot is held as a seed's own run holds it.
+  takeUp: instance => containerManager.withExternalBotOp(instance.id, 'replica-seed', async () => {
+    const now = containerManager.getBot(instance.id);
+    if (now && cutSeedOf(now)?.startedAt === instance.fleetDbReplicaSeed?.startedAt) await parkCutSeed(now);
+  }).finally(() => containerManager.broadcastBotUpdated(instance.id)),
+};
+
+async function parkCutSeed(instance: InstanceConfig): Promise<void> {
+  const cut = cutSeedOf(instance);
+  if (!cut) return;
+  for (const name of seedHelperNames(instance)) {
+    const result = await dockerRmForce(name);
+    // Best effort by design: the record must be parked even with the daemon
+    // wedged, and every later path re-runs this removal by name.
+    if (!rmSettled(result)) console.warn(`[FleetReplica] Could not remove ${name}: ${result.stderr.trim().split('\n').pop()}`);
+  }
+  // Read after the removals: a cancel or a dismiss may have been filed meanwhile.
+  const seed = cutSeedOf(containerManager.getBot(instance.id));
+  if (seed?.startedAt !== cut.startedAt) return;
+  const withdrawn = seed.cancelRequested === true;
+  // Caught after the refile: the copy is whole and on record, and only the
+  // service start the run was awaiting is left, so that is what runs now.
+  const rebuilt = !withdrawn && seed.phase === 'starting' && seedBuiltRecord(instance.fleetDbReplica, seed);
+  console.log(`[FleetReplica] ${instance.displayName} was seeding (${seed.phase}) when the manager stopped - ${withdrawn ? 'settling the cancel the operator had filed' : rebuilt ? 'its copy is complete and on record, so its standby is started again' : 'parking it'}`);
+  // The runner that would have answered the operator's cancel is gone, and
+  // an unanswered instruction is still theirs: this is the other end of a
+  // run, so it settles the same way rather than reading as an interruption
+  // that anything may resume.
+  if (withdrawn) {
+    settleCancelledSeed(instance.id, seed.purpose, seed.committed === true, seed.auto === true);
+    return;
+  }
+  if (rebuilt) {
+    const apply = await containerManager.applyFleetDbReplicaService(instance.id)
+      .catch((err: unknown) => ({ success: false, error: err instanceof Error ? err.message : String(err) }));
+    if (apply.success) {
+      if (seed.purpose === 'provision') await containerManager.markPendingApplyIfRunning(instance.id);
+      if (seedRecord(instance.id)?.startedAt === seed.startedAt) endBuiltSeed(instance.id, seed.startedAt, () => clearSeed(instance.id));
+      return;
+    }
+    const failed = `the manager restarted while the standby was starting, and starting it again failed: ${apply.error}`;
+    saveSeed(instance.id, { parked: true, lastError: failed });
+    return;
+  }
+  const message = `the manager restarted during the seed (phase ${seed.phase})`;
+  saveSeed(instance.id, { parked: true, lastError: message });
 }
 
 /**

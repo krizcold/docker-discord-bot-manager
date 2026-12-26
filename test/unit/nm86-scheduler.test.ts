@@ -1,18 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // NM86 test 11: which commits the scheduled update takes after an update that did not end well.
-const st = vi.hoisted(() => ({ bot: {} as Record<string, unknown>, head: '', rebuilt: 0, onFetch: null as null | (() => void) }));
+const st = vi.hoisted(() => ({ bot: {} as Record<string, unknown>, head: '', rebuilt: 0, onFetch: null as null | (() => void), onHead: null as null | (() => void), fault: null as string | null }));
 
 vi.mock('../../src/docker/containerManager', () => ({
-  registryFault: () => null,
-  getAllBots: () => [{ ...st.bot }],
-  getBot: () => ({ ...st.bot }),
+  registryFault: () => st.fault,
+  getAllBots: () => (st.fault ? [] : [{ ...st.bot }]),
+  getBot: () => (st.fault ? null : { ...st.bot }),
   withoutRecordSecrets: (b: unknown) => b,
   pullAndRebuild: async () => { st.rebuilt++; return { success: true }; },
 }));
 vi.mock('../../src/source/sourceManager', () => ({
   getSource: (id: string) => ({ id, lastCommitHash: st.head }),
-  readSourceHead: async () => st.head,
+  readSourceHead: async () => { st.onHead?.(); return st.head; },
   fetchSource: async () => { st.onFetch?.(); return { hasUpdates: false, behindBy: 0 }; },
 }));
 
@@ -42,6 +42,8 @@ const ended = (result: UpdateOutcome['result'], to?: string) =>
 
 beforeEach(() => {
   st.onFetch = null;
+  st.onHead = null;
+  st.fault = null;
   st.head = BAD;
   st.bot = { id: 'a', displayName: 'a', autoUpdate: true, autoUpdateInterval: 60_000, sourceType: 'git', sourceId: 's1', lastBuiltCommit: OLD };
 });
@@ -98,5 +100,68 @@ describe('NM86 11. the scheduled update', () => {
     expect(await tick()).toBe(0);
     ended('updated', BAD);
     expect(await tick()).toBe(0);
+  });
+});
+
+describe('NM165 a check whose instances.json stops reading', () => {
+  it.each(['onFetch', 'onHead'] as const)('stopped at %s: a line names the bot and the file, and the check runs again at the first tick that reads, whatever the hour, once', async (at) => {
+    vi.resetModules();
+    const updater = await import('../../src/instance/instanceUpdater');
+    let run: () => void = () => {};
+    const interval = vi.spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void) => { run = fn; return 0; }) as unknown as typeof setInterval);
+    updater.startInstanceUpdater();
+    interval.mockRestore();
+    const warned: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation((l: unknown) => { warned.push(String(l)); });
+    const next = async () => { st.rebuilt = 0; run(); await new Promise(r => setTimeout(r, 20)); return st.rebuilt; };
+    try {
+      const hour = new Date().getHours();
+      Object.assign(st.bot, { displayName: 'Aurora', autoUpdateInterval: 86_400_000, autoUpdateHour: hour });
+      st[at] = () => { st.fault = 'The registry cannot be read.'; };
+      expect(await next()).toBe(0);
+      expect(warned).toEqual(['[InstanceUpdater] The update check of Aurora stopped and runs again once the file reads: The registry cannot be read.']);
+      expect(await next()).toBe(0);
+      expect(warned[1]).toBe('[InstanceUpdater] Tick skipped: The registry cannot be read.');
+      Object.assign(st, { fault: null, onFetch: null, onHead: null });
+      st.bot.autoUpdateHour = (hour + 12) % 24;
+      expect(await next()).toBe(1);
+      expect(await next()).toBe(0);
+    } finally {
+      warn.mockRestore();
+      updater.stopInstanceUpdater();
+    }
+  });
+
+  it('a daily check cut in its hour and run again later that day leaves the next day\'s check in its hour', async () => {
+    vi.resetModules();
+    const updater = await import('../../src/instance/instanceUpdater');
+    let run: () => void = () => {};
+    const interval = vi.spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void) => { run = fn; return 0; }) as unknown as typeof setInterval);
+    updater.startInstanceUpdater();
+    interval.mockRestore();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const at = async (day: number, hour: number, minute: number) => {
+      vi.setSystemTime(new Date(2026, 11, day, hour, minute));
+      st.rebuilt = 0;
+      run();
+      await new Promise(r => setTimeout(r, 20));
+      return st.rebuilt;
+    };
+    try {
+      Object.assign(st.bot, { autoUpdateInterval: 86_400_000, autoUpdateHour: 4 });
+      st.onFetch = () => { st.fault = 'The registry cannot be read.'; };
+      expect(await at(22, 4, 10)).toBe(0);
+      Object.assign(st, { fault: null, onFetch: null });
+      expect(await at(22, 14, 0)).toBe(1);
+      expect(await at(22, 14, 1)).toBe(0);
+      expect(await at(23, 3, 59)).toBe(0);
+      expect(await at(23, 4, 0)).toBe(1);
+      expect(await at(23, 4, 1)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+      updater.stopInstanceUpdater();
+    }
   });
 });

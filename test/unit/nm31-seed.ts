@@ -66,7 +66,11 @@ export function resetSeed(): void {
   stopsStop();
   docker.overrides.push({ match: a => a.join(' ').includes('SHOW data_checksums'), answer: () => ({ ...db.checksums }) });
   docker.overrides.push({ match: a => a.join(' ').includes('SHOW ssl'), answer: () => ({ ...db.ssl }) });
-  vi.spyOn(containerManager, 'appContainerRunning').mockImplementation(async (id: string) => (id in app ? app[id] : false));
+  vi.spyOn(containerManager, 'appContainerRunning').mockImplementation(async (id: string, name?: string) => {
+    const unread = name === undefined ? containerManager.registryFault() : null;
+    if (unread) throw new Error(unread);
+    return id in app ? app[id] : false;
+  });
   vi.spyOn(containerManager, 'runningAppContainer').mockImplementation(async () => 'f00dcafe1234');
   vi.spyOn(fleetReplica, 'instanceDataDir').mockImplementation(async (inst) => dataDirOf(inst.id));
   process.env.DEPLOYMENT_MODE = 'docker';

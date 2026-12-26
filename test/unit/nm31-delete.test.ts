@@ -56,6 +56,7 @@ import * as fleetReplica from '../../src/instance/fleetReplica';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { deleteDone, deleteKept, keepKept, KEPT_TEXT, keptDate, keptRunningOp, startOnNewDatabase } from '../../src/instance/keptData';
 import { stampOf } from '../../src/instance/backupFiles';
+import { breakAtLookup, fault, mendRegistry, reason, thenBreak } from './nm165-registry';
 import { docker, resetDocker } from './nm2-docker';
 import { holder } from './dump-fake';
 import { clearRegistry, dumpsDir, registryPath, seedBot } from './nm2-harness';
@@ -1222,5 +1223,38 @@ describe('nm31 delete: code review 6', () => {
     expect(line.startsWith('Delete stopped before it finished: an unexpected error (the manager stopped here). Done so far: ')).toBe(true);
     expect(line.endsWith(' Run it again to go on.')).toBe(true);
     expect(keptRunningOp('a')).toBeNull();
+  });
+});
+
+describe('NM165 Delete whose instances.json stops reading', () => {
+  const second = () => { let n = 0; return () => ++n === 2; };
+  afterEach(() => mendRegistry());
+
+  it.each<[string, () => Promise<unknown>]>([['Delete', () => deleteKept('a', set())], ['Keep it', () => keepKept('a')]])('%s, at its admission: 503 with the registry\'s sentence', async (_n, press) => {
+    await kept('folder');
+    breakAtLookup(second());
+    expect(await press()).toEqual({ success: false, status: 503, error: `${fault()} Nothing was changed.` });
+  });
+
+  it('right after its record was made: the record stays open and nothing is removed', async () => {
+    await kept('main');
+    const real = containerManager.createKeptOpIf;
+    vi.spyOn(containerManager, 'createKeptOpIf').mockImplementation(thenBreak(real));
+    expect(await deleteKept('a', set())).toEqual({ success: false, status: 503, open: true, error: KEPT_TEXT.xOpen(reason(), [], true) });
+    mendRegistry();
+    expect(stored().keptOp).toMatchObject({ op: 'delete', step: 'recorded' });
+    nothingRemoved();
+  });
+
+  it('before the removal: stopped for the file, nothing removed, and the press after it ends', async () => {
+    await kept('folder');
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave, (_i, _k, patch) => patch.step === 'archive-checked'));
+    expect(await deleteKept('a', set())).toEqual({
+      success: false, status: 503, open: true, error: KEPT_TEXT.xOpen(reason(), ['the kept folder was archived', 'the archive matched the kept folder'], true),
+    });
+    mendRegistry();
+    nothingRemoved(null);
+    vi.mocked(containerManager.saveKeptOpIf).mockImplementation(realSave);
+    expect(await deleteKept('a', set())).toMatchObject({ success: true });
   });
 });

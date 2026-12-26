@@ -436,6 +436,12 @@ export function versionLines(reads: ManagerReads): string[] {
   return out;
 }
 
+/** What the last version read said waits for the manager's list of bots; none while nothing waits. */
+export function waitingLines(reads: ManagerReads): string[] {
+  const text = reads.version.value?.waiting;
+  return text ? [text] : [];
+}
+
 /** GET /api/system/deployment as lines (plan section 3.4). */
 export function deploymentLines(reads: ManagerReads): string[] {
   const d = reads.deployment;
@@ -738,6 +744,7 @@ export class ManagerScreen {
       '',
       ...versionLines(s.manager).flatMap((l) => wrap(l, width)),
       '',
+      ...waitingLines(s.manager).flatMap((l) => [...wrap(l, width), '']),
       ...deploymentLines(s.manager).flatMap((l) => wrap(l, width)),
       '',
       ...imageLines(s.manager, this.hourDraft).flatMap((l) => wrap(l, width)),

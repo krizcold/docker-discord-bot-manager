@@ -755,6 +755,8 @@ export interface ManagerVersion {
   stackPending?: boolean;
   updateInProgress?: boolean;
   lastUpdate?: ManagerLastUpdate | null;
+  /** What the manager's restart may have cut and takes up only once its list of bots reads. */
+  waiting?: string;
 }
 
 /** The route runs git fetch for up to 30 s; the read waits longer than that. */
@@ -1311,12 +1313,12 @@ export interface VaultValue {
 }
 
 // The same route as `dbm vault values`.
-export async function vaultValues(client: Client): Promise<Outcome<VaultValue[]>> {
+export async function vaultValues(client: Client): Promise<Outcome<{ values: VaultValue[]; botsError: string | null }>> {
   const r = await call(client, 'GET', '/api/vault/all-values');
   if (r.ok !== true) return r;
   if (r.value.success !== true) return { ok: false, text: bodyError(r.value, 'the manager gave no reason') };
   if (!Array.isArray(r.value.values)) return { ok: false, text: 'the answer held no vault values' };
-  return { ok: true, value: r.value.values as VaultValue[] };
+  return { ok: true, value: { values: r.value.values as VaultValue[], botsError: typeof r.value.botsError === 'string' ? r.value.botsError : null } };
 }
 
 /** One file of GET /api/bots/:id/config (buildBotConfigList, with the guided manifest and parse). */
@@ -1386,6 +1388,8 @@ export interface VaultList {
   groups?: VaultGroup[];
   vaultBroken?: boolean;
   vaultError?: string;
+  /** Why the bots' own values are missing from the groups. */
+  botsError?: string;
   corruptCopies?: string[];
   secretKeyProblem?: string | null;
 }

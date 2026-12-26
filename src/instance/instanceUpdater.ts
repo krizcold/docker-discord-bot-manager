@@ -25,6 +25,9 @@ let intervalHandle: ReturnType<typeof setInterval> | null = null;
 // Track last check time per instance (in-memory)
 const lastCheckTimes: Map<string, number> = new Map();
 
+/** The bots whose check stopped because the list of bots could not be read: due again at the next tick, whatever the hour. */
+const cutChecks: Set<string> = new Set();
+
 // WebSocket broadcast function, set by wiring code
 let broadcastFn: ((type: string, data: unknown) => void) | null = null;
 
@@ -80,15 +83,26 @@ async function runInstanceUpdateTick(): Promise<void> {
     if (bot.sourceType !== 'git' || !bot.sourceId) continue;
     if (rebuildingInstances.has(bot.id)) continue;
 
-    if (!isDueForCheck(bot)) continue;
+    const due = isDueForCheck(bot);
+    if (!due && !cutChecks.has(bot.id)) continue;
 
-    lastCheckTimes.set(bot.id, Date.now());
+    // A cut check that runs again off its schedule leaves the time of the scheduled one, or the next day's would be skipped.
+    if (due) lastCheckTimes.set(bot.id, Date.now());
+    cutChecks.delete(bot.id);
+    const cut = (): boolean => {
+      const unread = containerManager.registryFault();
+      if (!unread) return false;
+      cutChecks.add(bot.id);
+      console.warn(`[InstanceUpdater] The update check of ${bot.displayName} stopped and runs again once the file reads: ${unread}`);
+      return true;
+    };
 
     try {
       // Force-fetch the source to get latest remote state
       const fetchResult = await sourceManager.fetchSource(bot.sourceId);
       const source = sourceManager.getSource(bot.sourceId);
 
+      if (cut()) continue;
       const now = containerManager.getBot(bot.id);
       if (!now || !now.autoUpdate || now.sourceId !== bot.sourceId || now.lastBuiltCommit !== bot.lastBuiltCommit) continue;
 
@@ -100,6 +114,7 @@ async function runInstanceUpdateTick(): Promise<void> {
       // A commit whose update did not end well is tried again only by a person.
       if (now.skipCommit === head || (last?.to === head && !now.lastBuiltCommit)) continue;
 
+      if (cut()) continue;
       // Mismatch detected: auto-rebuild
       console.log(`[InstanceUpdater] Instance ${bot.displayName} (${bot.id}) is behind source; triggering auto-rebuild`);
       rebuildingInstances.add(bot.id);

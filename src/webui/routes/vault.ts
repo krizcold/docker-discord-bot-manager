@@ -126,11 +126,12 @@ export function createVaultRoutes(): Router {
 
   /**
    * GET /api/vault - Get all vault entries (bot instances + standalone)
-   * Values are masked for display.
+   * Values are masked for display. botsError: why the bots' own values are missing from the answer.
    */
   router.get('/', (req: Request, res: Response) => {
     try {
-      const instances = containerManager.getAllBots();
+      const instances = containerManager.listedBots();
+      const botsError = instances ? undefined : containerManager.registryFault() ?? 'The list of bots could not be read.';
       const loaded = readVault();
       const vault = loaded.config;
 
@@ -174,7 +175,7 @@ export function createVaultRoutes(): Router {
       }
 
       // Bot instance groups
-      for (const inst of instances) {
+      for (const inst of instances ?? []) {
         try {
           const envVars = envManager.getEnvVars(inst.id);
           if (!envVars || Object.keys(envVars).length === 0) continue;
@@ -203,6 +204,7 @@ export function createVaultRoutes(): Router {
         groups,
         vaultBroken: loaded.state === 'broken',
         vaultError: loaded.state === 'broken' ? loaded.error : undefined,
+        botsError,
         corruptCopies: vaultCorruptCopies(),
         secretKeyProblem: envManager.secretKeyProblem(),
       });
@@ -213,11 +215,12 @@ export function createVaultRoutes(): Router {
 
   /**
    * GET /api/vault/all-values - Get all vault values (unmasked) for dropdown population
-   * Returns flat array of { key, value, source } for install modal dropdowns.
+   * Returns flat array of { key, value, source } for install modal dropdowns, and botsError as GET /api/vault.
    */
   router.get('/all-values', (req: Request, res: Response) => {
     try {
-      const instances = containerManager.getAllBots();
+      const instances = containerManager.listedBots();
+      const botsError = instances ? undefined : containerManager.registryFault() ?? 'The list of bots could not be read.';
       const loaded = readVault();
       const vault = loaded.config;
 
@@ -236,7 +239,7 @@ export function createVaultRoutes(): Router {
       }
 
       // Bot instances
-      for (const inst of instances) {
+      for (const inst of instances ?? []) {
         try {
           const envVars = envManager.getEnvVars(inst.id);
           if (!envVars) continue;
@@ -252,6 +255,7 @@ export function createVaultRoutes(): Router {
         values,
         vaultBroken: loaded.state === 'broken',
         vaultError: loaded.state === 'broken' ? loaded.error : undefined,
+        botsError,
       });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });

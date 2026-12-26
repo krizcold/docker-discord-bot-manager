@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The join's reply when the running bot took the list, and a join called inside a lock the caller holds.
 const h = vi.hoisted(() => {
@@ -34,7 +34,9 @@ vi.mock('../../src/docker/containerManager', async (o) => ({
 import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
-import { certSource, joinFleet } from '../../src/instance/fleetJoin';
+import * as envManager from '../../src/env/manager';
+import { addressesText, certSource, joinFleet, sendAddresses } from '../../src/instance/fleetJoin';
+import { breakAtLookup, breakRegistry, fault, mendRegistry, reason, thenBreak } from './nm165-registry';
 import { fakeJoinCode, FIXTURE_FP, FIXTURE_PEM, resetDocker } from './join-fake';
 
 const SMDB = 'https://example.invalid/fake/super-modular-discord-bot';
@@ -93,5 +95,62 @@ describe('joinFleet', () => {
   it('inside a lock, an instance no longer in the registry is not found', async () => {
     const gone = { ...bot(), id: 'zz' };
     expect(await joinFleet(gone, fakeJoinCode(), { inLock: true })).toEqual({ success: false, error: 'Bot not found' });
+  });
+});
+
+describe('NM165 a join whose instances.json stops reading', () => {
+  const pending = () => {
+    const reg = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+    reg.instances.b.fleetJoin = { code: '', host: 'main.invalid', port: 15432, db: 'smdb', fp: 'x', machine: 'main', joinedAt: 'x', addresses: [], pending: { since: 'x' } };
+    fs.writeFileSync(REGISTRY, JSON.stringify(reg));
+  };
+  const breakAfterJoinSave = () => {
+    const real = containerManager.updateInstanceFleetJoin;
+    vi.spyOn(containerManager, 'updateInstanceFleetJoin').mockImplementation(thenBreak(real));
+  };
+  afterEach(() => { mendRegistry(); vi.restoreAllMocks(); });
+
+  it('inside a lock the caller holds: the file is named, not a missing bot', async () => {
+    const b = bot();
+    breakRegistry();
+    expect(await joinFleet(b, fakeJoinCode(), { inLock: true })).toEqual({ success: false, error: fault() });
+  });
+
+  it('under its own lock: the same, and nothing was changed', async () => {
+    const b = bot();
+    breakAtLookup(() => containerManager.isBotBusy('b') === 'fleet-join');
+    expect(await joinFleet(b, fakeJoinCode())).toEqual({ success: false, error: `${fault()} Nothing was changed.` });
+  });
+
+  it('after the join code was saved: the database list that was not written is told, not a finished join', async () => {
+    breakAfterJoinSave();
+    const r = await joinFleet(bot(), fakeJoinCode());
+    expect(r).toEqual({ success: false, error: `The join code is saved, but the Database URL could not be written (${reason()}). The manager writes it again within 5 minutes; press Join again to try now.` });
+    mendRegistry();
+    expect(bot().fleetJoin?.host).toBe('main.invalid');
+    expect(envManager.getEnvVars('b').DATA_BACKEND_URL).toBeUndefined();
+  });
+
+  it('an owed join: the setting that could not be written is told', async () => {
+    pending();
+    breakAfterJoinSave();
+    const r = await joinFleet(bot(), fakeJoinCode());
+    expect((r as { error: string }).error).toBe(`The join code is saved, but DATA_BACKEND could not be set to postgres (${reason()}), so the bot's database list was not written. The manager tries again within 5 minutes; Join with the current main's join code tries now.`);
+  });
+
+  it('an owed join whose list was written: its record is not called gone', async () => {
+    pending();
+    envManager.setEnvVars('b', { DATA_BACKEND: 'postgres' });
+    const real = envManager.setEnvVars;
+    vi.spyOn(envManager, 'setEnvVars').mockImplementation(thenBreak(real));
+    const r = await joinFleet(bot(), fakeJoinCode());
+    expect((r as { error: string }).error).toBe(`The join code is saved, but the manager could not record that the join finished (${reason()}), so the bot does not start yet. The manager tries again within 5 minutes; Join with the current main's join code tries now.`);
+  });
+
+  it('the offer of the database list: not sent is told, not a bot that does not run', async () => {
+    breakRegistry();
+    const o = await sendAddresses('b');
+    expect(o).toEqual({ state: 'pending', error: reason(), unsent: true });
+    expect(addressesText(o)).toBe(` The new database list was not sent to the bot (${reason()}); a bot that runs uses it from its next start (Apply or Restart on the bot screen).`);
   });
 });

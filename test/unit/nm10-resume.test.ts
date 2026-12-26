@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pollUntil } from './wait';
 
 vi.mock('../../src/docker/containerManager', async () => (await import('./migrate-fake')).cmMock());
@@ -11,6 +11,8 @@ vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
 import { laneDone, resumeMigrations, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
+import { CUT_WORK_TIMING, cutWorkWaiting, takeUpCutWork } from '../../src/instance/cutWork';
+import * as fleetBackup from '../../src/instance/fleetBackup';
 import { fastTiming, http, m, resetMigrate, restart, seedBot, seedSharer, DOWN_F_R, DOWN_P_R, FLEET_DB, KillPoint, MG_FENCE_WAIT, MG_WHY_DB_DOWN } from './migrate-fake';
 
 beforeEach(() => { resetMigrate(); fastTiming(MIGRATE_TIMING); });
@@ -544,5 +546,137 @@ describe('Y: the bot', () => {
     await runMigration('b1', 'postgres', 'press');
     await laneDone('b1');
     expect(last().text).toMatch(/did not confirm that it saved every change it holds \(the bot could not be reached: maintenance unreachable\)/);
+  });
+});
+
+describe('NM165 a cut migration at a start of the manager whose list of bots cannot be read', () => {
+  const FAULT = 'The instance registry (instances.json) cannot be read. Repair it.';
+  const WAITS = "While the list of bots cannot be read, the manager can't confirm whether its restart cut a data migration, the seed of a database copy or the test restore of a backup. One that it cut waits, and the manager takes it up within 15 seconds after the list reads again.";
+  const posts = () => m.events.filter(e => e.startsWith('POST'));
+  let warned: string[] = [];
+  /** A migration cut after its POST, and a start of the manager that cannot read the list. */
+  async function cutAndStarted(): Promise<void> {
+    seedBot();
+    m.kill = { at: 'POST:', when: 'after' };
+    expect(await runMigration('b1', 'postgres', 'press')).toEqual({ accepted: true });
+    await pollUntil(() => m.killSeen >= 1, 2);
+    await new Promise(r => setTimeout(r, 10));
+    restart();
+    expect(rec().phase).toBe('posting');
+    m.events.length = 0;
+    m.unlisted = FAULT;
+    resumeMigrations();
+  }
+  const settle = async () => { await new Promise(r => setTimeout(r, 0)); await laneDone('b1'); };
+
+  beforeEach(() => {
+    warned = [];
+    vi.spyOn(console, 'warn').mockImplementation((l: unknown) => { warned.push(String(l)); });
+    CUT_WORK_TIMING.tickMs = 15_000;
+  });
+  afterEach(async () => {
+    m.lock = {};
+    m.unlisted = null;
+    m.bots = {};
+    await takeUpCutWork();
+    expect(cutWorkWaiting()).toBeNull();
+    vi.restoreAllMocks();
+  });
+
+  it('one line and the screen say that it waits; it goes on at the first tick that reads the list, once', async () => {
+    await cutAndStarted();
+    expect(warned).toEqual([`[Init] ${WAITS} ${FAULT}`]);
+    expect(cutWorkWaiting()).toBe(`${WAITS} ${FAULT}`);
+    await takeUpCutWork();
+    expect(m.events).toEqual([]);
+    expect(warned).toHaveLength(1);
+    m.unlisted = null;
+    expect(cutWorkWaiting()).toBeNull();
+    await Promise.all([takeUpCutWork(), takeUpCutWork()]);
+    await settle();
+    expect(last()).toMatchObject({ outcome: 'done' });
+    expect(posts()).toHaveLength(1);
+    seedBot({ inst: { migrate: base({ phase: 'posting', openedAt: '2026-12-25T01:00:00.000Z', text: '' }) } });
+    await takeUpCutWork();
+    await settle();
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('the tick runs by itself', async () => {
+    CUT_WORK_TIMING.tickMs = 20;
+    await cutAndStarted();
+    await new Promise(r => setTimeout(r, 60));
+    expect(m.events).toEqual([]);
+    m.unlisted = null;
+    await pollUntil(() => !!last(), 5);
+    expect(last()).toMatchObject({ outcome: 'done' });
+  });
+
+  it('a bot that is busy at that tick is taken up at the next one that finds it free', async () => {
+    await cutAndStarted();
+    m.unlisted = null;
+    m.lock.b1 = 'maintenance';
+    await takeUpCutWork();
+    expect(m.events).toEqual([]);
+    delete m.lock.b1;
+    await takeUpCutWork();
+    await settle();
+    expect(last()).toMatchObject({ outcome: 'done' });
+  });
+
+  it('a list that stops reading again keeps it for the next tick that reads', async () => {
+    await cutAndStarted();
+    m.unlisted = null;
+    m.lock.b1 = 'maintenance';
+    await takeUpCutWork();
+    delete m.lock.b1;
+    m.unlisted = FAULT;
+    await takeUpCutWork();
+    expect(cutWorkWaiting()).toBe(`${WAITS} ${FAULT}`);
+    m.unlisted = null;
+    await takeUpCutWork();
+    await settle();
+    expect(last()).toMatchObject({ outcome: 'done' });
+  });
+
+  it('a migration that an operator pressed on before the tick is not taken up again, also when its lane stopped with the record open', async () => {
+    await cutAndStarted();
+    m.unlisted = null;
+    let writes = 0;
+    m.failMigrateWrite = () => (++writes > 1 ? 'ENOSPC' : null);
+    expect(await runMigration('b1', 'postgres', 'press')).toEqual({ accepted: true });
+    await settle();
+    m.failMigrateWrite = () => null;
+    expect(rec().phase).not.toBe('waiting');
+    const events = m.events.length;
+    await takeUpCutWork();
+    await settle();
+    expect(m.events).toHaveLength(events);
+  });
+
+  it('a parked migration still waits for the operator', async () => {
+    seedBot({ inst: { migrate: base({ phase: 'waiting', resumeAt: 'posting', text: '' }) } });
+    m.unlisted = FAULT;
+    resumeMigrations();
+    m.unlisted = null;
+    await takeUpCutWork();
+    await settle();
+    expect(m.events).toEqual([]);
+    expect(rec().phase).toBe('waiting');
+    m.unlisted = FAULT;
+    expect(cutWorkWaiting()).toBeNull();
+  });
+
+  it('a search for the other bots on the database that could not read the list does not pass as no other bots', async () => {
+    seedBot({ postgres: true });
+    vi.spyOn(fleetBackup, 'runningDatabaseSharers').mockResolvedValue({ bots: [], unchecked: [], unlisted: 'the list did not read' });
+    await runMigration('b1', 'file', 'press');
+    await laneDone('b1');
+    expect(last().text).toContain('The migration did not start: the list did not read.');
+    expect(posts()).toEqual([]);
+    seedBot({ postgres: true, inst: { migrate: base({ to: 'file', from: 'postgres', phase: 'following', text: '' }) } });
+    await resume();
+    expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'following' });
+    expect(rec().text).toContain('The manager did not go on following migration mgr-a: the list did not read.');
   });
 });

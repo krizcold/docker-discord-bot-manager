@@ -1,6 +1,6 @@
 /**
  * Manager self-update routes (standalone docker mode only; gated inside selfUpdate).
- *   GET  /api/manager/version  - current commit, whether an update is available, the running update and the last outcome
+ *   GET  /api/manager/version  - current commit, whether an update is available, the running update and the last outcome, and what waits for an unreadable list of bots
  *   GET  /api/manager/lanes    - the running lane a recreate would cut short (blocker), null when none; the update scripts ask it
  *   POST /api/manager/update   - pull + rebuild + recreate, streaming progress over /ws under the answered opId
  *   GET  /api/manager/db-images - the daily database image update: on or off, its hour and zone, the next and last run
@@ -12,6 +12,7 @@ import { WebSocketServer } from 'ws';
 import { broadcastToClients } from '../server';
 import { getManagerVersion, runManagerUpdate, isUpdateInProgress, updateBlocker, updateLaneBlocker, updateRunning } from '../../manager/selfUpdate';
 import { getDeploymentMode } from '../../casaos/detector';
+import { cutWorkWaiting } from '../../instance/cutWork';
 import { dbImageStatus, isDbImageRunRunning, saveDbImageSetting } from '../../instance/dbImageSchedule';
 
 export function createManagerRoutes(wss: WebSocketServer): Router {
@@ -19,7 +20,9 @@ export function createManagerRoutes(wss: WebSocketServer): Router {
 
   router.get('/version', async (_req: Request, res: Response) => {
     try {
-      res.json({ success: true, ...(await getManagerVersion()) });
+      const version = await getManagerVersion();
+      const waiting = cutWorkWaiting();
+      res.json({ success: true, ...version, ...(waiting ? { waiting } : {}) });
     } catch (err) {
       res.status(500).json({ success: false, error: String(err) });
     }

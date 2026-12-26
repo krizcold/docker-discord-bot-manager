@@ -7,7 +7,7 @@ const st = vi.hoisted(() => ({ bots: [] as any[], deletedBots: [] as any[] }));
 
 vi.mock('../../src/docker/containerManager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/docker/containerManager')>()),
-  getAllBots: () => st.bots,
+  listedBots: () => st.bots,
   foreignDockerProjects: async () => new Map(),
 }));
 vi.mock('../../src/webui/routes/vault', async (importOriginal) => ({

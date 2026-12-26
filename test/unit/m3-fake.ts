@@ -62,7 +62,7 @@ export const dbFailed = () => ok({ success: true, ok: false, error: 'connection 
 
 // GET /api/vault/all-values (vault.ts:218): standalone entries, then deleted bots, then each bot's own env.
 export const VAULT_TOKEN = 'Vault.Token.Secret.Value';
-export const vaultBody = (values: unknown[]) => ok({ success: true, values, vaultBroken: false });
+export const vaultBody = (values: unknown[], over: Record<string, unknown> = {}) => ok({ success: true, values, vaultBroken: false, ...over });
 export const vaultValues = () => vaultBody([
   { key: 'DISCORD_TOKEN', value: VAULT_TOKEN, source: 'Standalone' },
   { key: 'DISCORD_TOKEN', value: VAULT_TOKEN, source: 'Deleted: oldbot' },

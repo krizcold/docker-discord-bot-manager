@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tmp = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -39,6 +39,7 @@ import { SWITCH_TIMING } from '../../src/instance/fleetSwitch';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as containerManager from '../../src/docker/containerManager';
 import { fake, fakeJoin, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
+import { breakRegistry, fault, mendRegistry, reason } from './nm165-registry';
 
 const NOTHING = '; nothing was changed';
 const FILE = 'pre-push-2026-10-28T12-00-00-000Z.dump';
@@ -325,5 +326,41 @@ describe('the lane wrappers', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('NM165 a push whose instances.json stops reading', () => {
+  const breakAt = (step: Step) => {
+    const run = fake.run!;
+    fake.run = (args, ...rest) => { const r = run(args, ...rest); if (steps[steps.length - 1] === step) breakRegistry(); return r; };
+  };
+  afterEach(() => mendRegistry());
+
+  it('a step that fails: the push\'s own failure is answered, not a TypeError', async () => {
+    answers.meta = bad('ERROR:  disk full');
+    breakAt('meta');
+    const r = await push('a', CODE);
+    expect(r.success).toBe(false);
+    expect(r.text).toMatch(/^The push to win\.example failed \(ERROR: +disk full\)\. The bot's data in this machine's database is unchanged;/);
+    mendRegistry();
+    expect(stored('a').fleetDb.handover).toMatchObject({ mode: 'push', phase: 'pushing' });
+  });
+
+  it('after the push finished, with the bot running: the bot that was not stopped is told', async () => {
+    breakAt('last');
+    const r = await push('a', CODE);
+    expect(r.success).toBe(true);
+    expect(r.text).toContain(` The bot here did not stop (the manager could not record that it stops the bot: ${reason()}); stop it, then press Rejoin as a copy.`);
+    expect(g.reseedArgs).toEqual([]);
+  });
+
+  it('after the push finished, with the bot stopped: the rebuild that did not start is told', async () => {
+    h.app = false;
+    breakAt('last');
+    const r = await push('a', CODE);
+    expect(r.success).toBe(true);
+    expect(r.text).toContain(' win.example is the main now (generation 4);');
+    expect(r.text.endsWith(` Rejoining as a copy did not start: ${fault()} Once the file reads again, press Rejoin as a copy.`)).toBe(true);
+    expect(g.reseedArgs).toEqual([]);
   });
 });

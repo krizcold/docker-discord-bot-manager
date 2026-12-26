@@ -161,6 +161,10 @@ describe('m3 vault: reading', () => {
     expect(text).toContain('vault.json cannot be read, so saves are refused until it is repaired or replaced.');
     expect(text).toContain('Copies of damaged vault.json kept beside it: vault.json.corrupt-1.');
     w.unmount();
+    const n = base([standalone([])]).on('GET', '/api/vault', vaultBody([standalone([])], { botsError: 'The instance registry (instances.json) cannot be read.' }));
+    const y = await openVault(n);
+    await y.until('The values of the bots are missing from this list: The instance registry (instances.json) cannot be read.');
+    y.unmount();
     const h = base([emptyInstance()]);
     const x = await openVault(h);
     await x.until('No credentials yet. Install a bot or add standalone entries.');

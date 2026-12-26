@@ -5,6 +5,7 @@
 import { randomUUID } from 'crypto';
 import { isIPv6 } from 'net';
 import * as containerManager from '../docker/containerManager';
+import * as cutWork from './cutWork';
 import * as envManager from '../env/manager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { isBackendUrlList, isJoinCode } from '../config/joinCode';
@@ -666,7 +667,7 @@ export function runMigration(botId: string, toRaw: unknown, mode: 'press' | 'res
   let answer!: (a: Admission) => void;
   const answered = new Promise<Admission>(resolve => { answer = resolve; });
   let admitted = false;
-  const admit = () => { if (!admitted) { admitted = true; answer({ accepted: true }); } };
+  const admit = () => { if (!admitted) { admitted = true; cutWork.begun(CUT_MIGRATIONS, botId); answer({ accepted: true }); } };
   const lane = containerManager.withExternalBotOp(botId, OP, async () => {
     if (mode === 'resume') {
       const inst = containerManager.getBot(botId);
@@ -753,12 +754,19 @@ function pressed(open: MigrateRecord): MigrateRecord {
   return rec;
 }
 
-/** Starts every cut lane once after the maintenance reconciler; a parked record waits for the operator. */
+const isCut = (inst: InstanceConfig): boolean => !!inst.migrate && inst.migrate.phase !== 'waiting';
+
+const CUT_MIGRATIONS: cutWork.CutWork = {
+  mark: inst => (isCut(inst) ? inst.migrate!.openedAt : null),
+  takeUp: async inst => { await runMigration(inst.id, inst.migrate!.to, 'resume'); },
+};
+
+/** Starts every cut lane once after the maintenance reconciler; a parked record waits for the operator. While the list of bots cannot be read, cutWork starts them once it reads. */
 export function resumeMigrations(): void {
-  for (const inst of containerManager.getAllBots()) {
-    const rec = inst.migrate;
-    if (!rec || rec.phase === 'waiting') continue;
-    void runMigration(inst.id, rec.to, 'resume');
+  const bots = containerManager.listedBots();
+  if (!bots) { cutWork.waitForList(CUT_MIGRATIONS); return; }
+  for (const inst of bots) {
+    if (isCut(inst)) void runMigration(inst.id, inst.migrate!.to, 'resume');
   }
 }
 
@@ -917,7 +925,8 @@ class Lane {
   private async isolate(mode: 'close' | 'park'): Promise<Next | null> {
     const no = (r: SharerRefusal): Next => (mode === 'close' ? { go: 'close', text: T.notStarted(r) } : { go: 'park', resumeAt: 'posting', text: T.notReposted(r) });
     const url = (this.env()[this.urlKey()] || '').trim();
-    const search = url ? await fleetBackup.runningDatabaseSharers(this.fresh(), url) : { bots: [], unchecked: [] };
+    const search: Awaited<ReturnType<typeof fleetBackup.runningDatabaseSharers>> = url ? await fleetBackup.runningDatabaseSharers(this.fresh(), url) : { bots: [], unchecked: [] };
+    if (search.unlisted) return no({ clause: search.unlisted });
     const unchecked = search.unchecked.filter(id => id !== this.botId);
     if (unchecked.length > 0) return no({ clause: T.cUnchecked(this.names(unchecked), unchecked.length) });
     const found = search.bots.filter(b => b.id !== this.botId);
@@ -1657,7 +1666,8 @@ class Lane {
   /** X27 (D136): the search at an adoption; every bot found is saved as held (sharers) right after it, except one with a migration of its own open (D135) or with replication on its own managed database (Q8); none is read from docker or stopped. ids: the found bots still in the registry; repl: the found ones left out for replication. */
   private async adoptSharers(phase: Exclude<MigratePhase, 'waiting'>): Promise<{ ids: string[]; repl: string[] } | Next> {
     const url = (this.env()[this.urlKey()] || '').trim();
-    const search = url ? await fleetBackup.runningDatabaseSharers(this.fresh(), url) : { bots: [], unchecked: [] };
+    const search: Awaited<ReturnType<typeof fleetBackup.runningDatabaseSharers>> = url ? await fleetBackup.runningDatabaseSharers(this.fresh(), url) : { bots: [], unchecked: [] };
+    if (search.unlisted) return { go: 'park', resumeAt: phase, text: T.searchWait(this.rec.jobId, search.unlisted) };
     const unchecked = search.unchecked.filter(id => id !== this.botId);
     if (unchecked.length > 0) return { go: 'park', resumeAt: phase, text: T.searchWait(this.rec.jobId, T.cUnchecked(this.names(unchecked), unchecked.length)) };
     const found = search.bots.filter(b => b.id !== this.botId);

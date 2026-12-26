@@ -71,6 +71,8 @@ export interface MigrateFake {
   envStatus: { corrupt: boolean; undecryptable: string[] };
   lock: Record<string, string>;
   shuttingDown: boolean;
+  /** Why the list of bots cannot be read; null when it reads. */
+  unlisted: string | null;
   hold: boolean;
   deleteLane: boolean;
   app: Record<string, boolean | null>;
@@ -132,7 +134,7 @@ export const m: MigrateFake = (g.__migrateFake ??= fresh());
 
 function fresh(): MigrateFake {
   return {
-    bots: {}, env: {}, envStatus: { corrupt: false, undecryptable: [] }, lock: {}, shuttingDown: false, hold: false, deleteLane: false,
+    bots: {}, env: {}, envStatus: { corrupt: false, undecryptable: [] }, lock: {}, shuttingDown: false, unlisted: null, hold: false, deleteLane: false,
     app: {}, live: {}, sidecar: {}, login: { inRecovery: false, canLogin: false, sessions: 0 }, loginReadFail: null,
     openResult: { ok: true }, openSticks: true, blockResult: { ok: true }, fence: { ok: true, on: false },
     events: [], migrateWrites: [], failMigrateWrite: () => null, failUpdateBot: null, failSwitch: null, ensure: null,
@@ -294,9 +296,10 @@ export function botGet(): Result {
 // ─── Mock factories ───
 
 export function cmMock(): Record<string, unknown> {
-  const bot = (id: string) => (m.bots[id] ? clone(m.bots[id]) : null);
+  const bot = (id: string) => (m.bots[id] && !m.unlisted ? clone(m.bots[id]) : null);
   const withLock = async (id: string, op: string, fn: () => Promise<unknown>) => {
     if (m.lock[id]) throw new Error(`Operation '${m.lock[id]}' is already in progress for this bot`);
+    if (m.unlisted) throw new Error(m.unlisted);
     m.lock[id] = op;
     try { return await fn(); } finally { delete m.lock[id]; }
   };
@@ -305,10 +308,11 @@ export function cmMock(): Record<string, unknown> {
     SHUTDOWN_REFUSAL: 'The manager is shutting down',
     MIGRATE_GATE: { needsBuild: "the bot's image or compose is missing, and a build in the middle of a migration would rewrite the compose, so the manager did not build it" },
     isShuttingDown: () => m.shuttingDown,
-    registryFault: () => null,
-    noBot: () => ({ status: 404, error: 'Bot not found' }),
+    registryFault: () => m.unlisted,
+    noBot: () => (m.unlisted ? { status: 503, error: m.unlisted } : { status: 404, error: 'Bot not found' }),
     getBot: bot,
-    getAllBots: () => Object.keys(m.bots).map(bot),
+    getAllBots: () => (m.unlisted ? [] : Object.keys(m.bots).map(bot)),
+    listedBots: () => (m.unlisted ? null : Object.keys(m.bots).map(bot)),
     isBotBusy: (id: string) => m.lock[id] ?? null,
     migrationHolds: (id: string) => {
       const out: any[] = [];

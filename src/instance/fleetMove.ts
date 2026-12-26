@@ -25,7 +25,7 @@ import {
 } from './switchSql';
 import {
   clusterSql, DbStop, ensureMainGeneration, finishUnconnectedHandover, finishWaitingHandover, handedOverNoAddress, handoverNoAddress, LaneOutcome, mainAdmission, metaSql, noticeRefusal, ownGeneration,
-  provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, saveRejoinFailure, sentence, setReceiveStep, startHere, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
+  noBotRefusal, provenMaintenance, PushStep, pushStepContainer, runGuarded, runLane, saveRejoinFailure, sentence, setReceiveStep, startHere, stopAndReadDb, stopBotForLane, SWITCH_TIMING, switchAdmissionNotice, withoutNothing, workSql,
 } from './fleetSwitch';
 import { FleetDbReceive, InstanceConfig, JoinAddress } from '../types';
 
@@ -275,10 +275,14 @@ type Back = { machine: string; stop: DbStop } | { machine: string; skipped: stri
 
 /**
  * A receive that ended with no push under a hand-over with no address: the database stopped again. Null when no such
- * record stands. The tick holds no operation, so it takes one for the stop and gives way to a lane or a new receive.
+ * record stands; `handover` is the one the caller read, for a list of bots that no longer reads. The tick holds no
+ * operation, so it takes one for the stop and gives way to a lane or a new receive.
  */
-async function stoppedAgain(botId: string, tick = false): Promise<Back | null> {
+async function stoppedAgain(botId: string, handover: NonNullable<InstanceConfig['fleetDb']>['handover'], tick = false): Promise<Back | null> {
   const db = containerManager.getBot(botId)?.fleetDb;
+  if (!db && containerManager.registryFault() && handedOverNoAddress(handover)) {
+    return { machine: handover?.machine || 'another machine', skipped: containerManager.faultReason('Bot not found') };
+  }
   if (!db || !handedOverNoAddress(db.handover)) return null;
   const machine = db.handover?.machine || 'another machine';
   if (!tick) return { machine, stop: await stopAndReadDb(botId, db.containerName) };
@@ -299,7 +303,7 @@ async function stoppedAgain(botId: string, tick = false): Promise<Back | null> {
 
 export async function receiveMain(botId: string): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   const db = inst.fleetDb;
   if (!db || db.retiringAt) return refusal(`This instance holds no main database to replace; install it with a blank Database URL first${NOTHING}`);
   if (!db.replication) return refusal(`Replication is not enabled, so the other machine has no address to push to; enable it first${NOTHING}`);
@@ -323,7 +327,8 @@ export async function receiveMain(botId: string): Promise<LaneOutcome> {
   }
   if (finish.state === 'finished') note = ` The hand-over to ${to} is now recorded as finished: docker showed this database and the bot stopped.`;
   if (!note) return receiveFrom(botId, inst);
-  const out = await receiveFrom(botId, containerManager.getBot(botId)!);
+  const now = containerManager.getBot(botId);
+  const out = now?.fleetDb ? await receiveFrom(botId, now) : refusal(`Receiving was refused: ${containerManager.noBotText()}`, containerManager.noBot().status);
   return { ...out, text: out.success ? `${out.text}${note}` : `${sentence(withoutNothing(out.text))}${note}` };
 }
 
@@ -342,7 +347,7 @@ async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOut
   if (rec.state === 'running' || !rec.settled) {
     return refusal(`Receiving was refused and nothing was changed: taking the main back needs the bot in a confirmed Maintenance or Off, and its state is ${NAME[rec.state]}${rec.settled ? '' : ', not confirmed'}`);
   }
-  const app = await containerManager.appContainerRunning(botId);
+  const app = await containerManager.appContainerRunning(botId, inst.sanitizedName);
   if (app === true) return refusal("Receiving was refused and nothing was changed: the bot runs here, and taking the main back needs docker to show it stopped. Press Stop on the bot screen, then Receive a main again.");
   if (app !== false) return refusal("Receiving was refused and nothing was changed: the manager can't confirm that the bot is stopped here (docker did not say whether it runs). Press Receive a main again.");
   const container = db.containerName;
@@ -484,7 +489,7 @@ async function receiveAdmitted(botId: string, inst: InstanceConfig, flow: { prov
 
 export async function stopReceiving(botId: string): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst?.fleetDb) return refusal('Bot not found', 404);
+  if (!inst?.fleetDb) return noBotRefusal();
   const r = inst.fleetDb.receive;
   if (!r) return refusal('This database is not waiting to receive a main');
   const ended = await endReceiveLogin(inst);
@@ -505,14 +510,15 @@ export async function stopReceiving(botId: string): Promise<LaneOutcome> {
   endErrorLogged.delete(botId);
   const still = containerManager.getBot(botId)?.fleetDb?.pushBroken;
   if (!check.broken && !still) await clearMarkLogged(inst, markIdOf(r));
-  const back = await stoppedAgain(botId);
+  const back = await stoppedAgain(botId, inst.fleetDb.handover);
   if (!back) {
     if (check.broken) return { success: true, text: `Receiving stopped; the move code no longer works. A push replaced this machine's database and did not finish, so the database is empty or holds data that was not checked, and the bot cannot run on it: restore the dump ${r.safetyDump} (taken before receiving) with the bot in Maintenance or Off, or press Receive again so the other machine can push again.` };
     const tail = still ? ` A push that did not finish earlier still stands: restore the dump ${still.safetyDump} (taken before that push) with the bot in Maintenance or Off, or press Receive again.` : '';
     return { success: true, text: `Receiving stopped; the move code no longer works.${tail}` };
   }
   const stop = 'stop' in back ? back.stop : null;
-  const backTail = !stop || stop.runs === false ? ` This machine's database is stopped again; the hand-over to ${back.machine} is still recorded.`
+  const backTail = 'skipped' in back ? ` This machine's database was not stopped again (${back.skipped}); the hand-over to ${back.machine} is still recorded.`
+    : !stop || stop.runs === false ? ` This machine's database is stopped again; the hand-over to ${back.machine} is still recorded.`
     : stop.runs ? ` This machine's database did not stop (${stop.error}); it still runs, and the hand-over to ${back.machine} is still recorded.`
     : ` The manager can't confirm that this machine's database stopped (${stop.error}); the hand-over to ${back.machine} is still recorded.`;
   const kept = (dump: string, taken: string) => `press Receive a main again so ${back.machine} can push again, or, if ${back.machine} is lost for good, press Run the main here again, which restores the dump ${dump} (taken before ${taken}) first. That dump stays with the backups; a restore is refused while the hand-over to ${back.machine} is recorded.`;
@@ -555,7 +561,7 @@ export async function receiveStep(inst: InstanceConfig, now: number): Promise<vo
   if (!check.broken && !containerManager.getBot(inst.id)?.fleetDb?.pushBroken) await clearMarkLogged(inst, markIdOf(r));
   sessionsLogged.delete(inst.id);
   endErrorLogged.delete(inst.id);
-  const back = await stoppedAgain(inst.id, true);
+  const back = await stoppedAgain(inst.id, db.handover, true);
   containerManager.broadcastBotUpdated(inst.id);
   const dbNow = !back ? '' : 'skipped' in back ? `; the database was not stopped: ${back.skipped}`
     : back.stop.runs === false ? '; the database is stopped again'
@@ -636,7 +642,7 @@ const joinTextOf = (code: MoveCode): string => encodeJoinCode({ v: 1, host: code
 
 export async function pushMain(botId: string, moveCode: string, confirm: boolean, admit: () => void = () => undefined): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   const decoded = decodeMoveCode(moveCode);
   if (!decoded.ok) return refusal(decoded.old ? decoded.why : `This is not a move code: ${decoded.why}`, 400);
   const code = decoded.code;
@@ -670,6 +676,9 @@ export async function pushMain(botId: string, moveCode: string, confirm: boolean
     ...first,
     after: async () => {
       const fresh = containerManager.getBot(botId);
+      if (!fresh && containerManager.registryFault()) {
+        return { ...first, text: `${first.text} Rejoining as a copy did not start: ${containerManager.registryFault()} Once the file reads again, press Rejoin as a copy.` };
+      }
       if (!fresh) return first;
       const mark = fresh.fleetDb?.handover;
       let re: Awaited<ReturnType<typeof fleetReplica.reseedStalePrimary>>;
@@ -777,7 +786,7 @@ async function pushLocked(inst: InstanceConfig, code: MoveCode, admit: () => voi
   text += ` ${machine} is the main now (generation ${target}); choose Running on its State screen, then press Start on its bot screen if the bot is still stopped. This machine now rebuilds itself as a copy of ${machine}; a dump of its database from before the push is kept with the backups (${file || 'none'}).`;
   if (doneError) text += ` The manager could not record this (${doneError}); if the rebuild does not start, press Rejoin as a copy.`;
   let stopped = true;
-  if (await containerManager.appContainerRunning(botId) === true) {
+  if (await containerManager.appContainerRunning(botId, inst.sanitizedName) === true) {
     const stop = await stopBotForLane(botId, 'push');
     if (!stop.success && stop.error !== 'Bot is not running') {
       stopped = false;
@@ -805,7 +814,9 @@ async function sendPush(inst: InstanceConfig, code: MoveCode, pem: string, p: Pu
   if (marked) return { outcome: refusal(`The push could not be recorded (${marked}); the dump ${p.file} was kept and nothing was pushed`, 500), safetyDump: p.file };
   p.admit();
   const fail = (text: string) => {
-    saveSwitch(botId, { handover: { ...containerManager.getBot(botId)!.fleetDb!.handover!, lastError: text } });
+    const standing = containerManager.getBot(botId)?.fleetDb?.handover;
+    const unsaved = standing ? saveSwitch(botId, { handover: { ...standing, lastError: text } }) : containerManager.faultReason('the push is no longer recorded');
+    if (unsaved) console.error(`[Switch] ${inst.displayName}: the reason the push failed could not be recorded (${unsaved})`);
     return { outcome: refusal(text, 500), safetyDump: p.file };
   };
   const why = (r: { error?: string; stderr: string }) => r.error || lastLine(r.stderr);
@@ -908,7 +919,7 @@ export async function checksumsOf(t: { container: string; user: string }, db: st
 
 export async function moveOut(botId: string, confirm: boolean): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   const admission = mainAdmission(inst, { replication: false, noun: 'move' });
   if (admission) return refusal(admission);
   const notice = noticeRefusal(botId, 'the move was refused');
@@ -928,7 +939,7 @@ export async function moveOut(botId: string, confirm: boolean): Promise<LaneOutc
   const marked = saveSwitch(botId, { handover: { mode: 'file', file, phase: 'done', at: new Date().toISOString() } });
   if (marked) return refusal(`The move could not be recorded (${marked}); the dump ${file} was kept and nothing else was changed`, 500);
   let text = `The backup ${file} is ready in this bot's backups folder. Copy only the dump to the other machine's backups folder for that bot, rename it there from pre-move-<time>.dump to moved-<time>.dump, and restore it with the bot in Maintenance or Off. This bot stays stopped here, with its database login blocked, until you Cancel the move.`;
-  if (await containerManager.appContainerRunning(botId) === true) {
+  if (await containerManager.appContainerRunning(botId, inst.sanitizedName) === true) {
     const stop = await stopBotForLane(botId, 'move-out');
     if (!stop.success && stop.error !== 'Bot is not running') text += ` The bot here did not stop (${stop.error}); stop it, then press Rejoin as a copy.`;
   }

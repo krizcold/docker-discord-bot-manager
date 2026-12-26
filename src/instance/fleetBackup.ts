@@ -2183,12 +2183,13 @@ export function databaseSharers(instance: InstanceConfig, url: string): Instance
   return sharers;
 }
 
-/** M5's list (B37): databaseSharers, and each bot one of whose running containers has a deployed Database URL that names the database, in registry order; unchecked: the ids of the other bots with a Database URL key that docker did not answer for (no listing, or an inspect that failed and no other container of theirs that names the database). */
-export async function runningDatabaseSharers(instance: InstanceConfig, url: string): Promise<{ bots: InstanceConfig[]; unchecked: string[] }> {
+/** M5's list (B37): databaseSharers, and each bot one of whose running containers has a deployed Database URL that names the database, in registry order; unchecked: the ids of the other bots with a Database URL key that docker did not answer for (no listing, or an inspect that failed and no other container of theirs that names the database). unlisted: why the list of bots could not be read, when nothing was searched. */
+export async function runningDatabaseSharers(instance: InstanceConfig, url: string): Promise<{ bots: InstanceConfig[]; unchecked: string[]; unlisted?: string }> {
   const aliases = sharerAliases(instance, url);
-  const ids = new Set(databaseSharers(instance, url).map(b => b.id));
   const unchecked: string[] = [];
-  const all = containerManager.getAllBots();
+  const all = containerManager.listedBots();
+  if (!all) return { bots: [], unchecked, unlisted: containerManager.faultReason('the list of bots could not be read') };
+  const ids = new Set(databaseSharers(instance, url).map(b => b.id));
   let live: ((b: InstanceConfig) => ContainerInfo[]) | null | undefined;
   for (const b of all) {
     if (ids.has(b.id)) continue;

@@ -2512,11 +2512,13 @@ function recoverableEnvs(name: string, existingInstances: InstanceConfig[], sour
 
 /**
  * The name an install under `name` will save: a reserved or already-used name is
- * auto-uniquified on install rather than rejected.
+ * auto-uniquified on install rather than rejected. Throws while the list of bots
+ * cannot be read: every name would look free, and a living bot's compose left over.
  */
 async function resolveInstallTarget(name: string, req: Request) {
   const excludeId = req.query.excludeId as string;
-  const existingInstances = containerManager.getAllBots();
+  const existingInstances = containerManager.listedBots();
+  if (!existingInstances) throw new Error(containerManager.noBotText());
   const source = installSourceFor(req.query.sourceId as string | undefined, req.query.imageRef as string | undefined);
   const foreignProjects = await containerManager.foreignDockerProjects(existingInstances.map(i => i.id));
   const uniqueName = makeUniqueName(name, existingInstances, excludeId, { foreignProjects, source });
@@ -2543,6 +2545,12 @@ export function createValidationRoutes(): Router {
       try {
         target = await resolveInstallTarget(name, req);
       } catch (err) {
+        // No verdict on the name: the install form keeps an answer that has `errors` and checks this one again.
+        const fault = containerManager.registryFault();
+        if (fault) {
+          res.status(503).json({ success: false, broken: true, error: fault });
+          return;
+        }
         res.json({ valid: false, errors: [err instanceof Error ? err.message : String(err)] });
         return;
       }

@@ -321,6 +321,23 @@ describe('m2 name check', () => {
     expect(v.frame()).toContain('[x] /app/config.json');
     v.unmount();
   });
+
+  it('NM165: a name that could not be checked is checked again when the field is left, and the template files go off then', async () => {
+    const FAULT = 'The instance registry (instances.json) cannot be read. Repair it.';
+    const f = base().on('GET', NAME_PATH('coolbot'), refused(503, { success: false, broken: true, error: FAULT }));
+    const v = await start(f);
+    await v.press('i');
+    await v.until('coolbot');
+    await v.press(ENTER);
+    await v.until(`can't check the name: ${FAULT}`);
+    f.on('GET', NAME_PATH('coolbot'), nameOk('coolbot', { reuseAvailable: true, keptSource: 'acme/coolbot' }));
+    await v.press(TAB);
+    await v.until('A data folder kept from an earlier install of acme/coolbot exists under this name');
+    expect(flat(v.frame())).not.toContain(FAULT);
+    await v.press(...Array(6).fill(TAB));
+    expect(v.frame()).toContain('[ ] /app/config.json');
+    v.unmount();
+  });
 });
 
 describe('NM87 a kept data folder and the new default backend', () => {

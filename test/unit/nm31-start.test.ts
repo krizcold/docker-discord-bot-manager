@@ -31,7 +31,8 @@ import * as dbLogin from '../../src/instance/dbLogin';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import * as maintenance from '../../src/instance/maintenance';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
-import { KEPT_TEXT, keptRunningOp, newStartDone, newStartNames, putBack, startOnNewDatabase } from '../../src/instance/keptData';
+import { admitNewStart, KEPT_TEXT, keptRunningOp, newStartDone, newStartNames, putBack, startOnNewDatabase } from '../../src/instance/keptData';
+import { breakRegistry, fault, mendRegistry, reason, thenBreak } from './nm165-registry';
 import { docker, resetDocker } from './nm2-docker';
 import { clearRegistry, registryPath, seedBot } from './nm2-harness';
 import { resetRun, run } from './nm31-run';
@@ -1156,5 +1157,110 @@ describe('nm31 start: code review 6', () => {
     expect(rec.lastError).toBe('an unexpected error (boom)');
     expect(openLine(rec).startsWith('Start on a new database stopped before it finished: an unexpected error (boom). Done so far: the database was stopped.')).toBe(true);
     expect(keptRunningOp('a')).toBeNull();
+  });
+});
+
+describe('NM165 Start on a new database whose instances.json stops reading', () => {
+  const realCreate = containerManager.createKeptOpIf;
+  const stops = () => docker.calls.filter(a => a[0] === 'stop');
+  const openAt = (done: string[], status = 503) => ({ success: false, status, open: true, error: KEPT_TEXT.nOpen(reason(), done) });
+  const MAIN_DONE = ['the database was stopped', 'its service was taken out of the compose', 'the earlier data was recorded as kept'];
+  afterEach(() => mendRegistry());
+
+  it('its admission names the file, and not a missing bot', async () => {
+    await seedMain();
+    breakRegistry();
+    expect(await admitNewStart('a')).toEqual({ ok: false, answer: { success: false, status: 503, error: `${fault()} Nothing was changed.` } });
+  });
+
+  it('while admission looks for the other bots on the database: refused for the file, nothing recorded', async () => {
+    await seedMain();
+    answerDatabase();
+    const real = fleetBackup.runningDatabaseSharers;
+    vi.spyOn(fleetBackup, 'runningDatabaseSharers').mockImplementation(async (inst, url) => { breakRegistry(); return real(inst, url); });
+    expect(await press()).toEqual({ success: false, status: 409, error: `${reason()}; nothing was changed` });
+    mendRegistry();
+    expect(stored().keptOp).toBeUndefined();
+    expect(stops()).toEqual([]);
+  });
+
+  it('right after its record was made: the record stays open and the answer names the file', async () => {
+    await seedMain();
+    answerDatabase();
+    vi.spyOn(containerManager, 'createKeptOpIf').mockImplementation(thenBreak(realCreate));
+    expect(await press()).toEqual(openAt([]));
+    mendRegistry();
+    expect(stored().keptOp.step).toBe('recorded');
+    expect(stops()).toEqual([]);
+  });
+
+  it('before the check of the database in use: the database is not called gone, and is not stopped', async () => {
+    await seedMain();
+    answerDatabase();
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave));
+    expect(await press()).toEqual(openAt([]));
+    expect(stops()).toEqual([]);
+  });
+
+  it('between that check and the list of the other bots: an unreadable list is not taken for no other bots, and the database is not stopped', async () => {
+    await seedMain();
+    answerDatabase();
+    const real = envManager.getEnvVarsWithStatus;
+    let begun = false;
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation((id, key, patch) => { begun = true; return realSave(id, key, patch); });
+    vi.spyOn(envManager, 'getEnvVarsWithStatus').mockImplementation(id => { if (begun) breakRegistry(); return real(id); });
+    const search = fleetBackup.runningDatabaseSharers;
+    vi.spyOn(fleetBackup, 'runningDatabaseSharers').mockImplementation(async (inst, url) => { mendRegistry(); return search(inst, url); });
+    expect(await press()).toEqual(openAt([]));
+    expect(stops()).toEqual([]);
+  });
+
+  it('while it looks for other running bots: the record stays open, and the database is not stopped', async () => {
+    await seedMain();
+    answerDatabase();
+    const real = fleetBackup.runningDatabaseSharers;
+    let n = 0;
+    vi.spyOn(fleetBackup, 'runningDatabaseSharers').mockImplementation(async (inst, url) => { if (++n === 2) breakRegistry(); return real(inst, url); });
+    expect(await press()).toEqual(openAt([]));
+    mendRegistry();
+    expect(stored().keptOp.step).toBe('recorded');
+    expect(stops()).toEqual([]);
+  });
+
+  it('before the data folder is set aside: the folder stays where it is', async () => {
+    await seedMain();
+    answerDatabase();
+    const before = treeOf(dataDirOf('a'));
+    run.beforeRename = (_from, to) => { if (to.endsWith('maintenance.json')) breakRegistry(); };
+    const answer = await press();
+    expect(answer).toEqual({ success: false, status: 409, open: true, error: KEPT_TEXT.nOpen(reason(), [...MAIN_DONE, 'the new data folder was made']) });
+    expect(treeOf(dataDirOf('a'))).toEqual(before);
+    expect(fs.existsSync(names().outDir)).toBe(false);
+  });
+
+  it('after the folders: the new database is not called gone', async () => {
+    await seedMain();
+    answerDatabase();
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave, (_i, _k, patch) => patch.step === 'folder'));
+    expect(await press()).toEqual(openAt([...MAIN_DONE, 'the new data folder was made', 'the data folder was set aside', 'the new data folder is in use']));
+  });
+
+  it('at its end: the end that could not be recorded is told, and the press after it ends', async () => {
+    await seedMain();
+    answerDatabase();
+    vi.spyOn(containerManager, 'saveKeptOpIf').mockImplementation(thenBreak(realSave, (_i, _k, patch) => patch.step === 'login'));
+    const answer = await press();
+    expect(answer).toMatchObject({ success: false, status: 500, open: true });
+    expect((answer as { error: string }).error).toContain('the end could not be recorded (The instance registry (instances.json) cannot be read, ');
+    mendRegistry();
+    vi.mocked(containerManager.saveKeptOpIf).mockImplementation(realSave);
+    expect(await press()).toMatchObject({ success: true });
+  });
+
+  it('the certificate files are not written into a folder that may be moving', async () => {
+    await seedMain();
+    const inst = bot();
+    breakRegistry();
+    expect(await writeCertFiles(inst, [FIXTURE_PEM])).toBe(`The certificate files were not written: ${fault()}`);
   });
 });

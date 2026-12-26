@@ -517,7 +517,9 @@ export async function writeCertFiles(instance: InstanceConfig, pems: string[]): 
   try {
     dir = await certDirOf(instance);
     // The data folder may be moving: the record is read after the await and before the first write.
-    if (containerManager.keptOpOpen(containerManager.getBot(instance.id))) {
+    const now = containerManager.getBot(instance.id);
+    if (!now && containerManager.registryFault()) return `The certificate files were not written: ${containerManager.registryFault()}`;
+    if (containerManager.keptOpOpen(now)) {
       console.warn(`[FleetCopy] ${instance.displayName}: ${KEPT_CERTS_TEXT}`);
       return KEPT_CERTS_TEXT;
     }
@@ -630,7 +632,8 @@ export type AddressesOutcome =
   | { state: 'refused'; error: string }
   | { state: 'files'; error: string; next: boolean | null }
   | { state: 'unsupported' }
-  | { state: 'pending'; error: string };
+  /** `unsent`: the list of bots could not be read, so nothing was sent or recorded, and nothing sends it again. */
+  | { state: 'pending'; error: string; unsent?: true };
 
 export function addressesState(r: { ok: boolean; status?: number; unknown?: boolean; error?: string; body?: unknown } | 'not-running'): AddressesOutcome {
   if (r === 'not-running') return { state: 'not-running' };
@@ -655,6 +658,7 @@ export function addressesText(o: AddressesOutcome | undefined): string {
     return ` The running bot keeps its data in files, and the manager can't read the bot's settings, so it can't confirm whether the bot's next start uses the new database list.`;
   }
   if (o.state === 'unsupported') return " This bot's build does not take a new database list while it runs, so it uses the list from its next start (Apply or Restart on the bot screen).";
+  if (o.unsent) return ` The new database list was not sent to the bot (${o.error}); a bot that runs uses it from its next start (Apply or Restart on the bot screen).`;
   return ` The manager can't confirm that the running bot took the new database list (${o.error}); it sends the list again every minute until the bot answers.`;
 }
 
@@ -683,6 +687,7 @@ function recordOffer(instance: InstanceConfig, digest: string, o: AddressesOutco
 export async function sendAddresses(botId: string): Promise<AddressesOutcome> {
   const instance = containerManager.getBot(botId);
   const key = instance ? findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url : undefined;
+  if (!instance && containerManager.registryFault()) return { state: 'pending', error: containerManager.faultReason('Bot not found'), unsent: true };
   if (!instance || !key) return { state: 'not-running' };
   const value = (envManager.getEnvVars(botId)[key] || '').trim();
   const outcome = await offerAddresses(botId, value);
@@ -729,8 +734,10 @@ export async function retryAddresses(botId: string): Promise<void> {
   }
 }
 
+/** Writes the database list into the bot's env when it changed; throws while the list of bots cannot be read. */
 export async function writeEnvList(botId: string, opts: { mark?: boolean } = {}): Promise<{ changed: boolean; markError?: string; addresses?: AddressesOutcome }> {
   const instance = containerManager.getBot(botId);
+  if (!instance && containerManager.registryFault()) throw new Error(containerManager.faultReason('Bot not found'));
   if (!instance) return { changed: false };
   const key = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url;
   const list = computeEnvList(instance);
@@ -922,6 +929,7 @@ function notePendingError(botId: string, tried: string, error: string): void {
 /** The app's mode key at its companion value, in the env store and on the record; the error, or null. */
 async function writeCompanionMode(botId: string): Promise<string | null> {
   const instance = containerManager.getBot(botId);
+  if (!instance && containerManager.registryFault()) return containerManager.faultReason('Bot not found');
   const mode = findAppCapabilities(instance?.sourceUrl)?.companionDb?.env.mode;
   if (!instance || !mode) return null;
   const is = (value: string | undefined) => (value || '').trim().toLowerCase() === mode.value;
@@ -937,7 +945,7 @@ async function writeCompanionMode(botId: string): Promise<string | null> {
 /** Ends an owed join: the list is read back as written, then the record's mark goes. The error, or null. */
 async function endPending(botId: string, spec: { env: { url: string } }): Promise<string | null> {
   const instance = containerManager.getBot(botId);
-  if (!instance?.fleetJoin) return 'the join record is gone';
+  if (!instance?.fleetJoin) return containerManager.faultReason('the join record is gone');
   const list = computeEnvList(instance);
   if (!list?.length || (envManager.getEnvVars(botId)[spec.env.url] || '').trim() !== formatBackendUrlList(list)) {
     return 'the Database URL does not hold the database list';
@@ -1063,7 +1071,7 @@ export async function joinFleet(instance: InstanceConfig, codeText: string, opts
   if (opts.inBuild) return joinRun(instance, decoded.code, text, opts);
   if (opts.inLock) {
     const fresh = containerManager.getBot(instance.id);
-    return fresh ? joinRun(fresh, decoded.code, text, opts) : { success: false, error: 'Bot not found' };
+    return fresh ? joinRun(fresh, decoded.code, text, opts) : { success: false, error: containerManager.noBotText() };
   }
   if (!findAppCapabilities(instance.sourceUrl)?.companionDb) return { success: false, error: COMPANION_REFUSAL };
   const busy = containerManager.isBotBusy(instance.id);
@@ -1071,7 +1079,7 @@ export async function joinFleet(instance: InstanceConfig, codeText: string, opts
   try {
     return await containerManager.withExternalBotOp(instance.id, 'fleet-join', async () => {
       const fresh = containerManager.getBot(instance.id);
-      if (!fresh) return { success: false as const, error: 'Bot not found' };
+      if (!fresh) return { success: false as const, error: containerManager.noBot().error };
       return joinRun(fresh, decoded.code, text, opts);
     });
   } catch (err) {

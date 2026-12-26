@@ -11,6 +11,7 @@ import { startProcess } from '../docker/processStart';
 import * as containerManager from '../docker/containerManager';
 import { BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetBackupTests, InstanceConfig } from '../types';
 import { callAppHook, hasAppHooks } from './appHookClient';
+import * as cutWork from './cutWork';
 import { alertStep, ownerMessageKey, backupDir, DumpMeta, compareCounts, COUNTS_SQL, hourSlot, parseCountLines, parseDfFreeKb, validateDumpMeta } from './backupFiles';
 
 export const testTiming = { readyDeadlineMs: 90_000, readyGapMs: 1_000, restoreSec: 600, backstopMs: 630_000 };
@@ -219,6 +220,7 @@ export async function runTestRestore(instance: InstanceConfig, family: BackupFam
   if (!meta.ok) {
     record = { ...base, finishedAt: Date.now(), result: 'failed', text: `the counts recorded with this backup could not be read (${meta.error})` };
   } else {
+    cutWork.begun(CUT_TESTS[family], instance.id);
     const startError = saveTests(instance.id, family, { ...prior, last: base });
     if (startError) {
       unsavedTests.delete(testKey(instance.id, family));
@@ -253,20 +255,38 @@ export async function runTestRestore(instance: InstanceConfig, family: BackupFam
   return record;
 }
 
-/** At start: a test a restart cut short reads interrupted, and one cut short twice reads failed. */
+function recoverTest(instance: InstanceConfig, family: BackupFamily): void {
+  const tests = instance.fleetBackupTests?.[family];
+  const last = tests?.last;
+  if (!tests || last?.result !== 'running') return;
+  const cut = (last.cutShort ?? 0) + 1;
+  const next: FleetBackupTestRecord = cut >= 2
+    ? { ...last, result: 'failed', finishedAt: Date.now(), cutShort: cut, text: 'the test was cut short twice by a manager restart' }
+    : { ...last, result: 'interrupted', cutShort: cut };
+  const error = saveTests(instance.id, family, { ...tests, last: next });
+  if (error) console.error(`[FleetBackup] The cut-short test restore of ${familyText(instance, family)} could not be recorded (${error})`);
+}
+
+const cutTest = (family: BackupFamily): cutWork.CutWork => ({
+  mark: instance => {
+    const last = instance.fleetBackupTests?.[family]?.last;
+    return last?.result === 'running' ? last.startedAt : null;
+  },
+  takeUp: async instance => recoverTest(instance, family),
+});
+const CUT_TESTS = { main: cutTest('main'), copy: cutTest('copy') };
+
+/** At start: a test a restart cut short reads interrupted, and one cut short twice reads failed. While the list of bots cannot be read, cutWork does it once it reads. */
 export function recoverInterruptedTests(): void {
-  for (const instance of containerManager.getAllBots()) {
-    for (const family of ['main', 'copy'] as const) {
-      const tests = instance.fleetBackupTests?.[family];
-      const last = tests?.last;
-      if (!tests || last?.result !== 'running') continue;
-      const cut = (last.cutShort ?? 0) + 1;
-      const next: FleetBackupTestRecord = cut >= 2
-        ? { ...last, result: 'failed', finishedAt: Date.now(), cutShort: cut, text: 'the test was cut short twice by a manager restart' }
-        : { ...last, result: 'interrupted', cutShort: cut };
-      const error = saveTests(instance.id, family, { ...tests, last: next });
-      if (error) console.error(`[FleetBackup] The cut-short test restore of ${familyText(instance, family)} could not be recorded (${error})`);
-    }
+  const bots = containerManager.listedBots();
+  if (!bots) {
+    cutWork.waitForList(CUT_TESTS.main);
+    cutWork.waitForList(CUT_TESTS.copy);
+    return;
+  }
+  for (const instance of bots) {
+    recoverTest(instance, 'main');
+    recoverTest(instance, 'copy');
   }
 }
 

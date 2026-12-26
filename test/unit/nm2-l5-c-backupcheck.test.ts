@@ -465,6 +465,44 @@ describe('NM2 L5 c: backupCheck survivors', () => {
     expect(lines).toEqual([]);
   });
 
+  const RUNNING = (startedAt: number) => ({ last: { file: FILE, startedAt, result: 'running' as const } });
+  async function startedUnread(tests: Record<string, unknown>) {
+    seedBot({ fleetDb: PRIMARY, fleetBackupTests: tests } as never);
+    const { bc, cm, bot } = await load();
+    const cutWork = await import('../../src/instance/cutWork');
+    const file = path.join(process.env.DATA_DIR as string, 'instances.json');
+    const good = fs.readFileSync(file, 'utf-8');
+    fs.writeFileSync(file, '{ not json');
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    bc.recoverInterruptedTests();
+    return { bc, cm, bot, cutWork, mend: () => fs.writeFileSync(file, good) };
+  }
+
+  it('NM165: while the list of bots cannot be read, cut-short tests wait, and are recorded once at the first tick that reads', async () => {
+    const { cutWork, mend } = await startedUnread({ main: RUNNING(NOW - 5), copy: RUNNING(NOW - 4) });
+    expect(cutWork.cutWorkWaiting()).toContain('the test restore of a backup');
+    await cutWork.takeUpCutWork();
+    mend();
+    await cutWork.takeUpCutWork();
+    for (const family of ['main', 'copy'] as const) expect(stored().fleetBackupTests?.[family]?.last).toMatchObject({ result: 'interrupted', cutShort: 1 });
+    await cutWork.takeUpCutWork();
+    expect(stored().fleetBackupTests?.main?.last).toMatchObject({ result: 'interrupted', cutShort: 1 });
+    expect(cutWork.cutWorkWaiting()).toBeNull();
+  });
+
+  it('NM165: a test that began in this process before that tick is not taken for a cut-short one', async () => {
+    const { bc, bot, cutWork, mend } = await startedUnread({ copy: RUNNING(NOW - 4) });
+    mend();
+    h.endless = true;
+    const run = bc.runTestRestore(bot(), 'main', FILE);
+    await vi.waitFor(() => expect(stored().fleetBackupTests?.main?.last).toMatchObject({ result: 'running' }), TEST_WAIT_MS);
+    await cutWork.takeUpCutWork();
+    expect(stored().fleetBackupTests?.main?.last).toMatchObject({ result: 'running' });
+    expect(stored().fleetBackupTests?.copy?.last).toMatchObject({ result: 'interrupted' });
+    h.endless = false;
+    await run;
+  });
+
   it('a cut-short test is logged only when its record is refused', async () => {
     seedBot({ fleetDb: PRIMARY, fleetBackupTests: { main: { last: { file: FILE, startedAt: NOW, result: 'running' } } } });
     const { bc } = await load();

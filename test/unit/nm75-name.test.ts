@@ -61,7 +61,8 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { createBotRoutes } from '../../src/webui/routes/bots';
-import { DB_IMAGE_TIMING } from '../../src/instance/dbImage';
+import { DB_IMAGE_TIMING, pullDatabaseTag, tagPullClause } from '../../src/instance/dbImage';
+import { breakRegistry, mendRegistry, reason } from './nm165-registry';
 import * as dbPin from '../../src/instance/dbImagePin';
 import { dbImageScheduleTick, settingFile, startDbImageSchedule, stopDbImageSchedule } from '../../src/instance/dbImageSchedule';
 import { composeCalls, DIGEST_D, fake } from './nm72-fake';
@@ -571,5 +572,33 @@ describe("NM75 (g) Contabo's case end to end", () => {
     expect(await dbPin.digestResolves(E_REF)).toBe(true);
     expect(await dbPin.serverVersion(E_REF)).toBe('16.6');
     expect(await dbPin.serverVersion(D_REF)).toBe('16.4');
+  }, 30_000);
+});
+
+describe('NM165 a tag pull while instances.json cannot be read', () => {
+  it('no image can be named first, so the tag is not pulled, and the pull runs once the file reads', async () => {
+    legacyPin();
+    fake.pullTo = newBuild();
+    breakRegistry();
+    let from = fake.calls.length;
+    const refused = await pullDatabaseTag('postgres:16-alpine');
+    expect(refused).toEqual({ unlisted: reason() });
+    expect(tagPullClause('postgres:16-alpine', refused!)).toBe(`did not pull postgres:16-alpine: ${reason()}`);
+    expect(pullsSince(from)).toEqual([]);
+    mendRegistry();
+    from = fake.calls.length;
+    expect(await pullDatabaseTag('postgres:16-alpine')).toBeNull();
+    expect(pullsSince(from)).toEqual([`pull -q ${D_REF}`, 'pull postgres:16-alpine']);
+  }, 30_000);
+
+  it("U whose file stops reading after its own image was named: refused with the reason, the tag not pulled", async () => {
+    fake.pullTo = newBuild();
+    fake.extra = (cmd, args) => { if (cmd === 'docker' && args[0] === 'pull' && args.includes('-q')) breakRegistry(); return undefined; };
+    const from = fake.calls.length;
+    const r = await post({ which: 'main' });
+    const why = reason();
+    mendRegistry();
+    expect(r.body).toEqual({ success: false, error: `postgres:16-alpine was not pulled, because the manager can't tell which databases on this machine run an image that the pull could leave without a name: ${why}; nothing was changed` });
+    expect(pullsSince(from)).toEqual([`pull -q ${D_REF}`]);
   }, 30_000);
 });

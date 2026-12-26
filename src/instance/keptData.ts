@@ -263,6 +263,9 @@ export type KeptAnswer =
 
 const refuse = (status: number, error: string): KeptAnswer => ({ success: false, status, error });
 const refuseNoBot = (): KeptAnswer => ({ success: false, ...containerManager.noBot() });
+/** A step that found no record of the bot: with an unreadable list of bots the operation stays open, and `text` says at which step. */
+const noBotAt = (text: (reason: string) => string): KeptAnswer => (containerManager.registryFault()
+  ? { success: false, status: 503, open: true, error: text(containerManager.faultReason('Bot not found')) } : refuse(404, 'Bot not found'));
 
 export const NEW_START_OP = 'new-database';
 export const PUT_BACK_OP = 'put-back';
@@ -417,6 +420,7 @@ async function appRunsText(inst: InstanceConfig): Promise<string> {
 async function sharersRefusal(inst: InstanceConfig, url: string): Promise<string | null> {
   const name = (id: string) => containerManager.getBot(id)?.displayName ?? id;
   const search = await fleetBackup.runningDatabaseSharers(inst, url);
+  if (search.unlisted) return `${search.unlisted}${NOTHING}`;
   const unchecked = search.unchecked.filter(id => id !== inst.id);
   const running: string[] = [];
   const unknown = unchecked.map(name);
@@ -714,7 +718,7 @@ async function admitFresh(botId: string, inst: InstanceConfig, variant: NewStart
  */
 export async function admitNewStart(botId: string): Promise<NewStartAdmission> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return no(404, 'Bot not found');
+  if (!inst) return { ok: false, answer: refuseNoBot() };
   if (containerManager.isShuttingDown()) return no(503, containerManager.SHUTDOWN_REFUSAL);
   const busy = containerManager.isBotBusy(botId);
   if (busy && busy !== NEW_START_OP) return no(409, busyText(busy));
@@ -934,7 +938,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
   const key = { op: rec.op, set: rec.set, stamp: rec.stamp };
   const variant: NewStartVariant = rec.parts.includes('db') ? 'main' : rec.parts.includes('copy') ? 'copy' : 'folder';
   const first = containerManager.getBot(botId);
-  if (!first) return refuse(404, 'Bot not found');
+  if (!first) return noBotAt(reason => KEPT_TEXT.nOpen(reason, newStartDone(rec)));
   const label = first.displayName;
 
   /** Set while the folder loop runs: its folder steps are saved only at 'folder', so an open answer reads them from the disk. */
@@ -949,7 +953,9 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
     const onDisk = loopStateFile && !reached(rec, 'folder') ? folderDoneOnDisk(rec, loopStateFile) : [];
     return { success: false, status, open: true, error: KEPT_TEXT.nOpen(reason, [...newStartDone(rec), ...onDisk], gone ? variant : undefined) };
   };
-  const noInstance = (): KeptAnswer => (containerManager.registryFault() ? open(containerManager.noBotText().replace(/\.$/, ''), 503) : refuse(404, 'Bot not found'));
+  const noInstance = (): KeptAnswer => (containerManager.registryFault() ? open(containerManager.faultReason('Bot not found'), 503) : refuse(404, 'Bot not found'));
+  /** A lookup in the instance's record that came back empty: 503 with the reason while the list of bots cannot be read. */
+  const unfound = (reason: string): KeptAnswer => open(containerManager.faultReason(reason), containerManager.registryFault() ? 503 : 409);
   const closed = (): KeptAnswer => refuse(409, `${NEW_START} stopped: ${containerManager.KEPT_RECORD_CLOSED}; nothing more was done`);
   const save = (step: KeptStep): KeptAnswer | null => {
     let r: string | null;
@@ -982,7 +988,9 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
 
   /** The stopped read: the app, and the database or copy container, all stopped. */
   const stoppedRead = async (): Promise<string | null> => {
-    const app = await containerManager.appContainerRunning(botId);
+    const unread = containerManager.registryFault();
+    if (unread) return unread.replace(/\.$/, '');
+    const app = await containerManager.appContainerRunning(botId, first.sanitizedName);
     if (app === null) return NO_ANSWER;
     if (app) return appRunsText(first);
     if (!storeName) return null;
@@ -1007,11 +1015,13 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
   // A13b, A14 and A15 again before N1, as migrate's isolate does: the record now holds the sharers, so none starts after this read
   if (variant === 'main' && !reached(rec, 'db-stopped')) {
     const inst = containerManager.getBot(botId);
-    if (!inst?.fleetDb) return open('the instance no longer holds the database the record names');
+    if (!inst?.fleetDb) return unfound('the instance no longer holds the database the record names');
     const env = storedEnv(inst);
     if ('error' in env) return closeRefused(env.error);
     const badUrl = urlRefusal(inst.fleetDb, env.url);
     if (badUrl) return closeRefused(badUrl);
+    // An unreadable list names no other bot, and this step stops the database those bots use.
+    if (containerManager.registryFault()) return noInstance();
     const more = fleetBackup.databaseSharers(inst, env.url).map(b => b.id).filter(id => id !== botId && !rec.sharers.includes(id));
     if (more.length) {
       let r: string | null;
@@ -1024,6 +1034,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
       rec = { ...rec, sharers: [...rec.sharers, ...more] };
     }
     const sharers = await sharersRefusal(inst, env.url);
+    if (containerManager.registryFault()) return noInstance();
     if (sharers) return closeRefused(sharers);
     if (rec.noAdminOff) {
       const running = await dbLogin.sidecarRunning(inst.fleetDb.containerName);
@@ -1139,7 +1150,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
   // N7 to N9
   if (variant === 'main') {
     const db = containerManager.getBot(botId)?.fleetDb;
-    if (!db || db.volume !== rec.newVolume) return open('the instance no longer holds the new database the record names');
+    if (!db || db.volume !== rec.newVolume) return unfound('the instance no longer holds the new database the record names');
     const t = { container: db.containerName, user: db.user };
     if (!reached(rec, 'db-in')) {
       const written = await containerManager.writeFleetDbService(botId, db);
@@ -1194,7 +1205,7 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
   }
 
   // N10
-  const app = await containerManager.appContainerRunning(botId);
+  const app = await containerManager.appContainerRunning(botId, first.sanitizedName);
   if (app === null) return open(NO_ANSWER);
   if (app) return open(await appRunsText(first));
   const kept = (containerManager.getBot(botId)?.keptSets || []).find(s => s.id === rec.set);
@@ -1417,7 +1428,7 @@ function putBackSwap(inst: InstanceConfig, plan: PutBackPlan, kind: StoreKind, f
 /** P1 to P8 (3.4) from the step after the record's; a reverse (U-b) runs them with its own plan. */
 async function runPutBack(botId: string, start: KeptOpRecord, plan: PutBackPlan): Promise<KeptAnswer> {
   const first = containerManager.getBot(botId);
-  if (!first) return refuse(404, 'Bot not found');
+  if (!first) return noBotAt(reason => recordOpenText(start, reason));
   const label = first.displayName;
   const s = putBackSteps(botId, label, start);
   const begun = s.begin();
@@ -1426,11 +1437,15 @@ async function runPutBack(botId: string, start: KeptOpRecord, plan: PutBackPlan)
   const folder = start.parts.includes('folder');
   const sets = () => containerManager.getBot(botId)?.keptSets || [];
   const swapDone = () => sets().some(x => x.id === plan.asideId) && !sets().some(x => x.id === plan.restoreId);
+  /** A lookup in the instance's record that came back empty: 503 with the reason while the list of bots cannot be read. */
+  const unfound = (reason: string): KeptAnswer => s.open(containerManager.faultReason(reason), containerManager.registryFault() ? 503 : 409);
   const current = (inst: InstanceConfig | null | undefined) => (kind === 'db' ? inst?.fleetDb : kind === 'copy' ? inst?.fleetDbReplica : undefined);
 
   /** The stopped read before P4: the app, and every container of the store records this run swaps. */
   const stoppedRead = async (): Promise<string | null> => {
-    const app = await containerManager.appContainerRunning(botId);
+    const unread = containerManager.registryFault();
+    if (unread) return unread.replace(/\.$/, '');
+    const app = await containerManager.appContainerRunning(botId, first.sanitizedName);
     if (app === null) return NO_ANSWER;
     if (app) return appRunsText(first);
     const inst = containerManager.getBot(botId);
@@ -1465,7 +1480,7 @@ async function runPutBack(botId: string, start: KeptOpRecord, plan: PutBackPlan)
   // The re-check before P1 under Invariant A: a stopped database holds no session, and a running one is read as the bot's role
   if (start.op === 'put-back' && !start.undo && s.rec.noAdminOff && s.rec.step === 'recorded') {
     const db = containerManager.getBot(botId)?.fleetDb;
-    if (!db) return s.open(`this instance no longer has a managed database, so the manager cannot check it as the bot's role before the database in use is stopped`);
+    if (!db) return unfound(`this instance no longer has a managed database, so the manager cannot check it as the bot's role before the database in use is stopped`);
     const running = await dbLogin.sidecarRunning(db.containerName);
     if (running === null) return s.open(`docker did not say whether the database container ${db.containerName} runs`);
     if (running) {
@@ -1508,7 +1523,7 @@ async function runPutBack(botId: string, start: KeptOpRecord, plan: PutBackPlan)
       const r = s.save('swapped');
       if (r) return r;
     } else {
-      if (!sets().some(x => x.id === plan.restoreId)) return s.open(`the kept data ${plan.restoreId} is no longer recorded`);
+      if (!sets().some(x => x.id === plan.restoreId)) return unfound(`the kept data ${plan.restoreId} is no longer recorded`);
       let r: string | null;
       try {
         r = containerManager.swapKeptData(botId, s.key, stored => putBackSwap(stored, plan, kind, folder), 'swapped');
@@ -1591,7 +1606,7 @@ async function runPutBack(botId: string, start: KeptOpRecord, plan: PutBackPlan)
   }
 
   // P8
-  const app = await containerManager.appContainerRunning(botId);
+  const app = await containerManager.appContainerRunning(botId, first.sanitizedName);
   if (app === null) return s.open(NO_ANSWER);
   if (app) return s.open(await appRunsText(first));
   const aside = sets().find(x => x.id === plan.asideId);
@@ -1638,7 +1653,7 @@ async function runPutBack(botId: string, start: KeptOpRecord, plan: PutBackPlan)
 /** U-a: the forward swap was not done, so its services go back for the records as they stand and Off settles again. */
 async function undoNothing(botId: string, start: KeptOpRecord): Promise<KeptAnswer> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refuse(404, 'Bot not found');
+  if (!inst) return noBotAt(reason => recordOpenText(start, reason));
   const s = putBackSteps(botId, inst.displayName, start);
   const begun = s.begin();
   if (begun) return begun;
@@ -1665,8 +1680,10 @@ async function undoNothing(botId: string, start: KeptOpRecord): Promise<KeptAnsw
 }
 
 /** The reverse of an open new-start or put-back record (U): U-a before the forward swap, else U-b. */
-function runReverse(botId: string, rec: KeptOpRecord): Promise<KeptAnswer> {
-  const sets = containerManager.getBot(botId)?.keptSets || [];
+async function runReverse(botId: string, rec: KeptOpRecord): Promise<KeptAnswer> {
+  const inst = containerManager.getBot(botId);
+  if (!inst) return noBotAt(reason => recordOpenText(rec, reason));
+  const sets = inst.keptSets || [];
   const forwardSwapped = sets.some(x => x.id === (rec.op === 'new-start' ? rec.set : rec.asideSet));
   if (rec.step === 'recorded' && !forwardSwapped) return undoNothing(botId, rec);
   return runPutBack(botId, rec, rec.op === 'new-start'
@@ -1698,7 +1715,7 @@ const noPut = (status: number, error: string): PutBackAdmission => ({ ok: false,
  */
 async function admitPutBack(botId: string, setId: string, reverse: boolean): Promise<PutBackAdmission> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return noPut(404, 'Bot not found');
+  if (!inst) return { ok: false, answer: refuseNoBot() };
   if (containerManager.isShuttingDown()) return noPut(503, containerManager.SHUTDOWN_REFUSAL);
   const busy = containerManager.isBotBusy(botId);
   if (busy && busy !== PUT_BACK_OP) return noPut(409, busyText(busy));
@@ -2138,7 +2155,7 @@ function deleteSteps(botId: string, label: string, start: KeptOpRecord, note: st
 /** X1 to X10 from the step after the record's; the backup slot (held for a volume part) is released after X4. */
 async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => void): Promise<KeptAnswer> {
   const first = containerManager.getBot(botId);
-  if (!first) return refuse(404, 'Bot not found');
+  if (!first) return noBotAt(reason => KEPT_TEXT.xOpen(reason, deleteDone(start), start.step !== 'removing'));
   const label = first.displayName;
   const set = (first.keptSets || []).find(x => x.id === start.set);
   const note = start.dropped ? KEPT_TEXT.xDropped(start.dropped, start.parts.includes('folder') ? set?.folder ?? null : null) : '';
@@ -2302,7 +2319,7 @@ async function runDelete(botId: string, start: KeptOpRecord, releaseSlot: () => 
   // X7: the guards again, then 'removing'; the dump and archive are written by now
   const stays = KEPT_TEXT.xStays({ ...(s.rec.dump ? { dump: s.rec.dump } : {}), ...(s.rec.archive ? { archive: s.rec.archive } : {}) });
   const inst = containerManager.getBot(botId);
-  if (!inst) return refuse(404, 'Bot not found');
+  if (!inst) return containerManager.registryFault() ? s.open(containerManager.faultReason('Bot not found'), { status: 503 }) : refuse(404, 'Bot not found');
   if (folder) {
     let dataDir: string;
     try {
@@ -2389,7 +2406,7 @@ const noDelete = (status: number, error: string): DeleteAdmission => ({ ok: fals
 /** Admission of Delete (X0): a refusal changes nothing; an open Delete record of the set resumes. */
 async function admitDelete(botId: string, setId: string, again: boolean): Promise<DeleteAdmission> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return noDelete(404, 'Bot not found');
+  if (!inst) return { ok: false, answer: refuseNoBot() };
   const open = inst.keptOp ?? null;
   if (open && !(open.op === 'delete' && open.set === setId)) return noDelete(409, containerManager.keptOpOpenText(open));
   if (!open && again) return noDelete(409, KEPT_TEXT.xNoRec);
@@ -2512,8 +2529,9 @@ export async function keepKept(botId: string): Promise<KeptAnswer> {
   if (!claimKeptRunning(botId, ABANDON_OP)) return refuse(409, deleteHeldText(keptRunning.get(botId) ?? ABANDON_OP));
   try {
     const inst = containerManager.getBot(botId);
-    const rec = inst?.keptOp;
-    if (!inst || !rec || rec.op !== 'delete') return refuse(409, KEPT_TEXT.xNoKeep);
+    if (!inst) return refuseNoBot();
+    const rec = inst.keptOp;
+    if (!rec || rec.op !== 'delete') return refuse(409, KEPT_TEXT.xNoKeep);
     if (rec.step === 'removing') return refuse(409, KEPT_TEXT.xNoAbandon);
     const { rejected, unread } = rejectedArchives(botId, rec.set);
     const text = KEPT_TEXT.xKept({ date: keptDate(rec.set), ...(rec.dump ? { dump: rec.dump } : {}), ...(rec.archive ? { archive: rec.archive } : {}), ...(rejected.length ? { rejected } : {}) })

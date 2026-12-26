@@ -264,7 +264,7 @@ export type EnsureOutcome = { kind: 'skipped'; why: string } | { kind: 'wrote' }
 export async function ensureMainGeneration(botId: string): Promise<EnsureOutcome> {
   const inst = containerManager.getBot(botId);
   const db = inst?.fleetDb;
-  if (!inst || !db || db.retiringAt) return { kind: 'skipped', why: 'this instance holds no main database' };
+  if (!inst || !db || db.retiringAt) return { kind: 'skipped', why: containerManager.faultReason('this instance holds no main database') };
   // D42: a receiving main writes nothing of its own into the database a push replaces.
   if (db.receive || db.pushBroken) return { kind: 'skipped', why: db.receive ? 'this database is waiting to receive a push' : 'a push into this database did not finish' };
   if (fleetBackup.shownRestoreNoticeFile(botId)) return { kind: 'skipped', why: 'a restore notice stands' };
@@ -562,6 +562,11 @@ export type LaneOutcome = {
 const settle = async (r: LaneOutcome): Promise<LaneOutcome> => (r.after ? r.after() : r);
 
 const refusal = (text: string, status = 409): LaneOutcome => ({ success: false, text, status });
+/** The refusal of a lane that found no record of its bot before it changed anything: 503 while the list of bots cannot be read. */
+export const noBotRefusal = (): LaneOutcome => {
+  const r = containerManager.noBot();
+  return refusal(r.error, r.status);
+};
 /** Run the main here again's op name. */
 export const RUN_AGAIN_OP = 'run-again';
 const opName = (op: string) => (op === RUN_AGAIN_OP ? 'running the main here again' : op);
@@ -627,6 +632,8 @@ export async function switchAdmissionNotice(botId: string, refused: string, opts
     if (notice) return notice;
   }
   const db = containerManager.getBot(botId)?.fleetDb;
+  const unread = db ? null : containerManager.registryFault();
+  if (unread) return `The manager could not read whether the bot's database is READ-ONLY (${unread.replace(/\.$/, '')}), so ${refused} and nothing was changed`;
   if (!db) return null;
   const fence = await dbLogin.readWriteFence({ container: db.containerName, user: db.user });
   if (!fence.ok) return `The manager could not read whether the bot's database is READ-ONLY (${fence.error}), so ${refused} and nothing was changed`;
@@ -670,7 +677,7 @@ export async function finishWaitingHandover(botId: string): Promise<WaitingFinis
   const h = inst?.fleetDb?.handover;
   if (!inst?.fleetDb || !h || !handoverNoAddress(h) || h.phase !== 'waiting') return { state: 'none' };
   const db = await dbLogin.sidecarRunning(inst.fleetDb.containerName);
-  const app = await containerManager.appContainerRunning(botId);
+  const app = await containerManager.appContainerRunning(botId, inst.sanitizedName);
   if (db !== false || app !== false) return { state: 'open', db, app };
   const error = saveSwitch(botId, { handover: { ...h, phase: 'stopped' } });
   return error ? { state: 'failed', error } : { state: 'finished' };
@@ -720,11 +727,12 @@ function noAnswerReason(inst: InstanceConfig): string {
 export async function provenMaintenance(botId: string, noun: Noun, confirm: boolean): Promise<LaneOutcome | null> {
   const proof = await maintenance.requireMaintenance(botId, 'database');
   if (!proof.ok) return refusal(`The ${noun} was refused and nothing was changed: ${proof.error}`);
-  const inst = containerManager.getBot(botId)!;
+  const inst = containerManager.getBot(botId);
+  if (!inst?.fleetDb) return refusal(`The ${noun} was refused and nothing was changed: ${containerManager.noBotText()}`, containerManager.noBot().status);
   const saveOrder = maintenance.declaresSaveOrder(inst);
   const mode = inst.fleetDb?.handover?.mode ?? null;
   if (saveOrder) {
-    const db = inst.fleetDb!;
+    const db = inst.fleetDb;
     const read = await maintenance.readSaveRows({ container: db.containerName, user: db.user }, db.db);
     if (!read.ok) return refusal(`The ${noun} was refused and nothing was changed: the manager could not read whether every bot process saved what it held (${read.error}). Try again.`);
     const save = saveVerdict(read.rows, maintenance.maintenanceOf(inst), noun, mode);
@@ -754,6 +762,7 @@ const NOTREC_TAIL = (e: string) => ` The manager could not record this (${e}); c
  */
 export async function stopBotForLane(botId: string, op: string): Promise<{ success: boolean; error?: string; notSent?: boolean }> {
   const inst = containerManager.getBot(botId);
+  if (!inst && containerManager.registryFault()) return { success: false, notSent: true, error: `the manager could not record that it stops the bot: ${containerManager.faultReason('Bot not found')}` };
   const kept = !inst || inst.laneStoppedAt !== undefined || maintenance.maintenanceOf(inst).state === 'off';
   const unsaved = kept ? null : saveSwitch(botId, { laneStoppedAt: new Date().toISOString() });
   if (unsaved) return { success: false, notSent: true, error: `the manager could not record that it stops the bot: ${unsaved}` };
@@ -836,7 +845,7 @@ function parseAddress(line: string): { host: string; port: number; machine: stri
 
 export async function handOverMain(botId: string, slot: string, confirm: boolean, admit: () => void = () => undefined): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   if (!SLOT_RE.test(slot)) return refusal(`No copy uses the slot ${slot} any more; open the Database screen again and pick a copy that is streaming`);
   const resumeOf = (h: FleetDbHandover) => h.mode === 'stream' && h.phase === 'waiting' && h.slot === slot;
   const admission = mainAdmission(inst, { replication: true, noun: 'hand over', resume: resumeOf });
@@ -857,11 +866,12 @@ export async function handOverMain(botId: string, slot: string, confirm: boolean
  * stopped. Nothing else is written: no row delete, no generation, no switch notice, no clear.
  */
 export async function finishUnconnectedHandover(botId: string, open: { db: boolean | null; app: boolean | null }): Promise<{ ok: true; note: string } | { ok: false; text: string; status?: number }> {
-  const inst = containerManager.getBot(botId)!;
-  const db = inst.fleetDb!;
-  const h = db.handover!;
-  const machine = h.machine || 'another machine';
+  const inst = containerManager.getBot(botId);
+  const db = inst?.fleetDb;
+  const h = db?.handover;
   const no = (text: string, status?: number) => ({ ok: false as const, text, ...(status ? { status } : {}) });
+  if (!db || !h) return no(`Receiving was refused and nothing was changed: ${containerManager.registryFault() ?? 'the hand-over is no longer recorded.'}`, containerManager.registryFault() ? 503 : undefined);
+  const machine = h.machine || 'another machine';
   const lead = `Receiving was refused and nothing was changed: the hand-over to ${machine} did not finish`;
   if (open.db === null) return no(`${lead}, and docker did not say whether this database runs. Press Receive a main again.`);
   if (open.db) {
@@ -903,7 +913,7 @@ export async function finishUnconnectedHandover(botId: string, open: { db: boole
       const runs = await dbLogin.sidecarRunning(db.containerName);
       if (runs !== false) return no(`${sent} ${runs ? 'this database runs now' : 'docker did not say whether this database is still stopped'}. ${kept}`);
     }
-    const app = await containerManager.appContainerRunning(botId);
+    const app = await containerManager.appContainerRunning(botId, inst.sanitizedName);
     if (app !== false) return no(`${sent} ${app ? 'the bot still runs' : 'docker did not say whether the bot runs'}. ${kept}`);
     const error = saveSwitch(botId, { handover: { ...h, phase: 'stopped' } });
     if (error) {
@@ -1051,7 +1061,7 @@ SELECT pg_current_wal_lsn();`);
     await pause(SWITCH_TIMING.pollMs);
   }
 
-  const app = await containerManager.appContainerRunning(botId);
+  const app = await containerManager.appContainerRunning(botId, inst.sanitizedName);
   let stopError: string | null = null;
   if (app === true) {
     const r = await stopBotForLane(botId, 'handover');
@@ -1073,7 +1083,7 @@ SELECT pg_current_wal_lsn();`);
 
 export async function cancelMove(botId: string, confirm: boolean, confirmRead = ''): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   const h = inst.fleetDb?.handover;
   if (!h) return refusal('No hand-over or move is recorded on this instance');
   const machine = h.machine || 'another machine';
@@ -1132,8 +1142,8 @@ async function cancelNoAddress(botId: string): Promise<LaneOutcome> {
   const db = containerManager.getBot(botId)!.fleetDb!;
   const file = db.pushBroken ? null : fleetBackup.shownRestoreNoticeFile(botId);
   if (file) return refusal(`A restore of ${file} has not finished cleanly (its notice is on the Database screen), so the hand-over was not cancelled and nothing was changed: this database would run as the main in that state. Dismiss the notice to keep the restored data, then cancel the hand-over again.`);
+  const machine = db.handover?.machine || 'another machine';
   const finish = await finishWaitingHandover(botId);
-  const machine = containerManager.getBot(botId)!.fleetDb!.handover!.machine || 'another machine';
   if (finish.state === 'failed') return refusal(`The hand-over was not cancelled and nothing was changed: docker shows this database and the bot stopped, but the manager could not save the hand-over to ${machine} as finished (${finish.error}); try again.`);
   const out = await cancelByReplay(botId);
   if (finish.state !== 'finished' || out.success) return out;
@@ -1141,9 +1151,9 @@ async function cancelNoAddress(botId: string): Promise<LaneOutcome> {
 }
 
 async function cancelByReplay(botId: string): Promise<LaneOutcome> {
-  const inst = containerManager.getBot(botId)!;
-  const db = inst.fleetDb!;
-  const h = db.handover!;
+  const db = containerManager.getBot(botId)?.fleetDb;
+  const h = db?.handover;
+  if (!db || !h) return refusal(`The hand-over was not cancelled: ${containerManager.registryFault() ?? 'it is no longer recorded.'}`, containerManager.registryFault() ? 503 : 409);
   const machine = h.machine || 'another machine';
   if (db.receive) return refusal('This database is waiting to receive a main; Stop receiving first, then cancel the hand-over.');
   if (db.pushBroken) return refusal(`A push replaced this database and did not finish, so it is no longer the database that was handed over; press Receive a main again so ${machine} can push again. If ${machine} is lost for good, press Run the main here again, which restores the dump ${db.pushBroken.safetyDump} first.`);
@@ -1184,12 +1194,14 @@ async function cancelByReplay(botId: string): Promise<LaneOutcome> {
     const sent = proof
       ? `, and its copy did not receive the cancel within ${Math.round(SWITCH_TIMING.catchUpMs / 1000)} seconds (${proof.behind} bytes behind, ${proof.state}).`
       : ', and this database holds no hand-over table, so no cancel was sent to its copy.';
-    const back = containerManager.getBot(botId)?.fleetDb?.handover?.phase === 'waiting'
+    const back = (containerManager.getBot(botId)?.fleetDb?.handover ?? h).phase === 'waiting'
       ? `If ${machine}'s manager shows it as the main, move the main back: press Receive a main here, which first stops this database and the bot when ${machine}'s copy is not connected; then Push the main there. If it shows its copy still following this database, start that copy and press Cancel the hand-over again; while this database runs and the copy streams, Hand over again finishes the hand-over instead. If ${machine} is lost for good, press Run the main here again.`
       : `If ${machine}'s manager shows it as the main, move the main back: press Receive a main here, then Push the main there. If it shows its copy still following this database, start that copy and press Cancel the hand-over again. If ${machine} is lost for good, press Run the main here again.`;
     return refusal(`The manager can't confirm whether ${machine} took over: ${machine} registered no address, so this manager cannot read it${sent} The hand-over stays recorded, the bot's login stays blocked, this database's generation was not changed, ${await dbNow()}. ${back}`);
   } catch (err) {
     const recorded = !!containerManager.getBot(botId)?.fleetDb?.handover;
+    const unread = recorded ? null : containerManager.registryFault();
+    if (unread) return { success: false, status: 500, text: `The cancel stopped on an unexpected error (${errText(err)}); the manager can't confirm whether the hand-over is still recorded (${unread.replace(/\.$/, '')}), ${await dbNow()}.` };
     return { success: false, status: 500, text: `The cancel stopped on an unexpected error (${errText(err)}); ${recorded ? `the hand-over is still recorded, ${await dbNow()}` : 'the hand-over is no longer recorded'}.` };
   }
 }
@@ -1291,6 +1303,8 @@ async function cancelPush(inst: InstanceConfig, h: FleetDbHandover, confirm: boo
   if (r.state === 'main' || r.state === 'follows') return refusal(pushTakenText(inst, h, r));
   if (!confirm || confirmRead !== r.state) return cancelPushQuestion(inst, h, r);
   const now = containerManager.getBot(botId)?.fleetDb?.handover;
+  const unread = now ? null : containerManager.registryFault();
+  if (unread) return refusal(`The push to ${machine} was not cancelled: ${unread} Once the file reads again, press Cancel the move again.`, 503);
   if (now?.mode !== 'push' || now.phase !== h.phase || now.at !== h.at) return refusal(`The record of the push to ${machine} changed while the manager read that machine, so the push was not cancelled; press Cancel the move again.`);
   const e = saveSwitch(botId, { handover: null });
   if (e) return refusal(`The push could not be cancelled: ${e}; try again.`, 500);
@@ -1383,7 +1397,7 @@ export function runAgainAdmission(inst: InstanceConfig): string | null {
  */
 export async function runAgainMain(botId: string, confirm: boolean, admit: () => void = () => undefined, confirmDump = ''): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   const refused = runAgainAdmission(inst);
   if (refused) return refusal(refused);
   const db = inst.fleetDb!;
@@ -1491,7 +1505,7 @@ export async function runAgainMain(botId: string, confirm: boolean, admit: () =>
     if (!layers) return await refuse("Running the main here again was refused: the manager can't confirm whether this database still refuses the bot's connections (its write fence could not be read).");
 
     const now = containerManager.getBot(botId)?.fleetDb?.handover;
-    if (!now) return await refuse(`Running the main here again stopped: the hand-over to ${c} is no longer recorded here, so the generation was not raised`);
+    if (!now) return await refuse(`Running the main here again stopped: ${containerManager.faultReason(`the hand-over to ${c} is no longer recorded here`)}, so the generation was not raised`);
     let target = restored ? undefined : now.runAgainGeneration;
     if (target === undefined) {
       const own = await ownGeneration(t, db.db);
@@ -1537,6 +1551,8 @@ export async function runAgainMain(botId: string, confirm: boolean, admit: () =>
     return { success: true, text };
   } catch (err) {
     const lead = `Running the main here again stopped on an unexpected error (${errText(err)}); `;
+    const unread = containerManager.registryFault();
+    if (unread) return { success: false, status: 500, text: `${lead}the manager can't confirm whether the hand-over is still recorded (${unread.replace(/\.$/, '')}).${restoredText()}${pushText()}${await tail()}` };
     if (!containerManager.getBot(botId)?.fleetDb?.handover) return { success: false, status: 500, text: `${lead}the hand-over is no longer recorded.${restoredText()}${pushText()}` };
     return { success: false, status: 500, text: `${lead}the hand-over is still recorded.${restoredText()}${pushText()}${await tail()}` };
   } finally {
@@ -1571,7 +1587,7 @@ const whenText = (iso: string | null | undefined) => (iso && Number.isFinite(Dat
 
 export async function takeOver(botId: string, opts: { confirm?: boolean; confirmUnchecked?: boolean; start?: boolean; confirmRead?: string } = {}, admit: () => void = () => undefined): Promise<LaneOutcome> {
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   const admission = copyAdmission(inst);
   if (admission) return refusal(admission);
   if (!claimFleetBackupBusy(botId)) return refusal(containerManager.isShuttingDown() ? containerManager.SHUTDOWN_REFUSAL : SLOT_BUSY, containerManager.isShuttingDown() ? 503 : 409);
@@ -1910,16 +1926,20 @@ END $$;
     at: new Date().toISOString(),
     doubt: true,
   } : undefined;
-  const fresh = containerManager.getBot(botId)!;
+  const fresh = containerManager.getBot(botId);
+  if (!fresh) return refusal(`The copy is promoted and its generation raised, but it could not be filed as this machine's database (${containerManager.faultReason('Bot not found')}). Press Take over again to finish.`);
   const formerMain = former ? { machine: former.code.machine, generation: Math.max(former.generation, ownGen), ...(moved ? { code: encodeJoinCode(moved) } : {}) } : undefined;
   const adopted = await fleetReplica.adoptPromotedReplica(fresh, { op: 'takeover', alone: !rec.publicHost, ...(restoreNotice ? { restoreNotice } : {}), ...(formerMain ? { formerMain } : {}) });
   if (!adopted.success && !adopted.flipped) {
     return refusal(`The copy is promoted and its generation raised, but it could not be filed as this machine's database (${adopted.error}). Press Take over again to finish.`);
   }
   console.log(`[Switch] ${inst.displayName}: took over as the main (generation ${verdict.target}, ${planned ? 'planned' : 'unplanned'})`);
+  const filed = containerManager.getBot(botId);
+  // An unreadable record says nothing about replication: the adopt answers success only with it enabled.
+  const follows = filed ? !!filed.fleetDb?.replication : adopted.success;
   return {
     planned, target: verdict.target, others, noticeHere: !!restoreNotice, alone: adopted.alone === true, lastAt,
-    former: (!code ? 'nocode' : adopted.alone === true ? 'alone' : containerManager.getBot(botId)?.fleetDb?.replication ? 'follow' : 'norepl') as TakeoverTail['former'],
+    former: (!code ? 'nocode' : adopted.alone === true ? 'alone' : follows ? 'follow' : 'norepl') as TakeoverTail['former'],
     ...(moved && code ? { formerAt: { main: dbAt(moved), code: fleetJoin.sameAddress(moved, code) ? `${where} with another certificate` : where, ...(toTarget ? { handover: true } : {}) } } : {}),
     ...(adopted.success ? {} : { enable: adopted.error || 'no reason given' }), ...(adopted.addresses ? { addresses: adopted.addresses } : {}),
   };
@@ -1961,6 +1981,8 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
   if (r.others.ok && r.others.names.length > 0) text += ` The copies on ${r.others.names.join(', ')} followed the old main: on each of those machines, Join with this machine's join code, then Re-seed the copy.`;
   if (!r.others.ok) text += ` The manager could not read which other machines held copies of the old main (${r.others.error}); on each machine that did, Join with this machine's join code, then Re-seed the copy.`;
   const inst = containerManager.getBot(botId);
+  const unread = inst ? null : containerManager.registryFault();
+  if (unread) text += ` The bot was not started: ${unread} Once the file reads again, choose Running on the State screen.`;
   if (!inst) return { success: true, text };
   if (r.noticeHere || fleetBackup.shownRestoreNoticeFile(botId)) {
     text += " The bot was not started: the old main's restore had not finished, and its notice is on the Database screen.";
@@ -1971,7 +1993,7 @@ async function finishTakeover(botId: string, r: TakeoverTail, start: boolean): P
   } else {
     const order = await maintenance.runMaintenanceOrder(botId, 'running', maintenance.maintenanceOf(inst).message);
     text += ` ${order.text}`;
-    if (order.settled && await containerManager.appContainerRunning(botId) === false) {
+    if (order.settled && await containerManager.appContainerRunning(botId, inst.sanitizedName) === false) {
       const started = await containerManager.startBot(botId, { step: true }).catch(err => ({ success: false, error: errText(err) }));
       if (!started.success) text += ` The bot did not start (${(started.error || 'no reason given').replace(/\.$/, '')}); press Start.`;
     }
@@ -2267,7 +2289,7 @@ export async function keepMain(botId: string, confirm = false, confirmRead = '')
   const refused = keepRefusal(botId);
   if (refused) return refusal(refused);
   const inst = containerManager.getBot(botId);
-  if (!inst) return refusal('Bot not found', 404);
+  if (!inst) return noBotRefusal();
   const fence = await switchAdmissionNotice(botId, KEEP_REFUSED, { skipNotice: true });
   if (fence) return refusal(fence);
   const read = await keepRead(inst);
@@ -2952,7 +2974,7 @@ async function rejoinNow(inst: InstanceConfig, h: FleetDbHandover, now: number):
  */
 export async function rejoinComposed(botId: string, opts: { confirm?: boolean; confirmVolume?: string } = {}): Promise<{ success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string }> {
   const inst = containerManager.getBot(botId);
-  if (!inst?.fleetDb) return { success: false, error: 'This instance holds no main database to rebuild' };
+  if (!inst?.fleetDb) return { success: false, error: containerManager.faultReason('This instance holds no main database to rebuild') };
   const h = inst.fleetDb.handover;
   if (h?.mode === 'push' && h.code && !inst.fleetDb.replacedBy && !inst.fleetDb.mainConflict) {
     const machine = h.machine || 'another machine';
@@ -2970,6 +2992,7 @@ export async function rejoinComposed(botId: string, opts: { confirm?: boolean; c
     });
     if (!read.success) return { success: false, error: read.text };
     const fresh = containerManager.getBot(botId);
+    if (!fresh && containerManager.registryFault()) return { success: false, error: `${containerManager.faultReason('Bot not found')}, ${untouched}` };
     if (!fresh?.fleetDb?.handover || fresh.fleetDb.handover.at !== h.at) return { success: false, error: `The record of the push to ${machine} changed while the manager read that machine, ${untouched}` };
     return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, opts.confirm === true, { confirmVolume: opts.confirmVolume });
   }

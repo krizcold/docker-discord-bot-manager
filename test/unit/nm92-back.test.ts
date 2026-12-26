@@ -327,6 +327,21 @@ describe('NM92 3. the old commit cannot be built again', () => {
     expect(app()).toMatchObject({ state: 'running' });
   }, 60_000);
 
+  it('NM165 instances.json stops reading before the old commit is built: the text names the file, not a missing bot', async () => {
+    await onlineBot();
+    const write = atomicFile.writeFileAtomic;
+    vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      write(file, data, ...rest);
+      if (String(file).endsWith('instances.json') && JSON.parse(String(data)).instances.b1.lane?.step === 'back') fs.writeFileSync(file, '{ not json');
+    });
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    const r = await press();
+    expect(r.success).toBe(false);
+    expect(r.error!.startsWith(`${notOnline()} ${before()} could not be built again (The instance registry (instances.json) cannot be read, `), r.error).toBe(true);
+    expect(r.error).not.toContain('Bot not found');
+    expect(app()).toMatchObject({ state: 'running' });
+  }, 60_000);
+
   it('docker does not say which version the compose names: the text says that', async () => {
     await onlineBot();
     fake.buildFail = (_name, args) => {

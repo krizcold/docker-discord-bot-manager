@@ -121,11 +121,13 @@ async function keepNamed(t: Target, always: boolean): Promise<{ image: string } 
   return { error: `${head}, so the manager could not start it again on that image if the new one failed; nothing was changed` };
 }
 
-/** Every database on this machine written from the tag, stopped ones and those with no container included. */
-function databasesOfTag(tag: string): Target[] {
+/** Every database on this machine written from the tag, stopped ones and those with no container included; null while the list of bots cannot be read. */
+function databasesOfTag(tag: string): Target[] | null {
+  const bots = containerManager.listedBots();
+  if (!bots) return null;
   const out: Target[] = [];
   const seen = new Set<string>();
-  for (const inst of containerManager.getAllBots()) {
+  for (const inst of bots) {
     const which: DbWhich[] = ['main', 'standby', ...containerManager.deployedCompanions(inst.id).filter(c => !c.owner).map(c => ({ service: c.key }))];
     for (const w of which) {
       const t = targetOf(inst, w);
@@ -151,8 +153,8 @@ async function digestsOf(t: Target): Promise<string[]> {
   return [...out];
 }
 
-/** Why a pull of a database tag was not made: a database of the tag that could not be named first, or the pull's own error. */
-export type TagPullRefusal = { unnamed: string } | { pullError: string };
+/** Why a pull of a database tag was not made: the databases to name first could not be listed, one of them could not be named, or the pull's own error. */
+export type TagPullRefusal = { unlisted: string } | { unnamed: string } | { pullError: string };
 
 /**
  * The manager's one way to pull a tag its database services are written from (dbPin.DB_TAGS). It first names, by a
@@ -163,7 +165,9 @@ export type TagPullRefusal = { unnamed: string } | { pullError: string };
  */
 export async function pullDatabaseTag(tag: string, opts: { named?: ReadonlySet<string>; pull?: () => Promise<string | null> } = {}): Promise<TagPullRefusal | null> {
   const done = new Set(opts.named ?? []);
-  for (const t of databasesOfTag(tag)) {
+  const databases = databasesOfTag(tag);
+  if (!databases) return { unlisted: containerManager.faultReason('the list of bots could not be read') };
+  for (const t of databases) {
     for (const ref of await digestsOf(t)) {
       if (done.has(ref)) continue;
       const kept = await dbPin.ensureDigestNamed(ref, { always: true });
@@ -187,12 +191,13 @@ export async function pullDatabaseTag(tag: string, opts: { named?: ReadonlySet<s
 /** The refusal of the image step and the daily run, without its "nothing was changed". */
 export function tagPullRefusalText(tag: string, r: TagPullRefusal): string {
   if ('pullError' in r) return r.pullError;
+  if ('unlisted' in r) return `${tag} was not pulled, because the manager can't tell which databases on this machine run an image that the pull could leave without a name: ${r.unlisted}`;
   return `${r.unnamed.charAt(0).toUpperCase()}${r.unnamed.slice(1)}, so ${tag} was not pulled: a recreate of that container could then need the registry`;
 }
 
 /** The short form of the callers that answer "could not pull <tag>: ..." for a failed pull. */
 export function tagPullClause(tag: string, r: TagPullRefusal): string {
-  return 'pullError' in r ? r.pullError : `did not pull ${tag}: ${r.unnamed}`;
+  return 'pullError' in r ? r.pullError : `did not pull ${tag}: ${'unlisted' in r ? r.unlisted : r.unnamed}`;
 }
 
 async function readImageMove(botId: string, which: DbWhich, pull: boolean): Promise<{ preview: ImagePreview; target: Target } | { success: false; error: string }> {

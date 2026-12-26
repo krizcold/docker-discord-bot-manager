@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pollUntil } from './wait';
 
 const h = vi.hoisted(() => {
@@ -112,6 +112,8 @@ import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import { cancelReplicaSeed, parkInterruptedReplicaSeeds, provisionFleetReplica, removeFleetReplica, reseedStandby } from '../../src/instance/fleetReplica';
 import { certSource } from '../../src/instance/fleetJoin';
+import { cutWorkWaiting, takeUpCutWork } from '../../src/instance/cutWork';
+import { breakRegistry, fault, mendRegistry } from './nm165-registry';
 import { fixtureCert, joinRecordFor } from './join-fake';
 
 beforeEach(() => { certSource.fetch = fixtureCert; });
@@ -428,5 +430,147 @@ describe('T-FDBVOLw: a seed never clears a volume another instance declares', ()
     expect(bot().fleetDbReplicaSeed?.lastError).toContain('Bot 2');
     expect(bot().fleetDbReplicaSeed?.committed).toBeUndefined();
     expect(wiped()).toBe(false);
+  });
+});
+
+describe('NM165: a cut seed at a start of the manager whose instances.json cannot be read', () => {
+  const CUT = () => seedOf(5000, { phase: 'seeding' });
+  const PARKED = 'the manager restarted during the seed (phase seeding)';
+  let warned: string[] = [];
+  async function startedUnread(record: Record<string, unknown>): Promise<void> {
+    writeRegistry(record);
+    breakRegistry();
+    await parkInterruptedReplicaSeeds();
+  }
+  beforeEach(() => { warned = []; vi.spyOn(console, 'warn').mockImplementation((l: unknown) => { warned.push(String(l)); }); });
+  afterEach(async () => {
+    mendRegistry();
+    vi.restoreAllMocks();
+    await waitFor(() => containerManager.isBotBusy('b1') === null);
+    writeRegistry();
+    await takeUpCutWork();
+  });
+
+  it('one line and the screen say that it waits, nothing is touched, and it is parked once at the first tick that reads', async () => {
+    await startedUnread({ fleetDbReplica: { ...REPLICA }, fleetDbReplicaSeed: CUT() });
+    expect(warned).toEqual([`[Init] ${cutWorkWaiting()}`]);
+    expect(cutWorkWaiting()!.endsWith(` One that it cut waits, and the manager takes it up within 15 seconds after the list reads again. ${fault()}`)).toBe(true);
+    await takeUpCutWork();
+    expect(h.rms).toEqual([]);
+    mendRegistry();
+    await Promise.all([takeUpCutWork(), takeUpCutWork()]);
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: PARKED });
+    expect(h.rms).toHaveLength(4);
+    expect(cutWorkWaiting()).toBeNull();
+    await takeUpCutWork();
+    expect(h.rms).toHaveLength(4);
+  });
+
+  it('a whole copy is started again, once', async () => {
+    await startedUnread({ fleetDbReplica: { ...REPLICA, seededBy: 5000 }, fleetDbReplicaSeed: seedOf(5000, { purpose: 'provision', committed: true }) });
+    mendRegistry();
+    await takeUpCutWork();
+    await takeUpCutWork();
+    expect(h.applied).toBe(1);
+    expect(bot().fleetDbReplicaSeed).toBeUndefined();
+  });
+
+  it('while another operation holds the bot it waits, and it holds the bot itself while it runs', async () => {
+    await startedUnread({ fleetDbReplica: { ...REPLICA }, fleetDbReplicaSeed: CUT() });
+    mendRegistry();
+    let free!: () => void;
+    const held = containerManager.withExternalBotOp('b1', 'stop', () => new Promise<void>(r => { free = r; }));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await takeUpCutWork();
+    expect(h.rms).toEqual([]);
+    expect(errors).not.toHaveBeenCalled();
+    free();
+    await held;
+    const ops: Array<string | null> = [];
+    h.onRm = () => { ops.push(containerManager.isBotBusy('b1')); };
+    await takeUpCutWork();
+    expect(ops).toEqual(['replica-seed', 'replica-seed', 'replica-seed', 'replica-seed']);
+    expect(bot().fleetDbReplicaSeed?.parked).toBe(true);
+  });
+
+  it('a cancel filed while its helpers are removed is settled, not parked over', async () => {
+    await startedUnread({ fleetDbReplica: { ...REPLICA }, fleetDbReplicaSeed: CUT() });
+    mendRegistry();
+    h.onRm = () => {
+      h.onRm = null;
+      containerManager.updateInstanceFleetDbReplicaSeed('b1', { ...bot().fleetDbReplicaSeed!, cancelRequested: true });
+    };
+    await takeUpCutWork();
+    expect(bot().fleetDbReplicaSeed).toBeUndefined();
+  });
+
+  it('a list that stops reading while it is taken up: it is parked at the next tick that reads', async () => {
+    await startedUnread({ fleetDbReplica: { ...REPLICA }, fleetDbReplicaSeed: CUT() });
+    mendRegistry();
+    h.onRm = () => { h.onRm = null; breakRegistry(); };
+    await takeUpCutWork();
+    expect(cutWorkWaiting()).not.toBeNull();
+    mendRegistry();
+    expect(bot().fleetDbReplicaSeed?.parked).toBeUndefined();
+    await takeUpCutWork();
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: PARKED });
+  });
+
+  const B2 = () => ({
+    b2: {
+      id: 'b2', sanitizedName: 'bot2', displayName: 'Bot 2', titleName: 'Bot 2', status: 'running', sourceType: 'git', sourceUrl: 'https://example.invalid/other',
+      fleetDbReplicaSeed: CUT(), createdAt: 'x', updatedAt: 'x',
+    },
+  });
+  it.each([['until a later tick', false], ['only while one seed is parked', true]])('a list that stops reading during the pass of the start itself, %s: one line, and each seed is parked at the first tick that reads', async (_, mendedInPass) => {
+    writeRegistry({ fleetDbReplica: { ...REPLICA }, fleetDbReplicaSeed: CUT() }, B2());
+    h.onRm = () => {
+      breakRegistry();
+      h.onRm = mendedInPass ? name => { if (name.startsWith('bot2')) { h.onRm = null; mendRegistry(); } } : null;
+    };
+    await parkInterruptedReplicaSeeds();
+    expect(warned.filter(l => l.startsWith('[Init]'))).toHaveLength(1);
+    if (mendedInPass) {
+      expect(warned).toContain('[Init] The list of bots could not be read for a moment while the manager started, so work that its restart cut is still open; the manager takes it up within 15 seconds.');
+    } else {
+      expect(warned).toEqual([`[Init] ${cutWorkWaiting()}`]);
+      mendRegistry();
+    }
+    expect(bot().fleetDbReplicaSeed?.parked).toBeUndefined();
+    expect(containerManager.getBot('b2')?.fleetDbReplicaSeed?.parked).toBe(mendedInPass ? true : undefined);
+    await takeUpCutWork();
+    expect(bot().fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: PARKED });
+    expect(containerManager.getBot('b2')?.fleetDbReplicaSeed).toMatchObject({ parked: true, lastError: PARKED });
+    const removed = h.rms.length;
+    await takeUpCutWork();
+    expect(h.rms).toHaveLength(removed);
+  });
+
+  it('a pass of the start that parks every seed leaves nothing waiting', async () => {
+    writeRegistry({ fleetDbReplica: { ...REPLICA }, fleetDbReplicaSeed: CUT() }, B2());
+    await parkInterruptedReplicaSeeds();
+    expect(warned).toEqual([]);
+    breakRegistry();
+    expect(cutWorkWaiting()).toBeNull();
+  });
+
+  it('a seed an operator started before the tick is no cut one, also when its end could not be recorded', async () => {
+    h.hooks = true;
+    h.probeOk = false;
+    await startedUnread({ fleetDbReplica: { ...REPLICA } });
+    mendRegistry();
+    const real = containerManager.updateInstanceFleetDbReplicaSeed;
+    vi.spyOn(containerManager, 'updateInstanceFleetDbReplicaSeed').mockImplementation((id, seed) => {
+      if (seed?.parked) throw new Error('ENOSPC');
+      return real(id, seed);
+    });
+    expect(await reseedStandby(bot())).toMatchObject({ success: true });
+    await waitFor(() => containerManager.isBotBusy('b1') === null);
+    vi.mocked(containerManager.updateInstanceFleetDbReplicaSeed).mockImplementation(real);
+    expect(bot().fleetDbReplicaSeed?.parked).toBeUndefined();
+    const removed = h.rms.length;
+    await takeUpCutWork();
+    expect(h.rms).toHaveLength(removed);
+    expect(bot().fleetDbReplicaSeed?.lastError).toBeUndefined();
   });
 });

@@ -176,7 +176,12 @@ export function containerManagerMock(real: typeof import('../../src/docker/conta
     stopBotInOp: async (_id: string, op: string) => { h.events.push(`stop-bot:${op}`); return h.stop; },
     startFleetDbSidecar: async (_id: string, opts: any = {}) => { h.events.push(`db-start${opts.handedOver ? ':override' : ''}`); const c = real.getBot(_id)?.fleetDb?.containerName; if (c && (h.dbStart.success || h.dbStart.ran)) h.sidecar[c] = true; return h.dbStart; },
     stopFleetDbSidecar: async () => { h.events.push('db-stop'); if (h.dbStop.success) h.sidecar['a-pg'] = false; return h.dbStop; },
-    appContainerRunning: async () => h.app,
+    // The real read resolves the bot's name in the registry unless the caller gives it, and throws when that does not read.
+    appContainerRunning: async (_id: string, name?: string) => {
+      const unread = name === undefined ? real.registryFault() : null;
+      if (unread) throw new Error(unread);
+      return h.app;
+    },
     startBot: async (_id: string, opts?: { step?: boolean }) => { h.events.push('start-bot'); h.startOpts = opts; return h.start; },
     updateInstanceFleetDbSwitch: (id: string, patch: any) => {
       if (h.failSwitchWrite) throw new Error(h.failSwitchWrite);

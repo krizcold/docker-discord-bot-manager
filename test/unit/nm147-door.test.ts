@@ -71,6 +71,9 @@ import { DB_IMAGE_TIMING, updateDatabaseImage } from '../../src/instance/dbImage
 import { forgetReport } from '../../src/instance/botReport';
 import { createServers } from '../../src/webui/server';
 import { fsList, handleTerminalMessage } from '../../src/webui/terminal';
+import { takeUpCutWork } from '../../src/instance/cutWork';
+import * as selfUpdate from '../../src/manager/selfUpdate';
+import { breakAtLookup } from './nm165-registry';
 import { resetMigrate } from './migrate-fake';
 import { fake } from './nm72-fake';
 import { DB, E_REF } from './nm72-bot';
@@ -275,6 +278,43 @@ describe('NM147 a step of an operation that already holds the bot when instances
   }, LONG);
 });
 
+describe('NM165 a step in the middle of an operation whose instances.json stops reading', () => {
+  const REASON = expect.stringMatching(new RegExp(`^${SENTENCE.slice(0, -2)}$`));
+  it.each<[string, () => Promise<unknown>]>([
+    ['the start of the database', () => cm.startFleetDbSidecar('b1')],
+    ['the stop of the database', () => cm.stopFleetDbSidecar('b1')],
+    ['the retirement of the database', () => cm.retireFleetDbSidecar('b1')],
+    ['the start of a copy', () => cm.applyFleetDbReplicaService('b1')],
+  ])('%s: the file is the reason, not a missing database', async (_name, run) => {
+    writeBot();
+    breakRegistry();
+    const from = fake.calls.length;
+    expect(await run()).toEqual({ success: false, error: REASON });
+    expect(fake.calls.slice(from)).toEqual([]);
+  });
+
+  it.each<[string, () => Promise<unknown>]>([['logs', () => cm.getBotLogs('b1')], ['stats', () => cm.getBotStats('b1')]])('the read of the %s: the same', async (_name, run) => {
+    writeBot();
+    breakRegistry();
+    expect(await run()).toEqual({ success: false, error: FAULT });
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['Enable', () => fleetReplication.enableFleetReplication({ id: 'b1' } as any, 'db.example.test')],
+    ['Disable', () => fleetReplication.disableFleetReplication({ id: 'b1' } as any)],
+    ['New join code', () => fleetReplication.renewJoinCode({ id: 'b1' } as any)],
+    ['the removal of a login', () => fleetReplication.removeCopyLogin({ id: 'b1' } as any, 'smdb_copy_x', true)],
+  ])('%s, under its lock: the file is the reason, not a missing bot', async (_name, run) => {
+    writeBot();
+    breakAtLookup(() => cm.isBotBusy('b1') !== null);
+    try {
+      expect(await run()).toEqual({ success: false, error: expect.stringMatching(new RegExp(`^${SENTENCE.slice(0, -2)} \\(nothing was changed\\)$`)) });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 describe('NM147 an operation of a bot that runs as a step of another one', () => {
   const step = { success: false, error: FAULT };
   it.each<[string, () => Promise<unknown>, unknown]>([
@@ -382,6 +422,65 @@ describe('NM147 the routes that look a bot up', () => {
     expect(await call('GET', `/api/bots${url}`)).toEqual({ status: 404, body: { success: false, error: 'Bot not found' } });
   });
 
+  const COMPOSE = () => path.join(h.dir, 'DATA', 'AppData', 'casaos', 'apps', 'b1', 'docker-compose.yml');
+  const leftCompose = () => {
+    fs.mkdirSync(path.dirname(COMPOSE()), { recursive: true });
+    fs.writeFileSync(COMPOSE(), 'services:\n  app:\n    image: x\n    environment:\n      DISCORD_TOKEN: living-token\n');
+  };
+
+  it('NM165: the name check and Load envs are refused while the list cannot be read: the compose of a living bot is not offered', async () => {
+    writeBot(false);
+    leftCompose();
+    try {
+      const good = fs.readFileSync(REGISTRY, 'utf-8');
+      breakRegistry();
+      expect(await call('GET', '/api/validate-name?name=b1')).toEqual({ status: 503, body: { success: false, broken: true, error: FAULT } });
+      expect(await call('GET', '/api/recover-envs?name=b1')).toEqual({ status: 200, body: { success: false, error: FAULT, envs: [] } });
+      fs.writeFileSync(REGISTRY, good);
+      expect((await call('GET', '/api/recover-envs?name=b1')).body).toMatchObject({ success: true, envs: [] });
+      expect((await call('GET', '/api/validate-name?name=b1')).body).toMatchObject({ valid: true, envsAvailable: false });
+    } finally {
+      fs.rmSync(path.join(h.dir, 'DATA', 'AppData', 'casaos', 'apps', 'b1'), { recursive: true, force: true });
+    }
+  });
+
+  it('NM165: the vault says why the values of the bots are missing, in both its reads', async () => {
+    writeBot(false);
+    envManager.setEnvVars('b1', { K: 'v' });
+    const good = fs.readFileSync(REGISTRY, 'utf-8');
+    breakRegistry();
+    const list = await call('GET', '/api/vault');
+    expect(list.body).toMatchObject({ success: true, botsError: FAULT });
+    expect(list.body.groups.map((g: any) => g.type)).toEqual(['standalone']);
+    expect((await call('GET', '/api/vault/all-values')).body).toMatchObject({ success: true, values: [], botsError: FAULT });
+    fs.writeFileSync(REGISTRY, good);
+    const read = await call('GET', '/api/vault');
+    expect(read.body).not.toHaveProperty('botsError');
+    expect(read.body.groups.map((g: any) => g.id)).toContain('b1');
+    const values = await call('GET', '/api/vault/all-values');
+    expect(values.body).not.toHaveProperty('botsError');
+    expect(values.body.values).toContainEqual({ key: 'K', value: 'v', source: 'B1' });
+  });
+
+  it('NM165: the version read carries what waits for the list, and nothing once the list reads', async () => {
+    vi.spyOn(selfUpdate, 'getManagerVersion').mockResolvedValue({ supported: true } as any);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      writeBot(false);
+      const good = fs.readFileSync(REGISTRY, 'utf-8');
+      breakRegistry();
+      migrate.resumeMigrations();
+      const r = await call('GET', '/api/manager/version');
+      expect(r.body).toEqual({ success: true, supported: true, waiting: expect.stringMatching(new RegExp(`^While the list of bots cannot be read, .* ${SENTENCE}$`)) });
+      fs.writeFileSync(REGISTRY, good);
+      expect((await call('GET', '/api/manager/version')).body).toEqual({ success: true, supported: true });
+      await takeUpCutWork();
+    } finally {
+      warn.mockRestore();
+      vi.mocked(selfUpdate.getManagerVersion).mockRestore();
+    }
+  });
+
   const terminal = async () => {
     const sent: any[] = [];
     handleTerminalMessage({ readyState: 1, bufferedAmount: 0, send: (s: string) => sent.push(JSON.parse(s)) } as any, JSON.stringify({ type: 'terminal:start', botId: 'b1', container: 'b1-app-1' }));
@@ -417,6 +516,7 @@ describe('NM147 the resume of a cut operation at the manager\'s start', () => {
     }
     expect(lines).toEqual([
       expect.stringMatching(new RegExp(`^\\[Init\\] Transient statuses not reset: ${SENTENCE}$`)),
+      expect.stringMatching(new RegExp(`^\\[Init\\] While the list of bots cannot be read, the manager can't confirm whether its restart cut a data migration, .* ${SENTENCE}$`)),
       expect.stringMatching(new RegExp(`^\\[Reconciler\\] Skipped: ${SENTENCE}$`)),
     ]);
     expect(fake.calls.slice(from)).toEqual([]);

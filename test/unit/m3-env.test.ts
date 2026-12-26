@@ -456,6 +456,19 @@ describe('m3 vault picker in the env editor', () => {
     x.unmount();
   });
 
+  it('NM165: a vault read without the values of the bots says so, with entries and without, and is not kept', async () => {
+    const botsError = 'The instance registry (instances.json) cannot be read.';
+    const f = base().on('GET', '/api/vault/all-values', vaultBody([{ key: 'DISCORD_TOKEN', value: VAULT_TOKEN, source: 'Standalone' }], { botsError }));
+    const v = await openEditor(f);
+    await v.press(TAB, CTRL('p'));
+    await v.until(`Pick from the vault for DISCORD_TOKEN The values of the bots are missing from this list: ${botsError} > DISCORD_TOKEN`);
+    await v.press(ESC);
+    f.on('GET', '/api/vault/all-values', vaultBody([], { botsError }));
+    await v.press(CTRL('p'));
+    await v.until(`The values of the bots could not be read, and the vault holds no other entries to pick from: ${botsError}`);
+    v.unmount();
+  });
+
   it('offers no picker on a select, a list or an added row', async () => {
     const f = base().on('GET', '/api/vault/all-values', vaultValues());
     const v = await openEditor(f);

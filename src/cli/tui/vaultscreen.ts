@@ -403,6 +403,7 @@ export class VaultScreen {
     const h = this.health;
     if (h.secretKeyProblem) wrapped(`Secrets cannot be saved: ${h.secretKeyProblem}. Fix the key file and restart the manager.`);
     if (h.vaultBroken) wrapped('vault.json cannot be read, so saves are refused until it is repaired or replaced.');
+    if (h.botsError) wrapped(`The values of the bots are missing from this list: ${h.botsError}`);
     if (h.corruptCopies && h.corruptCopies.length) wrapped(`Copies of damaged vault.json kept beside it: ${h.corruptCopies.join(', ')}.`);
     push('');
     if (this.loadError && this.groups.length === 0) return { body: all.map((l) => l.text), keys: 'Ctrl+R Reread  Esc Back', notice };

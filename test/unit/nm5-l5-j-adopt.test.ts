@@ -84,6 +84,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import { getDataPath } from '../../src/git/repoManager';
 import { adoptPromotedReplica } from '../../src/instance/fleetReplica';
+import { mendRegistry, reason, thenBreak } from './nm165-registry';
 
 const dbUrl = 'postgresql://smdb:Db-Secret-0123456789@bot1-fleet-postgres:5432/smdb';
 const REPLICA = {
@@ -166,5 +167,24 @@ describe('the adopt answers', () => {
     fs.mkdirSync(getDataPath('b1'), { recursive: true });
     fs.writeFileSync(path.join(getDataPath('b1'), '.env'), `DATA_BACKEND_URL=${dbUrl}\n`);
     expect((await adoptPromotedReplica(bot())).success).toBe(true);
+  });
+});
+
+describe('NM165 instances.json stops reading right after the adopt', () => {
+  it('the flip is told, and the steps after it as not run', async () => {
+    const real = containerManager.adoptFleetDbReplicaAsPrimary;
+    const spy = vi.spyOn(containerManager, 'adoptFleetDbReplicaAsPrimary').mockImplementation(thenBreak(real));
+    h.enabledWith.length = 0;
+    try {
+      expect(await adoptPromotedReplica(bot())).toEqual({
+        success: false, flipped: true,
+        error: `The database was adopted, but the steps after that did not run (enable replication from the Replication section): ${reason()}`,
+      });
+      expect(h.enabledWith).toEqual([]);
+    } finally {
+      spy.mockRestore();
+      mendRegistry();
+    }
+    expect(bot().fleetDb?.containerName).toBe(REPLICA.containerName);
   });
 });

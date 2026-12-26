@@ -1,6 +1,7 @@
 import { Client } from '../client';
 import { VaultValue, vaultValues } from './api';
 import { FieldKey } from './field';
+import { wrap } from './install';
 
 const CACHE_MS = 10_000;
 
@@ -19,6 +20,8 @@ export class VaultPicker {
   entries: VaultValue[] = [];
   pick = 0;
   envKey = '';
+  /** Why the bots' own values are missing from the entries. */
+  private botsError: string | null = null;
   private cache: { values: VaultValue[]; at: number } | null = null;
   private onPick: ((value: string) => void) | null = null;
   private seq = 0;
@@ -34,14 +37,14 @@ export class VaultPicker {
     return this.state !== 'closed';
   }
 
-  // getVaultValues: a read the manager answered is kept for 10 s.
-  private async values(): Promise<{ values: VaultValue[] } | { error: string }> {
-    if (this.cache && this.now() - this.cache.at < CACHE_MS) return { values: this.cache.values };
+  // getVaultValues: a read the manager answered is kept for 10 s, but not one without the bots' values.
+  private async values(): Promise<{ values: VaultValue[]; botsError: string | null } | { error: string }> {
+    if (this.cache && this.now() - this.cache.at < CACHE_MS) return { values: this.cache.values, botsError: null };
     const r = await vaultValues(this.client);
     if (r.ok === null) return { error: `can't read the vault: the manager did not answer (${r.text}).` };
     if (r.ok === false) return { error: `can't read the vault: ${r.text}` };
-    this.cache = { values: r.value, at: this.now() };
-    return { values: r.value };
+    if (!r.value.botsError) this.cache = { values: r.value.values, at: this.now() };
+    return r.value;
   }
 
   async open(envKey: string, onPick: (value: string) => void): Promise<void> {
@@ -57,6 +60,7 @@ export class VaultPicker {
       this.say(got.error);
       return;
     }
+    this.botsError = got.botsError;
     const matching = got.values.filter((v) => v.key.toUpperCase() === envKey.toUpperCase());
     const seen = new Set<string>();
     this.entries = (matching.length > 0 ? matching : got.values.filter((v) => v.value)).filter((v) => {
@@ -67,7 +71,7 @@ export class VaultPicker {
     });
     if (this.entries.length === 0) {
       this.close();
-      this.say('The vault holds no entries to pick from.');
+      this.say(this.botsError ? `The values of the bots could not be read, and the vault holds no other entries to pick from: ${this.botsError}` : 'The vault holds no entries to pick from.');
       return;
     }
     this.pick = 0;
@@ -107,11 +111,12 @@ export class VaultPicker {
     const head = `Pick from the vault${this.envKey ? ` for ${this.envKey}` : ''}`;
     if (this.state === 'reading') return { body: [head, '', 'Reading the vault.'], keys: 'Esc Back' };
     const rows = this.entries.map((v, i) => `${i === this.pick ? '>' : ' '} ${v.key.padEnd(28)} ${v.source}`.slice(0, inner));
-    const space = Math.max(room - 2, 1);
+    const top = [head, ...(this.botsError ? wrap(`The values of the bots are missing from this list: ${this.botsError}`, inner) : []), ''];
+    const space = Math.max(room - top.length, 1);
     const first = Math.max(0, Math.min(this.pick - space + 1, rows.length - space));
     return {
-      body: [head, '', ...rows.slice(first, first + space)],
-      highlight: this.pick - first + 2,
+      body: [...top, ...rows.slice(first, first + space)],
+      highlight: this.pick - first + top.length,
       keys: 'Enter Pick  Up/Down Move  Esc Back',
     };
   }

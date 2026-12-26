@@ -30,7 +30,9 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
+import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
+import { imageStepRefusal } from '../../src/instance/dbImage';
 import * as dbLogin from '../../src/instance/dbLogin';
 import * as dbWatch from '../../src/instance/dbWatch';
 import * as fleetBackup from '../../src/instance/fleetBackup';
@@ -38,12 +40,13 @@ import * as fleetReplica from '../../src/instance/fleetReplica';
 import * as fleetSwitch from '../../src/instance/fleetSwitch';
 import * as maintenance from '../../src/instance/maintenance';
 import * as fleetJoin from '../../src/instance/fleetJoin';
+import * as storeFile from '../../src/config/storeFile';
 import * as repoManager from '../../src/git/repoManager';
 import * as terminal from '../../src/webui/terminal';
 import { runFleetCopyTick } from '../../src/instance/fleetCopyWatch';
 import { fixDockerBotOwnership, grantToApp } from '../../src/templates/pcsProcessing';
 import { enableFleetReplication } from '../../src/instance/fleetReplication';
-import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
+import { isFleetBackupBusy, releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { backupDir, stampOf } from '../../src/instance/backupFiles';
 import { newStartNames, startOnNewDatabase } from '../../src/instance/keptData';
 import { createBotRoutes } from '../../src/webui/routes/bots';
@@ -53,7 +56,7 @@ import { resetRun, run } from './nm31-run';
 import { app, answerDatabase, COPY_VOLUME, dataDirOf, db, OFF_MESSAGE, offOrder, patchRegistry, resetSeed, seedCopy, seedExternal, seedMain, SMDB, stored, treeOf } from './nm31-seed';
 import { answerOrders, bot, keptAfterStart, NOW, resetBack } from './nm31-back';
 import { COPY_PEM, FIXTURE_PEM, fakeJoinRecord } from './join-fake';
-import { breakRegistry, fault, mendRegistry, reason, thenBreak } from './nm165-registry';
+import { breakAtLookup, breakRegistry, countReads, fault, mendRegistry, reason, thenBreak } from './nm165-registry';
 import type { KeptOpRecord } from '../../src/types';
 
 const names = () => newStartNames({ sanitizedName: 'bota' }, dataDirOf('a'), NOW);
@@ -373,23 +376,170 @@ describe('NM176 the list of bots stops reading between the door of an operation 
     await watch();
     expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: null, error: null });
     vi.spyOn(Date, 'now').mockReturnValue(NOW + dbWatch.watchTiming.downMs);
-    const real = containerManager.getBot;
-    const spy = vi.spyOn(containerManager, 'getBot').mockImplementation(thenBreak(real));
+    const list = containerManager.listedBots;
+    const listed = vi.spyOn(containerManager, 'listedBots').mockImplementation(thenBreak(list));
     await watch();
     expect(start).not.toHaveBeenCalled();
     expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: null, error: null });
     mendRegistry();
-    let reads = 0;
-    spy.mockImplementation(thenBreak(real, () => ++reads === 2));
+    listed.mockImplementation(list);
+    const real = containerManager.getBot;
+    const spy = vi.spyOn(containerManager, 'getBot').mockImplementation(thenBreak(real));
     await watch();
-    expect(reads).toBe(2);
+    expect(spy).toHaveBeenCalledTimes(1);
     expect(start).not.toHaveBeenCalled();
+    expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: null, error: null });
+    mendRegistry();
+    breakRegistry();
+    await watch();
     expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: null, error: null });
     mendRegistry();
     spy.mockImplementation(real);
     await watch();
     expect(start).toHaveBeenCalledTimes(1);
     expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: NOW + dbWatch.watchTiming.downMs, error: 'no space' });
+    clearRegistry();
+    await watch();
+    expect(dbWatch.databaseDown('a')).toBeNull();
+  });
+});
+
+describe('NM183 the list of bots stops reading at a check of the open migrations, the cut lanes or the other bots on the database', () => {
+  const unread = () => ({ success: false, error: reason() });
+  const migration = (sharers: string[]) => ({ to: 'postgres', from: 'file', destination: null, companion: false, jobId: 'mgr-1', jobIds: ['mgr-1'], posted: true, started: 1, kept: 0, phase: 'following', loginOpened: false, sharers, sharersStopped: [], openedAt: 'x', text: 't' });
+  afterEach(() => mendRegistry());
+
+  it('migrateRefusal, sharerRefusal, deleteLaneRefusal and migrateEnvRefusal are refused for the file; a bot missing from a list that reads is not', async () => {
+    await seedMain();
+    seedBot({ sourceUrl: SMDB }, 'b');
+    patchRegistry('a', { migrate: migration(['b']) });
+    patchRegistry('b', { lane: { op: 'delete', id: 'l', wasRunning: false, startedAt: 'x' } });
+    const change = { vars: { DATA_BACKEND: 'file' } };
+    breakRegistry();
+    expect(containerManager.migrateRefusal('a', 'db')).toEqual(unread());
+    expect(containerManager.sharerRefusal('b')).toEqual(unread());
+    expect(containerManager.deleteLaneRefusal('b', 'Start')).toEqual(unread());
+    expect(containerManager.migrateEnvRefusal('a', change)).toEqual(unread());
+    mendRegistry();
+    expect(containerManager.migrateRefusal('a', 'db')?.error).toBe(containerManager.MIGRATE_GATE.db('Postgres'));
+    expect(containerManager.sharerRefusal('b')?.error).toMatch(/^Bot b is held by Bot a's open data migration to Postgres/);
+    expect(containerManager.deleteLaneRefusal('b', 'Start')?.error).toMatch(/^A Delete of this instance did not finish/);
+    expect(containerManager.migrateEnvRefusal('a', change)?.error).toMatch(/cannot change until it ends/);
+    for (const r of [containerManager.migrateRefusal('gone', 'db'), containerManager.sharerRefusal('gone'), containerManager.deleteLaneRefusal('gone', 'Start'), containerManager.migrateEnvRefusal('gone', change)]) expect(r).toBeNull();
+  });
+
+  it.each([
+    ['Update', () => containerManager.updatePreflightRefusal('a'), 1, 6],
+    ['Build', () => containerManager.buildPreflightRefusal('a'), 2, 7],
+    ['Start', () => containerManager.startPreflightRefusal('a'), 1, 6],
+  ])('%s: any one check that finds the list unreadable refuses it', async (_n, check, first, last) => {
+    await seedMain('a', { off: false });
+    let failing = 0;
+    const reads = countReads(n => n === failing);
+    expect(check()).toBeNull();
+    expect(reads.n).toBe(last);
+    for (failing = first; failing <= last; failing++) {
+      reads.n = 0;
+      expect({ failing, refused: check() }).toEqual({ failing, refused: { success: false, error: 'the list of bots could not be read' } });
+    }
+  });
+
+  it('Start of a bot that is Off, or whose database is being removed: a first read that fails does not let it pass', async () => {
+    await seedMain();
+    const reads = countReads(n => n === 1);
+    expect(containerManager.startPreflightRefusal('a')).toEqual({ success: false, error: 'the list of bots could not be read' });
+    expect(containerManager.startPreflightRefusal('a')).toEqual({ success: false, error: containerManager.OFF_START_REFUSAL });
+    patchRegistry('a', { maintenance: undefined, fleetDb: { ...bot().fleetDb, retiringAt: '2026-12-26T00:00:00.000Z' } });
+    reads.n = 0;
+    expect(containerManager.startPreflightRefusal('a')).toEqual({ success: false, error: 'the list of bots could not be read' });
+    expect(containerManager.startPreflightRefusal('a')).toEqual({ success: false, error: containerManager.unfinishedRetireRefusal('2026-12-26T00:00:00.000Z') });
+  });
+
+  it('the list stops reading while docker lists the containers: docker\'s answer still stands, for one bot and for the search of the database\'s bots', async () => {
+    await seedMain();
+    seedBot({ sourceUrl: SMDB }, 'b');
+    const inst = bot();
+    const url = envManager.getEnvVars('a').DATA_BACKEND_URL;
+    const row = (name: string, project: string) => ({ id: `${name}-id`, name, state: 'running', status: '', ports: [], project, service: 'app' });
+    const list = vi.spyOn(dockerClient, 'listBotContainersAsync').mockImplementation(async () => { breakRegistry(); return [row('botb-app', 'botb'), row('other-app', 'other')] as any; });
+    expect(await containerManager.liveContainerNames('b')).toEqual(['botb-app']);
+    expect(containerManager.listedBots()).toBeNull();
+    mendRegistry();
+    vi.spyOn(containerManager, 'containerEnv').mockResolvedValue({ ok: true, env: { DATA_BACKEND_URL: url } });
+    const found = await fleetBackup.runningDatabaseSharers(inst, url);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect({ bots: found.bots.map(b => b.id), unchecked: found.unchecked }).toEqual({ bots: ['a', 'b'], unchecked: [] });
+  });
+
+  it.each([
+    ['a named volume', 'services:\n  app:\n    image: x\nvolumes:\n  v:\n    name: shared_v\n', 'volume shared_v is already used by Bot b', 'Storage shared with another bot: the storage'],
+    ['an external network', 'services:\n  app:\n    image: x\nnetworks:\n  lan:\n    external: true\n', 'network lan is also used by Bot b', 'Network shared with another bot: the networks'],
+  ])('a build whose compose has %s is refused while the other bots cannot be listed', async (_n, compose, shared, unchecked) => {
+    await seedMain();
+    seedBot({ sourceUrl: SMDB }, 'b');
+    fs.mkdirSync(path.join(h.dir, 'bots', 'b'), { recursive: true });
+    fs.writeFileSync(path.join(h.dir, 'bots', 'b', 'docker-compose.yml'), compose);
+    const inst = bot();
+    const check = (text: string) => () => containerManager.refuseUnownedStorage(inst, inst.sanitizedName, text, false);
+    expect(check(compose)).toThrow(shared);
+    breakRegistry();
+    expect(check(compose)).toThrow(`${unchecked} of the compose about to be written could not be checked against other bots (${reason()})`);
+    expect(check('services:\n  app:\n    image: x\n')).not.toThrow();
+  });
+
+  it('the database image step is refused while the list does not read, and not once it reads', async () => {
+    await seedMain();
+    const real = containerManager.getBot;
+    vi.spyOn(containerManager, 'getBot').mockImplementation(thenBreak(real));
+    expect(imageStepRefusal('a', 'main')).toBe(reason());
+    mendRegistry();
+    vi.mocked(containerManager.getBot).mockImplementation(real);
+    expect(imageStepRefusal('a', 'main')).toBeNull();
+  });
+
+  it.each([
+    ['Update', () => containerManager.pullAndRebuild('a'), 8],
+    ['Build', () => containerManager.buildBot('a'), 9],
+  ])('%s: a list that stops reading behind its door is not called a missing bot', async (_n, begin, last) => {
+    await seedMain('a', { off: false });
+    const before = regText();
+    const errors: Array<string | undefined> = [];
+    for (let at = 1; at <= last; at++) {
+      const reads = countReads(n => n >= at);
+      errors.push((await begin()).error);
+      expect(reads.n).toBeGreaterThanOrEqual(at);
+      vi.mocked(storeFile.storeFileState).mockRestore();
+    }
+    for (const e of errors) expect(e).toMatch(/instances\.json\) cannot be read/);
+    expect(regText()).toBe(before);
+  });
+
+  it('databaseSharers answers null, and the preview of a restore says why it names no other bot', async () => {
+    await seedMain();
+    const url = envManager.getEnvVars('a').DATA_BACKEND_URL;
+    expect(fleetBackup.databaseSharers(bot(), url)?.map(b => b.id)).toEqual(['a']);
+    const inst = bot();
+    breakRegistry();
+    expect(fleetBackup.databaseSharers(inst, url)).toBeNull();
+    mendRegistry();
+    const real = envManager.getEnvVarsWithStatus;
+    vi.spyOn(envManager, 'getEnvVarsWithStatus').mockImplementation(thenBreak(real));
+    expect(await fleetBackup.previewFleetRestore('a')).toEqual(unread());
+  });
+
+  it('a restore that cannot list the other bots on the database stops before it holds or stops anything', async () => {
+    await seedMain();
+    fs.mkdirSync(backupDir('a'), { recursive: true });
+    fs.writeFileSync(path.join(backupDir('a'), 'moved-x.dump'), 'x');
+    const hold = vi.spyOn(containerManager, 'holdForDatabaseLane');
+    breakAtLookup(() => containerManager.isBotBusy('a') === 'restore');
+    docker.calls.length = 0;
+    const r = await fleetBackup.restoreFleetBackup('a', 'moved-x.dump');
+    expect(r).toMatchObject({ success: false, error: `${reason()} (nothing was changed)` });
+    expect(r.steps.stopped).toEqual([]);
+    expect(docker.calls).toEqual([]);
+    expect(hold).not.toHaveBeenCalled();
+    expect(isFleetBackupBusy('a')).toBe(false);
   });
 });
 

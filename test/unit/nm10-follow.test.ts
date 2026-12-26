@@ -11,6 +11,7 @@ vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-f
 
 import { TEST_WAIT_MS } from './wait';
 import * as containerManager from '../../src/docker/containerManager';
+import * as fleetBackup from '../../src/instance/fleetBackup';
 import { laneDone, resumeMigrations, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { fastTiming, getJob, http, m, noAnswer, refusal, resetMigrate, seedBot, seedSharer, COMPANION_URL, UNREADABLE, FLEET_DB, MG_DONE_OPEN, MG_DONE_UNSURE, MG_FENCE_WAIT, MG_NOT_AGAIN, MG_P_FENCE, MG_P_OPEN, MG_SHARERS_RUN, MG_SHARERS_STAY, MG_SHARERS_UNSURE, MG_SEARCH_WAIT } from './migrate-fake';
 
@@ -523,6 +524,35 @@ describe('D: following the job', () => {
     expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'posting', sharers: ['s1'], text: MG_NOT_AGAIN('the list of bots could not be read') });
     expect(m.events).not.toContain('stop-sharer:s1');
     expect(m.events.some(x => x.startsWith('POST:'))).toBe(false);
+  });
+  it('NM183 the list of bots does not read for the sharers of the adopted move: refused, and no record holds an empty list', async () => {
+    adoptSeed({ postgres: true });
+    const real = fleetBackup.databaseSharers;
+    const spy = vi.spyOn(fleetBackup, 'databaseSharers').mockImplementation((inst, url) => { m.unlisted = 'The list cannot be read.'; return real(inst, url); });
+    expect(await runMigration('b1', 'file', 'press')).toEqual({ accepted: false, status: 503, error: 'The list cannot be read; nothing was changed' });
+    await laneDone('b1');
+    spy.mockRestore();
+    expect(m.migrateWrites).toEqual([]);
+  });
+  it('NM183 the list stops reading after the search at an adoption: the migration waits with that reason, the sharer still held', async () => {
+    adoptSeed({ postgres: true });
+    const real = fleetBackup.runningDatabaseSharers;
+    const spy = vi.spyOn(fleetBackup, 'runningDatabaseSharers').mockImplementation(async (inst, url) => { const r = await real(inst, url); m.unlisted = 'The list cannot be read.'; return r; });
+    expect(await runMigration('b1', 'file', 'press')).toEqual({ accepted: true });
+    await laneDone('b1');
+    spy.mockRestore();
+    expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'following', sharers: ['s1'], text: 'The manager did not go on following migration cli-1: The list cannot be read. The bot stays in Maintenance with the migration open; press Migrate to try again.' });
+  });
+  it('NM183 a finished copy while the list does not read: the manager does not go on without knowing whose database it is', async () => {
+    await follow([() => { m.unlisted = 'The list cannot be read.'; return ours('done', 'switching'); }]);
+    expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'following', text: "Migration mgr-a is done, and the bot names b1-fleet-postgres:5432/smdb as the database the copy went to, but the manager can't tell whether that is another bot's managed database (The list cannot be read). The bot stays in Maintenance and its Data Backend is unchanged; press Migrate to check it again." });
+    expect(rec().awaiting).toBeUndefined();
+    expect(m.env.b1.DATA_BACKEND).toBe('file');
+    m.unlisted = null;
+    m.bot.getQueue.push(ours('done', 'switching'));
+    expect(await runMigration('b1', 'postgres', 'press')).toEqual({ accepted: true });
+    await laneDone('b1');
+    expect(last()).toMatchObject({ outcome: 'done', jobId: 'mgr-a' });
   });
   it("X32, the follow's one start on a record cut inside the step renews no line; the step writes them before the POST", async () => {
     adoptSeed({ postgres: true });

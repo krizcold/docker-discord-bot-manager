@@ -1184,6 +1184,46 @@ describe('NM165 Start on a new database whose instances.json stops reading', () 
     expect(stops()).toEqual([]);
   });
 
+  it('NM183 the list that becomes the sharers of its record does not read: refused, and no record holds an empty one', async () => {
+    await seedMain();
+    answerDatabase();
+    const real = fleetBackup.databaseSharers;
+    vi.spyOn(fleetBackup, 'databaseSharers').mockImplementation((inst, url) => { breakRegistry(); const r = real(inst, url); mendRegistry(); return r; });
+    expect(await press()).toEqual({ success: false, status: 503, error: 'the list of bots could not be read; nothing was changed' });
+    expect(stored().keptOp).toBeUndefined();
+    expect(stops()).toEqual([]);
+  });
+
+  it('NM183 the list stops reading while docker is asked about another bot on the database: the refusal names the list, not docker', async () => {
+    await seedMain();
+    answerDatabase();
+    vi.spyOn(fleetBackup, 'runningDatabaseSharers').mockImplementation(async () => ({ bots: [containerManager.getBot('a')!, { ...containerManager.getBot('a')!, id: 'b', displayName: 'Bot b' }], unchecked: [] }));
+    vi.spyOn(containerManager, 'liveContainerNames').mockImplementation(async (id: string) => { if (id !== 'b') return []; breakRegistry(); return null; });
+    const answer = await press();
+    const said = containerManager.unlistedReason();
+    mendRegistry();
+    expect(answer).toEqual({ success: false, status: 409, error: `${said}; nothing was changed` });
+    expect(stored().keptOp).toBeUndefined();
+    expect(stops()).toEqual([]);
+  });
+
+  it('NM183 the list does not read for one moment before the stop: the database is not stopped, and the record stays open with its reason', async () => {
+    await seedMain();
+    answerDatabase();
+    const real = fleetBackup.databaseSharers;
+    let calls = 0;
+    vi.spyOn(fleetBackup, 'databaseSharers').mockImplementation((inst, url) => {
+      if (++calls === 2) breakRegistry();
+      const r = real(inst, url);
+      mendRegistry();
+      return r;
+    });
+    expect(await press()).toEqual({ success: false, status: 503, open: true, error: KEPT_TEXT.nOpen('the list of bots could not be read', []) });
+    expect(calls).toBe(2);
+    expect(stored().keptOp).toMatchObject({ step: 'recorded', lastError: 'the list of bots could not be read' });
+    expect(stops()).toEqual([]);
+  });
+
   it('right after its record was made: the record stays open and the answer names the file', async () => {
     await seedMain();
     answerDatabase();

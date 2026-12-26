@@ -10,6 +10,7 @@ vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
 import * as containerManager from '../../src/docker/containerManager';
+import * as fleetBackup from '../../src/instance/fleetBackup';
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { fastTiming, getJob, m, noAnswer, refusal, resetMigrate, seedBot, seedSharer, COMPANION_URL, EXTERNAL_URL, FLEET_DB, MG_DB_START, MG_FENCE_F, MG_P_FENCE, MG_SHARER_STILL, MG_SEARCH_CLOSE } from './migrate-fake';
 
@@ -206,6 +207,62 @@ describe('B: sharers (M5)', () => {
     expect(looks).toBe(at);
     closedBefore(/^The migration did not start: the list of bots could not be read\. Nothing was copied, and the bot stays in Maintenance\.$/, 'postgres');
     expect(m.events).not.toContain('stop-sharer:s1');
+  });
+
+  /** The search for the sharers for real, then `then`. */
+  const afterSearch = (then: () => void) => {
+    const real = fleetBackup.runningDatabaseSharers;
+    return vi.spyOn(fleetBackup, 'runningDatabaseSharers').mockImplementation(async (inst, url) => { const r = await real(inst, url); then(); return r; });
+  };
+  const LOST = 'The list cannot be read.';
+  it('NM183 the list of bots stops reading right after the search: a sharer is not taken for a deleted bot, and no copy starts', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    const spy = afterSearch(() => { m.unlisted = LOST; });
+    await press('file');
+    spy.mockRestore();
+    closedBefore(/^The migration did not start: The list cannot be read\. Nothing was copied, and the bot stays in Maintenance\.$/, 'postgres');
+    expect(listed('s1')).toBe(false);
+    expect(m.events).not.toContain('stop-sharer:s1');
+    expect(m.events).not.toContain('stop:migrate');
+  });
+  it('NM183 the list stops reading once the sharers are recorded: the same end, no sharer skipped', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    m.failMigrateWrite = (_n, r) => { if (r?.sharers?.length) m.unlisted = LOST; return null; };
+    await press('file');
+    closedBefore(/^The migration did not start: The list cannot be read\. Nothing was copied, and the bot stays in Maintenance\.$/, 'postgres');
+    expect(m.events).not.toContain('hba-fence');
+    expect(m.events).not.toContain('stop:migrate');
+  });
+  it('NM183 the list stops reading while a sharer stops: docker is not blamed, and the close says that the sharer stays stopped', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    m.sharerStop = () => { m.unlisted = LOST; return { success: true }; };
+    await press('file');
+    closedBefore(/^The migration did not start: The list cannot be read\. Nothing was copied, and the bot stays in Maintenance\. s1 was not started again: The list cannot be read\. Once the list of bots reads, start it by hand unless its state is Off\.$/, 'postgres');
+    expect(m.events).toContain('stop-sharer:s1');
+    expect(m.events).not.toContain('start-sharer:s1');
+  });
+  it('NM183 the list stops reading while docker is asked whether the sharer stopped, and docker answers: the same end', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    const real = containerManager.liveContainerNames;
+    const spy = vi.spyOn(containerManager, 'liveContainerNames').mockImplementation(async id => { const r = await real(id); if (m.events.includes('stop-sharer:s1')) m.unlisted = LOST; return r; });
+    await press('file');
+    spy.mockRestore();
+    closedBefore(/^The migration did not start: The list cannot be read\. Nothing was copied, and the bot stays in Maintenance\. s1 was not started again: The list cannot be read\. Once the list of bots reads, start it by hand unless its state is Off\.$/, 'postgres');
+    expect(m.events).not.toContain('hba-fence');
+    expect(m.events).not.toContain('stop:migrate');
+  });
+  it('NM183 a sharer deleted after the search, with a list that reads, is passed over and the move goes on', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    const spy = afterSearch(() => { delete m.bots.s1; m.sharers = []; });
+    await press('file');
+    spy.mockRestore();
+    expect(m.events).not.toContain('stop-sharer:s1');
+    expect(closed().outcome).toBe('done');
   });
 });
 

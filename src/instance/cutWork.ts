@@ -29,8 +29,9 @@ export function cutWorkWaiting(): string | null {
   return fault && `${WAITS()} ${fault}`;
 }
 
-/** Called at the manager's start in place of a take-up that found the list of bots unreadable, or that it hid from it for a moment. */
+/** Called at the manager's start in place of a take-up that found the list of bots unreadable, or that it hid from it for a moment. A kind that waits already keeps what it knows. */
 export function waitForList(work: CutWork): void {
+  if (waiting.has(work)) return;
   const fault = containerManager.registryFault();
   if (waiting.size === 0) console.warn(`[Init] ${fault ? `${WAITS()} ${fault}` : FOR_A_MOMENT()}`);
   waiting.set(work, { begun: new Set(), left: null });

@@ -59,7 +59,9 @@ async function start(botId: string, scoped: (inst: InstanceConfig) => boolean): 
 
 /** One check of a bot's database; reads docker only for a bot whose records say the database should run. */
 export async function watchDatabase(botId: string, scoped: (inst: InstanceConfig) => boolean): Promise<void> {
-  const inst = containerManager.getBot(botId);
+  const bots = containerManager.listedBots();
+  if (!bots) return;
+  const inst = bots.find(b => b.id === botId);
   const should = inst?.fleetDb ? shouldRun(inst, scoped(inst)) : false;
   if (should === null) return;
   if (!inst?.fleetDb || !should) { down.delete(botId); return; }

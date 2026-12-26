@@ -406,6 +406,7 @@ export function cmMock(): Record<string, unknown> {
     databaseReady: (db: any) => effect(`db-ready:${db.containerName}`, () => { m.events.push(`db-ready:${db.containerName}`); return m.sidecar[db.containerName] === 'restarting' ? false : m.dbReady; }),
     appContainerRunning: async (id: string) => (id in m.app ? m.app[id] : false),
     liveContainerNames: async (id: string) => {
+      if (m.unlisted) return null;
       if (id in m.live) return m.live[id];
       const app = id in m.app ? m.app[id] : false;
       return app === null ? null : app ? [`${id}-app`] : [];
@@ -522,7 +523,7 @@ export function fleetBackupMock(real: any): Record<string, unknown> {
     ...real,
     ...fenceMock(),
     shownRestoreNoticeFile: (id: string) => (id in m.notices ? m.notices[id] : m.notice),
-    databaseSharers: (inst: any) => [inst, ...m.sharers.map(id => clone(m.bots[id]))],
+    databaseSharers: (inst: any) => (m.unlisted ? null : [inst, ...m.sharers.map(id => clone(m.bots[id]))]),
     runningDatabaseSharers: async (inst: any) => ({ bots: [inst, ...m.sharers.map(id => clone(m.bots[id])), ...m.liveSharers.map(id => clone(m.bots[id]))], unchecked: m.unchecked.slice() }),
   };
 }

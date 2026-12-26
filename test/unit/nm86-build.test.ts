@@ -1869,6 +1869,7 @@ describe('NM133 instances.json cannot be saved or read while a Build runs', () =
 
   it('casaos: the file stops reading while the image of a bot with a new database is built: the Build is good, and the compose and the URL name that database', async () => {
     h.mode = 'casaos';
+    repoFile('docker-compose.yml', compose());
     await switched();
     fake.onBuild = breakRegistry;
     const r = await containerManager.buildBot('b1');
@@ -1878,8 +1879,22 @@ describe('NM133 instances.json cannot be saved or read while a Build runs', () =
     expect(logged().filter(l => l.includes('taken back'))).toEqual([]);
   }, 40_000);
 
+  it.each(['docker', 'casaos'] as const)('NM183 %s: the file stops reading before the storage of the other bots is checked: the Build fails for the file, the compose files stay, and no URL of the new database stays', async (mode) => {
+    h.mode = mode;
+    await switched();
+    const files = () => [botCompose(), deployedCompose()].map(f => fs.readFileSync(f, 'utf-8'));
+    const before = files();
+    fake.onBuild = breakRegistry;
+    const r = await containerManager.buildBot('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^Error: Storage shared with another bot: the storage of the compose about to be written could not be checked against other bots \(The instance registry \(instances\.json\) cannot be read, /);
+    expect(files()).toEqual(before);
+    expect(urlNow()).toBe('');
+  }, 40_000);
+
   it("casaos: the Build fails, and the platform's compose has the new database and cannot be put back: its URL stays", async () => {
     h.mode = 'casaos';
+    repoFile('docker-compose.yml', compose());
     writeBot(false);
     envManager.setEnvVars('b1', { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: '' });
     fake.onBuild = breakRegistry;

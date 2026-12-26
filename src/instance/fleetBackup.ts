@@ -2174,7 +2174,7 @@ const lastLine = (text: string) => text.trim().split('\n').map(l => l.trim()).fi
  * the bot's own env file, and other machines' instances are out of reach entirely), which is why the restore's
  * fence is the actual protection.
  */
-function restoreSharers(instance: InstanceConfig, url: string): InstanceConfig[] {
+function restoreSharers(instance: InstanceConfig, url: string): InstanceConfig[] | null {
   return databaseSharers(instance, url);
 }
 
@@ -2192,12 +2192,17 @@ function sharerAliases(instance: InstanceConfig, url: string): Set<string> {
 /**
  * restoreSharers for any instance, in registry order: this one, and every other whose stored Database URL the manager
  * can read and that names the database. A store that cannot be read, or a URL in a form of D88, leaves that bot out;
- * the fences keep it off the database.
+ * the fences keep it off the database. Null when the list of bots cannot be read.
  */
-export function databaseSharers(instance: InstanceConfig, url: string): InstanceConfig[] {
+export function databaseSharers(instance: InstanceConfig, url: string): InstanceConfig[] | null {
+  const bots = containerManager.listedBots();
+  return bots && sharersIn(bots, instance, url);
+}
+
+function sharersIn(bots: InstanceConfig[], instance: InstanceConfig, url: string): InstanceConfig[] {
   const aliases = sharerAliases(instance, url);
   const sharers: InstanceConfig[] = [];
-  for (const b of containerManager.getAllBots()) {
+  for (const b of bots) {
     if (b.id === instance.id) { sharers.push(b); continue; }
     const key = findAppCapabilities(b.sourceUrl)?.companionDb?.env.url;
     if (!key) continue;
@@ -2217,7 +2222,7 @@ export async function runningDatabaseSharers(instance: InstanceConfig, url: stri
   const unchecked: string[] = [];
   const all = containerManager.listedBots();
   if (!all) return { bots: [], unchecked, unlisted: containerManager.faultReason('the list of bots could not be read') };
-  const ids = new Set(databaseSharers(instance, url).map(b => b.id));
+  const ids = new Set(sharersIn(all, instance, url).map(b => b.id));
   let live: ((b: InstanceConfig) => ContainerInfo[]) | null | undefined;
   for (const b of all) {
     if (ids.has(b.id)) continue;
@@ -2241,7 +2246,7 @@ export async function runningDatabaseSharers(instance: InstanceConfig, url: stri
 
 /**
  * The instances a restore of this instance's database would stop, for its confirm: each sharer with whether docker
- * shows it running now (null when docker did not answer). An error when the stored URL cannot be read.
+ * shows it running now (null when docker did not answer). An error when the stored URL or the list of bots cannot be read.
  */
 export async function previewFleetRestore(botId: string): Promise<{ success: true; instances: Array<{ id: string; displayName: string; running: boolean | null }> } | { success: false; error: string }> {
   const instance = containerManager.getBot(botId);
@@ -2252,7 +2257,9 @@ export async function previewFleetRestore(botId: string): Promise<{ success: tru
   const url = urlKey ? (store.vars[urlKey] || '').trim() : '';
   if (!url) return { success: false, error: 'Instance has no stored database URL' };
   const instances: Array<{ id: string; displayName: string; running: boolean | null }> = [];
-  for (const b of restoreSharers(instance, url)) {
+  const sharing = restoreSharers(instance, url);
+  if (!sharing) return { success: false, error: containerManager.unlistedReason() };
+  for (const b of sharing) {
     const live = await containerManager.runningInstanceContainers(b.id);
     instances.push({ id: b.id, displayName: b.displayName, running: live === null ? null : live.length > 0 });
   }
@@ -3163,6 +3170,7 @@ async function restoreLocked(
   // The lifts whose clause carries retryLift.
   const liftSaysAgain = (lift: FenceLift) => (lift === 'unknown' || lift === 'locked' || lift === 'unreloaded' || lift === 'failed' ? saysAgain : {});
   const sharing = restoreSharers(instance, url);
+  if (!sharing) return { success: false, error: `${containerManager.unlistedReason()}${unchangedText(' (nothing was changed)')}`, steps };
   const others = sharing.filter(b => b.id !== botId);
   for (const b of others) {
     const op = containerManager.isBotBusy(b.id);
@@ -3188,7 +3196,7 @@ async function restoreLocked(
   // A layer another lane set after this fence, which the lifts leave on.
   const layersHeld = noneHeld();
   // The notice that stood before this lane, put back by an exit before the drop whose lift ended lifted.
-  const priorNotice = containerManager.getBot(botId)?.fleetRestoreError ?? null;
+  const priorNotice = sharing.find(b => b.id === botId)?.fleetRestoreError ?? null;
   // The replacement the operator's yes named: the restored database goes above it, and a clean end clears its record.
   const replaced = isLane ? null : instance.fleetDb?.replacedBy ?? null;
   const stillReplaced = replaced ? `. ${replaced.machine} stays recorded as the main that replaced this database, and Running stays refused, until a restore ends without a notice or you dismiss the notice and press Keep this machine as the main` : '';

@@ -10,6 +10,7 @@ vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
 import * as containerManager from '../../src/docker/containerManager';
+import * as envManager from '../../src/env/manager';
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { APP_CAPABILITIES } from '../../src/config/appCapabilities';
 import { fastTiming, getJob, http, m, noAnswer, refusal, resetMigrate, seedBot, COMPANION_URL, EXTERNAL_URL, FLEET_DB, MG_FLEET_REPL_ON, MG_URL_FORM_A, URL_FORM_CLAUSE } from './migrate-fake';
@@ -251,6 +252,16 @@ describe('A: a bot another open record holds (round 2)', () => {
     holder();
     const spy = vi.spyOn(containerManager, 'deleteLaneRefusal').mockImplementation(() => { m.unlisted = 'The list cannot be read.'; return null; });
     expect(await press('file')).toEqual({ accepted: false, status: 503, error: 'The list cannot be read; nothing was changed' });
+    spy.mockRestore();
+    nothingChanged();
+  });
+  it('NM183 the list of bots stops reading before the owner of the database is looked up: refused for the file, nothing written', async () => {
+    seedBot({ url: 'postgresql://u:p@s9-fleet-postgres:5432/app' });
+    m.bots.s9 = { id: 's9', displayName: 'S9', sanitizedName: 's9', fleetDb: { ...FLEET_DB, containerName: 's9-fleet-postgres' } };
+    expect(await press('postgres')).toMatchObject({ accepted: false, status: 409, error: expect.stringContaining('S9') });
+    const real = envManager.getEnvVarsWithStatus;
+    const spy = vi.spyOn(envManager, 'getEnvVarsWithStatus').mockImplementation(id => { m.unlisted = 'The list cannot be read.'; return real(id); });
+    expect(await press('postgres')).toEqual({ accepted: false, status: 503, error: 'The list cannot be read; nothing was changed' });
     spy.mockRestore();
     nothingChanged();
   });

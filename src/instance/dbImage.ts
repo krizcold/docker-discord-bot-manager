@@ -18,7 +18,8 @@ type Target = {
   owner: 'fleetDb' | 'fleetDbReplica' | null; repository: string; tag: string;
 };
 
-export type ImagePreview = { success: true; container: string; from: { image: string; version: string | null }; to: { image: string; version: string | null }; same: boolean; bots: string[]; copiesFirst: boolean };
+/** `unlisted`: why the list of bots could not be read, when `bots` names only the bot itself for that. */
+export type ImagePreview = { success: true; container: string; from: { image: string; version: string | null }; to: { image: string; version: string | null }; same: boolean; bots: string[]; unlisted?: string; copiesFirst: boolean };
 /** `back`, on a failure after a recreate: whether the database answered again on the image it ran before. */
 export type ImageAnswer = { success: boolean; error?: string; message?: string; restarted?: boolean; back?: boolean };
 
@@ -84,15 +85,17 @@ async function currentImage(t: Target): Promise<{ image: string } | { why: strin
   return { why: 'gone' in running ? 'its container does not exist; start the bot first' : 'its image has no registry digest on this machine' };
 }
 
-function usingBots(inst: InstanceConfig, t: Target): string[] {
+function usingBots(inst: InstanceConfig, t: Target): { bots: string[]; unlisted?: string } {
   const names = [inst.displayName];
-  if (t.owner !== 'fleetDb') return names;
+  if (t.owner !== 'fleetDb') return { bots: names };
   try {
     const key = findAppCapabilities(inst.sourceUrl)?.companionDb?.env.url;
     const url = key ? envManager.getEnvVars(inst.id)[key] : undefined;
-    if (url) for (const b of databaseSharers(inst, url)) if (b.id !== inst.id) names.push(b.displayName);
+    const sharers = url ? databaseSharers(inst, url) : [];
+    if (!sharers) return { bots: names, unlisted: containerManager.unlistedReason() };
+    for (const b of sharers) if (b.id !== inst.id) names.push(b.displayName);
   } catch { /* the bot itself is still named */ }
-  return names;
+  return { bots: names };
 }
 
 /** Pulls the database's tag (not with `pull: false`) and reads what the step would move from and to; nothing is restarted. */
@@ -220,7 +223,7 @@ async function readImageMove(botId: string, which: DbWhich, pull: boolean): Prom
       success: true, container: t.name,
       from: { image: old.image, version: await dbPin.serverVersion(old.image, t.name) },
       to: { image: next.digest, version: await dbPin.serverVersion(next.digest) },
-      same: old.image === next.digest, bots: usingBots(inst, t), copiesFirst: which === 'main' && !!inst.fleetDb?.replication,
+      same: old.image === next.digest, ...usingBots(inst, t), copiesFirst: which === 'main' && !!inst.fleetDb?.replication,
     },
   };
 }

@@ -11,7 +11,8 @@ vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
 import { laneDone, resumeMigrations, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
-import { CUT_WORK_TIMING, cutWorkWaiting, takeUpCutWork } from '../../src/instance/cutWork';
+import { begun, CUT_WORK_TIMING, cutWorkWaiting, takeUpCutWork, waitForList } from '../../src/instance/cutWork';
+import * as containerManager from '../../src/docker/containerManager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import { fastTiming, http, m, resetMigrate, restart, seedBot, seedSharer, DOWN_F_R, DOWN_P_R, FLEET_DB, KillPoint, MG_FENCE_WAIT, MG_WHY_DB_DOWN } from './migrate-fake';
 
@@ -652,6 +653,44 @@ describe('NM165 a cut migration at a start of the manager whose list of bots can
     await takeUpCutWork();
     await settle();
     expect(m.events).toHaveLength(events);
+  });
+
+  it.each(['at the lock', 'under the lock'])('NM183 the list reads at the start and stops reading %s of the resume: the tick takes the migration up once the list reads', async where => {
+    seedBot({ postgres: true, inst: { migrate: base({ phase: 'following', openedAt: '2026-12-26T01:00:00.000Z', text: '' }) } });
+    m.bot.getQueue.push({ ok: true, status: 200, body: { success: true, job: { jobId: 'mgr-a', to: 'postgres', state: 'done', stage: 'switching', startedAt: 'x', destination: { host: 'b1-fleet-postgres', port: 5432, database: 'smdb' } } } });
+    const real = containerManager.withExternalBotOp;
+    vi.spyOn(containerManager, 'withExternalBotOp').mockImplementation((id, op, fn) => {
+      if (where === 'at the lock') m.unlisted = FAULT;
+      return real(id, op, () => { m.unlisted = FAULT; return fn(); });
+    });
+    resumeMigrations();
+    await settle();
+    expect(rec().phase).toBe('following');
+    expect(m.events).toEqual([]);
+    expect(warned).toEqual([`[Init] ${WAITS} ${FAULT}`]);
+    expect(cutWorkWaiting()).toBe(`${WAITS} ${FAULT}`);
+    m.unlisted = null;
+    await takeUpCutWork();
+    await settle();
+    expect(rec().phase).toBe('following');
+    vi.mocked(containerManager.withExternalBotOp).mockImplementation(real);
+    m.unlisted = null;
+    await takeUpCutWork();
+    await settle();
+    expect(last()).toMatchObject({ outcome: 'done', jobId: 'mgr-a' });
+  });
+
+  it('NM183 a kind of work that waits already keeps the bots whose work began since', async () => {
+    seedBot();
+    const takeUp = vi.fn(async () => {});
+    const work = { mark: () => 'x', takeUp };
+    m.unlisted = FAULT;
+    waitForList(work);
+    begun(work, 'b1');
+    waitForList(work);
+    m.unlisted = null;
+    await takeUpCutWork();
+    expect(takeUp).not.toHaveBeenCalled();
   });
 
   it('a parked migration still waits for the operator', async () => {

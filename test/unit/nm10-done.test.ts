@@ -9,6 +9,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => (await import('./migrate-
 vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate-fake')).fleetReplicaMock(await o()));
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
+import * as containerManager from '../../src/docker/containerManager';
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { botGet, fastTiming, http, m, resetMigrate, seedBot, seedSharer, FLEET_DB, COMPANION_URL, EXTERNAL_URL, MG_FENCE_BACK_G, MG_FENCE_STRIPPED, MG_FENCE_UNCONFIRMED, MG_SHARERS_RUN, MG_SHARERS_STAY, MG_SHARERS_UNSURE, MG_WHY_RESTARTING, WHY_LIFT_LOCKED } from './migrate-fake';
 import { fenceWords } from '../../src/instance/maintenance';
@@ -108,6 +109,24 @@ describe('G: done', () => {
     await press();
     expect(rec().text).toMatch(/docker did not say what the bot's container reads after the restart \(docker inspect timed out\)/);
     expect(m.events).not.toContain('order:running:migrate');
+  });
+  const UNLISTED = " s1 uses the old database, and the manager can't tell whether it runs (The list cannot be read): its data is renamed aside, so that bot cannot load it.";
+  it('NM183 the list of bots does not read at the close: the sharer is still named, and docker is not blamed', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    m.failMigrateWrite = (_n, r) => { if (r?.finishing === 'confirmed') m.unlisted = 'The list cannot be read.'; return null; };
+    await press('file');
+    expect(last()).toMatchObject({ outcome: 'done', text: expect.stringContaining(UNLISTED) });
+  });
+  it('NM183 the same when the list stops reading before docker is asked about the sharer', async () => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    const real = containerManager.liveContainerNames;
+    const spy = vi.spyOn(containerManager, 'liveContainerNames').mockImplementation(async id => { if (m.bots.b1.migrate?.finishing === 'confirmed') m.unlisted = 'The list cannot be read.'; return real(id); });
+    await press('file');
+    spy.mockRestore();
+    expect(last()).toMatchObject({ outcome: 'done', text: expect.stringContaining(UNLISTED) });
+    expect(last().text).not.toContain('docker did not say');
   });
   it('G11 the order does not settle: the record closes anyway with its text', async () => {
     seedBot();

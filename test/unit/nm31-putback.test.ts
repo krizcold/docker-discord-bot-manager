@@ -821,6 +821,14 @@ describe('NM165 Put back whose instances.json stops reading', () => {
     expect(await pressBack()).toEqual({ success: false, status: 503, error: `${fault()} Nothing was changed.` });
   });
 
+  it('NM183 the list that becomes the sharers of its record does not read: refused, and no record holds an empty one', async () => {
+    await keptAfterStart('main');
+    const real = fleetBackup.databaseSharers;
+    vi.spyOn(fleetBackup, 'databaseSharers').mockImplementation((inst, url) => { breakRegistry(); const r = real(inst, url); mendRegistry(); return r; });
+    expect(await pressBack()).toEqual({ success: false, status: 503, error: 'the list of bots could not be read; nothing was changed' });
+    expect(stored().keptOp).toBeUndefined();
+  });
+
   it('right after its record was made: the record stays open and the answer names the file', async () => {
     await keptAfterStart('main');
     vi.spyOn(containerManager, 'createKeptOpIf').mockImplementation(thenBreak(realCreate));

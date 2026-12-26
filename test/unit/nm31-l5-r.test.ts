@@ -282,7 +282,7 @@ describe('nm31 l5 r: the re-check\'s refusal and the sharers it adds', () => {
     const real = fleetBackup.databaseSharers;
     let calls = 0;
     vi.spyOn(fleetBackup, 'databaseSharers').mockImplementation((inst: InstanceConfig, url: string) => {
-      const found = real(inst, url);
+      const found = real(inst, url)!;
       return ++calls > 1 ? [...found, { id: 'b' } as InstanceConfig] : found;
     });
     docker.overrides.unshift(STOP_FAILS);

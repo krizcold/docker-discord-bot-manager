@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // NM147: an operation of a bot that begins while instances.json cannot be read is refused with the registry's own
 // sentence and changes nothing; the same operation runs once the file reads again.
@@ -58,6 +58,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
 import * as path from 'path';
+import YAML from 'yaml';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
@@ -73,10 +74,10 @@ import { createServers } from '../../src/webui/server';
 import { fsList, handleTerminalMessage } from '../../src/webui/terminal';
 import { takeUpCutWork } from '../../src/instance/cutWork';
 import * as selfUpdate from '../../src/manager/selfUpdate';
-import { breakAtLookup } from './nm165-registry';
+import { breakAtLookup, countReads } from './nm165-registry';
 import { resetMigrate } from './migrate-fake';
 import { fake } from './nm72-fake';
-import { DB, E_REF } from './nm72-bot';
+import { DB, D_REF, E_REF } from './nm72-bot';
 import { buildBench } from './nm86-bot';
 
 const cm = containerManager;
@@ -318,6 +319,38 @@ describe('NM165 a step in the middle of an operation whose instances.json stops 
       vi.restoreAllMocks();
     }
   });
+});
+
+describe('NM183 a build whose instances.json does not read at one of its checks', () => {
+  /** Only the reads made by the function `name` find the file unreadable. */
+  const failIn = (name: string) => countReads(() => new Error().stack!.includes(name));
+  const compose = () => path.join(h.dir, 'bots', 'b1', 'docker-compose.yml');
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('the pin of its database: the compose keeps the recorded image and the service key of the running container', async () => {
+    await runningBot();
+    const key = 'db-kept';
+    fake.containers[DB].service = key;
+    fake.images['postgres:16-alpine'] = { id: 'sha256:pg2', digests: [E_REF] };
+    const reads = failIn('pinCompanionsForBuild');
+    expect(await cm.buildBot('b1')).toMatchObject({ success: true });
+    expect(reads.n).toBeGreaterThan(0);
+    const services = YAML.parse(fs.readFileSync(compose(), 'utf-8')).services;
+    expect(services[key]).toMatchObject({ container_name: DB, image: D_REF });
+    expect(services).not.toHaveProperty('fleet-postgres');
+  }, LONG);
+
+  it('the storage of the other bots: the build fails with that reason and the deployed compose stays', async () => {
+    await runningBot();
+    const before = fs.readFileSync(compose(), 'utf-8');
+    const reads = failIn('sharedStorageConflicts');
+    expect(await cm.buildBot('b1')).toMatchObject({
+      success: false,
+      error: expect.stringMatching(new RegExp(`^Error: Storage shared with another bot: the storage of the compose about to be written could not be checked against other bots \\(${SENTENCE.slice(0, -2)}\\)$`)),
+    });
+    expect(reads.n).toBeGreaterThan(0);
+    expect(fs.readFileSync(compose(), 'utf-8')).toBe(before);
+  }, LONG);
 });
 
 describe('NM174 a decommission whose instances.json stops reading under its lock', () => {

@@ -528,6 +528,14 @@ describe('NM110 what the image step refuses, and the bots its question names', (
     expect((await post({ which: 'main' })).body.bots).toEqual(['B1', 'B2']);
   }, 30_000);
 
+  it('NM183: the question says why it cannot name the other bots while the list of bots does not read', async () => {
+    addSharer();
+    const real = dbPin.tagDigest;
+    vi.spyOn(dbPin, 'tagDigest').mockImplementation(async tag => { const r = await real(tag); fs.writeFileSync(registryPath(), '{ not json'); return r; });
+    const asked = await previewDatabaseImage('b1', 'main');
+    expect(asked).toMatchObject({ success: true, bots: ['B1'], unlisted: expect.stringMatching(/^The instance registry \(instances\.json\) cannot be read/) });
+  }, 30_000);
+
   it('the question about another database of the bot leaves out the bots that share its managed database', async () => {
     addMongo();
     addSharer();

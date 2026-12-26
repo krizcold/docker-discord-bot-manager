@@ -2,7 +2,7 @@ import path from 'path';
 import { describe, expect, it } from 'vitest';
 import type { BackupFamilyStatus, Bot, Outcome } from '../../src/cli/tui/api';
 import {
-  backUpNowOutcome, backupAlertLines, backupStatusLines, connectionLineText, dbImageLines, dbImageOutcome, emptyBackupsText, fleetBackupBadges, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText,
+  backUpNowOutcome, backupAlertLines, backupStatusLines, connectionLineText, dbImageLines, dbImageOutcome, emptyBackupsText, fleetBackupBadges, formatBackupSize, hasDatabaseScreen, hostDataRoot, hostPathLines, joinStateLines, layoutOf, memoryLineText, migrateConfirmText,
   replicaLines, replicationLines, seedBannerLines, seedPurposeText, stateLineFor, stateLineText, switchLines, timeIn,
 } from '../../src/cli/tui/dbtext';
 import { family, HOUR, T0 } from './m4-fake';
@@ -235,6 +235,21 @@ describe('NM113 dbtext: the question of the database image step', () => {
 
   it('says that the images could not be read when the answer holds none, and invents no container name', () => {
     expect(dbImageLines({ bots: ['mybot'] })[1]).toContain('The database container  moves from an unread image to an unread image. This restarts it: mybot loses');
+  });
+
+  it('NM183: says why it cannot name the other bots on the database', () => {
+    expect(dbImageLines({ ...p, unlisted: 'the list of bots could not be read' }).slice(2)).toEqual([
+      "The manager can't tell which other bots use this database (the list of bots could not be read); any that do lose the connection too.",
+    ]);
+  });
+
+  it('NM183: so does the question of a migration to JSON files, which names the sharers when it knows them', () => {
+    const ask = (view: Record<string, unknown>) => migrateConfirmText({ id: 'b1', displayName: 'B1' }, { to: 'file', ...view });
+    expect(ask({ sharers: ['S2'] })).toContain(' S2 use the same database: they are stopped for the migration and stay stopped after it.');
+    const unread = ask({ sharers: [], unlisted: 'the list of bots could not be read' });
+    expect(unread).toContain(" The manager can't tell which other bots use the same database (the list of bots could not be read); each one it finds is stopped for the migration and stays stopped after it.");
+    expect(unread).toContain('no other bot is stopped while that move runs');
+    expect(ask({ sharers: [] })).not.toContain('other bot');
   });
 
   it('says "this bot" when the answer names no bot', () => {

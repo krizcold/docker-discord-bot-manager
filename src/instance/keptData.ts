@@ -443,6 +443,7 @@ async function sharersRefusal(inst: InstanceConfig, url: string): Promise<string
     else if (live.length > 0) running.push(b.displayName);
   }
   if (running.length) return KEPT_TEXT.aSharers(running);
+  if (unknown.length && !containerManager.listedBots()) return `${containerManager.unlistedReason()}${NOTHING}`;
   if (unknown.length) return KEPT_TEXT.aSharersUnknown(unknown);
   return null;
 }
@@ -702,13 +703,14 @@ async function admitFresh(botId: string, inst: InstanceConfig, variant: NewStart
     if (!ssl.ok) return no(409, KEPT_TEXT.aSslUnknown(ssl.error));
     keptSsl = ssl.on;
   }
-  const sharers = variant === 'main' ? fleetBackup.databaseSharers(containerManager.getBot(botId) ?? inst, url).filter(b => b.id !== botId).map(b => b.id) : [];
+  const sharing = variant === 'main' ? fleetBackup.databaseSharers(containerManager.getBot(botId) ?? inst, url) : [];
+  if (!sharing) return no(503, `${containerManager.unlistedReason()}${NOTHING}`);
   const record: KeptOpRecord = {
     op: 'new-start', set: names.stamp, stamp: names.stamp, startedAt: names.startedAt,
     parts: variant === 'main' ? ['db', 'folder'] : variant === 'copy' ? ['copy', 'folder'] : ['folder'],
     dataDir, outDir: names.outDir, inDir: names.inDir, owner,
     ...(variant === 'main' ? { newVolume: names.newVolume, keptSsl } : {}),
-    offMessage, sharers, step: 'recorded',
+    offMessage, sharers: sharing.filter(b => b.id !== botId).map(b => b.id), step: 'recorded',
     ...(na !== null ? { noAdminOff: na } : {}),
   };
   let opened: string | null;
@@ -1032,8 +1034,9 @@ async function runNewStart(botId: string, a: NewStartAdmitted): Promise<KeptAnsw
     const badUrl = urlRefusal(inst.fleetDb, env.url);
     if (badUrl) return closeRefused(badUrl);
     // An unreadable list names no other bot, and this step stops the database those bots use.
-    if (containerManager.registryFault()) return noInstance();
-    const more = fleetBackup.databaseSharers(inst, env.url).map(b => b.id).filter(id => id !== botId && !rec.sharers.includes(id));
+    const sharing = fleetBackup.databaseSharers(inst, env.url);
+    if (!sharing) return open(containerManager.unlistedReason(), 503);
+    const more = sharing.map(b => b.id).filter(id => id !== botId && !rec.sharers.includes(id));
     if (more.length) {
       let r: string | null;
       try {
@@ -1854,10 +1857,12 @@ async function admitPutBackClaimed(botId: string, inst: InstanceConfig, open: Ke
     }
   }
   if ((fresh.keptSets || []).some(x => x.id === stamp)) return noPut(409, KEPT_TEXT.pNamesSet(stamp));
+  const sharing = kept.db ? fleetBackup.databaseSharers(fresh, url) : [];
+  if (!sharing) return noPut(503, `${containerManager.unlistedReason()}${NOTHING}`);
   const record: KeptOpRecord = {
     op: 'put-back', set: kept.id, setBy: kept.by, asideSet: stamp, stamp, startedAt: new Date(at).toISOString(), parts,
     dataDir, outDir, inDir: kept.folder ?? '', offMessage: maintenance.maintenanceOf(fresh).message,
-    sharers: kept.db ? fleetBackup.databaseSharers(fresh, url).filter(b => b.id !== botId).map(b => b.id) : [],
+    sharers: sharing.filter(b => b.id !== botId).map(b => b.id),
     step: 'recorded',
     ...(off.na !== null ? { noAdminOff: off.na } : {}),
   };

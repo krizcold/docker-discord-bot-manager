@@ -1559,21 +1559,24 @@ export const MIGRATE_GATE = {
 
 type MigrateGateKey = Exclude<keyof typeof MIGRATE_GATE, 'needsBuild' | 'envKey' | 'envPort' | 'heldDb' | 'heldOrder' | 'destUrl'>;
 
-/** The refusal an open migration record gives, in every phase; null only when no record is open. */
+/** The refusal an open migration record gives, in every phase, or an unreadable list of bots; null only when no record is open. */
 export function migrateRefusal(botId: string, text: MigrateGateKey): { success: false; error: string } | null {
-  const rec = getBot(botId)?.migrate;
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  const rec = bots.find(b => b.id === botId)?.migrate;
   if (!rec) return null;
   return { success: false, error: MIGRATE_GATE[text](migrateTo(rec)) };
 }
 
-/** MG-SHARER-HELD: another instance's open record holds this one (stopped by its M5, or found at its adoption and left as it runs); only that record's close (at closing, under its op) may start it. */
+/** MG-SHARER-HELD: another instance's open record holds this one (stopped by its M5, or found at its adoption and left as it runs); only that record's close (at closing, under its op) may start it. An unreadable list of bots refuses too. */
 export function sharerRefusal(botId: string, opts: { closingStart?: boolean } = {}): { success: false; error: string } | null {
-  const registry = loadRegistry();
-  for (const other of Object.values(registry.instances)) {
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  for (const other of bots) {
     const rec = other.migrate;
     if (!rec || other.id === botId || !rec.sharers?.includes(botId)) continue;
     if (opts.closingStart && rec.phase === 'closing' && activeOps.get(other.id) === 'migrate') continue;
-    const self = registry.instances[botId];
+    const self = bots.find(b => b.id === botId);
     return { success: false, error: `${self?.displayName ?? botId} is held by ${other.displayName}'s open data migration to ${migrateTo(rec)}, since it uses the same database; try again once that migration ends; nothing was changed` };
   }
   return null;
@@ -1593,9 +1596,9 @@ export function migrationHolds(botId: string, bots: InstanceConfig[] | null = li
   return out;
 }
 
-/** D63: the instance whose managed database container a URL or `host:port/db` names, by container name or by replication address and port. */
-export function databaseHostOf(address: string): InstanceConfig | null {
-  return databaseHostIn(address, getAllBots());
+/** D63: the instance of `bots` whose managed database container a URL or `host:port/db` names, by container name or by replication address and port. */
+export function databaseHostOf(address: string, bots: InstanceConfig[]): InstanceConfig | null {
+  return databaseHostIn(address, bots);
 }
 
 /** MG-HELD-DB: this bot's database setup waits while another open record reads its database. */
@@ -1630,10 +1633,13 @@ const urlFormText = (form: DatabaseUrlForm) => `The Database URL ${URL_FORM[form
  * it (a blank included; an absent key reads as blank), as does a removal or a rename. A mode key with no stored value
  * reads as the bot reads it, as file: a given value changes it only when it reads as Postgres. The url key alone may
  * change while the record awaits a destination, to a value that names no other bot's managed database (O34) and is in
- * no form of D88 (O37). PGPORT alone (or with the url keys at that park) answers MG-ENVKEY-PORT (O38).
+ * no form of D88 (O37). PGPORT alone (or with the url keys at that park) answers MG-ENVKEY-PORT (O38). While the list
+ * of bots cannot be read, every change is refused.
  */
 export function migrateEnvRefusal(botId: string, change: { vars?: Record<string, unknown>; removed?: unknown; renamed?: unknown }): { success: false; error: string } | null {
-  const inst = getBot(botId);
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  const inst = bots.find(b => b.id === botId);
   const rec = inst?.migrate;
   const kept = keptOpOpen(inst);
   if (!inst || (!rec && !kept)) return null;
@@ -1656,7 +1662,7 @@ export function migrateEnvRefusal(botId: string, change: { vars?: Record<string,
     for (const k of touched) {
       if (!Object.prototype.hasOwnProperty.call(vars, k)) continue;
       for (const a of readDatabaseUrl(String(vars[k] ?? '')).addresses) {
-        const host = getAllBots().find(b => b.fleetDb && namesDatabaseOf(a, b.fleetDb));
+        const host = bots.find(b => b.fleetDb && namesDatabaseOf(a, b.fleetDb));
         if (host && host.id !== botId) return { success: false, error: MIGRATE_GATE.destUrl(host.displayName) };
       }
     }
@@ -3373,7 +3379,9 @@ async function endingLane<T extends LaneResult>(botId: string, run: (cleared: ()
 }
 
 export function deleteLaneRefusal(botId: string, action: string): { success: false; error: string } | null {
-  const lane = getBot(botId)?.lane;
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  const lane = bots.find(b => b.id === botId)?.lane;
   if (lane?.op !== 'delete') return null;
   return { success: false, error: `A Delete of this instance${lane.keepData ? ' (keeping its data)' : ''} did not finish, so its containers, image or compose may already be gone; ${action} is refused until Delete is run again` };
 }
@@ -4599,14 +4607,17 @@ function namedNetworks(composeContent: string): { external: string[]; named: str
  * The external networks this compose would share with another instance's
  * deployed compose: on a shared network a service name such as db or redis
  * answers with both instances' containers. An unreadable compose of another
- * instance is a conflict too, since its networks cannot be checked.
+ * instance, or an unreadable list of bots, is a conflict too, since the
+ * networks cannot be checked.
  */
 export function sharedNetworkConflicts(botId: string, composeContent: string): string[] {
   const own = namedNetworks(composeContent);
   if (own === null) return ['the compose about to be written cannot be parsed, so its networks could not be checked against other bots'];
   if (own.external.length === 0) return [];
+  const bots = listedBots();
+  if (!bots) return [`the networks of the compose about to be written could not be checked against other bots (${unlistedReason()})`];
   const conflicts: string[] = [];
-  for (const other of Object.values(loadRegistry().instances)) {
+  for (const other of bots) {
     if (other.id === botId) continue;
     const composePath = resolveComposePath(other.id, other.sanitizedName);
     let body: string;
@@ -4789,15 +4800,17 @@ function pathsOverlap(a: string, b: string): boolean {
 /**
  * What this compose would share with another instance's deployed compose:
  * a named or external volume, or a bind source under the data roots. An
- * unreadable compose of another instance is a conflict too, since its
- * storage cannot be checked.
+ * unreadable compose of another instance, or an unreadable list of bots, is a
+ * conflict too, since the storage cannot be checked.
  */
 export function sharedStorageConflicts(botId: string, composeContent: string): string[] {
   const own = storageClaims(composeContent);
   if (own === null) return ['the compose about to be written cannot be parsed, so its storage could not be checked against other bots'];
   if (own.volumes.length === 0 && own.binds.length === 0) return [];
+  const bots = listedBots();
+  if (!bots) return [`the storage of the compose about to be written could not be checked against other bots (${unlistedReason()})`];
   const conflicts: string[] = [];
-  for (const other of Object.values(loadRegistry().instances)) {
+  for (const other of bots) {
     if (other.id === botId) continue;
     const composePath = resolveComposePath(other.id, other.sanitizedName);
     let body: string;
@@ -5219,7 +5232,7 @@ const LIVE_STATES = new Set(['running', 'restarting', 'paused']);
 /** The bot's containers docker lists as running, restarting or paused, by the reconciler's matching, without the standalone ones. */
 function liveContainers(containers: ContainerInfo[], instance: InstanceConfig): ContainerInfo[] {
   const skip = standaloneNames(instance);
-  return ownedBotContainers(containers, instance.id, resolveAppName(instance.id)).filter(c => !skip.has(c.name) && LIVE_STATES.has(c.state));
+  return ownedBotContainers(containers, instance.id, instance.sanitizedName).filter(c => !skip.has(c.name) && LIVE_STATES.has(c.state));
 }
 
 /** One listing of every bot's containers; for a bot, the containers Stop's gate counts. Null when docker did not answer. */
@@ -5345,7 +5358,9 @@ export function startPreflightRefusal(botId: string): { success: false; error: s
 
 /** Only the migrate lane's own start (startBotInOp under 'migrate') skips MG-START. */
 function startRefusal(botId: string, migrateLane: boolean): { success: false; error: string } | null {
-  const instance = getBot(botId);
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  const instance = bots.find(b => b.id === botId);
   const kept = keptOpRefusal(botId, 'start');
   if (kept) return kept;
   if (instance?.maintenance?.state === 'off') return { success: false, error: OFF_START_REFUSAL };
@@ -6306,7 +6321,7 @@ export async function pullAndRebuild(botId: string, opts: UpdateOptions = {}): P
 
 async function pullAndRebuildImpl(botId: string, opts: UpdateOptions): Promise<LaneResult> {
   const instance = getBot(botId);
-  if (!instance) return { success: false, error: 'Bot not found' };
+  if (!instance) return { success: false, error: noBotText() };
   if (opts.resume) return resumeUpdate(botId, instance);
   const refusal = updatePreflightRefusal(botId) ?? sourceRefusal(instance);
   if (refusal) return refusal;
@@ -6598,7 +6613,9 @@ function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['
 
 /** An Update or Build of a bot whose database list is owed would author a deployment it must not start on. */
 function joinOwedRefusal(botId: string): { success: false; error: string } | null {
-  const instance = getBot(botId);
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  const instance = bots.find(b => b.id === botId);
   const owed = instance && joinOwedText(instance);
   return owed ? { success: false, error: `${owed}; nothing was changed` } : null;
 }
@@ -6740,7 +6757,7 @@ export async function buildBot(botId: string, opts: BuildOptions & ResumeOption 
     }
     if (refusal) return refusal;
     const instance = getBot(botId);
-    if (!instance) return { success: false, error: 'Bot not found' };
+    if (!instance) return { success: false, error: noBotText() };
     try {
       writeLane(botId, { ...newLane('build', owesStart(instance)), step: 'build' });
     } catch (err) {
@@ -6974,7 +6991,7 @@ async function buildDockerImageInstance(
     emit('[Fleet] Managed Postgres standby left out: its copy was cleared for a re-seed that has not finished', 'info');
   }
 
-  composeContent = await pinCompanionsForBuild(botId, composeContent, emit);
+  composeContent = await pinCompanionsForBuild(instance, composeContent, emit);
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
   if (isCasaOS) {
@@ -7178,10 +7195,13 @@ function stampFleetDb(instance: InstanceConfig, record: FleetDbRecord): void {
 /**
  * The database services of a built compose, each written with its pinned image (the record's digest, the deployed
  * compose's, the running container's, or the tag's) under the key its existing container carries; the records get the
- * digest before the compose is written, and a refused save is logged.
+ * digest before the compose is written, and a refused save is logged. `snapshot`: the record the build holds, used
+ * while the list of bots cannot be read.
  */
-async function pinCompanionsForBuild(botId: string, content: string, emit: EmitFn): Promise<string> {
-  const instance = getBot(botId);
+async function pinCompanionsForBuild(snapshot: InstanceConfig, content: string, emit: EmitFn): Promise<string> {
+  const botId = snapshot.id;
+  const bots = listedBots();
+  const instance = bots ? bots.find(b => b.id === botId) : snapshot;
   if (!instance) return content;
   let compose: any;
   try {
@@ -7193,7 +7213,7 @@ async function pinCompanionsForBuild(botId: string, content: string, emit: EmitF
   if (companions.length === 0) return content;
   let deployed: Record<string, any> = {};
   try {
-    const p = resolveComposePath(botId, resolveAppName(botId));
+    const p = resolveComposePath(botId, instance.sanitizedName);
     if (fs.existsSync(p)) deployed = YAML.parseDocument(fs.readFileSync(p, 'utf-8')).toJSON()?.services ?? {};
   } catch { /* nothing deployed to carry over */ }
   const patches: Array<[dbPin.Companion, CompanionRecordPatch]> = [];
@@ -7493,7 +7513,7 @@ async function buildGitInstanceHeld(
     emit('[Fleet] Managed Postgres standby left out: its copy was cleared for a re-seed that has not finished', 'info');
   }
 
-  composeContent = await pinCompanionsForBuild(botId, composeContent, emit);
+  composeContent = await pinCompanionsForBuild(instance, composeContent, emit);
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
   // The image is built before anything is delivered or written, so a failed build leaves the version in place whole.

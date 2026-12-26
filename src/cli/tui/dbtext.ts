@@ -896,10 +896,11 @@ export function migrateConfirmText(bot: Bot, view: MigrateView): string {
     const where = view.companion ? 'the managed Postgres on this server' : `Postgres at ${String(view.destination).replace(/^([^/]*:[^/]*):(\d+)\//, '[$1]:$2/')}`;
     return `Migrate ${name}'s data to ${where}? ${steps} Once the copy is checked, its Data Backend becomes Postgres and it leaves Maintenance. Its JSON files stay in its data folder.${adopt('Postgres', [])}`;
   }
-  const sharers = view.sharers && view.sharers.length ? ` ${view.sharers.join(', ')} use the same database: they are stopped for the migration and stay stopped after it.` : '';
+  const sharers = view.sharers && view.sharers.length ? ` ${view.sharers.join(', ')} use the same database: they are stopped for the migration and stay stopped after it.`
+    : view.unlisted ? ` The manager can't tell which other bots use the same database (${view.unlisted}); each one it finds is stopped for the migration and stays stopped after it.` : '';
   const fence = view.fenced ? " While the migration runs, the database refuses every new connection but this bot's and the manager's, so any other bot or program that uses it and is not named here gets login errors until the migration ends; its open connections under another database login are closed, and while one under this bot's own login stays open, the move fails with nothing switched." : '';
   return `Migrate ${name}'s data to JSON files? ${steps} Once the copy is checked, the database store is renamed aside (kept, not deleted), its Data Backend becomes JSON files and it leaves Maintenance.${sharers}${fence}${adopt('JSON files', [
-    ...(view.sharers && view.sharers.length ? ['no bot named above is stopped while that move runs'] : []),
+    ...(view.sharers && view.sharers.length ? ['no bot named above is stopped while that move runs'] : view.unlisted ? ['no other bot is stopped while that move runs'] : []),
     ...(view.fenced ? ['the database stays open to other connections'] : []),
   ])}`;
 }
@@ -1004,12 +1005,13 @@ export function dismissOutcome(r: Outcome<{ success?: boolean; error?: string; d
 }
 
 // updateDatabaseImage's question, from the preview's answer; null when the step has nothing to ask.
-export function dbImageLines(p: { container?: string; from?: { image: string; version: string | null }; to?: { image: string; version: string | null }; bots?: string[]; copiesFirst?: boolean }): string[] {
+export function dbImageLines(p: { container?: string; from?: { image: string; version: string | null }; to?: { image: string; version: string | null }; bots?: string[]; unlisted?: string; copiesFirst?: boolean }): string[] {
   const v = (x?: { image: string; version: string | null }) => (x ? `${x.version ? `PostgreSQL ${x.version}` : 'an unread PostgreSQL version'} (${x.image.replace(/(@sha256:[0-9a-f]{12})[0-9a-f]*$/, '$1')})` : 'an unread image');
   const bots = p.bots && p.bots.length > 0 ? p.bots.join(', ') : 'this bot';
   return [
     'Update the database image?',
     `The database container ${p.container ?? ''} moves from ${v(p.from)} to ${v(p.to)}. This restarts it: ${bots} lose${p.bots && p.bots.length === 1 ? 's' : ''} the connection to the database until it answers again. Its data stays on its volume; if it does not answer within 30 seconds, it is started again on the image it ran before.`,
+    ...(p.unlisted ? [`The manager can't tell which other bots use this database (${p.unlisted}); any that do lose the connection too.`] : []),
     ...(p.copiesFirst ? ['This database has copies on other machines: PostgreSQL advises updating the copies first. Each machine keeps its own image until this step runs there.'] : []),
   ];
 }

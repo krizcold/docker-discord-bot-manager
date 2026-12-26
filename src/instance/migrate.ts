@@ -442,6 +442,7 @@ const T = {
   whyLiftLocked: (detail: string) => `docker could not change the file in the database container or in its volume (${detail})`,
   whyLiftVolume: (volume: string) => `docker did not answer whether the database volume ${volume} exists`,
   wSharer: (name: string, err: string) => ` ${name} did not start again (${err.replace(/\.$/, '')}); start it by hand.`,
+  wSharerUnlisted: (name: string, why: string) => ` ${name} was not started again: ${why}. Once the list of bots reads, start it by hand unless its state is Off.`,
   wSharerBusy: (name: string, op: string) => ` ${name} was not started again: it is running '${op}'; start it by hand once that ends.`,
 
   kept: (jobId: string, clause: string, err: string, retry: string) => `Migration ${jobId} is not finished: ${clause} (${err}). The bot stays in Maintenance; ${retry}.`,
@@ -465,6 +466,7 @@ const T = {
   whyDbDown: (state: 'restarting' | 'stopped' | 'running' | null) => (state === 'restarting' ? "docker shows the bot's managed database restarting after its start"
     : state === 'stopped' ? "docker shows the bot's managed database stopped after its start" : "docker did not say whether the bot's managed database runs after its start"),
   dest: (jobId: string, named: string, passed: string) => `Migration ${jobId} is done, but the manager can't confirm which database the copy went to: the bot names ${named}, and the manager passed ${passed}. The bot stays in Maintenance and its Data Backend is unchanged. Set the Database URL to the database the copy went to, then press Migrate.`,
+  destHostRead: (jobId: string, named: string, why: string) => `Migration ${jobId} is done, and the bot names ${named} as the database the copy went to, but the manager can't tell whether that is another bot's managed database (${why}). The bot stays in Maintenance and its Data Backend is unchanged; press Migrate to check it again.`,
   destUrlRead: (jobId: string, named: string) => `Migration ${jobId} is done, and the bot names ${named} as the database the copy went to, but the env store for this bot cannot be read, so the manager can't tell which database the Database URL names. The bot stays in Maintenance and its Data Backend is unchanged. Set the Database URL to ${named}, then press Migrate.`,
   destUrl: (jobId: string, named: string, url: string) => `Migration ${jobId} is done, and the bot names ${named} as the database the copy went to, but the Database URL names ${url}. The bot stays in Maintenance and its Data Backend is unchanged. Set the Database URL to ${named}, then press Migrate.`,
   envStore: (jobId: string, dest: string, err: string) => `Migration ${jobId} moved the data to ${dest}, but the new Data Backend could not be stored (${err}). The bot stays in Maintenance; press Migrate to store it again.`,
@@ -491,6 +493,7 @@ const T = {
   sharersStay: (names: string, n: number) => n === 1 ? ` ${names} uses the old database and stays stopped: its data is renamed aside, so that bot cannot load it.` : ` ${names} use the old database and stay stopped: its data is renamed aside, so they cannot load it.`,
   sharersRun: (names: string, n: number) => n === 1 ? ` ${names} uses the old database and runs: its data is renamed aside, so that bot cannot load it, and that bot's writes to it fail.` : ` ${names} use the old database and run: its data is renamed aside, so they cannot load it, and their writes to it fail.`,
   sharersUnsure: (names: string, n: number) => n === 1 ? ` ${names} uses the old database, and docker did not say whether it runs: its data is renamed aside, so that bot cannot load it.` : ` ${names} use the old database, and docker did not say whether they run: its data is renamed aside, so they cannot load it.`,
+  sharersUnlisted: (names: string, n: number, why: string) => n === 1 ? ` ${names} uses the old database, and the manager can't tell whether it runs (${why}): its data is renamed aside, so that bot cannot load it.` : ` ${names} use the old database, and the manager can't tell whether they run (${why}): its data is renamed aside, so they cannot load it.`,
   doneOpen: " The bot started this copy itself, and the database stayed open to other connections while it copied; the manager can't confirm that no other bot or program wrote to the database during the copy.",
   doneUnsure: " The bot started this copy itself, and the manager's step that stops the other bots on the database and closes it to other connections had begun on this migration without finishing; the manager can't confirm whether the database was closed during the copy, or that no other bot or program wrote to it.",
   wRunning: (refusal: string) => ` The bot stays in Maintenance: ${refusal.replace(/\.$/, '')}. Choose Running in State.`,
@@ -565,6 +568,7 @@ function readEnv(inst: InstanceConfig): EnvRead {
 }
 
 const R8 = "The env store for this instance cannot be read, so the manager can't tell which database the bot uses; nothing was changed";
+const UNLISTED = () => `${containerManager.unlistedReason()}; nothing was changed`;
 const R11 = 'Docker did not say whether the bot is running, so nothing was changed; retry in a moment';
 const STATE_NAME = { running: 'Running', maintenance: 'Maintenance', off: 'Off' } as const;
 
@@ -585,9 +589,9 @@ function admitSync(botId: string, toRaw: unknown, held: boolean): Admission | { 
   const hold = containerManager.databaseHoldRefusal(botId, 'Migrate');
   if (hold) return refuse(409, hold.error);
   const deleting = containerManager.deleteLaneRefusal(botId, 'Migrate');
-  if (deleting) return refuse(409, deleting.error);
   const holds = containerManager.migrationHolds(botId);
-  if (!holds) return refuse(503, `${containerManager.unlistedReason()}; nothing was changed`);
+  if (!holds) return refuse(503, UNLISTED());
+  if (deleting) return refuse(409, deleting.error);
   const holder = holds[0];
   if (holder) return refuse(409, T.heldMigrate(holder.other.displayName, X(holder.rec.to)));
   const open = inst.migrate ?? null;
@@ -600,7 +604,9 @@ function admitSync(botId: string, toRaw: unknown, held: boolean): Admission | { 
   const url = (read.env[read.urlKey] || '').trim();
   const plan = destinationPlan(inst, url, to, caps.companionDb.database, read.env);
   if (!plan.ok) return refuse(409, plan.refusal === 'form' ? T.urlForm(plan.form) : plan.refusal === 'list' ? T.list : plan.refusal === 'join' ? T.join : T.badUrl);
-  const host = url ? containerManager.databaseHostOf(url) : null;
+  const bots = containerManager.listedBots();
+  if (!bots) return refuse(503, UNLISTED());
+  const host = url ? containerManager.databaseHostOf(url, bots) : null;
   if (host && host.id !== botId) return refuse(409, T.ownerHosted(host.displayName));
   const kind = maintenance.maintenanceKind(inst, read.env);
   const sourceManaged = from === 'postgres' && kind === 'database';
@@ -673,7 +679,9 @@ export function runMigration(botId: string, toRaw: unknown, mode: 'press' | 'res
   const admit = () => { if (!admitted) { admitted = true; cutWork.begun(CUT_MIGRATIONS, botId); answer({ accepted: true }); } };
   const lane = containerManager.withExternalBotOp(botId, OP, async () => {
     if (mode === 'resume') {
-      const inst = containerManager.getBot(botId);
+      const bots = containerManager.listedBots();
+      if (!bots) throw new Error(containerManager.unlistedReason());
+      const inst = bots.find(b => b.id === botId);
       const rec = inst?.migrate;
       if (!inst || !rec || rec.phase === 'waiting' || containerManager.isShuttingDown()) { answer(refuse(409, 'No migration to resume')); return; }
       console.log(`[Migrate] ${inst.displayName}: the manager restarted during the migration to ${rec.to} (${rec.phase}); going on`);
@@ -716,11 +724,9 @@ export function runMigration(botId: string, toRaw: unknown, mode: 'press' | 'res
     if (switchTickOn(botId)) { answer(refuse(409, T.tick)); return; }
     if (live.adopt && to === 'file' && g.from === 'postgres') {
       const url = (g.env[g.urlKey] || '').trim();
-      try {
-        rec.sharers = url ? fleetBackup.databaseSharers(g.inst, url).filter(b => b.id !== botId && !b.migrate && !replicationOn(b)).map(b => b.id) : [];
-      } catch {
-        rec.sharers = [];
-      }
+      const sharing = url ? fleetBackup.databaseSharers(g.inst, url) : [];
+      if (!sharing) { answer(refuse(503, UNLISTED())); return; }
+      rec.sharers = sharing.filter(b => b.id !== botId && !b.migrate && !replicationOn(b)).map(b => b.id);
     }
     try {
       containerManager.updateInstanceMigrate(botId, rec);
@@ -733,6 +739,8 @@ export function runMigration(botId: string, toRaw: unknown, mode: 'press' | 'res
     await new Lane(containerManager.getBot(botId) ?? f.inst, rec).drive(live.adopt);
   }).catch(err => {
     if (!admitted) {
+      // A resume that ends here met a list of bots it could not read: no press comes for it, so the tick takes it up.
+      if (mode === 'resume') cutWork.waitForList(CUT_MIGRATIONS);
       const op = containerManager.isBotBusy(botId);
       answer(op && op !== OP ? refuse(409, `Operation '${op}' already in progress`) : refuse(500, `The migration stopped on an unexpected error: ${errText(err)}`));
     } else {
@@ -764,7 +772,7 @@ const CUT_MIGRATIONS: cutWork.CutWork = {
   takeUp: async inst => { await runMigration(inst.id, inst.migrate!.to, 'resume'); },
 };
 
-/** Starts every cut lane once after the maintenance reconciler; a parked record waits for the operator. While the list of bots cannot be read, cutWork starts them once it reads. */
+/** Starts every cut lane once after the maintenance reconciler; a parked record waits for the operator. While the list of bots cannot be read, also when it stops reading before a lane begins, cutWork starts them once it reads. */
 export function resumeMigrations(): void {
   const bots = containerManager.listedBots();
   if (!bots) { cutWork.waitForList(CUT_MIGRATIONS); return; }
@@ -773,9 +781,9 @@ export function resumeMigrations(): void {
   }
 }
 
-/** The State screen's control: the direction, the confirm's destination and sharers, and why it is hidden or refused. */
+/** The State screen's control: the direction, the confirm's destination and sharers (unlisted: why the list of bots that names them could not be read), and why it is hidden or refused. */
 export function migrateView(inst: InstanceConfig): {
-  hidden: boolean; to: MigrateTo | null; refusal: string | null; destination: string | null; companion: boolean; sharers: string[];
+  hidden: boolean; to: MigrateTo | null; refusal: string | null; destination: string | null; companion: boolean; sharers: string[]; unlisted?: string;
   record: MigrateRecord | null; last: MigrateLast | null; fenced: boolean;
 } {
   const caps = findAppCapabilities(inst.sourceUrl);
@@ -791,14 +799,17 @@ export function migrateView(inst: InstanceConfig): {
   const url = (read.env[read.urlKey] || '').trim();
   const plan = destinationPlan(inst, url, to, caps.companionDb.database, read.env);
   let sharers: string[] = [];
+  let unlisted: string | null = null;
   if (to === 'file' && url && plan.ok) {
     try {
-      sharers = fleetBackup.databaseSharers(inst, url).filter(b => b.id !== inst.id).map(b => b.displayName);
+      const sharing = fleetBackup.databaseSharers(inst, url);
+      if (sharing) sharers = sharing.filter(b => b.id !== inst.id).map(b => b.displayName);
+      else unlisted = containerManager.unlistedReason();
     } catch { /* the confirm names none */ }
   }
   const fenced = to === 'file' && backendOf(read.env) === 'postgres' && maintenance.maintenanceKind(inst, read.env) === 'database';
   return {
-    hidden: false, to, refusal, record, last, sharers, fenced,
+    hidden: false, to, refusal, record, last, sharers, ...(unlisted ? { unlisted } : {}), fenced,
     destination: record?.destination ?? (plan.ok ? plan.destination : null), companion: record?.companion ?? (plan.ok && plan.companion),
   };
 }
@@ -932,6 +943,7 @@ class Lane {
     const no = (r: SharerRefusal): Next => (mode === 'close' ? { go: 'close', text: T.notStarted(r) } : { go: 'park', resumeAt: 'posting', text: T.notReposted(r) });
     const url = (this.env()[this.urlKey()] || '').trim();
     const search: Awaited<ReturnType<typeof fleetBackup.runningDatabaseSharers>> = url ? await fleetBackup.runningDatabaseSharers(this.fresh(), url) : { bots: [], unchecked: [] };
+    const unlisted = () => no({ clause: containerManager.unlistedReason() });
     if (search.unlisted) return no({ clause: search.unlisted });
     const unchecked = search.unchecked.filter(id => id !== this.botId);
     if (unchecked.length > 0) return no({ clause: T.cUnchecked(this.names(unchecked), unchecked.length) });
@@ -939,14 +951,18 @@ class Lane {
     const ids = Array.from(new Set([...this.rec.sharers, ...found.map(b => b.id)]));
     if (ids.length > 0) {
       for (const id of ids) {
-        const s = containerManager.getBot(id);
+        const bots = containerManager.listedBots();
+        if (!bots) return unlisted();
+        const s = bots.find(b => b.id === id);
         const t = s ? this.sharerHeld(s) : null;
         if (t) return t.unlisted ? no(t) : this.released(id, mode, no(t));
       }
       if (ids.join() !== this.rec.sharers.join() && !this.save({ sharers: ids })) return this.stop();
       this.progress(T.pSharers(this.names(ids)));
       for (const id of ids) {
-        const s = containerManager.getBot(id);
+        const bots = containerManager.listedBots();
+        if (!bots) return unlisted();
+        const s = bots.find(b => b.id === id);
         if (!s) continue;
         const op = containerManager.isBotBusy(id);
         if (op) return no({ clause: T.cSharerBusy(s.displayName, op) });
@@ -966,6 +982,7 @@ class Lane {
           }
           if (!stopped.success && stopped.error !== 'Bot is not running') return no({ clause: T.cSharer(s.displayName, stopped.error || 'no reason given') });
           const after = await containerManager.liveContainerNames(id);
+          if (!containerManager.listedBots()) return unlisted();
           if (after === null) return no({ clause: T.cSharer(s.displayName, 'docker did not say whether it runs') });
           if (after.length > 0) return no({ clause: T.cSharerStill(s.displayName), retry: T.retryStill });
         }
@@ -1209,17 +1226,23 @@ class Lane {
     return app === false ? T.restartStopped : app === null ? T.restartUnknown : '';
   }
 
-  /** G14: the bots in sharers by the containers Stop's gate counts at the close: none, some, or unanswered. */
+  /** G14: the bots in sharers by the containers Stop's gate counts at the close: none, some, or unanswered; and those not looked up, since the list of bots could not be read. */
   private async sharersText(ids: string[]): Promise<string> {
     const stay: string[] = [];
     const run: string[] = [];
     const unsure: string[] = [];
+    const unread: string[] = [];
+    let why = '';
     for (const id of ids) {
-      if (!containerManager.getBot(id)) continue;
-      const live = await containerManager.liveContainerNames(id);
-      (live === null ? unsure : live.length > 0 ? run : stay).push(id);
+      const bots = containerManager.listedBots();
+      if (bots && !bots.some(b => b.id === id)) continue;
+      const live = bots ? await containerManager.liveContainerNames(id) : null;
+      if (live === null && !(bots && containerManager.listedBots())) {
+        why ||= containerManager.unlistedReason();
+        unread.push(id);
+      } else (live === null ? unsure : live.length > 0 ? run : stay).push(id);
     }
-    return `${stay.length ? T.sharersStay(this.names(stay), stay.length) : ''}${run.length ? T.sharersRun(this.names(run), run.length) : ''}${unsure.length ? T.sharersUnsure(this.names(unsure), unsure.length) : ''}`;
+    return `${stay.length ? T.sharersStay(this.names(stay), stay.length) : ''}${run.length ? T.sharersRun(this.names(run), run.length) : ''}${unsure.length ? T.sharersUnsure(this.names(unsure), unsure.length) : ''}${unread.length ? T.sharersUnlisted(this.names(unread), unread.length, why) : ''}`;
   }
 
   private addJob(jobId: string): Partial<MigrateRecord> {
@@ -1442,7 +1465,9 @@ class Lane {
     let host: InstanceConfig | null = null;
     if (this.rec.to === 'postgres') {
       const named = job ? identityOf(job.destination as Destination) : null;
-      host = named ? containerManager.databaseHostOf(DISPLAY(named)) : null;
+      const bots = containerManager.listedBots();
+      if (named && !bots) return { go: 'park', resumeAt: 'following', text: T.destHostRead(job?.jobId ?? this.rec.jobId, DISPLAY(named), containerManager.unlistedReason()) };
+      host = named && bots ? containerManager.databaseHostOf(DISPLAY(named), bots) : null;
       if (host && host.id !== this.botId) return { go: 'close', text: T.destHosted(job?.jobId ?? this.rec.jobId, DISPLAY(named), host.displayName) };
       if (host && host.id === this.botId && !this.rec.companion) {
         const own = this.fresh().fleetDb!;
@@ -1605,7 +1630,9 @@ class Lane {
     }
     let warnings = '';
     for (const id of this.rec.sharersStopped) {
-      const s = containerManager.getBot(id);
+      const bots = containerManager.listedBots();
+      if (!bots) { warnings += T.wSharerUnlisted(this.names([id]), containerManager.unlistedReason()); continue; }
+      const s = bots.find(b => b.id === id);
       if (!s || s.maintenance?.state === 'off') continue;
       const op = containerManager.isBotBusy(id);
       if (op) { warnings += T.wSharerBusy(s.displayName, op); continue; }
@@ -1680,12 +1707,14 @@ class Lane {
     if (unchecked.length > 0) return { go: 'park', resumeAt: phase, text: T.searchWait(this.rec.jobId, T.cUnchecked(this.names(unchecked), unchecked.length)) };
     const found = search.bots.filter(b => b.id !== this.botId);
     const ids = Array.from(new Set([...this.rec.sharers, ...found.map(b => b.id)]));
+    const bots = containerManager.listedBots();
+    if (!bots) return { go: 'park', resumeAt: phase, text: T.searchWait(this.rec.jobId, containerManager.unlistedReason()) };
     const sharers = ids.filter(id => {
-      const s = containerManager.getBot(id);
+      const s = bots.find(b => b.id === id);
       return !s || (!s.migrate && !replicationOn(s));
     });
     if (sharers.join() !== this.rec.sharers.join() && !this.save({ sharers })) return this.stop();
-    const known = ids.flatMap(id => containerManager.getBot(id) ?? []);
+    const known = ids.flatMap(id => bots.find(b => b.id === id) ?? []);
     return { ids: known.map(s => s.id), repl: known.filter(replicationOn).map(s => s.id) };
   }
 

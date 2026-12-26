@@ -2,6 +2,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { vi } from 'vitest';
+import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 
 const file = () => path.join(process.env.DATA_DIR as string, 'instances.json');
@@ -37,6 +38,17 @@ export function breakAtLookup(when: () => boolean): void {
     if (!done && when()) { done = true; breakRegistry(); }
     return real(id);
   });
+}
+
+/** Counts the reads of instances.json from here on; `fails` takes the ones that find the file unreadable. */
+export function countReads(fails: (n: number) => boolean = () => false): { n: number } {
+  const real = storeFile.storeFileState;
+  const count = { n: 0 };
+  vi.spyOn(storeFile, 'storeFileState').mockImplementation(f => {
+    if (path.basename(f) !== 'instances.json' || !fails(++count.n)) return real(f);
+    return { kind: 'broken', error: 'instances.json did not read' };
+  });
+  return count;
 }
 
 /** `fn` run for real, and instances.json broken right after it: for a mock of the call the file stops reading at. */

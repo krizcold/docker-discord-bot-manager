@@ -47,6 +47,14 @@ describe('migrateView: the State screen control (L5 h)', () => {
     expect(v.companion).toBe(false);
     expect(v.fenced).toBe(false);
   });
+  it('NM183 the list of bots does not read: no sharer is named, and the view says why', () => {
+    seedBot({ postgres: true });
+    seedSharer('s2');
+    expect(view()).toMatchObject({ to: 'file', sharers: ['S2'] });
+    expect(view()).not.toHaveProperty('unlisted');
+    m.unlisted = 'The list cannot be read.';
+    expect(view()).toMatchObject({ to: 'file', sharers: [], unlisted: 'The list cannot be read' });
+  });
   it('VH5 a bot Running: the Running refusal', () => {
     seedBot({ inst: { maintenance: { ...SETTLED, state: 'running', savedByBot: null } } });
     expect(view().refusal).toBe(RUNNING);

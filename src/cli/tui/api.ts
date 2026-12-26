@@ -1812,6 +1812,7 @@ export interface MigrateView {
   destination?: string | null;
   companion?: boolean;
   sharers?: string[];
+  unlisted?: string;
   record?: MigrateRecordView | null;
   last?: MigrateLastView | null;
   fenced?: boolean;
@@ -2000,7 +2001,7 @@ export async function decommissionDb(client: Client, botId: string): Promise<Out
   return { ok: true, value: r.value as { success?: boolean; error?: string; dumpFile?: string; noDatabase?: boolean; warning?: string; envNote?: string } };
 }
 
-export type DbImagePreview = { success?: boolean; error?: string; container?: string; from?: { image: string; version: string | null }; to?: { image: string; version: string | null }; same?: boolean; bots?: string[]; copiesFirst?: boolean };
+export type DbImagePreview = { success?: boolean; error?: string; container?: string; from?: { image: string; version: string | null }; to?: { image: string; version: string | null }; same?: boolean; bots?: string[]; unlisted?: string; copiesFirst?: boolean };
 export type DbImageAnswer = { success?: boolean; error?: string; message?: string; restarted?: boolean };
 
 /** POST /api/bots/:id/database/image without confirm (dbImage.ts previewDatabaseImage): pulls the tag, restarts nothing. */

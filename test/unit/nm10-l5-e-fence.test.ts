@@ -292,7 +292,7 @@ describe("fenceStartWarning and the migration's own lines", () => {
 
 describe('databaseSharers', () => {
   const other = (id: string, url: string, extra: Record<string, unknown> = {}) => { h.urls[id] = { DATABASE_URL: url }; return base(id, extra); };
-  const ids = (url = '') => databaseSharers(a(), url).map(b => b.id);
+  const ids = (url = '') => databaseSharers(a(), url)!.map(b => b.id);
   it("a bot naming the managed container in capitals' lower-case form shares it, and a blank url does not throw", () => {
     writeRegistry([base('a', { fleetDb: { ...fleetDb, containerName: 'Bot-A-Postgres' } }), other('b', 'postgresql://u:p@bot-a-postgres:5432/app')]);
     expect(ids()).toEqual(['a', 'b']);

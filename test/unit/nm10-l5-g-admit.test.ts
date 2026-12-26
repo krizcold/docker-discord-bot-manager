@@ -235,12 +235,12 @@ describe('an adopted move to file lists its sharers', () => {
     expect(await press('file')).toEqual({ accepted: true });
     expect(m.migrateWrites[0].rec).toMatchObject({ adoptedJob: 'mgr-run', sharers: [] });
   });
-  it('a sharer read that throws: no sharers', async () => {
+  it('NM183 a sharer read that throws: refused, and no record holds an empty list that was not read', async () => {
     seedBot({ postgres: true });
     m.sharers = ['gone'];
     adoptRunning('file');
-    expect(await press('file')).toEqual({ accepted: true });
-    expect(m.migrateWrites[0].rec).toMatchObject({ adoptedJob: 'mgr-run', sharers: [] });
+    expect(await press('file')).toEqual({ accepted: false, status: 500, error: expect.stringMatching(/^The migration stopped on an unexpected error: /) });
+    expect(m.migrateWrites).toEqual([]);
   });
 });
 

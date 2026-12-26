@@ -57,8 +57,8 @@ export function codeScreenLines(shown: CodeShown, columns: number, rows: number)
   return codeScreen(shown, columns, rows).lines;
 }
 
-/** The code screen's lines, and whether they hold the code whole. */
-export function codeScreen(shown: CodeShown, columns: number, rows: number): { lines: string[]; whole: boolean } {
+/** The code screen's lines, whether they hold the code whole, and whether the window is too small even for the size it needs. */
+export function codeScreen(shown: CodeShown, columns: number, rows: number): { lines: string[]; whole: boolean; small?: boolean } {
   // One column short of the edge, as the frame: some terminals wrap a line that fills the last column.
   const width = Math.max(columns - 1, 20);
   const top = titleBar(shown.title, width);
@@ -72,7 +72,7 @@ export function codeScreen(shown: CodeShown, columns: number, rows: number): { l
     + `one has ${columns} columns and ${rows} rows.`;
   const answer = [top, '', ...wrap(need, width), '', 'Esc Close'];
   const fits = columns >= MIN_COLUMNS && answer.length <= rows - 1;
-  return { lines: fits ? answer : smallWindowLines(columns, rows), whole: false };
+  return fits ? { lines: answer, whole: false } : { lines: smallWindowLines(columns, rows), whole: false, small: true };
 }
 
 /** A pasted or typed code without the whitespace and side bars a copy from a terminal can carry. */

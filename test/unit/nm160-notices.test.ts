@@ -311,6 +311,37 @@ describe('NM160 the notice of each screen', () => {
     expect(v.frame()).not.toContain('old12');
   });
 
+  const codeRoutes = () => routes(running).on('GET', `${B}/fleet-replication/join-code`, joinCodeBody());
+  const openCode = async () => {
+    const v = await start(codeRoutes(), { columns: 100, rows: 40 });
+    await v.press(ENTER, 'd');
+    await v.until('J Join code');
+    return v;
+  };
+
+  it('NM178: a code that arrives while the window is too small is shown once it is larger, and Esc closes it', async () => {
+    const v = await openCode();
+    v.stdin.write('j');
+    await v.resize(21, 5);
+    await tick(200);
+    expect(small(v.frame().split('\n'))).toBe(true);
+    await v.resize(100, 40);
+    await v.until('Esc Close');
+    await v.press('\x1b');
+    await v.until('J Join code');
+  });
+
+  it('NM178: Esc does not close a code that the window is too small to show', async () => {
+    const v = await openCode();
+    await v.press('j');
+    await v.until('Esc Close');
+    await v.resize(21, 5);
+    expect(small(v.frame().split('\n'))).toBe(true);
+    await v.press('\x1b');
+    await v.resize(100, 40);
+    await v.until('Esc Close');
+  });
+
   it('NM177: Ctrl+C still ends the program while the window is too small', async () => {
     const v = await start(routes(running), { columns: 100, rows: 40 });
     await v.resize(21, 5);

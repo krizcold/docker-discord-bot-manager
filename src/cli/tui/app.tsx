@@ -307,7 +307,7 @@ export function createApp(ink: InkApi) {
         const r = paste.current.read(data);
         rawKey.current = r.key;
         const focus = session.codeFocus;
-        if (r.text && focus) {
+        if (r.text && focus && !screenHidden.current) {
           focus.add(r.text);
           session.changed();
         }
@@ -1257,6 +1257,7 @@ export function createApp(ink: InkApi) {
       const gone = [...wrap('The code is no longer shown.', innerWidth(size.columns)), '', 'Esc Close'];
       const fits = size.columns >= MIN_COLUMNS && gone.length <= size.rows - 1;
       const lines = codeView ? codeView.lines : fits ? gone : smallWindowLines(size.columns, size.rows);
+      screenHidden.current = codeView ? !!codeView.small : !fits;
       return (
         <Box flexDirection="column">
           {lines.map((line, i) => <Text key={i} wrap="truncate">{line}</Text>)}

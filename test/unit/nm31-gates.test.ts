@@ -32,6 +32,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
 import * as dbLogin from '../../src/instance/dbLogin';
+import * as dbWatch from '../../src/instance/dbWatch';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import * as fleetReplica from '../../src/instance/fleetReplica';
 import * as fleetSwitch from '../../src/instance/fleetSwitch';
@@ -52,6 +53,7 @@ import { resetRun, run } from './nm31-run';
 import { app, answerDatabase, COPY_VOLUME, dataDirOf, db, OFF_MESSAGE, offOrder, patchRegistry, resetSeed, seedCopy, seedExternal, seedMain, SMDB, stored, treeOf } from './nm31-seed';
 import { answerOrders, bot, keptAfterStart, NOW, resetBack } from './nm31-back';
 import { COPY_PEM, FIXTURE_PEM, fakeJoinRecord } from './join-fake';
+import { breakRegistry, fault, mendRegistry, reason, thenBreak } from './nm165-registry';
 import type { KeptOpRecord } from '../../src/types';
 
 const names = () => newStartNames({ sanitizedName: 'bota' }, dataDirOf('a'), NOW);
@@ -263,6 +265,131 @@ describe('nm31 gates: keptSharerRefusal', () => {
     await openWithSharer();
     expect(await maintenance.runMaintenanceOrder('b', 'maintenance', 'Back soon')).toEqual({ settled: false, text: sharerGate('a state change') });
     expect(stored('b').maintenance).toBeUndefined();
+  });
+});
+
+describe('NM176 the list of bots stops reading between the door of an operation and a check of the open records', () => {
+  const unread = () => ({ success: false, error: reason() });
+  afterEach(() => mendRegistry());
+
+  it('keptOpRefusal: every key is refused for the file, and a bot missing from a list that reads is not', async () => {
+    await openNewStart();
+    breakRegistry();
+    for (const key of ['start', 'build', 'order', 'setup', 'db', 'files', 'guard'] as const) expect(containerManager.keptOpRefusal('a', key)).toEqual(unread());
+    mendRegistry();
+    expect(containerManager.keptOpRefusal('a', 'db')).toEqual({ success: false, error: gate('a change of its database setup') });
+    expect(containerManager.keptOpRefusal('gone', 'db')).toBeNull();
+  });
+
+  it('keptOpRefusal: the maintenance check of a running operation does not pass a bot whose record it could not read', async () => {
+    await openNewStart();
+    const before = regText();
+    const real = containerManager.getBot;
+    const proof = await containerManager.withExternalBotOp('a', 'restore', async () => {
+      vi.spyOn(containerManager, 'getBot').mockImplementation(thenBreak(real));
+      return maintenance.requireMaintenance('a', 'database');
+    });
+    expect(proof).toEqual({ ok: false, error: reason() });
+    mendRegistry();
+    expect(regText()).toBe(before);
+  });
+
+  it('keptSharerText: names the file, and the refusal claims nothing about what was changed', async () => {
+    await openWithSharer();
+    breakRegistry();
+    expect(containerManager.keptSharerText('b', 'Start')).toBe(reason());
+    expect(containerManager.keptSharerRefusal('b', 'Start')).toEqual(unread());
+    mendRegistry();
+    expect(containerManager.keptSharerText('gone', 'Start')).toBeNull();
+  });
+
+  it('keptSharerText: a state order on the sharer is refused and records no intent', async () => {
+    await openWithSharer();
+    const real = containerManager.heldOrderRefusal;
+    vi.spyOn(containerManager, 'heldOrderRefusal').mockImplementation(thenBreak(real));
+    const r = await maintenance.runMaintenanceOrder('b', 'maintenance', 'Back soon');
+    expect(r).toEqual({ settled: false, text: reason() });
+    mendRegistry();
+    expect(stored('b').maintenance).toBeUndefined();
+  });
+
+  it('migrationHolds: null while the list does not read, and its two refusals name the file', async () => {
+    await seedMain();
+    breakRegistry();
+    expect(containerManager.migrationHolds('a')).toBeNull();
+    expect(containerManager.migrationHoldRefusal('a')).toEqual(unread());
+    expect(containerManager.heldOrderRefusal('a')).toEqual(unread());
+    mendRegistry();
+    expect(containerManager.migrationHolds('a')).toEqual([]);
+    expect(containerManager.migrationHolds('gone')).toEqual([]);
+    expect(containerManager.migrationHoldRefusal('a')).toBeNull();
+    expect(containerManager.heldOrderRefusal('a')).toBeNull();
+  });
+
+  it('migrationHolds: a switch lane is refused and its body never runs', async () => {
+    await seedMain();
+    const real = containerManager.keptOpRefusal;
+    vi.spyOn(containerManager, 'keptOpRefusal').mockImplementation(thenBreak(real));
+    const body = vi.fn(async () => ({ success: true, text: 'ran' }));
+    expect(await fleetSwitch.runLane('a', 'keep', body)).toEqual({ success: false, text: reason(), status: 409 });
+    expect(body).not.toHaveBeenCalled();
+  });
+
+  it('migrationHolds: the switch check leaves the bot to its next pass', async () => {
+    await seedMain();
+    const retry = vi.spyOn(fleetJoin, 'retryAddresses').mockResolvedValue(undefined as never);
+    const real = containerManager.isBotBusy;
+    vi.spyOn(containerManager, 'isBotBusy').mockImplementation(thenBreak(real));
+    await fleetSwitch.switchTick();
+    expect(() => fault()).not.toThrow();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('a restore of a dump is refused for the file, with nothing stopped', async () => {
+    await seedMain();
+    fs.mkdirSync(backupDir('a'), { recursive: true });
+    fs.writeFileSync(path.join(backupDir('a'), 'daily-x.dump'), 'x');
+    const real = envManager.getEnvVarsWithStatus;
+    vi.spyOn(envManager, 'getEnvVarsWithStatus').mockImplementation(thenBreak(real));
+    const r = await fleetBackup.restoreFleetBackup('a', 'daily-x.dump');
+    expect(r).toMatchObject({ success: false, error: `${reason()} (nothing was changed)` });
+    expect(r.steps.stopped).toEqual([]);
+  });
+
+  it('the remedy of a fence says that the manager cannot tell whether another bot holds the database', async () => {
+    await seedMain();
+    const inst = bot();
+    breakRegistry();
+    expect(fleetBackup.restoreRetryRemedy(inst)).toBe("repair or replace instances.json (the manager can't tell whether another bot's operation holds this database until it reads), then run a restore again with the bot in Maintenance or Off to retry the lift");
+  });
+
+  it('the watch of a stopped database starts nothing and keeps what it knows, and starts it once the list reads', async () => {
+    await seedMain('a', { off: false });
+    vi.spyOn(dbLogin, 'sidecarState').mockResolvedValue('stopped');
+    vi.spyOn(containerManager, 'appContainerRunning').mockResolvedValue(true);
+    const start = vi.spyOn(containerManager, 'startFleetDbSidecar').mockResolvedValue({ success: false, error: 'no space' });
+    run.volumes[stored().fleetDb.volume] = 'exists';
+    const watch = () => dbWatch.watchDatabase('a', () => true);
+    await watch();
+    expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: null, error: null });
+    vi.spyOn(Date, 'now').mockReturnValue(NOW + dbWatch.watchTiming.downMs);
+    const real = containerManager.getBot;
+    const spy = vi.spyOn(containerManager, 'getBot').mockImplementation(thenBreak(real));
+    await watch();
+    expect(start).not.toHaveBeenCalled();
+    expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: null, error: null });
+    mendRegistry();
+    let reads = 0;
+    spy.mockImplementation(thenBreak(real, () => ++reads === 2));
+    await watch();
+    expect(reads).toBe(2);
+    expect(start).not.toHaveBeenCalled();
+    expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: null, error: null });
+    mendRegistry();
+    spy.mockImplementation(real);
+    await watch();
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(dbWatch.databaseDown('a')).toEqual({ since: NOW, triedAt: NOW + dbWatch.watchTiming.downMs, error: 'no space' });
   });
 });
 

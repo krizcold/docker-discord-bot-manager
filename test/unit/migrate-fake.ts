@@ -315,7 +315,9 @@ export function cmMock(): Record<string, unknown> {
     getAllBots: () => (m.unlisted ? [] : Object.keys(m.bots).map(bot)),
     listedBots: () => (m.unlisted ? null : Object.keys(m.bots).map(bot)),
     isBotBusy: (id: string) => m.lock[id] ?? null,
+    unlistedReason: () => m.unlisted?.replace(/\.$/, '') ?? 'the list of bots could not be read',
     migrationHolds: (id: string) => {
+      if (m.unlisted) return null;
       const out: any[] = [];
       for (const other of Object.values(m.bots)) {
         const rec = other.migrate;

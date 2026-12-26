@@ -586,7 +586,9 @@ function admitSync(botId: string, toRaw: unknown, held: boolean): Admission | { 
   if (hold) return refuse(409, hold.error);
   const deleting = containerManager.deleteLaneRefusal(botId, 'Migrate');
   if (deleting) return refuse(409, deleting.error);
-  const holder = containerManager.migrationHolds(botId)[0];
+  const holds = containerManager.migrationHolds(botId);
+  if (!holds) return refuse(503, `${containerManager.unlistedReason()}; nothing was changed`);
+  const holder = holds[0];
   if (holder) return refuse(409, T.heldMigrate(holder.other.displayName, X(holder.rec.to)));
   const open = inst.migrate ?? null;
   if (open && open.to !== to) return refuse(409, T.otherTo(X(open.to)));
@@ -803,7 +805,8 @@ export function migrateView(inst: InstanceConfig): {
 
 // ─── The lane ───
 
-type SharerRefusal = { clause: string; retry?: string };
+/** `unlisted`: the list of bots could not be read, so whether the sharer is held is not known. */
+type SharerRefusal = { clause: string; retry?: string; unlisted?: true };
 
 /** sessionJobs: the jobs this episode's session refusals named; counted: the job the last POST added to `started`. */
 type Carry = { windowEnd: number; sessionEnd: number; sessionJobs: string[]; counted?: string };
@@ -904,11 +907,13 @@ class Lane {
     return null;
   }
 
-  /** D71 and B34: why M5 may not stop this sharer (its own open record, replication on its own database, or another record that lists it); null when none. */
+  /** D71 and B34: why M5 may not stop this sharer (its own open record, replication on its own database, or another record that lists it), or that the list of bots could not be read; null when none. */
   private sharerHeld(s: InstanceConfig): SharerRefusal | null {
     if (s.migrate) return { clause: T.cSharerOpen(s.displayName, X(s.migrate.to)), retry: T.retryOpen(s.displayName) };
     if (s.fleetDb?.replication) return { clause: T.cSharerRepl(s.displayName), retry: T.retryRepl(s.displayName) };
-    const held = containerManager.migrationHolds(s.id).find(h => h.other.id !== this.botId);
+    const holds = containerManager.migrationHolds(s.id);
+    if (!holds) return { clause: containerManager.unlistedReason(), unlisted: true };
+    const held = holds.find(h => h.other.id !== this.botId);
     return held ? { clause: T.cSharerShared(s.displayName, held.other.displayName, X(held.rec.to)), retry: T.retryShared } : null;
   }
 
@@ -936,7 +941,7 @@ class Lane {
       for (const id of ids) {
         const s = containerManager.getBot(id);
         const t = s ? this.sharerHeld(s) : null;
-        if (t) return this.released(id, mode, no(t));
+        if (t) return t.unlisted ? no(t) : this.released(id, mode, no(t));
       }
       if (ids.join() !== this.rec.sharers.join() && !this.save({ sharers: ids })) return this.stop();
       this.progress(T.pSharers(this.names(ids)));
@@ -951,7 +956,7 @@ class Lane {
           const nowOp = containerManager.isBotBusy(id);
           if (nowOp) return no({ clause: T.cSharerBusy(s.displayName, nowOp) });
           const held = this.sharerHeld(containerManager.getBot(id) ?? s);
-          if (held) return this.released(id, mode, no(held));
+          if (held) return held.unlisted ? no(held) : this.released(id, mode, no(held));
           if (!this.rec.sharersStopped.includes(id) && !this.save({ sharersStopped: [...this.rec.sharersStopped, id] })) return this.stop();
           let stopped: { success: boolean; error?: string };
           try {

@@ -2263,9 +2263,11 @@ function restoreAdmissionBlock(instance: InstanceConfig, lane = false): { refusa
   if (instance.migrate) return { refusal: 'A data migration of this bot is open; finish it before restoring a dump', step: 'finish the migration with Migrate' };
   const kept = containerManager.keptOpOpen(instance);
   if (kept) return { refusal: containerManager.keptGateText(kept, 'db'), step: `finish ${containerManager.keptOpName(kept.op)} on the Database screen` };
-  const keptHold = containerManager.keptSharerText(instance.id, 'a restore of a dump');
+  const bots = containerManager.listedBots();
+  if (!bots) return { refusal: containerManager.unlistedReason(), step: "repair or replace instances.json (the manager can't tell whether another bot's operation holds this database until it reads)" };
+  const keptHold = containerManager.keptSharerText(instance.id, 'a restore of a dump', bots);
   if (keptHold) return { refusal: keptHold, step: "finish the other bot's operation on its Database screen" };
-  const held = containerManager.migrationHolds(instance.id)[0];
+  const held = containerManager.migrationHolds(instance.id, bots)?.[0];
   if (held) {
     const other = held.other.displayName;
     const refusal = `${other}'s data migration to ${containerManager.migrateTo(held.rec)} is open on the database this bot's Database URL names; finish it with Migrate on ${other} before restoring a dump`;

@@ -9,6 +9,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => (await import('./migrate-
 vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate-fake')).fleetReplicaMock(await o()));
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
+import * as containerManager from '../../src/docker/containerManager';
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { APP_CAPABILITIES } from '../../src/config/appCapabilities';
 import { fastTiming, getJob, http, m, noAnswer, refusal, resetMigrate, seedBot, COMPANION_URL, EXTERNAL_URL, FLEET_DB, MG_FLEET_REPL_ON, MG_URL_FORM_A, URL_FORM_CLAUSE } from './migrate-fake';
@@ -243,6 +244,14 @@ describe('A: a bot another open record holds (round 2)', () => {
     seedBot({ postgres: true });
     holder();
     expect(await press('file')).toEqual({ accepted: false, status: 409, error: HELD });
+    nothingChanged();
+  });
+  it('NM176 the list of bots stops reading before the holds are read: refused for the file, nothing written', async () => {
+    seedBot({ postgres: true });
+    holder();
+    const spy = vi.spyOn(containerManager, 'deleteLaneRefusal').mockImplementation(() => { m.unlisted = 'The list cannot be read.'; return null; });
+    expect(await press('file')).toEqual({ accepted: false, status: 503, error: 'The list cannot be read; nothing was changed' });
+    spy.mockRestore();
     nothingChanged();
   });
   it("A36 b1's own parked record does not take the press past the hold", async () => {

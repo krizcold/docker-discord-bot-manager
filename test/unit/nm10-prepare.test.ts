@@ -9,6 +9,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => (await import('./migrate-
 vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate-fake')).fleetReplicaMock(await o()));
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
+import * as containerManager from '../../src/docker/containerManager';
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { fastTiming, getJob, m, noAnswer, refusal, resetMigrate, seedBot, seedSharer, COMPANION_URL, EXTERNAL_URL, FLEET_DB, MG_DB_START, MG_FENCE_F, MG_P_FENCE, MG_SHARER_STILL, MG_SEARCH_CLOSE } from './migrate-fake';
 
@@ -192,6 +193,18 @@ describe('B: sharers (M5)', () => {
     s9With({ sharers: ['s1'], sharersStopped: ['s1'] });
     await press('file');
     closedBefore(/^The migration did not start: S1 uses the same database, and S9's open migration to JSON files already holds it, so it was not stopped\. Nothing was copied, and the bot stays in Maintenance; press Migrate again once that migration ends\.$/, 'postgres');
+    expect(m.events).not.toContain('stop-sharer:s1');
+  });
+  it.each([['at the first look', 1], ['at the look right before its stop', 2]])('NM176 the list of bots does not read %s: F with that reason, the sharer not stopped', async (_n, at) => {
+    seedBot({ postgres: true });
+    seedSharer('s1');
+    const real = containerManager.migrationHolds;
+    let looks = 0;
+    const spy = vi.spyOn(containerManager, 'migrationHolds').mockImplementation(id => (id === 's1' && ++looks === at ? null : real(id)));
+    await press('file');
+    spy.mockRestore();
+    expect(looks).toBe(at);
+    closedBefore(/^The migration did not start: the list of bots could not be read\. Nothing was copied, and the bot stays in Maintenance\.$/, 'postgres');
     expect(m.events).not.toContain('stop-sharer:s1');
   });
 });

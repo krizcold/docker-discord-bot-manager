@@ -20,15 +20,17 @@ export function databaseDown(botId: string): DatabaseDown | null {
   return down.get(botId) ?? null;
 }
 
-/** Whether the bot's records say it should run on its managed database now, with no lane, move or order that holds it. */
-function shouldRun(inst: InstanceConfig, scoped: boolean): boolean {
+/** Whether the bot's records say it should run on its managed database now, with no lane, move or order that holds it; null when the list of bots, which names what other bots hold, cannot be read. */
+function shouldRun(inst: InstanceConfig, scoped: boolean): boolean | null {
   const db = inst.fleetDb;
   const state = maintenance.maintenanceOf(inst);
   if (!db || !scoped || state.state !== 'running' || !state.settled) return false;
   if (db.retiringAt || db.handover || db.receive || db.replacedBy || db.mainConflict || db.pushBroken) return false;
   if (inst.lane || inst.laneStoppedAt !== undefined || inst.migrate || inst.keptOp || inst.fleetRestoreError || containerManager.isShuttingDown()) return false;
-  return !containerManager.databaseHoldRefusal(inst.id, 'a start of its database') && containerManager.migrationHolds(inst.id).length === 0
-    && !containerManager.keptSharerText(inst.id, 'a start of its database');
+  const bots = containerManager.listedBots();
+  if (!bots) return null;
+  return !containerManager.databaseHoldRefusal(inst.id, 'a start of its database') && containerManager.migrationHolds(inst.id, bots)?.length === 0
+    && !containerManager.keptSharerText(inst.id, 'a start of its database', bots);
 }
 
 async function start(botId: string, scoped: (inst: InstanceConfig) => boolean): Promise<{ error: string | null } | null> {
@@ -58,7 +60,9 @@ async function start(botId: string, scoped: (inst: InstanceConfig) => boolean): 
 /** One check of a bot's database; reads docker only for a bot whose records say the database should run. */
 export async function watchDatabase(botId: string, scoped: (inst: InstanceConfig) => boolean): Promise<void> {
   const inst = containerManager.getBot(botId);
-  if (!inst?.fleetDb || !shouldRun(inst, scoped(inst))) { down.delete(botId); return; }
+  const should = inst?.fleetDb ? shouldRun(inst, scoped(inst)) : false;
+  if (should === null) return;
+  if (!inst?.fleetDb || !should) { down.delete(botId); return; }
   if (containerManager.isBotBusy(botId) || isFleetBackupBusy(botId)) { down.delete(botId); return; }
   const state = await dbLogin.sidecarState(inst.fleetDb.containerName);
   if (state === null) return;

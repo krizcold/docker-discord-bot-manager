@@ -3404,7 +3404,7 @@ export function setReceiveStep(fn: ((inst: InstanceConfig, now: number) => Promi
 }
 
 async function tickBot(listed: InstanceConfig, now: number): Promise<void> {
-  if (containerManager.isBotBusy(listed.id) || containerManager.getBot(listed.id)?.migrate || containerManager.migrationHolds(listed.id).length > 0) return;
+  if (containerManager.isBotBusy(listed.id) || containerManager.getBot(listed.id)?.migrate || (containerManager.migrationHolds(listed.id)?.length ?? 1) > 0) return;
   await fleetJoin.retryAddresses(listed.id);
   const inst = containerManager.getBot(listed.id);
   const db = inst?.fleetDb;

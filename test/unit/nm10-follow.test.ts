@@ -10,6 +10,7 @@ vi.mock('../../src/instance/fleetReplica', async (o) => (await import('./migrate
 vi.mock('../../src/instance/fleetSwitch', async () => (await import('./migrate-fake')).fleetSwitchMock());
 
 import { TEST_WAIT_MS } from './wait';
+import * as containerManager from '../../src/docker/containerManager';
 import { laneDone, resumeMigrations, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { fastTiming, getJob, http, m, noAnswer, refusal, resetMigrate, seedBot, seedSharer, COMPANION_URL, UNREADABLE, FLEET_DB, MG_DONE_OPEN, MG_DONE_UNSURE, MG_FENCE_WAIT, MG_NOT_AGAIN, MG_P_FENCE, MG_P_OPEN, MG_SHARERS_RUN, MG_SHARERS_STAY, MG_SHARERS_UNSURE, MG_SEARCH_WAIT } from './migrate-fake';
 
@@ -507,6 +508,21 @@ describe('D: following the job', () => {
     expect(last().text).toContain(MG_SHARERS_STAY('S1'));
     expect(last().text).not.toContain(MG_DONE_OPEN);
     expect(last().text).not.toContain(MG_DONE_UNSURE);
+  });
+  it.each([['at the first look', 1, false], ['at the look right before its stop', 2, true]])('NM176, the list of bots does not read %s: the park keeps the sharer in the record, not stopped', async (_n, at, runs) => {
+    adoptSeed({ postgres: true });
+    m.app.s1 = runs;
+    m.bot.script = [{ stage: 'copying' }, { state: 'interrupted', stage: 'copying' }, { stage: 'copying' }, { state: 'done', stage: 'switching' }];
+    const real = containerManager.migrationHolds;
+    let looks = 0;
+    const spy = vi.spyOn(containerManager, 'migrationHolds').mockImplementation(id => (id === 's1' && ++looks === at ? null : real(id)));
+    expect(await runMigration('b1', 'file', 'press')).toEqual({ accepted: true });
+    await laneDone('b1');
+    spy.mockRestore();
+    expect(looks).toBe(at);
+    expect(rec()).toMatchObject({ phase: 'waiting', resumeAt: 'posting', sharers: ['s1'], text: MG_NOT_AGAIN('the list of bots could not be read') });
+    expect(m.events).not.toContain('stop-sharer:s1');
+    expect(m.events.some(x => x.startsWith('POST:'))).toBe(false);
   });
   it("X32, the follow's one start on a record cut inside the step renews no line; the step writes them before the POST", async () => {
     adoptSeed({ postgres: true });

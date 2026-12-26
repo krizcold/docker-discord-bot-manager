@@ -537,6 +537,14 @@ export function faultReason(otherwise: string): string {
 
 const noBotReason = () => faultReason('Bot not found');
 
+/** Why a check that reads every bot's record can't answer, as a reason inside another sentence. */
+export function unlistedReason(): string {
+  return faultReason('the list of bots could not be read');
+}
+
+/** It tells nothing of what an operation changed before: a start inside a restart reads it after the stop. */
+const unlistedRefusal = (): { success: false; error: string } => ({ success: false, error: unlistedReason() });
+
 /** The refusal of an operation whose bot was not found: 503 while instances.json cannot be read. */
 export function noBot(step = false): { status: number; error: string } {
   const fault = operationFault(step);
@@ -1248,15 +1256,18 @@ export function keptGateText(rec: KeptOpRecord, key: MigrateGateKey): string {
   return `${keptOpName(rec.op)} did not finish on this bot, so ${KEPT_GATE_WHAT[key]} is refused until it does; open the Database screen to run it again`;
 }
 
-/** T-G-<key>: the refusal an open new-start or put-back record gives; null with no record or a delete record. */
+/** T-G-<key>: the refusal an open new-start or put-back record gives, or an unreadable list of bots; null with no record or a delete record. */
 export function keptOpRefusal(botId: string, key: MigrateGateKey): { success: false; error: string } | null {
-  const rec = keptOpOpen(getBot(botId));
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  const rec = keptOpOpen(bots.find(b => b.id === botId));
   return rec ? { success: false, error: `${keptGateText(rec, key)}; nothing was changed` } : null;
 }
 
-/** T-G-SHARER without its "; nothing was changed" ending: another instance's open new-start or put-back record holds this bot. */
-export function keptSharerText(botId: string, action: string): string | null {
-  for (const other of Object.values(loadRegistry().instances)) {
+/** T-G-SHARER without its "; nothing was changed" ending: another instance's open new-start or put-back record holds this bot, or the list of bots (null) cannot be read. */
+export function keptSharerText(botId: string, action: string, bots: InstanceConfig[] | null = listedBots()): string | null {
+  if (!bots) return unlistedReason();
+  for (const other of bots) {
     const rec = keptOpOpen(other);
     if (!rec || other.id === botId || !rec.sharers.includes(botId)) continue;
     return `${other.displayName}'s ${keptOpName(rec.op)} did not finish, and this bot uses the same database, so ${action} is refused until it does`;
@@ -1266,7 +1277,9 @@ export function keptSharerText(botId: string, action: string): string | null {
 
 /** T-G-SHARER: this bot uses the database another instance's open new-start or put-back record set aside. */
 export function keptSharerRefusal(botId: string, action: string): { success: false; error: string } | null {
-  const text = keptSharerText(botId, action);
+  const bots = listedBots();
+  if (!bots) return unlistedRefusal();
+  const text = keptSharerText(botId, action, bots);
   return text ? { success: false, error: `${text}; nothing was changed` } : null;
 }
 
@@ -1568,10 +1581,11 @@ export function sharerRefusal(botId: string, opts: { closingStart?: boolean } = 
 
 export type MigrationHold = { other: InstanceConfig; rec: MigrateRecord };
 
-/** Every other instance's open record that lists this bot in `sharers`, in registry order. */
-export function migrationHolds(botId: string): MigrationHold[] {
+/** Every other instance's open record that lists this bot in `sharers`, in registry order; null when the list of bots cannot be read. */
+export function migrationHolds(botId: string, bots: InstanceConfig[] | null = listedBots()): MigrationHold[] | null {
+  if (!bots) return null;
   const out: MigrationHold[] = [];
-  for (const other of Object.values(loadRegistry().instances)) {
+  for (const other of bots) {
     const rec = other.migrate;
     if (!rec || other.id === botId) continue;
     if (rec.sharers?.includes(botId)) out.push({ other, rec });
@@ -1586,13 +1600,17 @@ export function databaseHostOf(address: string): InstanceConfig | null {
 
 /** MG-HELD-DB: this bot's database setup waits while another open record reads its database. */
 export function migrationHoldRefusal(botId: string): { success: false; error: string } | null {
-  const held = migrationHolds(botId)[0];
+  const holds = migrationHolds(botId);
+  if (!holds) return unlistedRefusal();
+  const held = holds[0];
   return held ? { success: false, error: MIGRATE_GATE.heldDb(held.other.displayName, migrateTo(held.rec)) } : null;
 }
 
 /** MG-HELD-ORDER: no state order runs on a bot another open record names in its sharers. */
 export function heldOrderRefusal(botId: string): { success: false; error: string } | null {
-  const held = migrationHolds(botId)[0];
+  const holds = migrationHolds(botId);
+  if (!holds) return unlistedRefusal();
+  const held = holds[0];
   return held ? { success: false, error: MIGRATE_GATE.heldOrder(held.other.displayName, migrateTo(held.rec)) } : null;
 }
 

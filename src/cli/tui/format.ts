@@ -1,5 +1,6 @@
 import { Bot, PortBind } from './api';
 import { utcText } from '../../instance/backupFiles';
+import { NO_WEB_PAGES } from '../../instance/devSite';
 import { sourceName, WEB_STARTING } from './dbtext';
 
 /** Data column: only what the list route says; "-" when it says nothing, and null from the route means its env store read failed. */
@@ -112,6 +113,32 @@ export function webPageText(bot: Bot): string {
   if (bot.publicUrl) return bot.publicUrl + path;
   if (bot.webOpenUrl) return bot.webOpenUrl;
   return `port ${bot.hostPort} on this machine, path ${path}`;
+}
+
+/** The dev site's address, or why it is off and what to do; null for an app that declares no such site. */
+export function devSiteText(bot: Bot): string | null {
+  const site = bot.devSite;
+  if (!site) return null;
+  if (site.place === 'casaos') return 'off: the manager serves no dev site on CasaOS.';
+  if (site.place === 'no-web-pages') return `off: ${NO_WEB_PAGES}`;
+  if (site.unread || !site.place) return `can't confirm: ${site.unread ?? 'the manager could not tell how this server runs its bots'}.`;
+  const waits = bot.status === 'running' && bot.pendingApply === true;
+  // The record follows the compose file, and a container that is still up may be older than that file.
+  const maybeOn = bot.pendingApply === true && bot.status !== 'stopped' && bot.status !== 'error';
+  const until = 'a build or a saved value waits for Apply or Restart, and until then the bot may still have the site';
+  if (site.missing.length > 0) {
+    const one = site.missing.length === 1;
+    const why = `${one ? site.missing[0] : `${site.missing.slice(0, -1).join(', ')} and ${site.missing[site.missing.length - 1]}`} ${one ? 'is' : 'are'} not set`;
+    if (waits && site.url) return `off after the next Apply or Restart: ${why}. Until then the running bot keeps the values it started with.`;
+    const turnOn = `Stop the bot, enter ${one ? 'it' : 'them'} with E Env, then press B Build.`;
+    if (maybeOn) return `can't confirm that it is off: ${until}. ${why[0].toUpperCase()}${why.slice(1)}. ${turnOn}`;
+    return `off: ${why}. ${turnOn}`;
+  }
+  if (maybeOn && !site.url) return `can't confirm that it is off: ${until}. Its address is written by a Build. Press B Build.`;
+  if (!site.url) return 'off: its address is written by a Build. Press B Build.';
+  if (site.url !== site.next) return `its address changes to ${site.next} at the next Build. Press B Build.`;
+  if (waits) return `${site.url} (a build or a saved value waits for Apply or Restart)`;
+  return bot.status === 'running' ? site.url : `${site.url} (the bot is not running)`;
 }
 
 /** Which address the bot's web UI port is published on; null when there is nothing to say. */

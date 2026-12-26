@@ -95,12 +95,16 @@ import {
   putServiceBack,
   platformNetworkNames,
   splitDockerVolume,
-  frontingGateway
+  frontingGateway,
+  deleteComposeEnv,
+  devSiteHost,
+  writeDevSite
 } from '../templates/pcsProcessing';
 import { generateStatusPageHtml } from '../templates/statusPage';
 import * as configFileManager from '../config/configFileManager';
 import * as envManager from '../env/manager';
-import { findAppCapabilities } from '../config/appCapabilities';
+import { findAppCapabilities, managerEnvKeys } from '../config/appCapabilities';
+import { devGateProof, devSiteHostName, devSiteMissing, devSitePlace, devSiteRoute, DevSiteView } from '../instance/devSite';
 import type { ModuleRepoEntry } from '../config/moduleRepos';
 import { databaseHostIn, namesDatabaseOf, readDatabaseUrl, URL_FORM, DatabaseUrlForm } from '../config/databaseUrl';
 import { writePrivateFile } from '../config/fileModes';
@@ -333,6 +337,7 @@ function saveMovingStash(registry: InstanceRegistry, instance: InstanceConfig, c
 export function recordSecrets(inst: InstanceConfig): string[] {
   const secrets = [inst.updateToken, inst.fleetDb?.replication?.password, inst.fleetDb?.password, inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code, inst.fleetLogin?.password, inst.fleetServerCert?.key];
   secrets.push(...(inst.firstRepos ?? []).map(r => r.token));
+  if (inst.updateToken) secrets.push(devGateProof(inst.updateToken));
   // A message can quote a key's lines without the rest of it.
   secrets.push(...(inst.fleetServerCert?.key ?? '').split('\n').map(l => l.trim()).filter(l => l.length >= 16 && !l.startsWith('-----')));
   const codes = [inst.fleetJoin?.code, inst.fleetDb?.formerMain?.code, inst.fleetDb?.handover?.code];
@@ -655,15 +660,14 @@ export function getBot(botId: string): InstanceConfig | null {
 export const getAllInstances = getAllBots;
 export const getInstance = getBot;
 
-// Env keys written by the bot manager itself, filtered out when restoring
-const BOT_MANAGER_ENV_KEYS = new Set(['BOT_ID', 'BOT_MANAGER_UPDATE_TOKEN', 'BOT_MANAGER_INTERNAL_URL']);
-
 /**
  * Read env vars from a docker-compose.yml. Picks the build-target service (or first).
  * Handles both array ("KEY=value") and object ({ KEY: value }) environment formats.
+ * The keys only the manager writes for the app of `sourceUrl` are left out.
  * Returns null if the file is missing or unparseable.
  */
-export function readEnvsFromComposeFile(composePath: string): Record<string, string> | null {
+export function readEnvsFromComposeFile(composePath: string, sourceUrl: string | null | undefined): Record<string, string> | null {
+  const managerKeys = managerEnvKeys(sourceUrl);
   try {
     if (!fs.existsSync(composePath)) return null;
     const raw = fs.readFileSync(composePath, 'utf-8');
@@ -686,11 +690,11 @@ export function readEnvsFromComposeFile(composePath: string): Record<string, str
         if (eq < 0) continue;
         const key = entry.slice(0, eq);
         const value = composeEnvLiteral(entry.slice(eq + 1));
-        if (key && !BOT_MANAGER_ENV_KEYS.has(key)) out[key] = value;
+        if (key && !managerKeys.has(key)) out[key] = value;
       }
     } else if (env && typeof env === 'object') {
       for (const [key, value] of Object.entries(env)) {
-        if (!BOT_MANAGER_ENV_KEYS.has(key)) out[key] = composeEnvLiteral(String(value ?? ''));
+        if (!managerKeys.has(key)) out[key] = composeEnvLiteral(String(value ?? ''));
       }
     }
 
@@ -4293,6 +4297,44 @@ export function applyDockerHostPort(composeContent: string, instance: InstanceCo
   return content;
 }
 
+/** The dev site of a build's compose: its route and its address together, or neither. A compose of an app without such a site is returned as it is. */
+function withDevSite(composeContent: string, instance: InstanceConfig, isCasaOS: boolean): string {
+  const spec = findAppCapabilities(instance.sourceUrl)?.devSite;
+  if (!spec) return composeContent;
+  const compose = YAML.parseDocument(composeContent).toJSON();
+  writeDevSite(compose, spec.urlKey, isCasaOS ? null : devSiteRoute(spec, instance, mergedEnvVars(instance)));
+  return YAML.stringify(compose, { lineWidth: 0 });
+}
+
+/** Keeps the record's dev site address the one the deployed compose holds; a record that has it already is not read again. */
+function recordDevSite(known: InstanceConfig, compose: Record<string, unknown>): void {
+  const host = devSiteHost(compose);
+  const url = host ? `https://${host}` : undefined;
+  if (known.devSiteUrl === url) return;
+  const registry = loadRegistry();
+  const instance = recordToUpdate(registry, known.id, false);
+  if (!instance || instance.devSiteUrl === url) return;
+  instance.devSiteUrl = url;
+  instance.updatedAt = new Date().toISOString();
+  saveRegistry(registry);
+}
+
+/** The dev site for the bot list: its address, or what keeps it off; undefined for an app that declares none. */
+export function devSiteView(instance: InstanceConfig, mode: DeploymentMode | null): DevSiteView | undefined {
+  const spec = findAppCapabilities(instance.sourceUrl)?.devSite;
+  if (!spec) return undefined;
+  const place = mode && devSitePlace(mode);
+  if (place !== 'served') return { place, missing: [] };
+  const next = `https://${devSiteHostName(instance.sanitizedName)}`;
+  const view: DevSiteView = { place, next, returnAddress: `${next}${spec.returnPath}`, missing: [], ...(instance.devSiteUrl ? { url: instance.devSiteUrl } : {}) };
+  const { vars, undecryptable, corrupt } = envManager.getEnvVarsWithStatus(instance.id);
+  if (corrupt) return { ...view, unread: "the bot's env store could not be read" };
+  const lost = spec.needs.filter(n => undecryptable.includes(n.key)).map(n => n.name);
+  if (lost.length > 0) return { ...view, unread: `the stored value of ${lost.join(' and ')} no longer decrypts` };
+  if (!(instance.updateToken ?? '').trim()) return { ...view, unread: 'the manager holds no readable update token of this bot, which the site needs' };
+  return { ...view, missing: devSiteMissing(spec, deployedEnv(instance, vars)) };
+}
+
 /**
  * Write a .env next to the bot's compose so `${VAR}` interpolation and `env_file:`
  * services resolve in docker mode. Mirrors writeComposeEnvFile, but under the
@@ -4764,6 +4806,17 @@ export function sharedStorageConflicts(botId: string, composeContent: string): s
   return conflicts;
 }
 
+/** The record's env under the store's sensitive values, without a dev site address someone typed: only the manager writes that one. */
+function deployedEnv(instance: InstanceConfig, storeVars: Record<string, string>): Record<string, string> {
+  const merged: Record<string, string> = { ...instance.envVars };
+  for (const [key, value] of Object.entries(storeVars)) {
+    if (envManager.isSensitive(key, value)) merged[key] = value;
+  }
+  const siteKey = findAppCapabilities(instance.sourceUrl)?.devSite?.urlKey;
+  if (siteKey) delete merged[siteKey];
+  return merged;
+}
+
 /**
  * The instance's user-configured env: the record's non-sensitive keys plus the
  * env store's SENSITIVE values (post the two-store strip the record never
@@ -4784,11 +4837,7 @@ export function mergedEnvVars(instance: InstanceConfig): Record<string, string> 
   if (undecryptable.length > 0) {
     throw new Error(`The encrypted env store for ${instance.displayName} holds values that no longer decrypt (${undecryptable.join(', ')}). The encryption key or salt changed; re-enter them in the env editor.`);
   }
-  const sensitive: Record<string, string> = {};
-  for (const [key, value] of Object.entries(vars)) {
-    if (envManager.isSensitive(key, value)) sensitive[key] = value;
-  }
-  const merged = { ...instance.envVars, ...sensitive };
+  const merged = deployedEnv(instance, vars);
   const urlKey = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url;
   if (urlKey && isJoinCode(merged[urlKey] || vars[urlKey])) {
     throw new Error(`The Database URL of ${instance.displayName} holds a join code the manager has not checked yet. Build the instance, or paste the code into Join on its Database screen.`);
@@ -4825,20 +4874,6 @@ function setComposeEnvIfPresent(env: any, key: string, value: string): void {
   } else if (env && typeof env === 'object' && Object.prototype.hasOwnProperty.call(env, key)) {
     env[key] = value;
   }
-}
-
-/** Remove an env KEY from a compose service (array or object form). */
-function deleteComposeEnv(env: any, key: string): boolean {
-  let changed = false;
-  if (Array.isArray(env)) {
-    for (let i = env.length - 1; i >= 0; i--) {
-      if (typeof env[i] === 'string' && env[i].split('=')[0] === key) { env.splice(i, 1); changed = true; }
-    }
-  } else if (env && typeof env === 'object' && Object.prototype.hasOwnProperty.call(env, key)) {
-    delete env[key];
-    changed = true;
-  }
-  return changed;
 }
 
 /**
@@ -4892,6 +4927,14 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
       compose.services[targetName] = service;
     }
 
+    // Only a build adds the dev site; a start takes it away when a value it needs is gone, and writes it whole again otherwise.
+    const site = findAppCapabilities(instance.sourceUrl)?.devSite;
+    if (site) {
+      const host = devSiteHost(compose);
+      const route = host ? devSiteRoute(site, instance, merged) : null;
+      writeDevSite(compose, site.urlKey, route && { ...route, host: host! });
+    }
+
     // AppShield gateway login: refresh any service's EXISTING USER/PASSWORD from the
     // current credentials (so a change while stopped applies on start), and strip the
     // substitution-only inputs from every service. Structural - keyed on the env that
@@ -4943,6 +4986,13 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
     }
     if (privateFile) writePrivateFile(composePath, yaml);
     else rewriteComposeFile(composePath, yaml);
+    if (site) {
+      try {
+        recordDevSite(instance, compose);
+      } catch (err) {
+        console.error(`[ContainerManager] ${instance.id}: the address of the dev site could not be recorded, so the bot screen may show an old one: ${errorText(err)}`);
+      }
+    }
     return null;
   } catch (err) {
     console.warn(`[ContainerManager] Failed to sync env vars into compose: ${err}`);
@@ -7571,8 +7621,10 @@ async function buildGitInstanceHeld(
 
   // Docker mode: publish the bot's web UI on a host port (no gateway).
   if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance, unrecorded);
+  composeContent = withDevSite(composeContent, instance, isCasaOS);
 
   await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit, () => recordBuiltMounts(botId, configFiles, emit, outsideBinds.keys()));
+  saveBesideBuild(unrecorded, 'the address of the dev site', () => recordDevSite(instance, YAML.parseDocument(composeContent).toJSON()));
 
   // The deployed compose is the switch between versions: nothing after it fails the build.
   if (isCasaOS) {

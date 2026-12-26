@@ -19,6 +19,7 @@ import {
   DetectedEnvVar,
 } from './manager';
 import { findAppCapabilities } from '../config/appCapabilities';
+import { DevSitePlace, NO_WEB_PAGES } from '../instance/devSite';
 import { declaredBindReadOnly, frontingGateway, frontingGatewayBindTargets } from '../templates/pcsProcessing';
 import { hasExistingCompose } from '../templates/compose';
 import { parseDocument } from 'yaml';
@@ -110,7 +111,7 @@ function isAdvancedEnv(v: WizardEnvVar): boolean {
  */
 export function buildWizardEnvList(
   repoPath: string,
-  options?: { scanSource?: boolean; sourceUrl?: string; gateway?: GatewayDeploy }
+  options?: { scanSource?: boolean; sourceUrl?: string; gateway?: GatewayDeploy; devSite?: DevSitePlace }
 ): { vars: WizardEnvVar[]; detection: DetectionResult; sourceScan?: { scanned: number; total: number } } {
   const scanSource = !!options?.scanSource;
   const detection = detectBotType(repoPath);
@@ -218,10 +219,14 @@ export function buildWizardEnvList(
   const record = findAppCapabilities(options?.sourceUrl);
   if (record?.wizardFields) {
     const dbKey = record.companionDb?.env.url;
-    const fleet = record.wizardFields.map(f => (f.key === dbKey ? { ...f, semantic: 'db-dsn' as const } : f));
+    const siteFields = new Set(record.devSite?.needs.filter(n => n.siteField).map(n => n.key));
+    const fleet = record.wizardFields
+      .filter(f => options?.devSite !== 'casaos' || !siteFields.has(f.key))
+      .map(f => (f.key === dbKey ? { ...f, semantic: 'db-dsn' as const } : f))
+      .map(f => (options?.devSite === 'no-web-pages' && siteFields.has(f.key) ? { ...f, inactive: `The dev site needs it, and ${NO_WEB_PAGES}` } : f));
     const fleetKeys = new Set(fleet.map(f => f.key));
     for (let i = vars.length - 1; i >= 0; i--) {
-      if (fleetKeys.has(vars[i].key)) vars.splice(i, 1);
+      if (fleetKeys.has(vars[i].key) || vars[i].key === record.devSite?.urlKey) vars.splice(i, 1);
     }
     vars.push(...fleet);
   }
@@ -311,7 +316,8 @@ export function buildBotEnvList(
   botId: string,
   tokenVarName?: string,
   sourceUrl?: string,
-  gateway?: GatewayDeploy
+  gateway?: GatewayDeploy,
+  devSite?: DevSitePlace
 ): EditorEnvVar[] {
   const { vars: stored, undecryptable, encrypted } = getEnvVarsWithStatus(botId);
   for (const key of undecryptable) stored[key] = '';
@@ -321,7 +327,7 @@ export function buildBotEnvList(
 
   // WEBUI_USER/WEBUI_PASSWORD are surfaced via buildWizardEnvList (below) so they
   // appear in both the wizard and the editor without duplication.
-  const detected = repoPath && fs.existsSync(repoPath) ? buildWizardEnvList(repoPath, { sourceUrl, gateway }).vars : [];
+  const detected = repoPath && fs.existsSync(repoPath) ? buildWizardEnvList(repoPath, { sourceUrl, gateway, devSite }).vars : [];
   for (const d of detected) {
     if (d.autoWired) continue;   // deploy-injected, not user-editable
     seen.add(d.key);

@@ -105,6 +105,21 @@ export interface AppConsoleSpec {
   command: string[];
 }
 
+/**
+ * A site for the app's devs on a port of its own. The manager gives it an address only behind the server's login and
+ * with the proof the app checks, and never publishes the port on the host.
+ */
+export interface DevSiteSpec {
+  /** Container port. */
+  port: number;
+  /** The env key the app reads the site's address from; only the manager writes it. */
+  urlKey: string;
+  /** Path of the sign-in's return address, under the site's address. */
+  returnPath: string;
+  /** The env keys the app needs before it opens the port, by the name an operator reads; `siteField` marks a form field that is offered for the site alone. */
+  needs: Array<{ key: string; name: string; siteField?: true }>;
+}
+
 export interface AppCapabilityManifest {
   match: SourceMatch;
   companionDb?: CompanionDbSpec;
@@ -115,6 +130,7 @@ export interface AppCapabilityManifest {
   console?: AppConsoleSpec;
   /** The app installs modules from repositories and takes a list of them at its first start (its console's `appstore repos` and `appstore repo-add`); the install form asks for it. */
   firstRepos?: true;
+  devSite?: DevSiteSpec;
 }
 
 /** The lifecycle actions an app implementing the hook contract must serve. */
@@ -145,6 +161,14 @@ function smdbWizardFields(): WizardEnvVar[] {
       displayLabel: 'Devs',
       description: "Discord user ids of the bot's devs; put a comma between two ids. A dev opens the bot's System panels in Discord, to update the bot and its modules and to change its settings and data. A dev also needs the Administrator permission in the bot's main server (GUILD_ID). Blank: nobody can open those panels in Discord.",
       list: true,
+    },
+    {
+      ...base,
+      group: undefined,
+      key: 'DISCORD_CLIENT_SECRET',
+      displayLabel: 'Discord Client Secret',
+      description: "The client secret of the bot's Discord application (its OAuth2 page), for the dev site: a web page where the devs above manage the bot. With DISCORD_CLIENT_ID set, the secret of that application. Blank: the dev site stays off.",
+      sensitive: true,
     },
     {
       ...base,
@@ -259,6 +283,16 @@ const superModularDiscordBot: AppCapabilityManifest = {
   },
   console: { command: ['node', '/app/dist/cli/smdb.js'] },
   firstRepos: true,
+  devSite: {
+    port: 8081,
+    urlKey: 'DEV_SITE_URL',
+    returnPath: '/auth/discord/callback',
+    needs: [
+      { key: 'DISCORD_CLIENT_SECRET', name: 'the Discord client secret', siteField: true },
+      { key: 'DEVS', name: 'the dev list (DEVS)' },
+      { key: 'CLIENT_ID', name: "the bot's application id (CLIENT_ID)" },
+    ],
+  },
 };
 
 export const APP_CAPABILITIES: AppCapabilityManifest[] = [
@@ -269,4 +303,10 @@ export const APP_CAPABILITIES: AppCapabilityManifest[] = [
 export function findAppCapabilities(sourceUrl: string | null | undefined): AppCapabilityManifest | null {
   if (!sourceUrl) return null;
   return APP_CAPABILITIES.find(record => matchesSource(record.match, sourceUrl)) || null;
+}
+
+/** The env keys only the manager writes for an app: its own wiring, and the address of a dev site the app declares. */
+export function managerEnvKeys(sourceUrl: string | null | undefined): Set<string> {
+  const siteKey = findAppCapabilities(sourceUrl)?.devSite?.urlKey;
+  return new Set(['BOT_ID', 'BOT_MANAGER_UPDATE_TOKEN', 'BOT_MANAGER_INTERNAL_URL', ...(siteKey ? [siteKey] : [])]);
 }

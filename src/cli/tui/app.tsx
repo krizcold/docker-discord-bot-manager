@@ -7,7 +7,7 @@ import { runningContainers } from './shell';
 import { DeleteExit, DeleteScreen } from './botdelete';
 import { WebAuthExit, WebAuthScreen } from './webauth';
 import { isForwardDelete } from './field';
-import { clock, copyText, dataText, lastBackupText, lastUpdateText, listHeader, listRow, reportText, statusCheckedText, statusText, updateText, versionText, webPageText, webPortText } from './format';
+import { clock, copyText, dataText, devSiteText, lastBackupText, lastUpdateText, listHeader, listRow, reportText, statusCheckedText, statusText, updateText, versionText, webPageText, webPortText } from './format';
 import { codeScreen, CodeShown, PASTE_OFF, PASTE_ON, PasteReader } from './codes';
 import { ConfigEditor, ConfigExit, ConfigOptions } from './configedit';
 import { DatabaseExit, DatabaseOptions, DatabaseScreen } from './database';
@@ -139,6 +139,17 @@ export function fieldLines(label: string, value: string, width: number): string[
   }
   lines.push(rest);
   return lines.map((l, i) => (i === 0 ? label.padEnd(indent) : ' '.repeat(indent)) + l);
+}
+
+/** The dev site's field, then the return address alone on its line so that it can be selected; a cut one would copy wrong. */
+function devSiteLines(bot: Bot, width: number): string[] {
+  const text = devSiteText(bot);
+  if (!text) return [];
+  const address = bot.devSite?.returnAddress;
+  const below = !address ? []
+    : address.length <= width ? [...wrap('Return address for the Discord application (OAuth2, Redirects):', width, '  '), address]
+      : wrap(`Widen the window to ${address.length + 5} columns to see the return address for the Discord application.`, width, '  ');
+  return [...fieldLines('Dev site', text, width), ...below];
 }
 
 /** A field whose text is cut to fit `room` lines (two at least), from `length` characters down; none for a null text. */
@@ -1152,6 +1163,7 @@ export function createApp(ink: InkApi) {
           ['Web page', webPageText(bot)],
           ...(webPort ? [['Web port', webPort]] : []),
         ].flatMap(([label, value]) => fieldLines(label, value, inner)));
+        body.push(...devSiteLines(bot, inner));
         body.push(...wrap(statusCheckedText(bot, t), innerWidth(size.columns), '  '));
         if (readFailed) body.push('', readFailed, `The values above were read at ${clock(session.list.readAt ?? t)}.`);
         const says = (free: number) => cutLines('Bot says', (max) => reportText(bot, max), (bot.report?.detail ?? '').length, inner, free);

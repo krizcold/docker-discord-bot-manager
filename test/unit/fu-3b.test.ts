@@ -382,7 +382,7 @@ describe('FU-2c every value the manager writes into a label or x-casaos field is
   it('attachBotToProxy writes the host with $ written $$', () => {
     const compose = 'services:\n  bot:\n    image: x\n';
     const viaBot = YAML.parse(attachBotToProxy(compose, 'h$HOME.example', 3000));
-    expect(viaBot.services.bot.labels.caddy).toBe('h$$HOME.example');
+    expect(viaBot.services.bot.labels.caddy_0).toBe('h$$HOME.example');
   });
 
   it('the name substitution writes the title name with $ written $$, and keeps repo text as written', () => {

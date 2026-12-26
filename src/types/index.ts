@@ -441,6 +441,7 @@ export interface InstanceConfig {
   hostPort?: number;                   // docker mode: published host port for the bot's web UI
   webContainerPort?: number;           // docker mode: the container port hostPort maps to
   publicUrl?: string;                  // docker remote mode: https URL when routed through the bundled Caddy
+  devSiteUrl?: string;                 // docker remote mode: the dev site's address in the deployed compose
   webUiPath?: string;                  // docker mode: web entry path from x-casaos.index, e.g. "/dashboard"
   webAuth?: 'auto' | 'managed' | 'public';   // web-UI auth mode, applies on the next Update or Build; 'auto' detects self-authenticating bots
   fleetDb?: FleetDbRecord;             // manager-provisioned fleet Postgres sidecar

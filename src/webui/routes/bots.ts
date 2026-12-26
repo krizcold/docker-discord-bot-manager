@@ -49,12 +49,11 @@ import { probeDatabaseUrl } from '../dbProbe';
 import { listCorruptCopies } from '../../config/storeFile';
 import { hasAppHooks } from '../../instance/appHookClient';
 import { dataPlace } from '../../instance/dataPlace';
-import { findAppCapabilities } from '../../config/appCapabilities';
+import { findAppCapabilities, managerEnvKeys } from '../../config/appCapabilities';
+import { devSitePlace } from '../../instance/devSite';
 import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
 import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';
-
-const BOT_MANAGER_KEYS = new Set(['BOT_ID', 'BOT_MANAGER_UPDATE_TOKEN', 'BOT_MANAGER_INTERNAL_URL']);
 
 // Every record that leaves for the browser (response or WS broadcast) goes
 // through this: the registry-held secrets never ship to the UI.
@@ -262,6 +261,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           sourceHead,
           behindBy,
           webOpenUrl,
+          devSite: containerManager.devSiteView(bot, mode),
           // Effective readiness (ping or grace fallback) drives the Open button.
           webUiReady: containerManager.isBotWebUiReady(bot),
           activeOp: containerManager.isBotBusy(bot.id),
@@ -475,8 +475,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         }
         try {
           const envVars = envManager.getEnvVars(req.params.id);
+          const managerKeys = managerEnvKeys(bot.sourceUrl);
           const entries = Object.entries(envVars || {})
-            .filter(([key]) => !BOT_MANAGER_KEYS.has(key))
+            .filter(([key]) => !managerKeys.has(key))
             .map(([key, value]) => ({ key, value }));
           if (entries.length > 0) {
             // An unreadable vault file loads as an empty vault, so saving the
@@ -1126,8 +1127,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         ? sourceManager.getSourceRepoPath(bot.sourceId)
         : null;
 
-      const gateway = { dropped: frontingGatewayDropped(await getDeploymentMode(), bot.webAuth), webAuth: bot.webAuth, publicUrl: !!bot.publicUrl };
-      const vars = buildBotEnvList(repoPath, req.params.id, bot.tokenVarName, bot.sourceUrl || undefined, gateway);
+      const mode = await getDeploymentMode();
+      const gateway = { dropped: frontingGatewayDropped(mode, bot.webAuth), webAuth: bot.webAuth, publicUrl: !!bot.publicUrl };
+      const vars = buildBotEnvList(repoPath, req.params.id, bot.tokenVarName, bot.sourceUrl || undefined, gateway, devSitePlace(mode));
       const validation = envManager.hasRequiredEnvVars(req.params.id, bot.tokenVarName);
       const storePath = path.join(getEnvPath(req.params.id), 'storage.json');
 
@@ -2498,11 +2500,11 @@ function recoverableEnvs(name: string, existingInstances: InstanceConfig[], sour
   const dataRoot = process.env.DATA_ROOT || '/DATA';
   const composePath = path.join(dataRoot, 'AppData', 'casaos', 'apps', targetSanitized, 'docker-compose.yml');
   const ownedByInstance = existingInstances.some(i => i.sanitizedName === targetSanitized);
-  const fromCompose = ownedByInstance ? {} : readEnvsFromComposeFile(composePath) || {};
+  const fromCompose = ownedByInstance ? {} : readEnvsFromComposeFile(composePath, sourceUrl) || {};
 
   const merged: Record<string, { value: string; source: 'vault' | 'compose' }> = {};
   for (const [k, v] of Object.entries(fromCompose)) {
-    if (!BOT_MANAGER_KEYS.has(k)) merged[k] = { value: v, source: 'compose' };
+    merged[k] = { value: v, source: 'compose' };
   }
   for (const [k, v] of Object.entries(fromVault)) {
     merged[k] = { value: v, source: 'vault' };
@@ -2579,7 +2581,7 @@ export function createValidationRoutes(): Router {
    *   1. newest deleted-bot vault group matching sanitizedName
    *   2. CasaOS compose file at /DATA/AppData/casaos/apps/<sanitizedName>/docker-compose.yml, unless an instance owns that name
    * Vault entries win over compose when the same key exists in both.
-   * Bot-manager-injected keys (BOT_ID, BOT_MANAGER_UPDATE_TOKEN, BOT_MANAGER_INTERNAL_URL) are stripped.
+   * Keys only the manager writes (managerEnvKeys) are stripped.
    * Frontend calls this when the user clicks "Load envs from previous installation".
    */
   router.get('/recover-envs', async (req: Request, res: Response) => {

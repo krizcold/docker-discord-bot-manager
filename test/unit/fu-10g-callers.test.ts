@@ -69,7 +69,7 @@ describe('FU-10g callers with BOT_DOMAIN_BASE set', () => {
     const services = (parseDocument(out).toJSON() as any).services;
     expect(Object.keys(services)).toContain('gateway');
     const labels = services.gateway.labels || {};
-    expect(labels['caddy.forward_auth']).toBe('authelia:9091');
+    expect(labels['caddy_0.forward_auth']).toBe('authelia:9091');
   });
 
   it('the source env list on a loopback bind says an off-loopback BOT_PORT_BIND keeps the gateway', async () => {

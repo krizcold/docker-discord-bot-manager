@@ -16,6 +16,7 @@ import { BotConfig, DeploymentMode } from '../types';
 import { buildStatusPageService } from './statusPage';
 import { findConfigTemplate } from '../config/configTemplates';
 import { isCasaOSAvailable } from '../casaos/detector';
+import { DEV_GATE_HEADER, DevSiteRoute } from '../instance/devSite';
 import { writeFileKeepingOwner } from '../config/storeFile';
 
 const execAsync = promisify(exec);
@@ -1276,6 +1277,87 @@ export function publishHostPort(
   return stringify(compose, { lineWidth: 0 });
 }
 
+/** Remove an env KEY from a compose service (array or object form). */
+export function deleteComposeEnv(env: any, key: string): boolean {
+  let changed = false;
+  if (Array.isArray(env)) {
+    for (let i = env.length - 1; i >= 0; i--) {
+      if (typeof env[i] === 'string' && env[i].split('=')[0] === key) { env.splice(i, 1); changed = true; }
+    }
+  } else if (env && typeof env === 'object' && Object.prototype.hasOwnProperty.call(env, key)) {
+    delete env[key];
+    changed = true;
+  }
+  return changed;
+}
+
+function gateBehindAuthelia(labels: Record<string, string>, site: string): void {
+  labels[`${site}.forward_auth`] = 'authelia:9091';
+  labels[`${site}.forward_auth.uri`] = '/api/authz/forward-auth';
+  labels[`${site}.forward_auth.copy_headers`] = 'Remote-User Remote-Groups Remote-Email Remote-Name';
+}
+
+function joinProxyNetwork(compose: Record<string, unknown>, svc: Record<string, unknown>, network: string): void {
+  if (Array.isArray(svc.networks)) {
+    if (!(svc.networks as unknown[]).includes(network)) (svc.networks as unknown[]).push(network);
+  } else if (svc.networks && typeof svc.networks === 'object') {
+    (svc.networks as Record<string, unknown>)[network] = {};
+  } else {
+    svc.networks = ['default', network];
+  }
+
+  if (!compose.networks || typeof compose.networks !== 'object') compose.networks = {};
+  const nets = compose.networks as Record<string, unknown>;
+  if (!nets[network]) nets[network] = { name: network, external: true };
+}
+
+const PROXY_NETWORK = 'dbm_remote';
+// Caddy reads several sites on one container only from numbered labels.
+const BOT_SITE = 'caddy_0';
+const DEV_SITE = 'caddy_1';
+
+function appServiceOf(compose: Record<string, unknown>): Record<string, unknown> | null {
+  const name = getAppServiceName(compose);
+  const svc = name ? (compose.services as Record<string, Record<string, unknown>>)[name] : null;
+  return svc && typeof svc === 'object' ? svc : null;
+}
+
+/** The host of the dev site route the manager wrote into this compose; null when it holds none. */
+export function devSiteHost(compose: Record<string, unknown>): string | null {
+  const labels = appServiceOf(compose)?.labels as Record<string, unknown> | undefined;
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return null;
+  // On CasaOS the same number is one of the platform's own sites, which has no gate header.
+  if (!String(labels[`${DEV_SITE}.reverse_proxy.header_up`] ?? '').startsWith(`${DEV_GATE_HEADER} `)) return null;
+  return composeEnvLiteral(String(labels[DEV_SITE] ?? ''));
+}
+
+/**
+ * Write the dev site into a parsed compose, on the app's service: the route, always behind the login and with the
+ * proof, together with the env value that opens the site in the app. Without a route both go, whoever wrote the value.
+ */
+export function writeDevSite(compose: Record<string, unknown>, urlKey: string, route: DevSiteRoute | null): void {
+  const svc = appServiceOf(compose);
+  if (!svc) return;
+  if (devSiteHost(compose) !== null) {
+    const labels = svc.labels as Record<string, string>;
+    for (const key of Object.keys(labels)) if (key === DEV_SITE || key.startsWith(`${DEV_SITE}.`)) delete labels[key];
+  }
+  deleteComposeEnv(svc.environment, urlKey);
+  if (!route) return;
+
+  if (!svc.labels || Array.isArray(svc.labels) || typeof svc.labels !== 'object') svc.labels = {};
+  const labels = svc.labels as Record<string, string>;
+  labels[DEV_SITE] = composeEnvValue(route.host);
+  gateBehindAuthelia(labels, DEV_SITE);
+  labels[`${DEV_SITE}.reverse_proxy`] = `{{upstreams ${route.port}}}`;
+  labels[`${DEV_SITE}.reverse_proxy.header_up`] = `${DEV_GATE_HEADER} ${route.proof}`;
+  joinProxyNetwork(compose, svc, PROXY_NETWORK);
+
+  const url = composeEnvValue(`https://${route.host}`);
+  if (Array.isArray(svc.environment)) svc.environment.push(`${urlKey}=${url}`);
+  else svc.environment = { ...(svc.environment as Record<string, string> | undefined), [urlKey]: url };
+}
+
 /**
  * Attach the bot's main web service to the shared ingress network and stamp
  * caddy-docker-proxy labels so the bundled Caddy (remote-access stack) serves it at
@@ -1289,7 +1371,7 @@ export function attachBotToProxy(
   containerPort: number,
   opts: { network?: string; forwardAuth?: boolean } = {}
 ): string {
-  const network = opts.network || 'dbm_remote';
+  const network = opts.network || PROXY_NETWORK;
   let compose: Record<string, unknown>;
   try {
     compose = parseDocument(composeContent).toJSON() as Record<string, unknown>;
@@ -1304,25 +1386,10 @@ export function attachBotToProxy(
 
   if (!svc.labels || Array.isArray(svc.labels) || typeof svc.labels !== 'object') svc.labels = {};
   const labels = svc.labels as Record<string, string>;
-  labels['caddy'] = composeEnvValue(host);
-  labels['caddy.reverse_proxy'] = `{{upstreams ${containerPort}}}`;
-  if (opts.forwardAuth) {
-    labels['caddy.forward_auth'] = 'authelia:9091';
-    labels['caddy.forward_auth.uri'] = '/api/authz/forward-auth';
-    labels['caddy.forward_auth.copy_headers'] = 'Remote-User Remote-Groups Remote-Email Remote-Name';
-  }
-
-  if (Array.isArray(svc.networks)) {
-    if (!(svc.networks as unknown[]).includes(network)) (svc.networks as unknown[]).push(network);
-  } else if (svc.networks && typeof svc.networks === 'object') {
-    (svc.networks as Record<string, unknown>)[network] = {};
-  } else {
-    svc.networks = ['default', network];
-  }
-
-  if (!compose.networks || typeof compose.networks !== 'object') compose.networks = {};
-  const nets = compose.networks as Record<string, unknown>;
-  if (!nets[network]) nets[network] = { name: network, external: true };
+  labels[BOT_SITE] = composeEnvValue(host);
+  labels[`${BOT_SITE}.reverse_proxy`] = `{{upstreams ${containerPort}}}`;
+  if (opts.forwardAuth) gateBehindAuthelia(labels, BOT_SITE);
+  joinProxyNetwork(compose, svc, network);
 
   return stringify(compose, { lineWidth: 0 });
 }

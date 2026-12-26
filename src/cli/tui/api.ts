@@ -1,6 +1,7 @@
 import { Client, CliResponse } from '../client';
 import { KeptVolume, readKeptVolume } from '../keptvolume';
 import type { ModuleRepoEntry } from '../../config/moduleRepos';
+import type { DevSiteView } from '../../instance/devSite';
 import { waitForEvent, WaitTimeoutError } from '../waiter';
 
 export interface Bot {
@@ -41,6 +42,8 @@ export interface Bot {
   publicUrl?: string;
   webAuth?: WebAuthMode;
   webOpenUrl?: string | null;
+  /** Served by the list for an app that declares a dev site. */
+  devSite?: DevSiteView;
   hostPort?: number;
   webUiPath?: string;
   webUiReady?: boolean;

@@ -15,6 +15,7 @@ import { frontingGatewayDropped } from '../../templates/pcsProcessing';
 import { applyTemplateModifiers } from '../../config/templateModifiers';
 import { textHash } from '../../config/configFileManager';
 import { findAppCapabilities } from '../../config/appCapabilities';
+import { devSitePlace } from '../../instance/devSite';
 import { findManifest, sanitizeSeedRows, manifestHasInFileToken } from '../../config/installManifests';
 import { parseConfig } from '../../config/configSerializer';
 import { envVarsFromImageConfig, DetectedEnvVar } from '../../env/manager';
@@ -221,8 +222,9 @@ export function createSourceRoutes(wss: WebSocketServer): Router {
       const scanSource = req.query.scan === 'true';
       const hasEnvExample = fs.existsSync(path.join(repoPath, '.env.example'));
       // A new bot starts with the default Auth mode.
-      const gateway = { dropped: frontingGatewayDropped(await getDeploymentMode(), undefined), publicUrl: !!process.env.BOT_DOMAIN_BASE };
-      const { vars, detection, sourceScan } = buildWizardEnvList(repoPath, { scanSource, sourceUrl: source.url, gateway });
+      const mode = await getDeploymentMode();
+      const gateway = { dropped: frontingGatewayDropped(mode, undefined), publicUrl: !!process.env.BOT_DOMAIN_BASE };
+      const { vars, detection, sourceScan } = buildWizardEnvList(repoPath, { scanSource, sourceUrl: source.url, gateway, devSite: devSitePlace(mode) });
 
       // Apply any per-source template modifier to the prefilled config defaults
       // (data-driven; the user can still tweak/revert in the wizard). When a

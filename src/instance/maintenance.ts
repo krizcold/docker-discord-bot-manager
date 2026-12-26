@@ -946,7 +946,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
       }
     } else if (step === 'stop') {
       stopped = true;
-      if (o.dbFail) await readNoStart();
+      await readNoStart();
       const r = await containerManager.stopBotInOp(botId, inOp ?? OP);
       if (!r.success && r.error !== 'Bot is not running') o.stopFail = r.error || 'no reason given';
       else if (rec.held?.state !== 'yes' && rec.held?.state !== 'stopped') {
@@ -981,6 +981,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     if (kind === 'database' && (dbTouched || retryDbFail)) {
       if (o.dbFail || o.orderStop !== undefined) rec.login = 'unconfirmed';
       else {
+        // This pass reached the database, so an older cause ends before the read can fail.
+        await readNoStart();
         const read = await dbLogin.readBotLogin(target!);
         if (!read.ok) {
           o.dbFail = to === 'running' ? `the manager can't confirm the login is open: ${read.error}` : `the manager can't confirm the login is blocked: ${read.error}`;

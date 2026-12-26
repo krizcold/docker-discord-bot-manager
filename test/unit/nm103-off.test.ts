@@ -153,6 +153,22 @@ describe('Off while the container of the database loops', () => {
     expect(starts()).toEqual([]);
   });
 
+  it('NM175: a retry that reached the database shows no old cause when the login cannot be read after its stop', async () => {
+    s.roleCached = true;
+    put(LOOP);
+    await off();
+    expect(rec().noStart).toBeDefined();
+    expect(h.app).toBe(true);
+    put(UP, true);
+    h.events = [];
+    const r = await retry();
+    expect(h.events).toEqual(expect.arrayContaining(['block', 'stop:maintenance']));
+    const why = `the manager can't confirm the login is blocked: ${RESTARTING}`;
+    expect(r).toEqual({ settled: false, text: `The bot is stopped, but Off is not confirmed: ${why}, so any other process of this bot can still log in to the database. Choose Off again to retry.` });
+    expect(rec().noStart).toBeUndefined();
+    expect(rec().lastError).toBe(why);
+  });
+
   it('the cause read earlier is not repeated when docker does not say whether the database runs', async () => {
     put(LOOP);
     await off();
@@ -307,6 +323,31 @@ describe('after an Off whose database could not start', () => {
     expect(rec()).toMatchObject({ state: 'off', settled: true, login: 'blocked' });
     expect(rec().noStart).toBeUndefined();
     expect((await shown()).summary).toBe('State: Off. The bot is stopped, and its database login is blocked with none of its sessions open.');
+  });
+
+  it('NM175: a retry that reached the database, with the bot stopped before, shows no old cause when the login cannot be read after it', async () => {
+    expect(rec().noStart).toBeDefined();
+    expect(h.app).toBe(false);
+    put({ state: 'restarting', restarts: 1 }, true);
+    h.end = { get ok() { h.readFail = RESTARTING; return true; } };
+    const r = await retry();
+    expect(h.events).toContain('block');
+    expect(h.events.filter(e => e.startsWith('stop:'))).toEqual([]);
+    expect(r.settled).toBe(false);
+    expect(r.text).toContain(`the manager can't confirm the login is blocked: ${RESTARTING}`);
+    expect(r.text).not.toContain('does not start');
+    expect(rec().noStart).toBeUndefined();
+  });
+
+  it('a retry that reached the database drops the cause read earlier and asks docker nothing', async () => {
+    expect(rec().noStart).toBeDefined();
+    put({ ...UP, restarts: 3 }, true);
+    s.dockerSilent = true;
+    k.scripts.length = 0;
+    expect(await retry()).toEqual({ settled: true, text: "The bot is off: it is stopped, and its database keeps running for backups and copies with the bot's login blocked. No bot process held a live shard claim on this database when Off began, so the manager waited for none." });
+    expect(rec().noStart).toBeUndefined();
+    expect(rec().lastError).toBeUndefined();
+    expect(k.scripts.filter(x => x.args[0] === 'inspect' || x.args[0] === 'logs')).toEqual([]);
   });
 
   it('Running does not start the bot while the database cannot start', async () => {

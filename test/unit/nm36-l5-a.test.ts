@@ -18,6 +18,8 @@ const h = vi.hoisted(() => {
     e1Hang: false,
     /** The undo's renames: the docker CLI ends on a signal, so the child closes with no exit code and no stderr. */
     asideSignal: false,
+    /** The undo's renames: docker does not start, so the child ends with an error and never closes. */
+    asideError: false,
     /** Answers the TLS read-back itself, one call per read. */
     readScript: null as null | (() => { code: number; stdout?: string; stderr?: string }),
   };
@@ -49,7 +51,7 @@ vi.mock('child_process', async (importOriginal) => {
   };
   const spawn = (cmd: string, args: string[], opts?: unknown) => {
     if (h.lane) return laneCp.spawn(cmd, args, opts);
-    if (h.asideSignal && args.includes(`mv -f ${DATA}/server.key ${DATA}/server.key.new && mv -f ${DATA}/server.crt ${DATA}/server.crt.new`)) {
+    if ((h.asideSignal || h.asideError) && args.includes(`mv -f ${DATA}/server.key ${DATA}/server.key.new && mv -f ${DATA}/server.crt ${DATA}/server.crt.new`)) {
       const child: any = new EventEmitter();
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
@@ -57,7 +59,7 @@ vi.mock('child_process', async (importOriginal) => {
       child.kill = () => true;
       child.stdout.end('');
       child.stderr.end('');
-      setTimeout(() => child.emit('close', null, 'SIGKILL'), 1);
+      setTimeout(() => (h.asideError ? child.emit('error', new Error('spawn docker EAGAIN')) : child.emit('close', null, 'SIGKILL')), 1);
       return child;
     }
     const child = tls.spawn(cmd, args, opts);
@@ -105,7 +107,7 @@ beforeEach(() => {
   resetDocker();
   resetTls();
   resetLane();
-  Object.assign(h, { lane: false, execFiles: [], kills: [], e1Hang: false, asideSignal: false, readScript: null });
+  Object.assign(h, { lane: false, execFiles: [], kills: [], e1Hang: false, asideSignal: false, asideError: false, readScript: null });
   Object.assign(LOCAL_TLS_TIMING, timing, { gapMs: 1 });
 });
 afterEach(() => {
@@ -181,6 +183,21 @@ describe('nm36 l5 a: the undo\'s renames end with no exit code', () => {
     expect(s().saved).toBe(false);
     expect(s().files).toEqual(PAIR());
     expect(tlsFake.calls.filter(c => c === 'reload')).toHaveLength(1);
+  });
+});
+
+describe('nm36 l5 a: docker does not start for the undo\'s renames', () => {
+  it('A7: the client ends with an error and no close: undo aside says docker exec failed, ssl not saved, the pair in place', async () => {
+    s().swapLoadable = [false];
+    let now = Date.parse('2026-11-19T12:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    tlsFake.onRead = () => { now += 2000; };
+    h.asideError = true;
+    expect(await underClock(() => ensureLocalTls(C), 20_000)).toEqual({ done: true, value: {
+      why: REFUSED_10, off: true, undo: { stage: 'aside', why: 'the certificate files could not be renamed: docker exec failed' },
+    } });
+    expect(s().saved).toBe(false);
+    expect(s().files).toEqual(PAIR());
   });
 });
 

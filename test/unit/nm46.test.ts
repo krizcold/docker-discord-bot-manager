@@ -1654,9 +1654,11 @@ describe('NM106: what the watcher, Remove replica and the refusals say of an owe
     it.each([
       { name: 'the taken-over copy the old main ran in', join: {}, url: `${LOGIN}a-fleet-postgres-replica:5432/smdb?sslmode=no-verify` },
       { name: 'a container of another name before the join is done', join: { pending: { since: MARK } }, url: `${LOGIN}older-name-fleet-postgres:5432/smdb` },
-    ])('removes the URL of $name', async ({ join, url }) => {
+      { name: 'the taken-over copy the old main ran in while no new copy is on record', join: {}, url: `${LOGIN}a-fleet-postgres-replica:5432/smdb?sslmode=no-verify`, record: { fleetDbReplica: undefined } },
+      { name: 'the copy on record under an earlier name of the bot', join: {}, url: `${LOGIN}older-fleet-postgres-replica:5432/smdb`, record: { fleetDbReplica: { ...REPLICA, containerName: 'older-fleet-postgres-replica' } } },
+    ])('removes the URL of $name', async ({ join, url, record }) => {
       joined(join, { DATA_BACKEND_URL: url });
-      change(undeclared);
+      change({ ...undeclared, ...record });
       expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
       expect(env()).toEqual({ DATA_BACKEND: 'postgres' });
     });
@@ -1667,6 +1669,10 @@ describe('NM106: what the watcher, Remove replica and the refusals say of an owe
       { name: 'names the main with another login', join: {}, url: MAIN_URL.replace('smdb:app', 'other:app') },
       { name: 'names another database on the main', join: {}, url: MAIN_URL.replace('/smdb?', '/other?') },
       { name: 'names the main while the join code does not decode', join: { code: 'x' }, url: MAIN_URL },
+      { name: 'is an address with no postgresql:// before it', join: {}, url: 'main.invalid:15432/smdb' },
+      { name: "names this machine's copy and a database the join does not name", join: {}, url: `${LOGIN}a-fleet-postgres-replica:5432/smdb,${LOGIN}elsewhere.invalid:5432/smdb` },
+      { name: "names the main with this bot's login and again with another login", join: {}, url: `${MAIN_URL},${MAIN_URL.replace('smdb:app', 'other:app')}` },
+      { name: "names this bot's database on the main and another one there", join: {}, url: `${MAIN_URL},${MAIN_URL.replace('/smdb?', '/other?')}` },
     ])('keeps a value that $name, says so, and finishes once the operator removed it', async ({ join, url }) => {
       joined(join, { DATA_BACKEND_URL: url });
       change(undeclared);
@@ -1701,6 +1707,35 @@ describe('NM106: what the watcher, Remove replica and the refusals say of an owe
       expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
       expect(composeUrl()).toBeUndefined();
       expect(bot().fleetDbPinsWarning).toBeUndefined();
+    });
+
+    it('removes a value of spaces only, which names no database', async () => {
+      joined({}, { DATA_BACKEND_URL: '   ' });
+      expect(env().DATA_BACKEND_URL).toBe('   ');
+      change(undeclared);
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: true });
+      expect(env()).toEqual({ DATA_BACKEND: 'postgres' });
+    });
+
+    it('names both keys it kept, apart', async () => {
+      const elsewhere = `${LOGIN}elsewhere.invalid:5432/smdb`;
+      joined({}, { DATA_BACKEND_URL: elsewhere, READ_URL: elsewhere });
+      change(undeclared);
+      expect(await fleetReplica.finishPinsRetire(bot())).toEqual({ success: false, error: `T${unsure('DATA_BACKEND_URL, READ_URL')}` });
+      expect(env()).toEqual({ DATA_BACKEND: 'postgres', DATA_BACKEND_URL: elsewhere, READ_URL: elsewhere });
+    });
+
+    it('names a key it kept and the compose file that still sets a key the re-seed did not record', async () => {
+      joined({}, { DATA_BACKEND_URL: OLD_URL, READ_URL: `${LOGIN}elsewhere.invalid:5432/smdb` });
+      change({ fleetDbReplicaSeed: seed(['READ_URL']) });
+      fs.mkdirSync(`${COMPOSE}.tmp`);
+      try {
+        expect(await fleetReplica.finishPinsRetire(bot())).toEqual({
+          success: false, error: `T${unsure('READ_URL')}. The database env pins could not be removed from ${COMPOSE}, which still set them: every start passes them to the bot, pointing it at the retired database, until those files are edited or rewritten`,
+        });
+      } finally {
+        fs.rmdirSync(`${COMPOSE}.tmp`);
+      }
     });
 
     it('names a key it kept beside one the store did not let go', async () => {

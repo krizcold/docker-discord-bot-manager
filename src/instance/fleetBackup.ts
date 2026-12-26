@@ -37,8 +37,8 @@ import { MANAGER_DB_ROLE } from './dbLogin';
 import { addressTableSql } from './fleetReplication';
 import { parseAddressRows, readCopyCert, validAddress } from './fleetJoin';
 import {
-  ADDRESS_DDL_SQL, COPY_GROUP, copiesInsertSql, copyGroupEnsureSql, cutAddressesSql, GENERATION_SCHEMA_SQL, GEN_READ_SQL, MetaParse, MetaRowsReader, OWN_COPIES_READ_SQL, GenRow, generationAfterRestore, generationBefore, handoverNoAddress, machineNameOf, missingTable, moveModeText, noAddressRestoreRefusal, parseGenRow, parseRestoreStateBefore, restoreStateBackSql,
-  raiseSql, recordedMoves, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreFloorLowerSql, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET, waysClause,
+  ADDRESS_DDL_SQL, besideMain, COPY_GROUP, copiesInsertSql, copyGroupEnsureSql, cutAddressesSql, GENERATION_SCHEMA_SQL, GEN_READ_SQL, MetaParse, MetaRowsReader, OWN_COPIES_READ_SQL, GenRow, generationAfterRestore, generationBefore, handoverNoAddress, machineNameOf, missingTable, moveModeText, noAddressRestoreRefusal, parseGenRow, parseRestoreStateBefore, restoreStateBackSql,
+  raiseSql, recordedMoves, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreFloorLowerSql, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET, ucFirst, waysClause,
   type RestoreKind,
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
@@ -2266,6 +2266,8 @@ export async function previewFleetRestore(botId: string): Promise<{ success: tru
   return { success: true, instances };
 }
 
+const KEEP_LEAVES_FENCE = 'Keep this machine as the main leaves the database read-only, so after it press Cancel the move and run a restore with the bot in Maintenance or Off, which lifts that';
+
 /**
  * The lane that holds this instance's database against a restore: the refusal, and the step that clears it (whole:
  * the step is the remedy itself, not a step before a restore); null when none does.
@@ -2291,6 +2293,12 @@ function restoreAdmissionBlock(instance: InstanceConfig, lane = false): { refusa
   if (db && noAddress && !lane) {
     if (db.pushBroken) return { refusal: noAddressRestoreRefusal(db), step: 'press Run the main here again, which restores the dump again and retries the lift', whole: true };
     return { refusal: noAddressRestoreRefusal(db), step: db.handover?.phase === 'waiting' ? 'cancel the hand-over, move the main back, or press Run the main here again' : 'move the main back, or press Run the main here again' };
+  }
+  // Cancel of a finished push is refused while another main is recorded.
+  const beside = db?.handover?.mode === 'push' && db.handover.phase === 'done' ? besideMain(db) : null;
+  if (beside) {
+    const ways = waysClause(instance, { noRestore: true });
+    return { refusal: `${ucFirst(beside)}, so no dump is restored here while ${moveModeText(db!.handover!)} is recorded; ${ways}`, step: ways.includes('Keep this machine as the main') ? `${ways}; ${KEEP_LEAVES_FENCE}` : ways, whole: true };
   }
   if (db?.handover && !noAddress) return { refusal: `A move of this database is recorded (${moveModeText(db.handover)}); Cancel it on the Database screen before restoring a dump`, step: 'cancel the move' };
   if (db?.receive) return { refusal: 'This database is waiting to receive a main pushed from another machine; Stop receiving before restoring a dump', step: 'stop receiving' };

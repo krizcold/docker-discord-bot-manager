@@ -621,7 +621,7 @@ function admitSync(botId: string, toRaw: unknown, held: boolean): Admission | { 
     if (file) return refuse(409, T.notice(file));
   }
   const db = inst.fleetDb;
-  if (db?.handover) return refuse(409, T.switchH(moveModeText(db.handover)));
+  if (db?.handover && !db.replacedBy && !db.mainConflict) return refuse(409, T.switchH(moveModeText(db.handover)));
   if (db?.receive) return refuse(409, T.switchV);
   if (db?.replacedBy) return refuse(409, T.switchR(db.replacedBy.machine, waysClause(inst)));
   if (db?.mainConflict) return refuse(409, T.switchC);

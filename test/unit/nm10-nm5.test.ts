@@ -115,6 +115,18 @@ describe('N: NM10 against NM5', () => {
     expect(a).toEqual({ accepted: false, status: 409, error: 'A move of this database is recorded (a hand-over to copy.example); finish it or cancel it on the Database screen before migrating; nothing was changed' });
     expect(JSON.stringify(stored('a'))).toBe(before);
   });
+  it.each([
+    ['a push that finished', { mode: 'push', phase: 'done', host: 'srv.example', port: 5440, pushId: 'p1' }, 'press Keep this machine as the main'],
+    ['a hand-over', { mode: 'stream', phase: 'stopped', slot: 'slot_c', host: 'copy.example', port: 5434, cert: 'x' }, 'press Cancel the hand-over and then press Keep this machine as the main'],
+  ])('N1 (NM184) %s beside another main: the refusal names what the records admit', async (_n, move, stay) => {
+    const other = { machine: 'b.example', host: 'b.example', port: 5450, at: '2026-12-20T09:30:00.000Z' };
+    const handover = { ...move, machine: 'srv', generation: 4, at: '2026-12-20T09:30:00.000Z' };
+    const main = (mark: object) => writeRegistry({ a: mainFixture({ fleetDb: { ...mainFixture().fleetDb as object, handover, ...mark } }) });
+    main({ replacedBy: { ...other, generation: 5, own: 3, since: null } });
+    await refused('file', `b.example replaced this database as the main, so nothing is migrated here; rejoin this machine as a copy with b.example's join code, or ${stay}; nothing was changed`);
+    main({ mainConflict: { ...other, generation: 3 } });
+    await refused('file', 'Two main databases with the same generation are recorded; settle which one stays the main before migrating; nothing was changed');
+  });
   it('N2 a receive mark written by Receive: A17 refuses while Off, MG-SWITCH-V once in Maintenance', async () => {
     writeRegistry({ a: mainFixture({ maintenance: OFF }) });
     fake.dbs['a-pg'] = freshDb();

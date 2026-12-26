@@ -1235,7 +1235,7 @@ export function joinOwedText(instance: InstanceConfig): string | null {
 }
 
 /** The other main recorded beside a move, which can refuse what the move's own words name; null when none is. */
-function besideMain(db: NonNullable<InstanceConfig['fleetDb']>): string | null {
+export function besideMain(db: NonNullable<InstanceConfig['fleetDb']>): string | null {
   return db.replacedBy ? `${db.replacedBy.machine} replaced this database as the main`
     : db.mainConflict ? 'two databases of this bot are mains with the same generation' : null;
 }

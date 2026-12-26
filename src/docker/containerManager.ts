@@ -6742,9 +6742,9 @@ async function modeMismatchRefusal(instance: InstanceConfig, emit?: EmitFn): Pro
   return `This instance was deployed under ${deployed} mode, but the manager auto-detected ${current} mode. Building would re-author its data bind, so it would start on the ${current} path while its current data stays under the ${deployed} one. Declare the mode and build again: PUT /api/system/deployment {"mode":"${deployed}"} keeps this instance where its data already is, and {"mode":"${current}"} accepts the detected mode for the whole manager, after which this instance moves on its next build.`;
 }
 
-/** The synchronous refusal a Build answers before touching anything; null when it may proceed. */
-export function buildPreflightRefusal(botId: string): { success: false; error: string } | null {
-  const own = getBot(botId)?.migrate?.phase === 'waiting' ? null : migrateRefusal(botId, 'build');
+/** The synchronous refusal a Build answers before touching anything; null when it may proceed. `laneOver`: as if this bot's own migration had ended, for a text. */
+export function buildPreflightRefusal(botId: string, laneOver = false): { success: false; error: string } | null {
+  const own = laneOver || getBot(botId)?.migrate?.phase === 'waiting' ? null : migrateRefusal(botId, 'build');
   return own ?? keptOpRefusal(botId, 'build') ?? joinOwedRefusal(botId) ?? sharerRefusal(botId) ?? keptSharerRefusal(botId, 'Build') ?? databaseHoldRefusal(botId, 'Build') ?? deleteLaneRefusal(botId, 'Build');
 }
 

@@ -34,6 +34,11 @@ vi.mock('../../src/config/appCapabilities', async (o) => {
   const caps = (await import('./switch-harness')).capsMock(await o()) as { findAppCapabilities: () => object };
   return { ...caps, findAppCapabilities: () => (tmp.companion ? caps.findAppCapabilities() : { hooks: { port: 3000, basePath: '/hooks' } }) };
 });
+// volumeState runs the real docker synchronously, which a test machine may not have.
+vi.mock('../../src/docker/dockerClient', async (o) => ({
+  ...(await o<typeof import('../../src/docker/dockerClient')>()),
+  volumeState: () => 'absent',
+}));
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => undefined }));
 
 import * as fs from 'fs';

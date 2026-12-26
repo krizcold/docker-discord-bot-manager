@@ -1704,6 +1704,33 @@ describe('NM133 instances.json stops reading while an operation runs', () => {
     expect(lines.filter(l => l.includes('web UI readiness'))).toEqual([expect.stringMatching(new RegExp(`^\\[ContainerManager\\] b1: web UI readiness could not be restored: ${UNREAD}$`))]);
   }, 40_000);
 
+  it('at the end of an Apply that recreated nothing, for a bot the file no longer lists: the console says nothing of the web UI readiness', async () => {
+    repoFile('docker-compose.yml', 'services:\n  app:\n    image: redis:7\n');
+    await runningBot(false);
+    patchRecord({ pendingApply: true, webUiReady: true });
+    let imagesListed = false;
+    let emptied = false;
+    fake.extra = (cmd, args) => {
+      if (cmd !== 'docker') return undefined;
+      imagesListed ||= args[0] === 'images';
+      if (imagesListed && !emptied && listsProject(args)) {
+        emptied = true;
+        fs.writeFileSync(registryFile, JSON.stringify({ instances: {} }));
+      }
+      return undefined;
+    };
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let lines: string[];
+    try {
+      expect(await containerManager.startBot('b1')).toEqual({ success: true });
+      lines = error.mock.calls.map(c => String(c[0]));
+    } finally {
+      error.mockRestore();
+    }
+    expect(emptied).toBe(true);
+    expect(lines.filter(l => l.includes('web UI readiness'))).toEqual([]);
+  }, 40_000);
+
   it('a failed Restart whose lane cannot be ended names that in its error, once', async () => {
     await runningBot(false);
     fake.upFail = /./;
@@ -1729,5 +1756,71 @@ describe('NM133 instances.json stops reading while an operation runs', () => {
     await runningBot(false);
     fake.upFail = /./;
     expect((await containerManager.restartBot('b1')).error).toMatch(/compose up failed$/);
+  }, 40_000);
+});
+
+describe('NM173 a Stop of a bot with an earlier lane', () => {
+  it('the record of an unfinished Delete stands, and a Start is still refused', async () => {
+    await runningBot(false);
+    const lane = { op: 'delete', id: 'd1', wasRunning: true, keepData: true, startedAt: '2026-12-22T00:00:00.000Z' };
+    patchRecord({ lane });
+    expect(await containerManager.stopBot('b1')).toEqual({ success: true });
+    expect(stored().lane).toEqual(lane);
+    expect((await containerManager.startBot('b1')).error).toMatch(/Start is refused until Delete is run again$/);
+    expect(app()).toBeUndefined();
+  }, 40_000);
+
+  it('a lane that cannot be cleared: the console names the bot and the reason', async () => {
+    await runningBot(false);
+    patchRecord({ lane: { op: 'restart', id: 'old', wasRunning: true, startedAt: '2026-12-22T00:00:00.000Z', ended: true } });
+    const write = atomicFile.writeFileAtomic;
+    const refusedWrite = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && !JSON.parse(String(data)).instances.b1.lane) throw new Error('ENOSPC');
+      return write(file, data, ...rest);
+    });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let lines: string[];
+    try {
+      expect(await containerManager.stopBot('b1')).toEqual({ success: true, warning: 'the record of the earlier lane could not be cleared: ENOSPC' });
+      lines = error.mock.calls.map(c => String(c[0]));
+    } finally {
+      refusedWrite.mockRestore();
+      error.mockRestore();
+    }
+    expect(lines.filter(l => l.startsWith('[ContainerManager] b1:'))).toEqual(['[ContainerManager] b1: the record of the earlier lane could not be cleared: ENOSPC']);
+  }, 40_000);
+});
+
+describe('NM173 the container ids in the record after an operation that failed', () => {
+  it('a Start whose up is refused, with the app down: the ids from before stay', async () => {
+    await runningBot(false);
+    expect((await containerManager.stopBot('b1')).success).toBe(true);
+    patchRecord({ containerIds: ['kept-id'] });
+    fake.upFail = /./;
+    expect((await containerManager.startBot('b1')).error).toMatch(/compose up failed$/);
+    expect(stored()).toMatchObject({ status: 'error', containerIds: ['kept-id'] });
+  }, 40_000);
+
+  it('a Build beside the running bot: the ids are those of the running containers', async () => {
+    await runningBot(false);
+    patchRecord({ containerIds: ['stale-id'] });
+    fake.buildFail = () => TS_LINE;
+    expect((await containerManager.buildBot('b1')).success).toBe(false);
+    expect(stored()).toMatchObject({ status: 'running', containerIds: ['b1-app-1-id'] });
+  }, 40_000);
+
+  it('an Apply refused before its up: the ids are those of the running containers', async () => {
+    await runningBot(false);
+    patchRecord({ sourceType: 'docker-image', pendingApply: true, containerIds: ['stale-id'] });
+    expect(await containerManager.startBot('b1')).toEqual({ success: false, error: 'imageRef is required for docker-image source type' });
+    expect(stored()).toMatchObject({ status: 'running', containerIds: ['b1-app-1-id'] });
+  }, 40_000);
+
+  it('a Stop that left the app running: the ids are those of the running containers', async () => {
+    await runningBot(false);
+    patchRecord({ containerIds: ['stale-id'] });
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'compose' && args.includes('down') ? { code: 0, out: '', err: '' } : undefined);
+    expect(await containerManager.stopBot('b1')).toEqual({ success: false, error: 'The stop failed: 1 container of the project still run' });
+    expect(stored()).toMatchObject({ status: 'running', containerIds: ['b1-app-1-id'] });
   }, 40_000);
 });

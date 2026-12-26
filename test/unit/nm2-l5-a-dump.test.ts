@@ -29,6 +29,7 @@ const h = vi.hoisted(() => {
     holdFirstClose: false,
     streams: [] as any[],
     lastWriteFails: false,
+    openFails: false,
     dumpClosed: null as null | Promise<unknown>,
     order: [] as string[],
   };
@@ -81,7 +82,11 @@ vi.mock('fs', async (importOriginal) => {
     return real.writeFileSync(p, data, opts);
   };
   const createWriteStream = (p: any, o?: any) => {
-    const s: any = (real.createWriteStream as any)(p, o);
+    const open = (_p: any, _flags: any, _mode: any, cb: (err: Error) => void) => {
+      const refuse = () => { h.order.push('open failed'); cb(new Error('EISDIR: illegal operation on a directory, open')); };
+      setImmediate(() => { void h.dumpClosed!.then(() => setImmediate(refuse)); });
+    };
+    const s: any = (real.createWriteStream as any)(p, h.openFails ? { ...o, fs: { open, write: real.write, writev: real.writev, close: real.close } } : o);
     h.streams.push(s);
     if (h.lastWriteFails) {
       s._write = (_chunk: any, _enc: any, cb: (err: Error) => void) => {
@@ -145,7 +150,7 @@ beforeEach(() => {
   setNow(NOW);
   resetDocker();
   fenceOwners.clear();
-  Object.assign(h, { freeBytes: null, statfsThrows: false, readdirThrows: false, readdirAfterDump: false, failOpen: null, onSync: null, folderStandIn: false, failWrite: null, writes: [], holders: [], dumps: [], onHolder: null, bare: false, bareDump: false, throwHolder: false, throwDump: false, holdFirstClose: false, streams: [], lastWriteFails: false, dumpClosed: null, order: [] });
+  Object.assign(h, { freeBytes: null, statfsThrows: false, readdirThrows: false, readdirAfterDump: false, failOpen: null, onSync: null, folderStandIn: false, failWrite: null, writes: [], holders: [], dumps: [], onHolder: null, bare: false, bareDump: false, throwHolder: false, throwDump: false, holdFirstClose: false, streams: [], lastWriteFails: false, openFails: false, dumpClosed: null, order: [] });
   fs.rmSync(path.join(h.dir, 'backups'), { recursive: true, force: true });
   clearRegistry();
 });
@@ -548,6 +553,15 @@ describe('NM98: the manager answers while a backup is flushed to disk', () => {
     const { result } = await dumpNow();
     expect(result).toStrictEqual({ success: false, error: 'Failed to write dump file: EIO: i/o error, write' });
     expect(h.order).toEqual(['pg_dump closed 0', 'write failed']);
+    expect(files()).toEqual([]);
+  });
+
+  it('a dump file whose open fails after pg_dump ended with code 0 is told as a failed write, and nothing is flushed', async () => {
+    h.openFails = true;
+    h.onSync = p => { h.order.push(`flushed ${path.basename(p)}`); };
+    const { result } = await dumpNow();
+    expect(result).toStrictEqual({ success: false, error: 'Failed to write dump file: EISDIR: illegal operation on a directory, open' });
+    expect(h.order).toEqual(['pg_dump closed 0', 'open failed']);
     expect(files()).toEqual([]);
   });
 

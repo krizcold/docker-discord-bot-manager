@@ -205,6 +205,58 @@ describe('NM133 the removal of the main database', () => {
   });
 });
 
+describe('NM173 a bot that a readable instances.json no longer lists', () => {
+  const NONE = JSON.stringify({ instances: {} });
+
+  it('the image of a database service is not written, and the refusal names the bot', () => {
+    expect(() => containerManager.setDeployedServiceImage('zz', 'db', 'img:2')).toThrow(/^the bot zz is not in the instance registry, so nothing was saved$/);
+  });
+
+  it('gone while its database container is not removed: the answer says that the record no longer names the database', async () => {
+    writeBot({ fleetDb: { ...FLEET_DB, password: 'pw' } });
+    fake.extra = (cmd, args) => {
+      if (cmd !== 'docker' || !args.join(' ').startsWith('rm -f')) return undefined;
+      fs.writeFileSync(REGISTRY, NONE);
+      return { code: 1, out: '', err: 'device busy' };
+    };
+    expect(await containerManager.retireFleetDbSidecar('b1')).toEqual({
+      success: false,
+      error: `could not remove the database container ${FLEET_DB.containerName} (device busy); its volume and record were kept; the record still marks the database as being removed (the instance record no longer names this database), so Start refuses until a retry finishes`,
+    });
+  });
+
+  it('gone while docker lists the names in use: a new name answers null', async () => {
+    let listed = false;
+    fake.extra = (cmd, args) => {
+      if (cmd === 'docker' && args[0] === 'ps') { listed = true; fs.writeFileSync(REGISTRY, NONE); }
+      return undefined;
+    };
+    expect(await containerManager.updateBot('b1', { displayName: 'Other' })).toBeNull();
+    expect(listed).toBe(true);
+    expect(fs.readFileSync(REGISTRY, 'utf-8')).toBe(NONE);
+  });
+
+  it('gone before the first step of its Delete: the Delete still removes its containers and its folder', async () => {
+    fs.writeFileSync(COMPOSE, 'services:\n  app:\n    image: img:1\n');
+    // Once the mode is known the file is read for the bot's name, and lists no bot from then on.
+    let reads = -1;
+    vi.mocked(detector.getDeploymentMode).mockImplementation(async () => { reads = 0; return 'docker'; });
+    const state = storeFile.storeFileState;
+    const emptied = vi.spyOn(storeFile, 'storeFileState').mockImplementation(file => {
+      if (reads >= 0 && file === REGISTRY && ++reads === 2) fs.writeFileSync(REGISTRY, NONE);
+      return state(file);
+    });
+    try {
+      expect(await containerManager.deleteBot('b1', false)).toBe(true);
+    } finally {
+      emptied.mockRestore();
+    }
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(fs.existsSync(BOT_DIR)).toBe(false);
+    expect(fake.calls.some(c => c.startsWith('compose ') && / down\b/.test(c))).toBe(true);
+  });
+});
+
 describe('NM133 the restart a database is owed', () => {
   it('an instances.json that does not read: the console says that the clear could not be recorded', () => {
     breakRegistry();

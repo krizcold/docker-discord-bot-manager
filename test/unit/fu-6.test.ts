@@ -202,6 +202,9 @@ describe('B08-5w the start answers name what could not be recorded', () => {
     expect(res.warning).not.toMatch(/The deployed build is applied/);
     expect(res.warning).toMatch(/could not be recorded as pending.*ENOSPC/);
     expect(stored().pendingApply).toBeUndefined();
+    expect(containerManager.getBotLogCollector('b1').getLogs()).toContainEqual(expect.objectContaining({
+      type: 'warning', message: expect.stringMatching(/^\[Start\] The changes listed as not applied could not be recorded as pending, so this instance may not offer to apply them: ENOSPC/),
+    }));
   });
 
   it('the CasaOS image lane writes the env into the compose before deploying', async () => {

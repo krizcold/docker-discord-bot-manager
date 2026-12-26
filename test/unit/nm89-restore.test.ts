@@ -652,6 +652,14 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       expect(await cause('maintenance')).toBe(underWay(error).replace('choose Off again', 'choose Maintenance again'));
     });
 
+    it('the error told of an earlier start is the line that names the full disk, not the last line of that start', async () => {
+      const full = 'PANIC:  could not write to file "pg_wal/xlogtemp.29": No space left on device';
+      const ended = `${cycle}${full}\nLOG:  database system is shut down\n`;
+      replaying = true;
+      logText = `${ended}${ended}${cycle}`;
+      expect(await cause('off', false)).toBe(underWay(full));
+    });
+
     it('without the wait a start under way is read once (NM148)', async () => {
       replaying = true;
       logText = `${cycle}${PANIC}\n${cycle}${PANIC}\n${cycle}`;

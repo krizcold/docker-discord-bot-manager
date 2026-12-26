@@ -11,7 +11,7 @@ const h = vi.hoisted(() => {
   return {
     dir,
     repo: nodePath.join(dir, 'repo'),
-    head: 'a'.repeat(40),
+    head: 'a'.repeat(40) as string | null,
     events: [] as string[],
     duringUp: null as null | (() => void),
     upGate: null as null | Promise<void>,
@@ -140,6 +140,21 @@ describe('a git build on a source checkout', () => {
     expect(res.success).toBe(true);
     expect(stored().lastBuiltCommit).toBe('f'.repeat(40));
     expect(res.warning).toContain('the source moved from aaaaaaa to bbbbbbb during the build; build again');
+  });
+
+  it('says that the commit could not be read when the checkout gives none before the build', async () => {
+    h.head = null;
+    const res: any = await containerManager.buildBot('b1');
+    expect(res).toEqual({ success: true, warning: 'The build completed, but its outcome could not be recorded: the built commit: the commit of the source checkout could not be read' });
+    expect(stored().lastBuiltCommit).toBe('f'.repeat(40));
+  });
+
+  it('says that the source moved to an unreadable commit when the checkout gives none after the build', async () => {
+    h.duringUp = () => { h.head = null; };
+    const res: any = await containerManager.buildBot('b1');
+    expect(res).toMatchObject({ success: true, commit: 'a'.repeat(40) });
+    expect(res.warning).toContain('the built commit: the source moved from aaaaaaa to an unreadable commit during the build; build again');
+    expect(stored().lastBuiltCommit).toBe('f'.repeat(40));
   });
 
   it('holds a fetch of the same source until the build ends', async () => {

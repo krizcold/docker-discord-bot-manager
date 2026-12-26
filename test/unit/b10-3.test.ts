@@ -65,6 +65,14 @@ describe('B10-3 build-log frames', () => {
     expect(last.error).toBe('boom');
   });
 
+  it('a terminal frame gives how long the op ran', () => {
+    const c = logCollectors.get('b10-3-d');
+    c.beginOp('build');
+    c.endOp('done', undefined, 'stopped');
+    c.opStartedAt = c.opEndedAt - 1500;
+    expect(stream('b10-3-d').at(-1)).toMatchObject({ type: 'done', durationMs: 1500 });
+  });
+
   it('every frame carries the same boot id', () => {
     const c = logCollectors.get('b10-3-c');
     c.beginOp('build');

@@ -95,6 +95,15 @@ describe('O6: the build lane stamps the minted password only', () => {
     expect(containerManager.ensureFleetDataBackend(bot())).toMatchObject({ containerName: SIDE });
     expect(raw().fleetDb).toEqual(fleetDb);
   });
+  it('a bot that left the registry during its build gets the record on the build\'s own copy, and nothing is saved', () => {
+    envManager.setEnvVars('b', { DATA_BACKEND_URL: 'postgresql://smdb:Db-Pw-0123456789@b-fleet-postgres:5432/smdb' });
+    const instance = bot();
+    const empty = JSON.stringify({ instances: {} });
+    fs.writeFileSync(REGISTRY, empty);
+    expect(containerManager.ensureFleetDataBackend(instance)).toEqual({ ...fleetDb, password: 'Db-Pw-0123456789' });
+    expect(instance.fleetDb).toEqual(fleetDb);
+    expect(fs.readFileSync(REGISTRY, 'utf-8')).toBe(empty);
+  });
   it('V1-1 (was C24): a record with a password is never replaced by a build, whatever the URL holds', () => {
     writeRegistry({ fleetDb: { ...fleetDb, password: 'Kept-Pw-0123456789' } });
     envManager.setEnvVars('b', { DATA_BACKEND_URL: 'postgresql://smdb:Other-0123456789@b-fleet-postgres:5432/smdb' });

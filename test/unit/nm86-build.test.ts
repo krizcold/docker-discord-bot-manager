@@ -683,10 +683,10 @@ describe('NM134 what a failed build takes back of a database', () => {
 });
 
 describe('NM134 a build of a bot from an image', () => {
-  const built = async (mode: 'docker' | 'casaos') => {
+  const built = async (mode: 'docker' | 'casaos', over: Record<string, unknown> = {}) => {
     h.mode = mode;
     fake.images['example/bot:1'] = { id: 'sha256:example', digests: [] };
-    writeBot(false, { sourceType: 'docker-image', sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
+    writeBot(false, { sourceType: 'docker-image', sourceId: null, sourceUrl: null, imageRef: 'example/bot:1', ...over });
     expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
   };
 
@@ -708,6 +708,18 @@ describe('NM134 a build of a bot from an image', () => {
     await built('docker');
     expect(logged()).toContain('[Done] Compose file written');
     expect(logged().filter(l => l.startsWith('[PCS] Sav'))).toEqual([]);
+  }, 40_000);
+
+  it('docker: a web address in the record from before is removed, since the image has no web port', async () => {
+    await built('docker', { hostPort: 40123, webContainerPort: 3000, publicUrl: 'https://old.example.test', webUiPath: '/old' });
+    const { hostPort, webContainerPort, publicUrl, webUiPath } = stored();
+    expect([hostPort, webContainerPort, publicUrl, webUiPath]).toEqual([undefined, undefined, undefined, undefined]);
+  }, 40_000);
+
+  it('casaos: no host port is published for the status page, and none is recorded', async () => {
+    await built('casaos');
+    expect([stored().hostPort, stored().webContainerPort]).toEqual([undefined, undefined]);
+    expect(Object.values(services()).map(s => s.ports)).toEqual([undefined, undefined]);
   }, 40_000);
 
   it('casaos: the platform has the same compose as the folder of the bot', async () => {
@@ -1904,6 +1916,52 @@ describe('NM133 instances.json cannot be saved or read while a Build runs', () =
     expect(r).toEqual({ success: true, commit: h.head, warning: expect.stringMatching(new RegExp(`^The build completed, but its outcome could not be recorded: what the build detected: ${UNREAD}; the web address; the built commit; ${UNSTAMPED}; the end of the build could not be recorded$`)) });
     expect(builds(from)).toHaveLength(1);
     expect(services().app.image).toMatch(/^b1-b1/);
+  }, 40_000);
+
+  it('the file no longer lists the bot from the status "building" on: the Build is made, and its answer has no warning', async () => {
+    writeBot(false);
+    const none = JSON.stringify({ instances: {} });
+    const log = containerManager.getBotLogCollector('b1');
+    const add = log.addLog.bind(log);
+    const line = vi.spyOn(log, 'addLog').mockImplementation((message, type, key) => {
+      if (message.startsWith('[Build] Build process started')) fs.writeFileSync(registryFile, none);
+      add(message, type, key);
+    });
+    const from = fake.calls.length;
+    let r: Awaited<ReturnType<typeof containerManager.buildBot>>;
+    try {
+      r = await containerManager.buildBot('b1');
+    } finally {
+      line.mockRestore();
+    }
+    expect(r).toEqual({ success: true, commit: h.head });
+    expect(builds(from)).toHaveLength(1);
+    expect(fs.readFileSync(registryFile, 'utf-8')).toBe(none);
+  }, 40_000);
+
+  it('the file does not read right after the lane is written, and the end cannot be saved: the answer calls it the end of the operation', async () => {
+    writeBot(false);
+    let laned = false;
+    let blind = false;
+    const { writeFileAtomic: write, storeFileState: read } = atomicFile;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (!String(file).endsWith('instances.json')) return write(file, data, ...rest);
+      const { lane } = JSON.parse(String(data)).instances.b1;
+      if (laned && !lane) throw new Error('ENOSPC');
+      write(file, data, ...rest);
+      if (lane && !laned) laned = blind = true;
+    });
+    const unread = vi.spyOn(atomicFile, 'storeFileState').mockImplementation(file => {
+      if (!blind || file !== registryFile) return read(file);
+      blind = false;
+      return { kind: 'broken', error: 'EIO' };
+    });
+    try {
+      expect(await containerManager.buildBot('b1')).toEqual({ success: true, commit: h.head, warning: 'the end of the operation could not be recorded: ENOSPC' });
+    } finally {
+      refused.mockRestore();
+      unread.mockRestore();
+    }
   }, 40_000);
 
   it('the web address cannot be saved: the Build replaces the compose file, and its answer names the web address', async () => {

@@ -174,6 +174,13 @@ describe('sources.json and the source routes', () => {
     expect(by).toEqual({ s1: false, s2: true });
   });
 
+  it('GET /:id answers the source', async () => {
+    writeSources({ s1: gitSource('s1') });
+    const { createSourceRoutes } = await import('../../src/webui/routes/sources');
+    const r = await callGet(createSourceRoutes({ clients: new Set() } as any), '/:id', { id: 's1' });
+    expect(r).toEqual({ status: 200, body: { success: true, source: expect.objectContaining({ id: 's1', branch: '' }) } });
+  });
+
   it('a failed clone is recorded on the source with its reason and time', async () => {
     writeSources({ s1: gitSource('s1') });
     const sm = await import('../../src/source/sourceManager');

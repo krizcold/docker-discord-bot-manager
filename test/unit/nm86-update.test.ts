@@ -63,6 +63,7 @@ import * as path from 'path';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
 import { createElement } from 'react';
+import * as configFileManager from '../../src/config/configFileManager';
 import * as atomicFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as sourceManager from '../../src/source/sourceManager';
@@ -75,7 +76,7 @@ import { composeCalls, fake } from './nm72-fake';
 import { DB, D_REF } from './nm72-bot';
 import { buildBench, refuseComposeWrites } from './nm86-bot';
 
-const { stored, services, botCompose, deployedCompose, repoFile, reset, writeBot, runningBot, state, touched } = buildBench(h);
+const { stored, services, botCompose, deployedCompose, configHostFile, repoFile, reset, writeBot, runningBot, state, touched } = buildBench(h);
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -267,6 +268,20 @@ describe.each(['docker', 'casaos'] as const)('NM86 an Update whose build fails (
     expect(stored().lane).toBeUndefined();
     expect(stored().lastUpdate).toMatchObject({ result: 'failed', from: A, to: B, text: r.error });
     expect(Date.parse(stored().lastUpdate.finishedAt)).toBeGreaterThanOrEqual(Date.parse(stored().lastUpdate.startedAt));
+  }, 40_000);
+
+  it('NM177: nothing to build with docker, and a config file cannot be delivered: the text does not say that nothing was changed', async () => {
+    await onlineBot();
+    repoFile('docker-compose.yml', 'services:\n  app:\n    image: redis:7\n');
+    configFileManager.setConfigFiles('b1', [{ path: '/etc/app.yml', body: 'mine' }]);
+    fs.mkdirSync(path.dirname(configHostFile('/etc/app.yml')), { recursive: true });
+    fs.writeFileSync(configHostFile('/etc/app.yml'), 'written by someone else');
+    const before = state();
+    const from = fake.calls.length;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.error!.startsWith(`The update to bbbbbbb failed while it was built; the deployed compose file was not changed. ${RUNS_BEFORE} 1 file(s) not delivered: /etc/app.yml.`), r.error).toBe(true);
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+    expect(state()).toEqual(before);
   }, 40_000);
 
   it('the source cannot be fetched: no commit is named and the credential is not in the text', async () => {

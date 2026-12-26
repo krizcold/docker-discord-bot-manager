@@ -235,8 +235,9 @@ describe('NM160 the notice of each screen', () => {
   }
 
   it('Delete in a small window under a long notice: the whole question is shown before Y', async () => {
-    const v = await start(routes(stopped), { columns: 30, rows: 11 });
+    const v = await start(routes(stopped), { columns: 100, rows: 40 });
     await v.press(ENTER, 'x');
+    await v.resize(30, 11);
     v.session.notice = LONG;
     v.session.changed();
     await tick();
@@ -284,13 +285,41 @@ describe('NM160 the notice of each screen', () => {
     });
   }
 
-  it('the bot screen at 30 by 11, too small for its keys: one text in its place, and the keys still work', async () => {
+  it('the bot screen at 30 by 11, too small for its keys: one text in its place, and no key does anything until it is shown', async () => {
     const v = await start(routes(running), { columns: 30, rows: 11 });
     await v.press(ENTER);
     expect(v.frame().split('\n')).toEqual(['This window is too small.', 'Make it larger.']);
     await v.press('n');
     await v.resize(100, 40);
+    expect(v.frame()).not.toContain('Source and updates of mybot');
+    await v.press('n');
     await v.until('Source and updates of mybot');
+  });
+
+  it('NM177: a value typed on while the window is too small is not saved without the keys that nobody saw', async () => {
+    const f = routes(running).on('GET', '/api/vault', ok({ success: true, vaultBroken: false, corruptCopies: [], secretKeyProblem: null, groups: [{ id: 'standalone', name: 'Standalone', type: 'standalone', entries: [{ key: 'API_KEY', value: 'old', masked: '****', hidden: false }] }] }));
+    const v = await start(f, { columns: 100, rows: 40 });
+    await v.press('v');
+    await v.until('API_KEY');
+    await v.press('\t', '\t', '1');
+    await v.until('old1');
+    await v.resize(21, 5);
+    await v.press('2', 'y', ENTER);
+    expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
+    await v.resize(100, 40);
+    await v.until('old1');
+    expect(v.frame()).not.toContain('old12');
+  });
+
+  it('NM177: Ctrl+C still ends the program while the window is too small', async () => {
+    const v = await start(routes(running), { columns: 100, rows: 40 });
+    await v.resize(21, 5);
+    v.stdin.write('\x03');
+    await tick(200);
+    const last = v.frame();
+    await v.resize(100, 40);
+    await tick(100);
+    expect(v.frame()).toBe(last);
   });
 
   it('a notice of double-width characters keeps the frame inside the window', async () => {
@@ -342,8 +371,8 @@ describe('NM160 the notice of each screen', () => {
   it('a question scrolled to its end behind the text for a window too small does not count as read once a part of it is shown', async () => {
     const v = await start(routes(stopped), { columns: 100, rows: 40 });
     await v.press(ENTER);
-    await v.resize(21, 6);
     await v.press('x');
+    await v.resize(21, 6);
     expect(small(v.frame().split('\n'))).toBe(true);
     for (const key of [DOWN, UP]) for (let i = 0; i < 90; i++) await v.press(key);
     await v.resize(30, 14);
@@ -356,8 +385,9 @@ describe('NM160 the notice of each screen', () => {
     const f = routes(running).on('POST', `${B}/restart`, ok({ success: true }));
     const v = await start(f, { columns: 100, rows: 40 });
     await v.press(ENTER);
-    await v.resize(21, 6);
+    await v.resize(30, 14);
     await v.press('r');
+    await v.resize(21, 6);
     expect(small(v.frame().split('\n'))).toBe(true);
     for (let i = 0; i < 12; i++) await v.press(DOWN);
     await v.press('y');

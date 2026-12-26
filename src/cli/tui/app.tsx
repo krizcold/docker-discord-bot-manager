@@ -1038,8 +1038,8 @@ export function createApp(ink: InkApi) {
     const onInputRef = useRef(onInput);
     onInputRef.current = onInput;
     useInput(useCallback((input: string, key: Ink.Key) => {
-      // Y would confirm a question that nobody could read.
-      if (screenHidden.current && /^y$/i.test(input)) return;
+      // Nobody can read what a key would do or type there.
+      if (screenHidden.current && !(key.ctrl && input.toLowerCase() === 'c')) return;
       onInputRef.current(input, key);
     }, []));
 

@@ -613,7 +613,7 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 
 /** fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran. */
 export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null };
-/** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed, and a docker build had run. */
+/** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed after a docker build had run or files of the bot may have been written. */
 export type BuildResult = LaneResult & { commit?: string; unfetched?: true; composeChanged?: true; pulled?: true; buildRan?: true };
 /**
  * `requireFetch`: a source that cannot be fetched fails the build; without it the build takes the newest commit fetched before.
@@ -7497,6 +7497,7 @@ async function buildGitInstanceHeld(
   }
 
   // Deliver volume dirs + user-edited config files (mode-aware).
+  run.buildRan = true;
   const storedFiles = configFileManager.getConfigFilesStrict(botId);
   const configFiles = storedFiles.filter(c => c.enabled !== false);
   const botFolder = isCasaOS ? casaosBotDir(appName) : hostBotDirFor(botId);

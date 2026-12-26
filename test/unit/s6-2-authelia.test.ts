@@ -51,6 +51,15 @@ describe("Authelia's access rules", () => {
   });
 });
 
+describe('the address Authelia picks its rule by', () => {
+  it('is the one Caddy saw: the remote compose trusts no caller to name it', () => {
+    const { services } = parse(fs.readFileSync(path.resolve(__dirname, '../../docker-compose.remote.yml'), 'utf8'));
+    const labels = Object.values<any>(services).flatMap(service => Object.keys(service.labels ?? {}));
+    expect(labels).toContain('caddy_1.email');
+    expect(labels.filter(label => label.includes('trusted_proxies'))).toEqual([]);
+  });
+});
+
 describe("Authelia's session", () => {
   it('ends after 1 idle hour or 8 hours in all, with "remember me" off', () => {
     const { cookies } = config(env('two_factor')).session;

@@ -114,9 +114,8 @@ services:
       caddy_0: ${AUTHELIA_HOST:?set AUTHELIA_HOST in .env to the address of the login page, a name under COOKIE_DOMAIN, e.g. auth.dbot.example.com}
       caddy_0.reverse_proxy: "{{upstreams 9091}}"
       caddy_1.email: ${ACME_EMAIL:?set ACME_EMAIL in .env to the contact email address for the certificates, e.g. you@example.com}
-      # Optional: let Authelia see the real client IP for its rate-limiter. If Caddy
-      # fails to render the global block, this one label can be removed safely.
-      caddy_1.servers.trusted_proxies: "static private_ranges"
+      # Set no servers.trusted_proxies: Caddy is the first hop, and Authelia picks its rule by
+      # X-Forwarded-Host, which a trusted caller could write itself.
 
 networks:
   dbm_remote:

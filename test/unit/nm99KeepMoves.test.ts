@@ -167,17 +167,20 @@ const noticed = async () => writeRegistry({ a: mainFixture({ maintenance: OFF, f
 // ─── What the refusal says, and the way out it names ───
 
 const NOT_KEPT = 'This machine was not kept as the main and nothing was changed';
-const refused = (what: string, ends: string) => `${NOT_KEPT}: ${what}. ${ends}; then press Keep this machine as the main.`;
+const refused = (what: string, ends: string, follows = '') => `${NOT_KEPT}: ${what}. ${ends}; then press Keep this machine as the main.${follows}`;
+/** Beside a replacement or a second main: the rejoin, or the presses that let Keep ask. */
+const besideMain = (what: string, first: string) => `${NOT_KEPT}: ${what}. Rejoin this machine as a copy of b.example, or ${first}.`;
+const THEN_KEEP = ' and then press Keep this machine as the main';
 const BACK = "Receive a main here, then Push the main in slot_c's manager";
 const UNFINISHED_ENDS = `Hand over again finishes it while slot_c's copy streams from this database, and Cancel the hand-over, the move back (${BACK}) or Run the main here again (if slot_c is lost for good) ends it`;
 const ENDS = `move back (${BACK}), a Cancel the hand-over that slot_c's copy receives, or Run the main here again (if slot_c is lost for good) ends it`;
 const ENDS_BROKEN = `move back (${BACK}) or Run the main here again (if slot_c is lost for good; it restores the dump ${DUMP} first) ends it`;
-const PUSHING_ENDS = 'Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows srv';
-const PUSHING_ENDS_W = "Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows b.example, which is recorded here as the main that replaced this database, or srv with srv's join code";
+const CANCEL_MOVE = `press Cancel the move${THEN_KEEP}`;
+const CANCEL_HAND_OVER = `press Cancel the hand-over${THEN_KEEP}`;
 const BROKEN_ENDS = `restore of the dump ${DUMP}, or another push after Receive a main, ends it`;
-const RECORDED_W = 'b.example, which is recorded here as the main that replaced this database';
-const BROKEN_ENDS_W = `A restore of the dump ${DUMP} ends it, and so does Rejoin as a copy, which follows ${RECORDED_W}`;
+const PUSHING_ENDS = 'Cancel the move ends it; when srv took over, Cancel is refused and Rejoin as a copy follows srv';
 const DONE_ENDS = 'Rejoin as a copy ends it while srv is the main, and Cancel the move ends it when srv is lost for good';
+const RESTORE_BROKEN = `restore the dump ${DUMP} with the bot in Maintenance or Off`;
 const LOST = ' If srv is lost for good, press Cancel the move, which makes this machine the main again.';
 
 type Way = [string, () => Promise<void>];
@@ -251,34 +254,43 @@ const dismiss: Way = ['dismiss the notice', async () => {
 }];
 
 /** `kept`: beside a replacement Keep asks (NM149; its reply and what follows it are K10's rows). */
-interface Row { name: string; set: () => Promise<unknown>; text: string; replacedText?: string; kept?: true; ways: Way[]; replacedWays: Way[] }
-const RECEIVE_TEXT = refused('this database is waiting to receive a main from another machine', 'Stop receiving ends it');
-const ADDRESS_TEXT = (tail: string) => refused(`a hand-over to copy.example is recorded${tail}`, 'Cancel the hand-over ends it; when copy.example took over, Cancel is refused and this machine rejoins copy.example as a copy');
+interface Row { name: string; set: () => Promise<unknown>; text: string; replacedText: string; kept?: true; ways: Way[]; replacedWays: Way[] }
+const RECEIVE = 'this database is waiting to receive a main from another machine';
+const RECEIVE_TEXT = refused(RECEIVE, 'Stop receiving ends it');
+const RECEIVE_TEXT_W = besideMain(RECEIVE, `press Stop receiving${THEN_KEEP}`);
+const ADDRESS = (tail: string) => `a hand-over to copy.example is recorded${tail}`;
+const ADDRESS_TEXT = (tail: string) => refused(ADDRESS(tail), 'Cancel the hand-over ends it', ' When copy.example took over, Cancel is refused and this machine rejoins copy.example as a copy.');
+const ADDRESS_TEXT_W = (tail: string) => besideMain(ADDRESS(tail), CANCEL_HAND_OVER);
+const BACKUP = 'a backup made for a move is recorded';
+const BACKUP_TEXT_W = besideMain(BACKUP, CANCEL_MOVE);
+const KEPT = '';
 const NO_ADDRESS = 'a hand-over to slot_c, which has no address for other machines, is recorded';
 const PUSHING = 'a push to srv is recorded as not finished';
 const BROKEN = 'a push into this database did not finish';
 const NOTICE = `A restore of r.dump has not finished cleanly here (its notice is on the Database screen), so this machine was not kept as the main and nothing was changed.`;
+const DISMISS = `dismiss the restore notice${THEN_KEEP}`;
+const NOTICE_W = `${NOTICE} Rejoin this machine as a copy of b.example, or ${DISMISS}.`;
 
 const ROWS: Row[] = [
-  { name: 'a receive', set: receiving, text: RECEIVE_TEXT, ways: [stopReceiving], replacedWays: [stopReceiving] },
-  { name: 'a receive beside a no-address hand-over', set: async () => { await handedOver(false); await receiving(); }, text: RECEIVE_TEXT, kept: true, ways: [], replacedWays: [] },
-  { name: 'an unfinished no-address hand-over', set: () => handOverUnfinished(false), text: refused(`${NO_ADDRESS} as not finished`, UNFINISHED_ENDS), kept: true,
+  { name: 'a receive', set: receiving, text: RECEIVE_TEXT, replacedText: RECEIVE_TEXT_W, ways: [stopReceiving], replacedWays: [stopReceiving] },
+  { name: 'a receive beside a no-address hand-over', set: async () => { await handedOver(false); await receiving(); }, text: RECEIVE_TEXT, replacedText: KEPT, kept: true, ways: [], replacedWays: [] },
+  { name: 'an unfinished no-address hand-over', set: () => handOverUnfinished(false), text: refused(`${NO_ADDRESS} as not finished`, UNFINISHED_ENDS), replacedText: KEPT, kept: true,
     ways: [handOverAgain, cancel, receiveBack, runHere], replacedWays: [rejoinsTo('b.example')] },
-  { name: 'a finished no-address hand-over', set: () => handedOver(false), text: refused(NO_ADDRESS, `The ${ENDS}`), kept: true,
+  { name: 'a finished no-address hand-over', set: () => handedOver(false), text: refused(NO_ADDRESS, `The ${ENDS}`), replacedText: KEPT, kept: true,
     ways: [cancel, receiveBack, runHere], replacedWays: [rejoinsTo('b.example')] },
-  { name: 'a no-address hand-over, broken push', set: async () => { await handedOver(false); await brokenPush(); }, text: refused(NO_ADDRESS, `The ${ENDS_BROKEN}`), kept: true,
+  { name: 'a no-address hand-over, broken push', set: async () => { await handedOver(false); await brokenPush(); }, text: refused(NO_ADDRESS, `The ${ENDS_BROKEN}`), replacedText: KEPT, kept: true,
     ways: [receiveBack, runHere], replacedWays: [rejoinsTo('b.example')] },
-  { name: 'an unfinished hand-over with an address', set: () => handOverUnfinished(true), text: ADDRESS_TEXT(' as not finished'), ways: [cancel], replacedWays: [cancel] },
-  { name: 'a finished hand-over with an address', set: () => handedOver(true), text: ADDRESS_TEXT(''), ways: [cancel, tookOver], replacedWays: [cancel, tookOver] },
-  { name: 'a push not recorded as finished', set: () => pushed(false), text: refused(PUSHING, PUSHING_ENDS),
-    replacedText: refused(PUSHING, PUSHING_ENDS_W),
+  { name: 'an unfinished hand-over with an address', set: () => handOverUnfinished(true), text: ADDRESS_TEXT(' as not finished'), replacedText: ADDRESS_TEXT_W(' as not finished'), ways: [cancel], replacedWays: [cancel] },
+  { name: 'a finished hand-over with an address', set: () => handedOver(true), text: ADDRESS_TEXT(''), replacedText: ADDRESS_TEXT_W(''), ways: [cancel, tookOver], replacedWays: [cancel, tookOver] },
+  { name: 'a push not recorded as finished', set: () => pushed(false), text: refused(PUSHING, 'Cancel the move ends it', ' When srv took over, Cancel is refused and Rejoin as a copy follows srv.'),
+    replacedText: besideMain(PUSHING, CANCEL_MOVE),
     ways: [cancelAsked, pushTookOver('srv.example')], replacedWays: [cancelAsked, pushTookOver('b.example')] },
-  { name: 'a push that finished', set: () => pushed(true), text: refused('a push to srv is recorded as finished', DONE_ENDS), kept: true,
+  { name: 'a push that finished', set: () => pushed(true), text: refused('a push to srv is recorded as finished', 'Cancel the move ends it when srv is lost for good', ' Rejoin as a copy ends it while srv is the main.'), replacedText: KEPT, kept: true,
     ways: [rejoinsTo('srv.example'), cancelLost], replacedWays: [rejoinsTo('b.example')] },
-  { name: 'a backup made for a move', set: movedByFile, text: refused('a backup made for a move is recorded', 'Cancel the move ends it'), ways: [cancelAsked], replacedWays: [cancelAsked] },
-  { name: 'a broken push into this database', set: brokenPush, text: refused(BROKEN, `A ${BROKEN_ENDS}`), replacedText: refused(BROKEN, BROKEN_ENDS_W),
+  { name: 'a backup made for a move', set: movedByFile, text: refused(BACKUP, 'Cancel the move ends it'), replacedText: BACKUP_TEXT_W, ways: [cancelAsked], replacedWays: [cancelAsked] },
+  { name: 'a broken push into this database', set: brokenPush, text: refused(BROKEN, `A ${BROKEN_ENDS}`), replacedText: besideMain(BROKEN, RESTORE_BROKEN),
     ways: [restoreDump, receiveBack], replacedWays: [restoreDump, rejoinsTo('b.example')] },
-  { name: 'a restore notice', set: noticed, text: `${NOTICE} Restore a dump again or dismiss the notice first.`, replacedText: `${NOTICE} Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of b.example.`,
+  { name: 'a restore notice', set: noticed, text: `${NOTICE} Restore a dump again or dismiss the notice first.`, replacedText: NOTICE_W,
     ways: [restoreDump, dismiss], replacedWays: [restoreDump, dismiss, rejoinsTo('b.example')] },
 ];
 
@@ -303,10 +315,10 @@ describe('K9: while a move is recorded, Keep refuses on the records and names th
     await set();
     await refusedOnRecords(text);
   });
-  it.each(ROWS.filter(r => !r.kept))('$name, beside a replacement: refused with the text whole', async ({ set, text, replacedText }) => {
+  it.each(ROWS.filter(r => !r.kept))('$name, beside a replacement: refused with the text whole', async ({ set, replacedText }) => {
     await set();
     mark({ replacedBy: REPLACED });
-    await refusedOnRecords(replacedText ?? text);
+    await refusedOnRecords(replacedText);
   });
 
   const ways = (pick: (r: Row) => Way[]) => ROWS.flatMap(r => pick(r).map(([way, run]) => ({ name: r.name, way, set: r.set, run })));
@@ -322,12 +334,12 @@ describe('K9: while a move is recorded, Keep refuses on the records and names th
     await run();
   });
 
-  it('a restore notice beside a recorded second main: the rejoin is named with the restore, as today', async () => {
+  it('a restore notice beside a recorded second main: the rejoin is named first, then the dismissal and Keep', async () => {
     await noticed();
     mark({ mainConflict: CONFLICT });
-    await refusedOnRecords(`${NOTICE} Restore a dump again or dismiss the notice first, or rejoin this machine as a copy of b.example.`);
+    await refusedOnRecords(NOTICE_W);
     const line = () => switchView(containerManager.getBot('a')!).lines.find(l => l.startsWith('Two databases of '))!;
-    expect(line()).toContain(' Keep this machine as the main is refused now, because a restore of r.dump has not finished cleanly here: restore a dump again or dismiss its notice. Or rejoin this machine as a copy of b.example');
+    expect(line()).toContain(' Keep this machine as the main is refused now, because a restore of r.dump has not finished cleanly here: dismiss the restore notice and then press Keep this machine as the main. Or rejoin this machine as a copy of b.example');
     expect(fleetBackup.dismissShownRestoreNotice('a', AT)).toEqual({ dismissed: true });
     expect(line()).toContain(" Keep this machine as the main says what it found, asks, and then raises this one's generation;");
     await noticed();
@@ -339,8 +351,8 @@ describe('K9: while a move is recorded, Keep refuses on the records and names th
     await handedOver(false);
     mark({ mainConflict: CONFLICT });
     writeRegistry({ a: { ...stored('a'), fleetRestoreError: { file: 'r.dump', text: 'x', at: AT, doubt: true } } });
-    await refusedOnRecords(`${NOTICE} Dismiss the notice first, or rejoin this machine as a copy of b.example.`);
-    expect(switchView(containerManager.getBot('a')!).lines.find(l => l.startsWith('Two databases of '))).toContain(' has not finished cleanly here: dismiss its notice. Or rejoin');
+    await refusedOnRecords(NOTICE_W);
+    expect(switchView(containerManager.getBot('a')!).lines.find(l => l.startsWith('Two databases of '))).toContain(' has not finished cleanly here: dismiss the restore notice and then press Keep this machine as the main. Or rejoin');
   });
 
   it('the line of a replaced main names Keep only while a press asks', async () => {
@@ -350,10 +362,10 @@ describe('K9: while a move is recorded, Keep refuses on the records and names th
     expect(line()).toContain(' Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.');
     await noticed();
     mark({ replacedBy: REPLACED });
-    expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now, because a restore of r.dump has not finished cleanly here: restore a dump again or dismiss its notice.');
+    expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now, because a restore of r.dump has not finished cleanly here: dismiss the restore notice and then press Keep this machine as the main.');
     writeRegistry({ a: mainFixture({ maintenance: OFF }) });
     mark({ replacedBy: REPLACED, handover: { mode: 'file', file: 'x.dump', phase: 'done', at: AT } });
-    expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now, because a backup made for a move is recorded: Cancel the move ends it.');
+    expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now, because a backup made for a move is recorded: press Cancel the move and then press Keep this machine as the main.');
     writeRegistry({ a: mainFixture({ maintenance: OFF }) });
     mark({ replacedBy: REPLACED, retiringAt: AT });
     expect(line()).toContain(' Rejoin this machine as a copy. Keep this machine as the main is refused now. The fleet database of this instance was being removed (since ');
@@ -503,13 +515,13 @@ const BESIDE: Beside[] = [
     still: `The push to srv is still recorded: ${DONE_ENDS}.`, push: '',
     then: async (kept) => { peers = {}; await cancelLost[1](); expect(gen()).toBe(kept + 1); } },
   { name: "a push at 'pushing', srv took over", set: () => pushed(false), w: 'read', target: 5, missing: unread(NOTICES), move: PUSHING_Q,
-    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: refused(PUSHING, PUSHING_ENDS_W),
+    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: besideMain(PUSHING, CANCEL_MOVE),
     then: pushTookOver('srv.example')[1] },
   { name: "a push at 'pushing', srv is below it", set: () => pushed(false), w: 'silent', target: 5, missing: unread(NOTICES), move: PUSHING_Q,
-    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: refused(PUSHING, PUSHING_ENDS_W),
+    still: `The push to srv is still recorded: ${PUSHING_ENDS}.`, push: '', replaced: besideMain(PUSHING, CANCEL_MOVE),
     then: cancelAsked[1] },
   { name: 'a broken push into this database alone', set: brokenPush, w: 'silent', target: 4, missing: unread(NOTICES), move: BROKEN_Q,
-    still: `The push into this database that did not finish is still recorded: a ${BROKEN_ENDS}.`, push: PUSH_REFUSED('the machine that pushed'), replaced: refused(BROKEN, BROKEN_ENDS_W),
+    still: `The push into this database that did not finish is still recorded: a ${BROKEN_ENDS}.`, push: PUSH_REFUSED('the machine that pushed'), replaced: besideMain(BROKEN, RESTORE_BROKEN),
     then: async () => { await restoreDump[1](); await receiveBack[1](); } },
 ];
 
@@ -720,7 +732,7 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
   it('NM150: Run the main here again beside a replacement is refused, and its text names Keep', async () => {
     await handedOver(false);
     mark({ replacedBy: REPLACED });
-    expect((await runAgain('a', true)).text).toBe(`Another database replaced this one as the main; rejoin this machine as a copy instead, or press Keep this machine as the main first${NOTHING}`);
+    expect((await runAgain('a', true)).text).toBe(`Another database replaced this one as the main; rejoin this machine as a copy, or press Keep this machine as the main${NOTHING}`);
   });
 
   it('the exception passes neither a restore notice nor a write fence', async () => {
@@ -729,13 +741,13 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     h.fence = { ok: true, on: true, owner: null, persisted: true };
     expect((await keepThisMain('a', true, 'x')).text).toBe("The bot's database is READ-ONLY, and this manager cannot tell which step left it so. This machine was not kept as the main and nothing was changed");
     h.memoryNotice = 'r.dump';
-    await refusedOnRecords(`${NOTICE} Dismiss the notice first, or rejoin this machine as a copy of b.example.`);
+    await refusedOnRecords(NOTICE_W);
   });
 
   it.each([
-    ['a hand-over to a machine with an address', () => handedOver(true), ADDRESS_TEXT('')],
-    ['a backup made for a move', movedByFile, refused('a backup made for a move is recorded', 'Cancel the move ends it')],
-    ['a receive with no hand-over', receiving, RECEIVE_TEXT],
+    ['a hand-over to a machine with an address', () => handedOver(true), ADDRESS_TEXT_W('')],
+    ['a backup made for a move', movedByFile, BACKUP_TEXT_W],
+    ['a receive with no hand-over', receiving, RECEIVE_TEXT_W],
   ])('a second main beside %s is no exception: refused', async (_n, set, text) => {
     await set();
     mark({ mainConflict: CONFLICT });
@@ -744,7 +756,7 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
 });
 
 describe('NM149: a restore on a replaced main reads the other databases it knows, too', () => {
-  const SINCE = " Another machine can have taken over from b.example since, with a higher generation. If one did, answer no and press Rejoin as a copy with that machine's join code: a restore here makes a second main beside it, without what the bot saved there.";
+  const SINCE = " Another machine can have taken over from b.example since, with a higher generation. If one did, answer no and rejoin this machine as a copy with that machine's join code: a restore here makes a second main beside it, without what the bot saved there.";
   const ask = async () => { const r = await replacedRestore('a', 'x.dump'); if (!r || !('ask' in r)) throw new Error(JSON.stringify(r)); return r; };
   beforeEach(() => {
     mark({ replacedBy: REPLACED });
@@ -965,7 +977,7 @@ describe("K20: after that Keep, the copy that took over: its manager's check, an
     expect(h.events).toContain('block');
     const code = await moveCodeHere();
     // The recorded replacement refuses the push before its generation is compared.
-    expect((await push('c', code)).text).toBe(`Another database replaced this one as the main; rejoin this machine as a copy instead, or press Keep this machine as the main first${NOTHING}`);
+    expect((await push('c', code)).text).toBe(`Another database replaced this one as the main; stop the bot here and then rejoin this machine as a copy, or press Keep this machine as the main${NOTHING}`);
     await keepThere(6);
     expect((await push('c', code)).text).toMatch(/^The database was pushed to main\.example and checked: 1 tables and 3 rows/);
   });

@@ -348,7 +348,7 @@ describe('NM149: Cancel of a push that finished', () => {
     ['a second main', { mainConflict: { machine: 'b.example', host: 'b.example', port: 5450, generation: 3, at: 'x', cert: COPY_PEM } }, 'a second main'],
   ])('beside %s: refused before anything is read, and Keep is named', async (_n, db, as) => {
     writeRegistry({ a: mainFixture({ fleetDb: { ...(mainFixture().fleetDb as object), ...db, handover: { ...MARK, phase: 'done' } } }) });
-    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: false, status: 409, text: `b.example is recorded here as ${as}, so the push was not cancelled and nothing was changed. Press Keep this machine as the main first, which says what it finds of b.example and asks; then press Cancel the move again. To follow a main that runs, press Rejoin as a copy.` });
+    expect(await cancelHandOver('a', true, 'unread')).toEqual({ success: false, status: 409, text: `b.example is recorded here as ${as}, so the push was not cancelled and nothing was changed. Press Keep this machine as the main first, which says what it finds of b.example and asks; then press Cancel the move again. To follow a main that runs, rejoin this machine as a copy.` });
     expect(h.events).toEqual([]);
     kept();
   });

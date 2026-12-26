@@ -104,20 +104,28 @@ afterAll(() => {
 });
 
 import * as maintenance from '../../src/instance/maintenance';
+import '../../src/instance/fleetSwitch';
+import { COPY_PEM } from './join-fake';
 
-const DB = { containerName: 'bot1-postgres', user: 'app', db: 'app', volume: 'bot1-pgdata' };
+const DB = { containerName: 'bot1-postgres', user: 'app', db: 'app', volume: 'bot1-pgdata', password: 'apppass' };
+/** What a rejoin as a copy needs besides the recorded main: this machine's login, an app with a managed database, a deployed compose. */
+const REJOINS = { fleetLogin: { password: 'ownpass' }, sourceUrl: 'https://github.com/krizcold/fully-modular-discord-bot' };
 const HANDOVER = { mode: 'stream', phase: 'stopped', slot: 'slot_c', machine: 'copy.example', host: 'copy.example', port: 5434, cert: 'x', generation: 4, at: '2026-10-30T10:00:00.000Z' };
-const REPLACED = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: null, at: '2026-10-30T10:00:00.000Z' };
+const REPLACED = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: null, at: '2026-10-30T10:00:00.000Z', cert: COPY_PEM };
 const RECEIVE = { startedAt: '2026-10-30T10:00:00.000Z', expiresAt: '2026-10-31T10:00:00.000Z', safetyDump: 'pre-receive-x.dump' };
 const MAINT = { state: 'maintenance', message: '', orderedAt: '2026-10-30T00:00:00.000Z', settled: true, hook: 'confirmed', login: 'blocked', savedByBot: 'maintenance' };
 const NOTICE = { file: 'old.dump', text: 'Restore of old.dump failed', at: '2026-10-30T09:00:00.000Z', doubt: true };
-const withMark = (mark: Record<string, unknown>, extra: Record<string, unknown> = {}) => seed({ fleetDb: { ...DB, ...mark }, maintenance: MAINT, ...extra });
+const withMark = (mark: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+  fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
+  seed({ ...REJOINS, fleetDb: { ...DB, ...mark }, maintenance: MAINT, ...extra });
+};
 const R15H = 'This machine handed its main database to copy.example (a hand-over to copy.example), so its state cannot change until it rejoins as a copy or the move is cancelled; nothing was changed';
 const R15R = 'copy.example replaced this database as the main, so Running would start the bot on an old database. Rejoin this machine as a copy, or press Keep this machine as the main; nothing was changed';
-const SW_REPLACED = 'copy.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main';
-const CONFLICT = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 4, at: '2026-10-30T10:00:00.000Z' };
+const SW_REPLACED = 'copy.example replaced this database as the main, so the bot does not start here; rejoin this machine as a copy, or press Keep this machine as the main';
+const RUNS = (text: string) => text.replace('; rejoin', '; stop the bot here and then rejoin');
+const CONFLICT = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 4, at: '2026-10-30T10:00:00.000Z', cert: COPY_PEM };
 const PUSHBROKEN = { at: '2026-10-30T10:00:00.000Z', safetyDump: 'pre-receive-x.dump' };
-const SW_TWOMAINS = 'Two databases of this bot are mains with the same generation, so the bot does not start here; keep this machine as the main, or rejoin it as a copy';
+const SW_TWOMAINS = 'Two databases of this bot are mains with the same generation, so the bot does not start here; rejoin this machine as a copy, or press Keep this machine as the main';
 const SW_PUSHBROKEN = 'A push replaced this database and did not finish, so the bot does not start here; restore the dump pre-receive-x.dump, or receive a push again';
 
 describe('G1 to G3, G9, G10: R15 on the State screen, before R13 and R13_FENCE', () => {
@@ -135,9 +143,9 @@ describe('G1 to G3, G9, G10: R15 on the State screen, before R13 and R13_FENCE',
     withMark({ receive: RECEIVE });
     expect((await maintenance.runMaintenanceOrder('b1', 'running', '')).text).toBe('This database is waiting to receive a main from another machine; choose Running after the push, or Stop receiving first; nothing was changed');
   });
-  it('G9: Running with replacedBy and a restore notice: R15-R, not R13', async () => {
+  it('G9: Running with replacedBy and a restore notice: R15-R, not R13; Keep is named after the notice that refuses it', async () => {
     withMark({ replacedBy: REPLACED }, { fleetRestoreError: NOTICE });
-    expect((await maintenance.runMaintenanceOrder('b1', 'running', '')).text).toBe(R15R);
+    expect((await maintenance.runMaintenanceOrder('b1', 'running', '')).text).toBe(R15R.replace('or press Keep', 'or dismiss the restore notice and then press Keep'));
   });
   it('G10: any order with a hand-over under the read-only layer: R15-H and no fence read', async () => {
     withMark({ handover: HANDOVER });
@@ -167,7 +175,7 @@ describe('G4 to G6, G11, G12: the start choke points', () => {
     withMark({ replacedBy: REPLACED }, { status: 'running', maintenance: undefined });
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     const r = await containerManager.restartBot('b1');
-    expect(r).toEqual({ success: false, error: SW_REPLACED });
+    expect(r).toEqual({ success: false, error: RUNS(SW_REPLACED) });
     expect(h.snapshots.filter(s => s?.status === 'stopped')).toEqual([]);
     expect(h.composeUps).toBe(0);
   });
@@ -176,7 +184,7 @@ describe('G4 to G6, G11, G12: the start choke points', () => {
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     h.present.add('img:1');
     const r = await containerManager.pullAndRebuild('b1');
-    expect(r).toEqual({ success: false, error: SW_REPLACED });
+    expect(r).toEqual({ success: false, error: RUNS(SW_REPLACED) });
     expect(h.snapshots.filter(s => s?.status === 'stopped')).toEqual([]);
     expect(h.removed).toBe(0);
     expect(h.composeUps).toBe(0);
@@ -224,7 +232,7 @@ describe('G13: the app service is unless-stopped, so a stop survives a daemon or
 
 describe('G16 to G21: two mains and an unfinished push refuse Running and every start; Update refuses before its stop (D44, D42, D48)', () => {
   it.each([
-    ['G16', { mainConflict: CONFLICT }, 'Two databases of this bot are mains with the same generation, so Running would let the bot write to one of them before you choose. Keep this machine as the main, or rejoin it as a copy; nothing was changed'],
+    ['G16', { mainConflict: CONFLICT }, 'Two databases of this bot are mains with the same generation, so Running would let the bot write to one of them before you choose. Rejoin this machine as a copy, or press Keep this machine as the main; nothing was changed'],
     ['G18', { pushBroken: PUSHBROKEN }, 'A push replaced this database and did not finish, so Running would start the bot on an empty or unchecked database. Restore the dump pre-receive-x.dump, or receive a push again; nothing was changed'],
   ])('%s: Running refused, nothing changed', async (_id, mark, text) => {
     withMark(mark);
@@ -241,8 +249,8 @@ describe('G16 to G21: two mains and an unfinished push refuse Running and every 
     withMark(mark, { status: 'running', maintenance: undefined });
     fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
     h.present.add('img:1');
-    expect(await containerManager.restartBot('b1')).toEqual({ success: false, error: text });
-    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: text });
+    expect(await containerManager.restartBot('b1')).toEqual({ success: false, error: RUNS(text) });
+    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: RUNS(text) });
     expect(h.snapshots.filter(s => s?.status === 'stopped')).toEqual([]);
     expect(h.removed).toBe(0);
     expect(h.composeUps).toBe(0);

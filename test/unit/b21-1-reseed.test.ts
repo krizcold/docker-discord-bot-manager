@@ -26,6 +26,8 @@ const pg = vi.hoisted(() => ({
   /** The oid of the primary's bot database and the pushes that finished in it. */
   facts: '16384|',
   factsArgs: [] as string[],
+  /** Why the app cannot be decommissioned; null when it can. */
+  noCapability: null as string | null,
 }));
 
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => {
@@ -54,7 +56,7 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
 });
 vi.mock('../../src/instance/appHookClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/appHookClient')>()),
-  capabilityRefusal: () => null,
+  capabilityRefusal: () => pg.noCapability,
 }));
 
 vi.mock('child_process', async (importOriginal) => {
@@ -125,7 +127,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import { reseedStalePrimary } from '../../src/instance/fleetReplica';
 import { certSource } from '../../src/instance/fleetJoin';
-import { codeFor, fixtureCert } from './join-fake';
+import { codeFor, COPY_PEM, fixtureCert } from './join-fake';
 import { decodeJoinCode, encodeJoinCode } from '../../src/config/joinCode';
 
 beforeEach(() => { certSource.fetch = fixtureCert; });
@@ -142,6 +144,7 @@ beforeEach(() => {
   pg.markArgs = [];
   pg.facts = '16384|';
   pg.factsArgs = [];
+  pg.noCapability = null;
   pg.volumes = [];
   pg.seeded = '';
   fs.writeFileSync(REGISTRY, JSON.stringify({ instances: {
@@ -281,7 +284,7 @@ describe('R23-J3: the stale-primary re-seed compares the pasted primary with thi
     expect(pg.events).toContain('lift');
     expect(bot.fleetDbReplicaSeed?.committed).not.toBe(true);
     expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/the pasted primary's database \(system id 9009\) is not a copy of this one \(system id 7001\)/);
-    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/nothing was destroyed/);
+    expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/; nothing was destroyed\. Paste the join code of the machine that took over, or, to follow the pasted primary, decommission this database and add a live copy with that main's join code$/);
   });
 
   it('a primary on a lower timeline is refused and nothing is retired', async () => {
@@ -290,6 +293,35 @@ describe('R23-J3: the stale-primary re-seed compares the pasted primary with thi
     const bot = await settled();
     expect(pg.events).not.toContain('retire');
     expect(bot.fleetDbReplicaSeed?.lastError).toMatch(/on timeline 3, below this database's timeline 4/);
+  });
+
+  const LOWER = "the pasted primary is on timeline 3, below this database's timeline 4: this copy was promoted after the two parted and may hold the newer writes; nothing was destroyed. ";
+  const FOLLOW = "o follow that main, decommission this database and add a live copy with that main's join code";
+  const KEEP = 'o keep this database, press Keep this machine as the main';
+  const MAIN = { machine: 'primary', host: 'primary.invalid', port: 5433, generation: 5, at: '2026-12-01T00:00:00Z', cert: COPY_PEM };
+  const HANDED = { mode: 'stream', phase: 'stopped', slot: 's', machine: 'primary', host: 'primary.invalid', port: 5433, cert: COPY_PEM, generation: 4, at: 'x' };
+  it.each([
+    ['nothing recorded', {}, null, `T${FOLLOW}; t${KEEP}`],
+    ['a replacement recorded', { replacedBy: { ...MAIN, own: 4, since: null } }, null, `T${FOLLOW}; t${KEEP}`],
+    ['a second main recorded, an app without a capability record, which no decommission takes', { mainConflict: MAIN }, 'no record', `T${KEEP}`],
+    ['a backup made for a move beside a second main, whose Cancel reads no other machine', { mainConflict: MAIN, handover: { mode: 'file', file: 'x.dump', phase: 'done', at: 'x' } }, null, `T${FOLLOW}; to keep this database, press Cancel the move and then press Keep this machine as the main`],
+    ['the same for an app without a capability record: a way is open still', { mainConflict: MAIN, handover: { mode: 'file', file: 'x.dump', phase: 'done', at: 'x' } }, 'no record', 'To keep this database, press Cancel the move and then press Keep this machine as the main'],
+    ['a hand-over to another machine than the compared main', { handover: { ...HANDED, machine: 'c', host: 'c.invalid', cert: 'x' } }, null, `T${FOLLOW}; to keep this database, press Cancel the hand-over and then press Keep this machine as the main`],
+    ['the main handed over there, so neither Cancel nor Keep is open', { handover: HANDED }, null, `T${FOLLOW}`],
+  ])('NM154: refused for the timelines with %s: the refusal names what is open, never the rejoin', async (_n, mark, noCapability, ways) => {
+    pg.local = '7001|4';
+    pg.noCapability = noCapability;
+    containerManager.updateInstanceFleetDbSwitch('a', mark as any);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await start()).toMatchObject({ success: true });
+    const bot = await settled();
+    await pollUntil(() => !containerManager.isBotBusy('a'), 10);
+    warn.mockRestore();
+    expect(pg.events).not.toContain('retire');
+    expect(bot.fleetDbReplicaSeed?.lastError).toBe(`${LOWER}${ways}`);
+    if ((mark as { handover?: unknown }).handover === HANDED) {
+      expect(containerManager.getBot('a')!.fleetDb!.handover!.rejoinError).toBe(`Rebuilding this machine as a copy of primary stopped: ${LOWER}${ways}. The manager tries again in 30 minutes.`);
+    }
   });
 
   it('a primary whose identity cannot be read is refused and nothing is retired', async () => {

@@ -113,7 +113,7 @@ export function switchBadges(bot: Bot): Badge[] {
     else b('Hand-over not finished', 'Press Cancel the move; to push again, press Push the main after it', true);
   }
   if (db.receive) b('Receiving', `Waiting for a push until ${switchDate(db.receive.expiresAt)}`, false);
-  if (db.replacedBy) b(`Replaced by ${db.replacedBy.machine}`, `${db.replacedBy.machine} replaced this database as the main (generation ${db.replacedBy.generation}). Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.`, true);
+  if (db.replacedBy) b(`Replaced by ${db.replacedBy.machine}`, `${db.replacedBy.machine} replaced this database as the main (generation ${db.replacedBy.generation}).${bot.replacedWays ? ` ${bot.replacedWays}` : ''}`, true);
   if (db.mainConflict) {
     b('Two mains', db.mainConflict.blockError
       ? `This database and ${db.mainConflict.machine} are both mains with the same generation; the bot's login here could not be blocked (${db.mainConflict.blockError}), so bots may still write to this database. Choose one on the Database screen.`
@@ -121,7 +121,7 @@ export function switchBadges(bot: Bot): Badge[] {
   }
   if (db.pushBroken) b('Push not finished', noAddress
     ? `A push replaced this database on or before ${switchDate(db.pushBroken.at)} and did not finish, so the bot cannot run on it. Press Receive a main again so ${h?.machine || 'another machine'} can push again. The dump ${db.pushBroken.safetyDump} (taken before receiving) stays with the backups; a restore is refused while the hand-over is recorded. If ${h?.machine || 'another machine'} is lost for good, press Run the main here again, which restores that dump first.`
-    : `A push replaced this database on or before ${switchDate(db.pushBroken.at)} and did not finish, so the bot cannot run on it. Restore the dump ${db.pushBroken.safetyDump} (taken before receiving) with the bot in Maintenance or Off, or press Receive again so the other machine can push again.`, true);
+    : `A push replaced this database on or before ${switchDate(db.pushBroken.at)} and did not finish, so the bot cannot run on it.${db.replacedBy ? '' : ` Restore the dump ${db.pushBroken.safetyDump} (taken before receiving) with the bot in Maintenance or Off${db.mainConflict ? '' : ', or press Receive again so the other machine can push again'}.`}`, true);
   if (bot.fleetDbReplica && bot.fleetDbReplica.takeover) b('Take-over not finished', 'Press Take over again', true);
   return out;
 }

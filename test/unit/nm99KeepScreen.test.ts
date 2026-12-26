@@ -39,6 +39,7 @@ import * as containerManager from '../../src/docker/containerManager';
 import { switchView } from '../../src/instance/fleetSwitch';
 import * as maintenance from '../../src/instance/maintenance';
 import { createBotRoutes } from '../../src/webui/routes/bots';
+import { COPY_PEM } from './join-fake';
 import { refused, Reply } from './m2-fake';
 import { copyBot, mainBot } from './m4-fake';
 import { copyRecorded, laneDone, laneRefused } from './m5-fake';
@@ -178,14 +179,17 @@ describe("K17: the press sends the request at once and shows the manager's quest
 
 // ─── The manager's side: one main 'a' in a real registry ───
 
-const REPLACED = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: '2026-10-29T08:00:00.000Z', at: AT };
+const REPLACED = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: '2026-10-29T08:00:00.000Z', at: AT, cert: COPY_PEM };
 const MAINT = { state: 'off', message: '', orderedAt: '2026-10-30T00:00:00.000Z', settled: true, hook: 'confirmed', login: 'blocked', savedByBot: 'maintenance' };
 const writeBot = (fleetDb: Record<string, unknown>, over: Record<string, unknown> = {}) => fs.writeFileSync(path.join(r.dir, 'instances.json'), JSON.stringify({ instances: {
-  a: { id: 'a', sanitizedName: 'a', displayName: 'A', status: 'stopped', sourceUrl: 'https://example.invalid/x', createdAt: 'x', updatedAt: 'x', maintenance: MAINT,
-    fleetDb: { containerName: 'a-pg', user: 'app', db: 'app', volume: 'v', ...fleetDb }, ...over },
+  a: { id: 'a', sanitizedName: 'a', displayName: 'A', status: 'stopped', sourceUrl: 'https://github.com/krizcold/fully-modular-discord-bot', fleetLogin: { password: 'ownpass' }, createdAt: 'x', updatedAt: 'x', maintenance: MAINT,
+    fleetDb: { containerName: 'a-pg', user: 'app', db: 'app', volume: 'v', password: 'apppass', ...fleetDb }, ...over },
 } }));
 const storedA = () => JSON.parse(fs.readFileSync(path.join(r.dir, 'instances.json'), 'utf-8')).instances.a;
-beforeEach(() => { r.keepCalls = []; r.answer = null; r.started = []; });
+beforeEach(() => {
+  r.keepCalls = []; r.answer = null; r.started = [];
+  vi.spyOn(containerManager, 'deployedComposeExists').mockReturnValue(true);
+});
 
 describe('K18: a replaced main names Keep beside the rejoin', () => {
   const LINE = `copy.example replaced this database as the main on 2026-10-29 08:00 UTC (generation 5, this one 4). The manager blocked the bot's database login here so nothing writes to it. Rejoin this machine as a copy. ${TO_KEEP}`;
@@ -200,7 +204,7 @@ describe('K18: a replaced main names Keep beside the rejoin', () => {
     expect(switchView(containerManager.getBot('a')!).lines).toEqual([`${LINE} The login could not be blocked (denied); the manager tries again every 5 minutes. The manager could not put the bot in Off yet (no answer); it tries again every minute, and the bot's database login stays blocked. The owner was told on 2026-11-20 09:30 UTC (in the owner's DMs).`]);
   });
   it('the badge of the terminal, on the bot screen too', async () => {
-    const bot = mainBot({ fleetDb: { containerName: 'smdb-db-b1', replacedBy: { machine: 'yundera', generation: 4 } } });
+    const bot = mainBot({ fleetDb: { containerName: 'smdb-db-b1', replacedBy: { machine: 'yundera', generation: 4 } }, replacedWays: `Rejoin this machine as a copy. ${TO_KEEP}` });
     const title = `yundera replaced this database as the main (generation 4). Rejoin this machine as a copy. ${TO_KEEP}`;
     expect(switchBadges(bot as unknown as Bot)).toEqual([{ text: 'Replaced by yundera', title, danger: true }]);
     const v = await start(mainRoutes({ bot }));
@@ -214,7 +218,7 @@ describe('K18: a replaced main names Keep beside the rejoin', () => {
     expect(order).toMatchObject({ settled: false, text: 'copy.example replaced this database as the main, so Running would start the bot on an old database. Rejoin this machine as a copy, or press Keep this machine as the main; nothing was changed' });
     expect(storedA().maintenance).toEqual(MAINT);
     writeBot({ replacedBy: REPLACED }, { maintenance: undefined });
-    expect(await containerManager.startBot('a')).toEqual({ success: false, error: 'copy.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main' });
+    expect(await containerManager.startBot('a')).toEqual({ success: false, error: 'copy.example replaced this database as the main, so the bot does not start here; rejoin this machine as a copy, or press Keep this machine as the main' });
     expect(r.started.filter(c => /docker.*(up|start|run)\b/.test(c))).toEqual([]);
   });
 });

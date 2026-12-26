@@ -14,6 +14,7 @@ vi.mock('../../src/instance/fleetReplication', async (o) => (await import('./nx5
 
 import * as fleetSwitch from '../../src/instance/fleetSwitch';
 import { MAINTENANCE_TIMING, maintenanceStatus, resetMaintenanceState, runMaintenanceOrder } from '../../src/instance/maintenance';
+import { setWaysClause } from '../../src/instance/switchSql';
 import { CONTAINER, claim, h, k, resetH, resetKit, settledRec, setupBot, wire } from './nx5-kit';
 import { plain, TX } from './nx5-texts-kit';
 
@@ -87,14 +88,17 @@ describe('the settled and unsettled texts of Maintenance and Off', () => {
     expect(lines[0]).toMatch(TX.waiting(to, 'host-a, host-b'));
     expect(plain(lines[0])).toBe(true);
   });
-  it('G7-5: on a replaced main the verdict ends with the rejoin, not Running', async () => {
+  it.each([['maintenance', false], ['off', true]] as const)('G7-5: on a replaced main the verdict of an order to %s ends with the ways on, not Running; Off leaves the bot stopped', async (to, stopped) => {
+    const asked: unknown[] = [];
+    setWaysClause((_inst, opts) => { asked.push(opts); return 'rejoin this machine as a copy'; });
     setupBot(undefined, { fleetDb: { containerName: CONTAINER, user: 'smdb', db: 'smdb', volume: 'v', replacedBy: { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 3, since: null, at: '2026-11-16T10:00:00.000Z' } } });
     d().claims = [claim('p2', 'host-b')];
-    const r = await runMaintenanceOrder('b1', 'maintenance', 'x');
+    const r = await runMaintenanceOrder('b1', to, 'x');
+    expect(asked).toEqual([{ stopped }]);
     expect(r.text).toContain('The bot on host-b did not confirm that it saved what it holds');
     expect(r.text).not.toContain('Choose Running');
     expect(r.text).not.toContain('choose Running');
-    expect(r.text).toMatch(/rejoin/i);
+    expect(r.text).toContain('Another database replaced this one as the main, so Running is refused here; rejoin this machine as a copy.');
   });
 });
 

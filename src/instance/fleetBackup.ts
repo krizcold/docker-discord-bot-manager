@@ -38,7 +38,8 @@ import { addressTableSql } from './fleetReplication';
 import { parseAddressRows, readCopyCert, validAddress } from './fleetJoin';
 import {
   ADDRESS_DDL_SQL, COPY_GROUP, copiesInsertSql, copyGroupEnsureSql, cutAddressesSql, GENERATION_SCHEMA_SQL, GEN_READ_SQL, MetaParse, MetaRowsReader, OWN_COPIES_READ_SQL, GenRow, generationAfterRestore, generationBefore, handoverNoAddress, machineNameOf, missingTable, moveModeText, noAddressRestoreRefusal, parseGenRow, parseRestoreStateBefore, restoreStateBackSql,
-  raiseSql, recordedMoves, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreFloorLowerSql, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET,
+  raiseSql, recordedMoves, receiveMarkClearSql, RESTORE_STATE_CLEAR, restoreFloorLowerSql, restoreKindOf, restoreOrderSql, restoreStateUpsertSql, SAVE_ORDER_TABLES, LIST_READ_TABLES, SHARD_CAP_SET, waysClause,
+  type RestoreKind,
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import * as maintenance from './maintenance';
@@ -255,9 +256,12 @@ function dismissRefusal(botId: string, at: string): { dismissed: false; error?: 
   const notice = restoreNotice(botId);
   if (!notice) return { dismissed: false };
   if (notice.at && notice.at !== at) return { dismissed: false, error: 'A newer restore notice replaced the one shown, so it was kept; read it, then dismiss it again' };
-  if (notice.aside) return { dismissed: false, error: "This notice stays until a dump is restored, because the new database holds none of the bot's data: restore a dump" + orPutBack(containerManager.getBot(botId)) };
+  if (!noticeDismissable(botId)) return { dismissed: false, error: "This notice stays until a dump is restored, because the new database holds none of the bot's data: restore a dump" + orPutBack(containerManager.getBot(botId)) };
   return null;
 }
+
+/** Whether Dismiss takes the notice that stands: one over a new, empty database stays until a restore. */
+export const noticeDismissable = (botId: string): boolean => !restoreNotice(botId)?.aside;
 
 /** Drops a notice the registry could not save, for a bot whose database record is gone. */
 export function forgetRestoreNotice(botId: string): void {
@@ -2284,13 +2288,11 @@ function restoreAdmissionBlock(instance: InstanceConfig, lane = false): { refusa
   if (db?.handover && !noAddress) return { refusal: `A move of this database is recorded (${moveModeText(db.handover)}); Cancel it on the Database screen before restoring a dump`, step: 'cancel the move' };
   if (db?.receive) return { refusal: 'This database is waiting to receive a main pushed from another machine; Stop receiving before restoring a dump', step: 'stop receiving' };
   // A restore by the operator asks about that machine first (replacedRestore); Run the main here again is refused before its restore.
-  if (db?.replacedBy && lane) return { refusal: `${db.replacedBy.machine} replaced this database as the main; rejoin this machine as a copy instead of restoring a dump`, step: 'rejoin this machine as a copy' };
+  if (db?.replacedBy && lane) {
+    const ways = waysClause(instance, { noRestore: true });
+    return { refusal: `${db.replacedBy.machine} replaced this database as the main, so no dump is restored here; ${ways}`, step: ways, whole: true };
+  }
   return null;
-}
-
-/** Why a restore must not start while another lane holds this instance's database; null when none does. */
-function restoreAdmissionRefusal(instance: InstanceConfig, lane = false): string | null {
-  return restoreAdmissionBlock(instance, lane)?.refusal ?? null;
 }
 
 /** A restore retry as a fence remedy, after the step a restore would first refuse on. */
@@ -3022,6 +3024,41 @@ async function endPushBroken(botId: string, undone?: number): Promise<string | n
   return null;
 }
 
+/** What the records refuse of a restore of a dump of this kind, else what they give it. */
+function restoreGate(instance: InstanceConfig, kind: RestoreKind, lane: boolean): { error: string } | { url: string; floorRead: Extract<ReturnType<typeof readClaimFloor>, { ok: true }> } {
+  // Name the real problem when the store is broken: 'no stored database URL'
+  // would steer the operator toward re-provisioning instead of the repair.
+  const store = envManager.getEnvVarsWithStatus(instance.id);
+  if (store.corrupt) {
+    return { error: 'The env store for this instance cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read); restore it before restoring a dump' };
+  }
+  const urlKey = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url;
+  if (urlKey && store.undecryptable.includes(urlKey)) {
+    return { error: 'The stored database URL no longer decrypts (the encryption key changed?); re-enter it or restore the key before restoring a dump' };
+  }
+  const url = urlKey ? (store.vars[urlKey] || '').trim() : '';
+  if (!url) return { error: 'Instance has no stored database URL' };
+
+  const admission = restoreAdmissionBlock(instance, lane);
+  if (admission) return { error: `${admission.refusal} (nothing was changed)` };
+  const db = instance.fleetDb;
+  if (!lane && kind === 'ordinary' && db?.pushBroken && db.pushBroken.generation === undefined && !db.replacedBy) {
+    return { error: "A push into this database did not finish, and the generation this database had before it is not on record, so the manager can't confirm that a restore leaves this machine below the one that kept the main; press Receive a main again so that machine can push again (nothing was changed)" };
+  }
+
+  const floorRead = readClaimFloor(instance.id);
+  if (!floorRead.ok) {
+    return { error: `The claim floor file ${claimFloorPath(instance.id)} could not be read (${floorRead.error}), so the highest claim number the bot used before is unknown and the restore was refused (nothing was changed); repair the file, then retry` };
+  }
+  return { url, floorRead };
+}
+
+/** What the records refuse of a restore of an ordinary backup by the operator; null when they admit it. */
+export function restoreRefusal(instance: InstanceConfig): string | null {
+  const gate = restoreGate(instance, 'ordinary', false);
+  return 'error' in gate ? gate.error : null;
+}
+
 async function runFleetRestore(botId: string, file: string, lane: string | null = null, choices: RestoreChoices = {}): Promise<RestoreResult> {
   const steps: RestoreSteps = {
     stopped: [], preRestoreDump: null, restored: false, claimFloor: null, guildsRaised: null, claimRaisedTo: null, shardClaimsRaised: null, shardClaimsExpired: null,
@@ -3040,29 +3077,9 @@ async function runFleetRestore(botId: string, file: string, lane: string | null 
   const dumpPath = path.join(backupDir(botId), file);
   if (!fs.existsSync(dumpPath)) return { success: false, error: 'Dump file not found', steps };
 
-  // Name the real problem when the store is broken: 'no stored database URL'
-  // would steer the operator toward re-provisioning instead of the repair.
-  const store = envManager.getEnvVarsWithStatus(botId);
-  if (store.corrupt) {
-    return { success: false, error: 'The env store for this instance cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read); restore it before restoring a dump', steps };
-  }
-  const urlKey = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url;
-  if (urlKey && store.undecryptable.includes(urlKey)) {
-    return { success: false, error: 'The stored database URL no longer decrypts (the encryption key changed?); re-enter it or restore the key before restoring a dump', steps };
-  }
-  const url = urlKey ? (store.vars[urlKey] || '').trim() : '';
-  if (!url) return { success: false, error: 'Instance has no stored database URL', steps };
-
-  const admission = restoreAdmissionRefusal(instance, lane !== null);
-  if (admission) return { success: false, error: `${admission} (nothing was changed)`, steps };
-  if (lane === null && restoreKindOf(file) === 'ordinary' && fleetDb.pushBroken && fleetDb.pushBroken.generation === undefined && !fleetDb.replacedBy) {
-    return { success: false, error: "A push into this database did not finish, and the generation this database had before it is not on record, so the manager can't confirm that a restore leaves this machine below the one that kept the main; press Receive a main again so that machine can push again (nothing was changed)", steps };
-  }
-
-  const floorRead = readClaimFloor(botId);
-  if (!floorRead.ok) {
-    return { success: false, error: `The claim floor file ${claimFloorPath(botId)} could not be read (${floorRead.error}), so the highest claim number the bot used before is unknown and the restore was refused (nothing was changed); repair the file, then retry`, steps };
-  }
+  const gate = restoreGate(instance, restoreKindOf(file), lane !== null);
+  if ('error' in gate) return { success: false, error: gate.error, steps };
+  const { url, floorRead } = gate;
 
   const metaRead = readRestoreMeta(botId, file, lane !== null);
   if (!metaRead.ok) return { success: false, error: metaRead.error, steps, ...(lane !== null ? { refusedAs: 'read' as const } : {}) };

@@ -15,7 +15,7 @@ import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
 import * as fleetReplica from './fleetReplica';
 import * as maintenance from './maintenance';
-import { joinOwedText, moveModeText, switchStartRefusal } from './switchSql';
+import { joinOwedText, moveModeText, switchStartRefusal, waysClause } from './switchSql';
 import { switchTickOn } from './fleetSwitch';
 import { InstanceConfig, MigrateLast, MigratePhase, MigrateRecord, MigrateTo } from '../types';
 
@@ -377,7 +377,7 @@ const T = {
   fenceRead: (err: string) => `The manager can't confirm whether the bot's database is READ-ONLY (${err}), so the migration was refused; nothing was changed`,
   switchH: (mode: string) => `A move of this database is recorded (${mode}); finish it or cancel it on the Database screen before migrating; nothing was changed`,
   switchV: 'This database is waiting to receive a main from another machine; stop receiving before migrating; nothing was changed',
-  switchR: (machine: string) => `${machine} replaced this database as the main; rejoin this machine as a copy before migrating; nothing was changed`,
+  switchR: (machine: string, ways: string) => `${machine} replaced this database as the main, so nothing is migrated here; ${ways}; nothing was changed`,
   switchC: 'Two main databases with the same generation are recorded; settle which one stays the main before migrating; nothing was changed',
   switchP: (dump: string) => `A push into this database did not finish, so it may hold no data or data no one checked; restore the dump ${dump} or receive a push again before migrating; nothing was changed`,
   tick: "The manager's check of this bot's main database is running right now; press Migrate again in a minute; nothing was changed",
@@ -617,7 +617,7 @@ function admitSync(botId: string, toRaw: unknown, held: boolean): Admission | { 
   const db = inst.fleetDb;
   if (db?.handover) return refuse(409, T.switchH(moveModeText(db.handover)));
   if (db?.receive) return refuse(409, T.switchV);
-  if (db?.replacedBy) return refuse(409, T.switchR(db.replacedBy.machine));
+  if (db?.replacedBy) return refuse(409, T.switchR(db.replacedBy.machine, waysClause(inst)));
   if (db?.mainConflict) return refuse(409, T.switchC);
   if (db?.pushBroken) return refuse(409, T.switchP(db.pushBroken.safetyDump));
   const seed = fleetReplica.seedView(inst);
@@ -1188,7 +1188,7 @@ class Lane {
     if (containerManager.isShuttingDown()) return { go: 'end' };
 
     // M6
-    const late = switchStartRefusal(this.fresh());
+    const late = switchStartRefusal(this.fresh(), { laneOver: true });
     if (late) return { go: 'close', text: T.switchLate(late) };
     this.progress(T.pRestart);
     const stopped = await containerManager.stopBotInOp(this.botId, OP);

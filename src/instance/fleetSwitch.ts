@@ -22,11 +22,12 @@ import { notifyOwner } from './backupCheck';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
 import { machineLoginsTickRuns, managedDbPassword } from './fleetReplication';
 import { certFingerprint, decodeJoinCode, encodeJoinCode, formatBackendUrlList, JoinCode, lsnToBigInt, machineText, sqlLiteral } from '../config/joinCode';
+import { findAppCapabilities } from '../config/appCapabilities';
 import { backupDir, DM_RETRY_MS, utcText } from './backupFiles';
 import {
   BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveBesideMain, moveModeText, RecordedMove, recordedMoves,
   parseGenRow, parseReceiveMark, parseRestoreState, raiseSql, RECEIVE_MARK_READ_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkVerdict, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, RestoreState, TAKEOVER_ROLE_RE,
-  SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript, LIST_READS_ENSURE_SQL,
+  SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript, LIST_READS_ENSURE_SQL, setWaysClause, ucFirst, type WayOpts,
 } from './switchSql';
 import { FleetDbConflict, FleetDbFormerMain, FleetDbHandover, FleetDbReplaced, FleetDbReplicaRecord, FleetDbSwitchNotice, InstanceConfig, JoinAddress, MaintenanceHeld, MaintenanceRecord, OwnerDm } from '../types';
 
@@ -643,8 +644,6 @@ export async function runLane(botId: string, op: string, fn: (admit: () => void)
   }
 }
 
-const ucFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-
 /**
  * H29 to H31 and their kin: the restore notice (memory or registry) and the read-only layer, read live. `refused` is
  * the clause that names what was refused ("the hand-over was refused").
@@ -746,8 +745,8 @@ export function mainAdmission(inst: InstanceConfig, need: { replication: boolean
   if (inst.fleetDbReplica) return `This instance also holds a live copy; remove it first${NOTHING}`;
   if (inst.fleetDbReplicaSeed) return `A live copy seed is recorded on this instance; wait for it or dismiss it first${NOTHING}`;
   if (db.receive) return `This database is waiting to receive a main from another machine; Stop receiving first${NOTHING}`;
-  if (db.replacedBy) return `Another database replaced this one as the main; rejoin this machine as a copy instead, or press ${KEEP} first${NOTHING}`;
-  if (db.mainConflict) return `Two databases accept writes as the main; choose one first${NOTHING}`;
+  if (db.replacedBy) return `Another database replaced this one as the main; ${waysText(inst)}${NOTHING}`;
+  if (db.mainConflict) return `Two databases accept writes as the main; choose one first: ${waysText(inst)}${NOTHING}`;
   if (db.pushBroken && !need.allowPushBroken) return `A push into this database did not finish; restore the dump ${db.pushBroken.safetyDump} or receive a push again first${NOTHING}`;
   if (db.handover && !need.resume?.(db.handover)) {
     if (db.handover.mode === 'stream' && db.handover.phase === 'waiting') {
@@ -1316,18 +1315,28 @@ async function readPushReceiver(inst: InstanceConfig, h: FleetDbHandover): Promi
 const loginTail = (inst: InstanceConfig, h: FleetDbHandover, r: PushRead): string =>
   (r.login ? ` This machine's login ${copyLogin(inst.id)} stands on ${h.machine || 'another machine'}'s database until it is removed on the Database screen there.` : '');
 
-const FOLLOW_INSTEAD = "decommission this database and add a live copy with that main's join code.";
+/** How this machine follows a main that Rejoin as a copy does not reach, or what has to end first. */
+function followInstead(inst: InstanceConfig, code = "that main's join code"): string {
+  const way = followWay(inst, { noRejoin: true, code });
+  return way?.text ?? `${decommissionText(inst, code)}, which is refused now: ${closedText(inst)}`;
+}
+
+/** Whether the main recorded here, which Rejoin as a copy follows without a code, is another than the push's receiver. */
+function otherMain(inst: InstanceConfig, h: FleetDbHandover): boolean {
+  const main = inst.fleetDb?.replacedBy ?? inst.fleetDb?.mainConflict;
+  return !!main && !(h.host && h.port && fleetJoin.sameAddress(main, { host: h.host, port: h.port }));
+}
 
 /** Why a push that the receiver took is not cancelled, and what to do. */
 function pushTakenText(inst: InstanceConfig, h: FleetDbHandover, r: Extract<PushRead, { state: 'main' | 'follows' }>): string {
   const machine = h.machine || 'another machine';
   if (r.state === 'main' && r.receiveMark === true) {
-    return `This push finished: ${machine}'s database holds its record, so it can no longer be cancelled. Another push into that database came after it: ${machine} ${fleetJoin.RECEIVING}, so its database is not the main now. To follow the machine that pushed there, ${FOLLOW_INSTEAD}${loginTail(inst, h, r)}`;
+    return `This push finished: ${machine}'s database holds its record, so it can no longer be cancelled. Another push into that database came after it: ${machine} ${fleetJoin.RECEIVING}, so its database is not the main now. To follow the machine that pushed there, ${followInstead(inst)}.${loginTail(inst, h, r)}`;
   }
   if (r.state === 'main') {
-    return `${machine} took over as the main: it answers as a main with generation ${r.generation}${r.since ? ` (since ${whenText(r.since)})` : ''} and holds the record of this push, which writes generation ${h.generation}. The push can no longer be cancelled. Stop the bot here if it runs, then press Rejoin as a copy: it dumps this database, then replaces it with a copy of ${machine}'s.${loginTail(inst, h, r)}`;
+    return `${machine} took over as the main: it answers as a main with generation ${r.generation}${r.since ? ` (since ${whenText(r.since)})` : ''} and holds the record of this push, which writes generation ${h.generation}. The push can no longer be cancelled. Stop the bot here if it runs, then press Rejoin as a copy${otherMain(inst, h) ? ` with ${machine}'s join code` : ''}: it dumps this database, then replaces it with a copy of ${machine}'s.${loginTail(inst, h, r)}`;
   }
-  return `${machine}'s database follows another database now and holds generation ${r.generation} and the record of this push, so another database is the main. The push can no longer be cancelled. To follow that main, ${FOLLOW_INSTEAD}${loginTail(inst, h, r)}`;
+  return `${machine}'s database follows another database now and holds generation ${r.generation} and the record of this push, so another database is the main. The push can no longer be cancelled. To follow that main, ${followInstead(inst)}.${loginTail(inst, h, r)}`;
 }
 
 /** The question of a push's Cancel, bound to what was read. */
@@ -1421,8 +1430,18 @@ function finishedPushAnswers(inst: InstanceConfig, h: FleetDbHandover, r: PushRe
   if (r.state === 'main' && r.receiveMark !== true) {
     return `${machine} is the main: its database answers as a main with generation ${r.generation}${r.since ? ` (since ${whenText(r.since)})` : ''} and holds the record of this push, so the push was not cancelled. To follow it, stop the bot here if it runs, then press Rejoin as a copy: it dumps this database, then replaces it with a copy of ${machine}'s. ${here}`;
   }
-  const follow = a.main ? '' : `To follow the main that ${machine} follows, ${FOLLOW_INSTEAD} `;
+  const follow = a.main ? '' : `To follow the main that ${machine} follows, ${followInstead(inst)}. `;
   return `The push to ${machine} finished, and ${machine}'s database answers ${a.main ? 'as a main' : 'as a live copy of another database'} with generation ${a.generation}, not below the ${h.generation} the push gave it${a.receiveMark ? `, and it ${fleetJoin.RECEIVING}` : ''}, so the push was not cancelled. ${follow}${here}`;
+}
+
+/** What a Cancel of a finished push needs first beside a recorded main, and how to follow that main instead. */
+function cancelBesideMain(inst: InstanceConfig, machine: string): string {
+  const { follow, stay, closed } = waysOn(inst);
+  if (!follow && !stay) return `${ucFirst(closed)}.`;
+  return [
+    ...(stay ? [stay.text === PRESS_KEEP ? `Press ${KEEP} first, which says what it finds of ${machine} and asks; then press Cancel the move again.` : `${ucFirst(stay.text)}; then press Cancel the move again.`] : []),
+    ...(follow ? [`To follow a main that runs, ${follow.text}.`] : []),
+  ].join(' ');
 }
 
 /**
@@ -1442,7 +1461,7 @@ async function cancelFinishedPush(inst: InstanceConfig, h: FleetDbHandover, conf
   if (db.retiringAt) return refusal(`${containerManager.unfinishedRetireRefusal(db.retiringAt)}${NOTHING}`);
   const other = db.replacedBy ?? db.mainConflict;
   if (other) {
-    return refusal(`${other.machine} is recorded here as ${db.replacedBy ? 'the main that replaced this database' : 'a second main'}, so ${REFUSED} and nothing was changed. Press ${KEEP} first, which says what it finds of ${other.machine} and asks; then press Cancel the move again. To follow a main that runs, press Rejoin as a copy.`);
+    return refusal(`${other.machine} is recorded here as ${db.replacedBy ? 'the main that replaced this database' : 'a second main'}, so ${REFUSED} and nothing was changed. ${cancelBesideMain(inst, other.machine)}`);
   }
   const r = await readPushReceiver(inst, h);
   const a = r.answered;
@@ -1451,9 +1470,9 @@ async function cancelFinishedPush(inst: InstanceConfig, h: FleetDbHandover, conf
   return onStartedDb(inst, REFUSED, true, async () => {
     const others = await readOtherMains(inst, { machine, host: h.host, port: h.port, generation: n }, {
       level: `the ${n} the push gave ${machine}`,
-      refused: m => `so ${REFUSED}. To follow it, decommission this database and add a live copy with ${m}'s join code`,
+      refused: m => `so ${REFUSED}. To follow it, ${followInstead(inst, `${m}'s join code`)}`,
       again: 'press Cancel the move again.',
-      follow: "decommission this database and add a live copy with that machine's join code", press: 'a Cancel',
+      follow: followInstead(inst, "that machine's join code"), press: 'a Cancel',
     });
     if ('refuse' in others) return refusal(others.refuse);
     const read = `${a ? 'below' : 'unread'}${others.found}`;
@@ -2257,6 +2276,20 @@ export async function stepNotice(botId: string, now = Date.now()): Promise<Fleet
 const KEEP_REFUSED = 'this machine was not kept as the main';
 const KEEP = 'Keep this machine as the main';
 
+const PRESS_KEEP = `press ${KEEP}`;
+
+type KeepBlock = { retiring: string } | { moves: RecordedMove[] } | { notice: string };
+
+/** What the records hold against Keep this machine as the main, in the order its refusal names them; null when a press asks. */
+function keepBlock(inst: InstanceConfig): KeepBlock | null {
+  const db = inst.fleetDb!;
+  if (db.retiringAt) return { retiring: containerManager.unfinishedRetireRefusal(db.retiringAt) };
+  const moves = moveBesideMain(db) ? [] : recordedMoves(db);
+  if (moves.length) return { moves };
+  const notice = fleetBackup.shownRestoreNoticeFile(inst.id);
+  return notice ? { notice } : null;
+}
+
 /** What the records alone refuse of Keep this machine as the main; null when it may read. */
 export function keepRefusal(botId: string): string | null {
   const fault = containerManager.registryFault();
@@ -2265,27 +2298,128 @@ export function keepRefusal(botId: string): string | null {
   if (!inst) return null;
   const db = inst.fleetDb;
   if (!db) return `This instance holds no main database, so there is nothing to keep as the main${inst.fleetDbReplica ? ': press Take over to make its live copy the main' : ''}${NOTHING}`;
-  if (db.retiringAt) return `${containerManager.unfinishedRetireRefusal(db.retiringAt)}${NOTHING}`;
-  const move = recordedMoves(db)[0];
-  if (move && !moveBesideMain(db)) return `${ucFirst(KEEP_REFUSED)} and nothing was changed: ${move.what}. ${ucFirst(move.ends)}; then press ${KEEP}.`;
-  const notice = fleetBackup.shownRestoreNoticeFile(botId);
-  if (!notice) return null;
-  const main = db.replacedBy ?? db.mainConflict;
-  const ways = `${restoreRefused(db) ? 'Dismiss' : 'Restore a dump again or dismiss'} the notice first${main ? `, or rejoin this machine as a copy of ${main.machine}` : ''}.`;
-  return `A restore of ${notice} has not finished cleanly here (its notice is on the Database screen), so ${KEEP_REFUSED} and nothing was changed. ${ways}`;
+  const block = keepBlock(inst);
+  if (!block) return null;
+  if ('retiring' in block) return `${block.retiring}${NOTHING}`;
+  const lead = 'notice' in block
+    ? `A restore of ${block.notice} has not finished cleanly here (its notice is on the Database screen), so ${KEEP_REFUSED} and nothing was changed. `
+    : `${ucFirst(KEEP_REFUSED)} and nothing was changed: ${block.moves[0].what}. `;
+  if (db.replacedBy || db.mainConflict) return `${lead}${ucFirst(waysText(inst, { named: true }))}.`;
+  if ('notice' in block) {
+    const refused = fleetBackup.restoreRefusal(inst);
+    const ends = [...(refused === null ? ['restore a dump again'] : []), ...(fleetBackup.noticeDismissable(botId) ? ['dismiss the notice'] : [])];
+    return ends.length ? `${lead}${ucFirst(ends.join(' or '))} first.` : `${lead}The notice stays until a dump is restored, and a restore is refused now: ${refused}.`;
+  }
+  const { stays, follows } = block.moves[0];
+  return `${lead}${ucFirst(stays)}; then ${PRESS_KEEP}.${follows ? ` ${ucFirst(follows)}.` : ''}`;
 }
 
-/** Whether the records refuse a restore of a dump, so that a text does not name one as the way out. */
-const restoreRefused = (db: NonNullable<InstanceConfig['fleetDb']>) => !!(db.handover || db.receive);
+// ─── The ways on ───
 
-/** Why Keep would be refused on the records now, for a line that names it; null when a press asks. */
-function keepRefusedNow(inst: InstanceConfig): string | null {
+/** `first`: what this machine lacks for it (fleetReplica.copyNeeds); `text` begins with it. */
+interface Way { kind: 'rejoin' | 'code' | 'decommission' | 'keep' | 'restore'; text: string; first: string }
+export interface WaysOpts extends WayOpts {
+  /** Rejoin as a copy was refused by what it read: neither it nor its pasted code is named. */
+  noRejoin?: boolean;
+  /** The machine of the recorded hand-over was found to be the main, so its Cancel is refused. */
+  noCancel?: boolean;
+  /** Names the recorded main in the rejoin. */
+  named?: boolean;
+  /** Whose join code a pasted one is; the recorded main's when absent. */
+  code?: string;
+}
+/** `follow` makes this machine a copy of the main, after a dump; `stay` goes on with this database; `closed` says why neither is open. */
+export interface Ways { follow: Way | null; stay: Way | null; closed: string }
+
+/** A decommission removes the app's mode key, and the join of the live copy is refused without it. */
+function decommissionText(inst: InstanceConfig, code: string): string {
+  const mode = findAppCapabilities(inst.sourceUrl)?.companionDb?.env.mode;
+  return `decommission this database${mode ? `, set Data Backend to ${mode.value} in the env editor` : ''} and add a live copy with ${code}`;
+}
+
+const inOrder = (presses: string[]): string => presses.filter(Boolean).join(' and then ');
+
+/** The presses that give this machine what copyNeeds names. */
+const firstText = (inst: InstanceConfig): string => inOrder(fleetReplica.copyNeeds(inst).map(n => n.first));
+
+/** Why the Build that a missing compose file needs is refused now; null when none is needed or it is open. */
+const buildRefused = (inst: InstanceConfig): string | null =>
+  (fleetReplica.copyNeeds(inst).some(n => n.kind === 'compose') ? containerManager.buildPreflightRefusal(inst.id)?.error ?? null : null);
+
+/** The first way open of those that make this machine a copy: each is asked of its own admission check, also as if the bot were stopped. */
+function followWay(inst: InstanceConfig, opts: WaysOpts): Way | null {
+  if (operationOn(inst, opts)) return null;
+  const first = firstText(inst);
+  const ask = (stopped: boolean) => ({ stopped: stopped || opts.stopped === true, laneOver: opts.laneOver === true, ready: true });
+  const open = (kind: Way['kind'], text: string, refused: (a: fleetReplica.WayAsk) => unknown): Way | null =>
+    (!refused(ask(false)) ? { kind, first, text: inOrder([first, text]) } : !refused(ask(true)) ? { kind, first, text: inOrder([first, 'stop the bot here', text]) } : null);
+  const main = inst.fleetDb!.replacedBy ?? inst.fleetDb!.mainConflict;
+  const rejoin = (a: fleetReplica.WayAsk) => fleetReplica.reseedRefusal(inst, a);
+  const code = opts.code ?? `${main ? main.machine : 'the main'}'s join code`;
+  return (opts.noRejoin || opts.code || !recordedMainCode(inst).ok ? null : open('rejoin', `rejoin this machine as a copy${opts.named && main ? ` of ${main.machine}` : ''}`, rejoin))
+    ?? (opts.noRejoin ? null : open('code', `rejoin this machine as a copy with ${code}`, a => pastedCodeRefusal(inst) ?? rejoin(a)))
+    ?? open('decommission', decommissionText(inst, opts.code ?? "that main's join code"), a => fleetReplica.decommissionRefusal(inst, a));
+}
+
+/** Keep this machine as the main, or the restore that ends an unfinished push, after the presses that end what the records hold against it. */
+function stayWay(inst: InstanceConfig, opts: WaysOpts): Way | null {
+  if (operationOn(inst, opts)) return null;
   const db = inst.fleetDb!;
-  if (db.retiringAt) return `${KEEP} is refused now. ${containerManager.unfinishedRetireRefusal(db.retiringAt)}.`;
-  const move = recordedMoves(db)[0];
-  if (move && !moveBesideMain(db)) return `${KEEP} is refused now, because ${move.what}: ${move.ends}.`;
-  const notice = fleetBackup.shownRestoreNoticeFile(inst.id);
-  return notice && `${KEEP} is refused now, because a restore of ${notice} has not finished cleanly here: ${restoreRefused(db) ? '' : 'restore a dump again or '}dismiss its notice.`;
+  const block = keepBlock(inst);
+  if (block && 'retiring' in block) return null;
+  const ending = block && 'moves' in block ? block.moves.filter(m => m.kind !== 'push-here') : [];
+  if (ending.some(m => !m.first || (opts.noCancel && m.kind === 'hand-over'))) return null;
+  const then: InstanceConfig = { ...inst, ...(opts.laneOver ? { migrate: undefined } : {}), ...(ending.length ? { fleetDb: { ...db, receive: undefined, handover: undefined } } : {}) };
+  // A stopped database starts from the deployed compose file, and whether it runs is not on record.
+  const first = fleetReplica.copyNeeds(inst).some(n => n.kind === 'compose') ? firstText(inst) : '';
+  const way = (kind: Way['kind'], ...presses: string[]): Way => ({ kind, first, text: inOrder([first, ...ending.map(m => m.first!), ...presses]) });
+  const left = keepBlock(then);
+  if (!left) return way('keep', PRESS_KEEP);
+  if ('notice' in left && fleetBackup.noticeDismissable(inst.id)) return way('keep', 'dismiss the restore notice', PRESS_KEEP);
+  if (opts.noRestore || fleetBackup.restoreRefusal(then) !== null) return null;
+  return way('restore', `restore ${'moves' in left ? `the dump ${db.pushBroken!.safetyDump}` : 'a dump'} with the bot in Maintenance or Off`);
+}
+
+/** The operation that refuses every way on until it ends. */
+const operationOn = (inst: InstanceConfig, opts: WaysOpts): string | null => containerManager.registryFault() ?? fleetReplica.openOperationRefusal(inst.id, opts.laneOver)?.error ?? buildRefused(inst);
+
+function closedText(inst: InstanceConfig, opts: WaysOpts = {}): string {
+  const why = operationOn(inst, opts) ?? fleetReplica.decommissionRefusal(inst, {})?.error ?? fleetReplica.reseedRefusal(inst, {})?.error;
+  return why ? withoutNothing(why).replace(/\.$/, '') : 'no action is open here';
+}
+
+/** What this bot's records admit now to a main that another database replaced, or that ties with a second one; the one that follows the other main first. */
+export function waysOn(inst: InstanceConfig, opts: WaysOpts = {}): Ways {
+  const follow = followWay(inst, opts);
+  const stay = stayWay(inst, opts);
+  return { follow, stay, closed: follow || stay ? '' : `every way on is refused now: ${closedText(inst, opts)}` };
+}
+
+function waysText(inst: InstanceConfig, opts: WaysOpts = {}): string {
+  const { follow, stay, closed } = waysOn(inst, opts);
+  const shared = follow?.first && follow.first === stay?.first ? `${stay.first} and then ` : '';
+  return [follow?.text, stay?.text.slice(shared.length)].filter(Boolean).join(', or ') || closed;
+}
+setWaysClause(waysText);
+
+/** Why a press of Keep is refused now, and what comes before it. */
+function keepClosed(inst: InstanceConfig, stay: Way | null): string {
+  const block = keepBlock(inst);
+  if (!block) return '';
+  if ('retiring' in block) return `${KEEP} is refused now. ${block.retiring}.`;
+  const what = 'notice' in block ? `a restore of ${block.notice} has not finished cleanly here` : block.moves[0].what;
+  return `${KEEP} is refused now, because ${what}${stay ? `: ${stay.text}` : ''}.`;
+}
+
+/** The ways on as the line and the badges of a replaced main say them; null while none is recorded. */
+export function replacedWays(inst: InstanceConfig): string | null {
+  if (!inst.fleetDb?.replacedBy) return null;
+  const { follow, stay, closed } = waysOn(inst);
+  if (!follow && !stay) return `${ucFirst(closed)}.`;
+  return [
+    ...(follow ? [`${ucFirst(follow.text)}.`] : []),
+    keepClosed(inst, stay) || `To keep this database instead, ${stay?.text ?? PRESS_KEEP}; it says what it found before it acts.`,
+  ].join(' ');
 }
 
 interface KeepDb {
@@ -2415,7 +2549,7 @@ async function readOtherMains(
   const unread = [...others.filter(d => !d.read).map(d => d.unread), ...list.unlisted];
   return {
     found: `${seen}${unread.length ? ` ${uncheckedText(unread)}` : ''}`,
-    since: ` Another machine can have taken over from ${gone.machine} since, with a higher generation. If one did, answer no and ${words.follow}: ${words.press} here makes a second main beside it, without what the bot saved there.`,
+    since: ` Another machine can have taken over from ${gone.machine} since, with a higher generation. If one did, answer no${words.follow ? ` and ${words.follow}` : ''}: ${words.press} here makes a second main beside it, without what the bot saved there.`,
     above: Math.max(gone.generation, ...others.flatMap(d => [d.read?.generation ?? 0, d.record?.generation ?? 0])),
     listFailed: list.listFailed,
   };
@@ -2437,9 +2571,10 @@ export async function replacedRestore(botId: string, file: string): Promise<({ r
   const p = probe.verdict;
   const g = p && 'gen' in p ? p.gen?.generation ?? 0 : 0;
   if (p?.kind === 'fenced' || (p?.kind === 'writable' && g >= w.generation && p.receiveMark !== true)) {
+    const instead = followWay(inst, {});
     const found = p.kind === 'fenced' ? `${at} replaced this database as the main, and its database runs there under a write fence (a restore or another step on ${w.machine} sets one)`
       : `${at} replaced this database as the main and accepts writes now with generation ${g}`;
-    return { refuse: `${found}, so a restore here would make a second main; rejoin this machine as a copy instead. If the bot is to go on here all the same, stop the bot on ${w.machine} (S Stop on its bot screen there stops its database too), then restore again` };
+    return { refuse: `${found}, so a restore here would make a second main${instead ? `; ${instead.text} instead` : ''}. If the bot is to go on here all the same, stop the bot on ${w.machine} (S Stop on its bot screen there stops its database too), then restore again` };
   }
   const found = p?.kind === 'in-recovery' ? `${w.machine} is a live copy with generation ${g} now, so another database can be the main`
     : p?.kind === 'writable' ? `its database accepts writes with generation ${g} now, ${p.receiveMark === true ? `but it ${fleetJoin.RECEIVING}` : `below ${w.generation}`}`
@@ -2451,9 +2586,12 @@ export async function replacedRestore(botId: string, file: string): Promise<({ r
   try {
     others = await readOtherMains(inst, w, {
       level: `the ${w.generation} of ${w.machine}`,
-      refused: m => `the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with ${m}'s join code instead`,
+      refused: m => {
+        const instead = followWay(inst, { code: `${m}'s join code` });
+        return `the main recorded here as the one that replaced this database, so a restore here would make a second main${instead ? `; ${instead.text} instead` : ''}`;
+      },
       again: 'restore again',
-      follow: "press Rejoin as a copy with that machine's join code", press: 'a restore',
+      follow: followWay(inst, { code: "that machine's join code" })?.text ?? '', press: 'a restore',
     });
   } finally {
     if (started) left = await started.stopAgain();
@@ -3293,6 +3431,22 @@ async function rejoinNow(inst: InstanceConfig, h: FleetDbHandover, now: number):
   rejoinNotStarted(inst, h, r, now);
 }
 
+/** The join code of the main recorded here, composed from its address on record. */
+function recordedMainCode(inst: InstanceConfig): { ok: true; text: string } | { ok: false; error: string } {
+  const db = inst.fleetDb!;
+  const t = db.replacedBy ?? db.mainConflict ?? (db.handover?.mode === 'stream' ? db.handover : null);
+  if (!t || !t.host || !t.port || !t.cert) return { ok: false, error: 'No main is recorded to rejoin; paste its join code instead' };
+  const composed = peerCode(inst, { host: t.host, port: t.port, cert: t.cert, machine: t.machine || t.host });
+  return composed.ok ? composed : { ok: false, error: `The join code could not be composed (${composed.error}); paste the main's join code instead` };
+}
+
+/** Why a pasted join code cannot rebuild this database as a copy; null when the records take one. */
+export function pastedCodeRefusal(inst: InstanceConfig): string | null {
+  const db = inst.fleetDb;
+  if (!db || db.replication || db.replacedBy || db.mainConflict || db.handover?.mode === 'push' || (db.handover?.mode === 'stream' && db.handover.phase === 'stopped')) return null;
+  return `Replication is not enabled on this database, so it cannot rejoin as a copy from a join code; enable it in the Replication section first${NOTHING}`;
+}
+
 /**
  * The operator's Rejoin of a replaced main or a handed-over one, with the code composed from the recorded target; after
  * a push, with the code its record keeps, and only while the receiver answers as a main that holds the push. A question
@@ -3315,7 +3469,7 @@ export async function rejoinComposed(botId: string, opts: { confirm?: boolean; c
       if (r.state === 'main') return { success: true, text: '' };
       if (r.state === 'follows') return refusal(pushTakenText(inst, h, r));
       if (r.state === 'below') return refusal(`${machine}'s database answers with generation ${r.generation}, below the ${h.generation} this push writes, so ${machine} has not taken over as the main with this push, ${untouched}.${tail}`);
-      if (r.state === 'unproven') return refusal(`${machine}'s database answers with generation ${r.generation}, and this push writes ${h.generation}, but it holds no record that this push finished there (a restore on ${machine} or another push into it leaves it so), so the manager can't confirm that it holds this machine's data, ${untouched}. If ${machine} is to be the main all the same, ${FOLLOW_INSTEAD}${tail}`);
+      if (r.state === 'unproven') return refusal(`${machine}'s database answers with generation ${r.generation}, and this push writes ${h.generation}, but it holds no record that this push finished there (a restore on ${machine} or another push into it leaves it so), so the manager can't confirm that it holds this machine's data, ${untouched}. If ${machine} is to be the main all the same, ${followInstead(inst)}.${tail}`);
       return refusal(`The manager could not read ${machine}'s database (${r.reason}), so it can't confirm whether ${machine} took over as the main, ${untouched}.${tail}`);
     });
     if (!read.success) return { success: false, error: read.text };
@@ -3324,17 +3478,10 @@ export async function rejoinComposed(botId: string, opts: { confirm?: boolean; c
     if (!fresh?.fleetDb?.handover || fresh.fleetDb.handover.at !== h.at) return { success: false, error: `The record of the push to ${machine} changed while the manager read that machine, ${untouched}` };
     return await fleetReplica.reseedStalePrimary(fresh, h.code, fresh.fleetDb.replication?.publicHost, fresh.fleetDb.replication?.hostPort, opts.confirm === true, { confirmVolume: opts.confirmVolume, held: opts.held });
   }
-  const t = inst.fleetDb.replacedBy ?? inst.fleetDb.mainConflict ?? (inst.fleetDb.handover?.mode === 'stream' ? inst.fleetDb.handover : null);
-  if (!t || !t.host || !t.port || !t.cert) {
-    const error = 'No main is recorded to rejoin; paste its join code instead';
-    console.warn(`[Switch] ${inst.displayName}: Rejoin as a copy was refused: ${error}`);
-    return { success: false, error };
-  }
-  const composed = peerCode(inst, { host: t.host, port: t.port, cert: t.cert, machine: t.machine || t.host });
+  const composed = recordedMainCode(inst);
   if (!composed.ok) {
-    const error = `The join code could not be composed (${composed.error}); paste the main's join code instead`;
-    console.warn(`[Switch] ${inst.displayName}: Rejoin as a copy was refused: ${error}`);
-    return { success: false, error };
+    console.warn(`[Switch] ${inst.displayName}: Rejoin as a copy was refused: ${composed.error}`);
+    return { success: false, error: composed.error };
   }
   const repl = inst.fleetDb.replication;
   return await fleetReplica.reseedStalePrimary(inst, composed.text, repl?.publicHost, repl?.hostPort, opts.confirm === true, { confirmVolume: opts.confirmVolume });
@@ -3598,7 +3745,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
   }
   if (db?.replacedBy) {
     const r = db.replacedBy;
-    lines.push(`${r.machine} replaced this database as the main on ${whenText(r.since ?? r.at)} (generation ${r.generation}, this one ${r.own}). The manager blocked the bot's database login here so nothing writes to it. Rejoin this machine as a copy. ${keepRefusedNow(inst) ?? `To keep this database instead, press ${KEEP}; it says what it found before it acts.`}${r.blockError ? ` The login could not be blocked (${r.blockError}); the manager tries again every 5 minutes.` : ''}${offClause(r)}${dmClause(r.dm)}`);
+    lines.push(`${r.machine} replaced this database as the main on ${whenText(r.since ?? r.at)} (generation ${r.generation}, this one ${r.own}). The manager blocked the bot's database login here so nothing writes to it. ${replacedWays(inst)}${r.blockError ? ` The login could not be blocked (${r.blockError}); the manager tries again every 5 minutes.` : ''}${offClause(r)}${dmClause(r.dm)}`);
     badges.push({ text: `Replaced by ${r.machine}`, title: lines[lines.length - 1], danger: true });
   }
   if (db?.mainConflict) {
@@ -3606,8 +3753,12 @@ export function switchView(inst: InstanceConfig): SwitchView {
     const blocked = c.blockError
       ? `The manager could not block the bot's database login here (${c.blockError}) and tries again every 5 minutes, so bots may still write to this database.`
       : `The manager blocked the bot's database login here, so no bot writes to this database until you choose; ${c.machine}'s manager does the same when it finds this one (it checks every 5 minutes while it can reach it).`;
-    const keep = keepRefusedNow(inst) ?? `${KEEP} says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running.`;
-    lines.push(`Two databases of ${inst.displayName} are mains with the same generation ${c.generation}: this one and ${c.machine} (${c.host}:${c.port}). ${blocked} ${keep} Or rejoin this machine as a copy of ${c.machine}, which replaces this database after a dump of it.${dmClause(c.dm)}`);
+    const { follow, stay, closed } = waysOn(inst, { named: true });
+    const ways = !follow && !stay ? [`${ucFirst(closed)}.`] : [
+      keepClosed(inst, stay) || `${stay?.first ? `${ucFirst(stay.text)}, which` : KEEP} says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running.`,
+      ...(follow ? [`Or ${follow.text}${follow.kind === 'decommission' ? '' : ', which replaces this database after a dump of it'}.`] : []),
+    ];
+    lines.push(`Two databases of ${inst.displayName} are mains with the same generation ${c.generation}: this one and ${c.machine} (${c.host}:${c.port}). ${blocked} ${ways.join(' ')}${dmClause(c.dm)}`);
     badges.push({ text: 'Two mains', title: lines[lines.length - 1], danger: true });
   }
   for (const machine of db ? peersReceiving.get(inst.id)?.values() ?? [] : []) {
@@ -3623,7 +3774,7 @@ export function switchView(inst: InstanceConfig): SwitchView {
   if (db?.pushBroken) {
     const text = handedOverNoAddress(h)
       ? `A push replaced this database on or before ${whenText(db.pushBroken.at)} and did not finish, so the bot cannot run on it. Press Receive a main again so ${h?.machine || 'another machine'} can push again. The dump ${db.pushBroken.safetyDump} (taken before receiving) stays with the backups; a restore is refused while the hand-over is recorded. If ${h?.machine || 'another machine'} is lost for good, press Run the main here again, which restores that dump first.`
-      : `A push replaced this database on or before ${whenText(db.pushBroken.at)} and did not finish, so the bot cannot run on it. Restore the dump ${db.pushBroken.safetyDump} (taken before receiving) with the bot in Maintenance or Off, or ${db.replacedBy ? `rejoin this machine as a copy of ${db.replacedBy.machine}` : 'press Receive again so the other machine can push again'}.`;
+      : `A push replaced this database on or before ${whenText(db.pushBroken.at)} and did not finish, so the bot cannot run on it. ${db.replacedBy ? ucFirst(waysText(inst, { named: true })) : `Restore the dump ${db.pushBroken.safetyDump} (taken before receiving) with the bot in Maintenance or Off${db.mainConflict ? '' : ', or press Receive again so the other machine can push again'}`}.`;
     lines.push(text);
     badges.push({ text: 'Push not finished', title: text, danger: true });
   }

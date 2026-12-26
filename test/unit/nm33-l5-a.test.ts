@@ -15,7 +15,8 @@ import { clearBlockedAt, finalVerdict, MAINTENANCE_TIMING, readSaveRows, resetMa
 import { CONTAINER, h, k, resetH, resetKit, settledRec, setupBot, wire } from './nx5-kit';
 import { TX } from './nx5-texts-kit';
 
-const REPLACED = 'Another database replaced this one as the main, so Running is refused here; rejoin this machine as a copy instead.';
+const REPLACED = 'Another database replaced this one as the main, so Running is refused here; rejoin this machine as a copy.';
+const WAYS = 'rejoin this machine as a copy';
 const ZERO = { unsavedGuilds: 0, unsavedFiles: 0, unansweredGuilds: 0, unconfirmedFiles: 0, unansweredFiles: 0 };
 const ORDER = { id: 'X', state: 'maintenance' as const, message: 'm', current: true, reason: 'order' as const, upMs: 100_000 };
 const rowsOf = (over: Record<string, unknown> = {}): any => ({
@@ -23,7 +24,7 @@ const rowsOf = (over: Record<string, unknown> = {}): any => ({
   acks: [{ process: 'p1', order: 'X', saved: true, ...ZERO }], ...over,
 });
 const FLEET = { orderId: 'X', askedBlocked: false };
-const verdict = (rows: any, fleet: Record<string, unknown> = FLEET, replaced = false) => finalVerdict(rows, fleet as any, 'maintenance', replaced, 'm');
+const verdict = (rows: any, fleet: Record<string, unknown> = FLEET, replaced: string | null = null) => finalVerdict(rows, fleet as any, 'maintenance', replaced, 'm');
 
 beforeEach(() => {
   resetMaintenanceState();
@@ -36,31 +37,31 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-describe('finalVerdict on a replaced main ends each text with the rejoin way', () => {
+describe('finalVerdict on a replaced main ends each text with the ways on it is given', () => {
   it('askedBlocked', () => {
-    expect(verdict(rowsOf(), { ...FLEET, askedBlocked: true }, true)).toEqual({
+    expect(verdict(rowsOf(), { ...FLEET, askedBlocked: true }, WAYS)).toEqual({
       kind: 'askedBlocked', text: `The login was already blocked when this order asked the bots to save, so no bot could answer. ${REPLACED}`,
     });
   });
   it('no shard claim tables', () => {
-    expect(verdict(rowsOf({ claims: false }), FLEET, true)).toEqual({
+    expect(verdict(rowsOf({ claims: false }), FLEET, WAYS)).toEqual({
       kind: 'cantConfirm', text: `The manager can't confirm which bot processes use this database (this database has no shard claim tables), so Hand over, Push and Move by file are refused. ${REPLACED}`,
     });
   });
   it('the row is not the order this maintenance wrote', () => {
-    expect(verdict(rowsOf({ order: { ...ORDER, id: 'Y' } }), FLEET, true)).toEqual({
+    expect(verdict(rowsOf({ order: { ...ORDER, id: 'Y' } }), FLEET, WAYS)).toEqual({
       kind: 'notAsked', text: `This order did not ask the bots to save: the database's save order is not the one this maintenance wrote (a switch, a restore, another order, or the database's first generation record replaced it). ${REPLACED}`,
     });
   });
   it('the order write failed with the login blocked', () => {
     const fleet = { askedBlocked: false, orderError: { reason: 'ERROR:  disk full', login: 'blocked' } };
-    expect(verdict(rowsOf(), fleet, true)).toEqual({
+    expect(verdict(rowsOf(), fleet, WAYS)).toEqual({
       kind: 'notAsked', text: `This order did not ask the bots to save: the manager could not write the save order (ERROR:  disk full). ${REPLACED}`,
     });
   });
   it('the login read failed before the order write', () => {
     const fleet = { askedBlocked: false, orderError: { reason: "it could not read the bot's database login: ERROR:  timeout", login: 'unread' } };
-    expect(verdict(rowsOf(), fleet, true)).toEqual({
+    expect(verdict(rowsOf(), fleet, WAYS)).toEqual({
       kind: 'unread', text: `The manager can't confirm that this order asked the bots to save: it could not read the bot's database login before writing the order (ERROR:  timeout). ${REPLACED}`,
     });
   });

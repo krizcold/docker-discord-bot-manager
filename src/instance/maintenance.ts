@@ -16,7 +16,7 @@ import { destroyLaneWayOut, fenceOwnerLane, fenceOwnerText, keepWayOut } from '.
 import { randomBytes } from 'crypto';
 import {
   CLAIM_CLOCK_READ_SQL, hasSwitchMark, parseClaimClock, parseSaveOrderWritten, parseSaveRows, runningOpenSql, SAVE_READ_SQL, saveOrderSql, SaveOrderWritten,
-  SaveRows, startsFromOff, switchStateRefusal,
+  SaveRows, startsFromOff, switchStateRefusal, waysClause,
 } from './switchSql';
 import { BotRunState, InstanceConfig, MaintenanceHeld, MaintenanceRecord, MaintenanceSaveOrder, MigrateTo, SaveVerdictKind } from '../types';
 
@@ -278,7 +278,10 @@ export function agoText(ms: number): string {
   return `${Math.floor(s / 60)} minutes`;
 }
 
-const REPLACED_WAY = 'Another database replaced this one as the main, so Running is refused here; rejoin this machine as a copy instead.';
+/** againText's ending, or on a replaced main the ways on (waysClause). */
+type Again = string | { replaced: string };
+const isReplaced = (again: Again): again is { replaced: string } => typeof again !== 'string';
+const replacedWay = (again: { replaced: string }) => `Another database replaced this one as the main, so Running is refused here; ${again.replaced}.`;
 const LOGIN_READ_PREFIX = "it could not read the bot's database login: ";
 
 /** The way out after a refusal or a verdict: `Choose Running, then Maintenance again`, or with a move recorded, its Cancel first. */
@@ -299,23 +302,23 @@ export function unsavedCountText(g: number | null, f: number | null): string {
   return g === null || f === null ? UNCOUNTED : `${g} guild(s), ${f} file(s)`;
 }
 
-/** Decision 5's texts; `again` is againText's ending, or null on a replaced main (G7-5). */
+/** Decision 5's texts; `again` is what follows them (G7-5). */
 export const SAVE_TEXTS = {
   covered: (n: number, names: string) => `Every bot process the manager waited for saved what it held (${n} on ${names}).`,
   empty: (to: string) => `No bot process held a live shard claim on this database when ${to} began, so the manager waited for none.`,
-  uncovered: (name: string, ago: string, again: string | null) => `The bot on ${name} did not confirm that it saved what it holds before its login was blocked (it last renewed its shards ${ago} ago). The manager can't confirm whether that bot still holds those changes: a bot that crashed lost them, and a bot that is only cut off keeps them until its login returns. Hand over, Push and Move by file are refused until every bot confirms${again === null ? `. ${REPLACED_WAY}` : `: ${again.charAt(0).toLowerCase()}${again.slice(1)} once the bot on ${name} reaches this database.`}`,
+  uncovered: (name: string, ago: string, again: Again) => `The bot on ${name} did not confirm that it saved what it holds before its login was blocked (it last renewed its shards ${ago} ago). The manager can't confirm whether that bot still holds those changes: a bot that crashed lost them, and a bot that is only cut off keeps them until its login returns. Hand over, Push and Move by file are refused until every bot confirms${isReplaced(again) ? `. ${replacedWay(again)}` : `: ${again.charAt(0).toLowerCase()}${again.slice(1)} once the bot on ${name} reaches this database.`}`,
   update: 'If the bots run a build older than this manager, they do not answer; update them.',
   unsaved: (name: string, g: number | null, f: number | null) => `The bot on ${name} reports changes it could not save (${unsavedCountText(g, f)}); its log names them.`,
   unconfirmed: (name: string, u: number | null) => `The bot on ${name} can't confirm that every change it holds is saved (${u === null ? UNCOUNTED : `${u} save(s) the database did not answer, which may have landed`}).`,
   notSeen: (name: string, to: string, ago: string) => `The bot on ${name} was not waited for: its shards' claims had already expired on this database's claim clock when ${to} began (it last renewed them ${ago} ago), so other machines could already take its shards.`,
-  askedBlocked: (again: string | null) => `The login was already blocked when this order asked the bots to save, so no bot could answer. ${again === null ? REPLACED_WAY : `${again}, before a Hand over, Push or Move by file.`}`,
-  cant: (reason: string, once: boolean, again: string | null) => `The manager can't confirm which bot processes use this database (${reason}), so Hand over, Push and Move by file are refused. ${again === null ? REPLACED_WAY : `${again}${once ? ' once the bot has served from this database' : ''}.`}`,
+  askedBlocked: (again: Again) => `The login was already blocked when this order asked the bots to save, so no bot could answer. ${isReplaced(again) ? replacedWay(again) : `${again}, before a Hand over, Push or Move by file.`}`,
+  cant: (reason: string, once: boolean, again: Again) => `The manager can't confirm which bot processes use this database (${reason}), so Hand over, Push and Move by file are refused. ${isReplaced(again) ? replacedWay(again) : `${again}${once ? ' once the bot has served from this database' : ''}.`}`,
   noTables: 'this database has no shard claim tables',
   notWritten: (e: string) => `the save order could not be written (${e})`,
   restored: "A whole-bot restore ran on this database during this maintenance, so changes a bot process held from before it can no longer be saved here; that loss is the restore's. Hand over, Push and Move by file do not need the bots' answers to this order.",
-  notAsked: (again: string | null) => `This order did not ask the bots to save: the database's save order is not the one this maintenance wrote (a switch, a restore, another order, or the database's first generation record replaced it). ${again === null ? REPLACED_WAY : `${again}, before a Hand over, Push or Move by file.`}`,
-  notAskedErr: (e: string, again: string | null) => `This order did not ask the bots to save: the manager could not write the save order (${e}). ${again === null ? REPLACED_WAY : `${again}, before a Hand over, Push or Move by file.`}`,
-  unread: (e: string, again: string | null) => `The manager can't confirm that this order asked the bots to save: it could not read the bot's database login before writing the order (${e}). ${again === null ? REPLACED_WAY : `${again}, before a Hand over, Push or Move by file.`}`,
+  notAsked: (again: Again) => `This order did not ask the bots to save: the database's save order is not the one this maintenance wrote (a switch, a restore, another order, or the database's first generation record replaced it). ${isReplaced(again) ? replacedWay(again) : `${again}, before a Hand over, Push or Move by file.`}`,
+  notAskedErr: (e: string, again: Again) => `This order did not ask the bots to save: the manager could not write the save order (${e}). ${isReplaced(again) ? replacedWay(again) : `${again}, before a Hand over, Push or Move by file.`}`,
+  unread: (e: string, again: Again) => `The manager can't confirm that this order asked the bots to save: it could not read the bot's database login before writing the order (${e}). ${isReplaced(again) ? replacedWay(again) : `${again}, before a Hand over, Push or Move by file.`}`,
   msgWrite: (e: string) => `The manager could not write the new message to the database (${e}), so the bots that read it from there show the earlier one.`,
   msgRead: (e: string) => `The manager did not write the new message to the database, because it could not read the bot's database login (${e}), so the bots that read it from there show the earlier one.`,
 };
@@ -337,11 +340,12 @@ const uniqueNames = (xs: Array<{ name: string }>) => [...new Set(xs.map(x => x.n
 /**
  * `final`'s one rule (decision 4): the verdict this order records, and the sentence its settled text appends. The
  * message sentence comes only when the row read holds another message than `message`, the one this order writes.
+ * `replaced`: the ways on of a replaced main, null on any other.
  */
-export function finalVerdict(rows: SaveRows, f: MaintenanceSaveOrder, to: 'maintenance' | 'off', replaced: boolean, message: string): { kind: SaveVerdictKind; text: string } {
+export function finalVerdict(rows: SaveRows, f: MaintenanceSaveOrder, to: 'maintenance' | 'off', replaced: string | null, message: string): { kind: SaveVerdictKind; text: string } {
   const T = SAVE_TEXTS;
   const name = NAME[to];
-  const again = replaced ? null : againText(null);
+  const again: Again = replaced === null ? againText(null) : { replaced };
   const e = f.orderError;
   if (!rowIsOrders(rows, f)) {
     if (e?.login === 'open') return { kind: 'cantConfirm', text: T.cant(T.notWritten(e.reason), false, again) };
@@ -372,6 +376,12 @@ export function finalVerdict(rows: SaveRows, f: MaintenanceSaveOrder, to: 'maint
     v = { kind: left.length ? 'uncovered' : 'confirmed', text: parts.join(' ') };
   }
   return { kind: v.kind, text: v.text + stale };
+}
+
+/** The ways on of a bot whose main was replaced, as its record stands now; an order to Off leaves it stopped. */
+function waysOfReplaced(botId: string, to: BotRunState): string | null {
+  const now = containerManager.getBot(botId);
+  return now?.fleetDb?.replacedBy ? waysClause(now, { stopped: to === 'off' }) : null;
 }
 
 /** The State screen's line while `acks` waits, per bot. */
@@ -929,7 +939,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
         o.finalFail = r.error;
         continue;
       }
-      f.verdict = finalVerdict(r.rows, f, to === 'off' ? 'off' : 'maintenance', !!inst.fleetDb!.replacedBy, message);
+      f.verdict = finalVerdict(r.rows, f, to === 'off' ? 'off' : 'maintenance', waysOfReplaced(botId, to), message);
       if (!save(rec)) break;
     } else if (step === 'block' || step === 'end-sessions' || step === 'open') {
       dbTouched = true;

@@ -507,7 +507,7 @@ describe('NM42 C16: the lane restore is admitted only under a hand-over to a cop
   it.each([
     ['a hand-over to a copy with an address', { handover: { ...HANDOVER, host: 'copy.example', port: 5433, cert: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n' } }, 'A move of this database is recorded ('],
     ['a receive', { receive: { startedAt: '2026-10-30T08:00:00.000Z', expiresAt: '2026-10-30T09:00:00.000Z', safetyDump: 'old.dump', pushId: 'p1', dbOid: '16384', copies: [] } }, 'This database is waiting to receive a main pushed from another machine; Stop receiving before restoring a dump (nothing was changed)'],
-    ['a replacement by another main', { replacedBy: { machine: 'other.example', host: 'other.example', port: 5433, generation: 6, own: 5, since: null, at: '2026-10-30T10:00:00.000Z' } }, 'other.example replaced this database as the main; rejoin this machine as a copy instead of restoring a dump (nothing was changed)'],
+    ['a replacement by another main', { replacedBy: { machine: 'other.example', host: 'other.example', port: 5433, generation: 6, own: 5, since: null, at: '2026-10-30T10:00:00.000Z' } }, 'other.example replaced this database as the main, so no dump is restored here; press Build, since this instance has no deployed compose file, and then stop the bot here and then rejoin this machine as a copy with other.example\'s join code, or press Keep this machine as the main (nothing was changed)'],
   ])('refused under %s, before anything stops', async (_n, db, text) => {
     broken(MAINTAINED, db);
     const before = registryA().fleetDb;

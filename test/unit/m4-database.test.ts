@@ -438,6 +438,7 @@ describe('m4 badge lines on the bot screen', () => {
         restoreError: 'The restore failed', main: family({ alerts: { dumps: { kind: 'dumps', text: 'No backup for 3 hours.', since: T0, dm: 'pending' }, test: { kind: 'test', text: 'The test restore failed.', since: T0, dm: 'pending' } } }),
       }),
       fenceStuck: 'The fence on smdb-db-b1 could not be lifted.',
+      replacedWays: 'Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.',
       maintenance: { state: 'off', message: '', settled: true, orderedAt: '2026-11-14T08:00:00.000Z' },
       maintenanceDrift: 'The state is Off, but the bot is running.',
       migrate: { to: 'postgres', phase: 'waiting', text: 'The migration waits for you.' },

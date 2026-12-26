@@ -127,7 +127,7 @@ export function setMaintenance(id: string, record: Record<string, unknown>): voi
 }
 
 export function mainFixture(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return { fleetDb: { ...MAIN }, maintenance: { ...SETTLED }, fleetLogin: { password: 'ownpass' }, ...over };
+  return { status: 'stopped', fleetDb: { ...MAIN }, maintenance: { ...SETTLED }, fleetLogin: { password: 'ownpass' }, ...over };
 }
 
 export function copyFixture(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -207,6 +207,8 @@ export function containerManagerMock(real: typeof import('../../src/docker/conta
       return real.updateInstanceFleetDbReplicaTakeover(id, t);
     },
     broadcastBotUpdated: () => undefined,
+    // No row writes a compose: the bots of these files are installed.
+    deployedComposeExists: () => true,
   };
 }
 

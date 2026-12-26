@@ -12,16 +12,19 @@ vi.hoisted(() => {
 vi.mock('child_process', async (o) => (await import('./switch-harness')).childProcessMock(await o()));
 vi.mock('../../src/instance/dbLogin', async (o) => (await import('./switch-harness')).dbLoginMock(await o()));
 vi.mock('../../src/docker/containerManager', async (o) => (await import('./switch-harness')).containerManagerMock(await o()));
+vi.mock('../../src/env/manager', async (o) => (await import('./switch-harness')).envMock(await o()));
+vi.mock('../../src/config/appCapabilities', async (o) => (await import('./switch-harness')).capsMock(await o()));
 
 import { switchView } from '../../src/instance/fleetSwitch';
 import { utcText } from '../../src/instance/backupFiles';
+import { COPY_PEM } from './join-fake';
 
 const AT = '2026-10-30T09:00:00.000Z';
 const WHEN = '2026-10-30 09:00 UTC';
-const base = (fleetDb: Record<string, unknown> | undefined, extra: Record<string, unknown> = {}) => ({ id: 'a', displayName: 'A', fleetDb: fleetDb && { containerName: 'a-pg', user: 'app', db: 'app', ...fleetDb }, ...extra }) as any;
-const REPLACED = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: '2026-10-29T08:00:00.000Z', at: AT, cert: 'x' };
+const base = (fleetDb: Record<string, unknown> | undefined, extra: Record<string, unknown> = {}) => ({ id: 'a', displayName: 'A', status: 'stopped', fleetLogin: { password: 'ownpass' }, fleetDb: fleetDb && { containerName: 'a-pg', user: 'app', db: 'app', password: 'apppass', ...fleetDb }, ...extra }) as any;
+const REPLACED = { machine: 'copy.example', host: 'copy.example', port: 5434, generation: 5, own: 4, since: '2026-10-29T08:00:00.000Z', at: AT, cert: COPY_PEM };
 const REPLACED_LINE = "copy.example replaced this database as the main on 2026-10-29 08:00 UTC (generation 5, this one 4). The manager blocked the bot's database login here so nothing writes to it. Rejoin this machine as a copy. To keep this database instead, press Keep this machine as the main; it says what it found before it acts.";
-const CONFLICT = { machine: 'b.example', host: 'b.example', port: 5440, generation: 3, at: AT, cert: 'x' };
+const CONFLICT = { machine: 'b.example', host: 'b.example', port: 5440, generation: 3, at: AT, cert: COPY_PEM };
 const CONFLICT_LINE = "Two databases of A are mains with the same generation 3: this one and b.example (b.example:5440). The manager blocked the bot's database login here, so no bot writes to this database until you choose; b.example's manager does the same when it finds this one (it checks every 5 minutes while it can reach it). Keep this machine as the main says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running. Or rejoin this machine as a copy of b.example, which replaces this database after a dump of it.";
 
 describe('L5 e: the switch view texts', () => {
@@ -53,10 +56,11 @@ describe('L5 e: the switch view texts', () => {
       expect(v.lines[0]).toBe('A move is recorded: a push to copy.example.');
     }
   });
-  it('NM149 a broken push here: Receive is named, and beside a replacement, which refuses Receive, the rejoin', () => {
+  it('NM149 a broken push here: Receive is named, and beside a second main or a replacement, which refuse Receive, only what they admit', () => {
     const line = (db: Record<string, unknown>) => switchView(base({ pushBroken: { at: AT, safetyDump: 'pre.dump' }, ...db })).lines.find(l => l.startsWith('A push replaced this database'))!;
     expect(line({})).toMatch(/Restore the dump pre\.dump \(taken before receiving\) with the bot in Maintenance or Off, or press Receive again so the other machine can push again\.$/);
-    expect(line({ replacedBy: { machine: 'b.example', host: 'b.example', port: 5450, generation: 5, own: 3, since: null, at: AT } })).toMatch(/with the bot in Maintenance or Off, or rejoin this machine as a copy of b\.example\.$/);
+    expect(line({ replacedBy: { machine: 'b.example', host: 'b.example', port: 5450, generation: 5, own: 3, since: null, at: AT, cert: COPY_PEM } })).toMatch(/cannot run on it\. Rejoin this machine as a copy of b\.example, or restore the dump pre\.dump with the bot in Maintenance or Off\.$/);
+    expect(line({ mainConflict: CONFLICT })).toMatch(/cannot run on it\. Restore the dump pre\.dump \(taken before receiving\) with the bot in Maintenance or Off\.$/);
   });
   it('a push move waiting: not finished, and a danger badge', () => {
     const v = switchView(base({ handover: { mode: 'push', phase: 'waiting', machine: 'copy.example', generation: 4, at: AT } }));
@@ -95,8 +99,8 @@ describe('L5 e: the switch view texts', () => {
   const KEEP_CLAUSE = "Keep this machine as the main says what it found, asks, and then raises this one's generation; the bot's login here opens only in Running.";
   const PUSH = { mode: 'push', machine: 'srv', host: 'srv.example', port: 5440, phase: 'done', generation: 4, at: AT };
   it.each([
-    ['a backup made for a move', { handover: { mode: 'file', file: 'x.dump', phase: 'done', at: AT } }, 'Keep this machine as the main is refused now, because a backup made for a move is recorded: Cancel the move ends it.'],
-    ['a receive', { receive: { expiresAt: AT } }, 'Keep this machine as the main is refused now, because this database is waiting to receive a main from another machine: Stop receiving ends it.'],
+    ['a backup made for a move', { handover: { mode: 'file', file: 'x.dump', phase: 'done', at: AT } }, 'Keep this machine as the main is refused now, because a backup made for a move is recorded: press Cancel the move and then press Keep this machine as the main.'],
+    ['a receive', { receive: { expiresAt: AT } }, 'Keep this machine as the main is refused now, because this database is waiting to receive a main from another machine: press Stop receiving and then press Keep this machine as the main.'],
     ['a finished push, which does not refuse Keep', { handover: PUSH }, KEEP_CLAUSE],
   ])('two mains beside %s: the line says what Keep does there', (_n, move, clause) => {
     expect(CONFLICT_LINE).toContain(KEEP_CLAUSE);

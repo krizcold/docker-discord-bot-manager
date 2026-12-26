@@ -68,7 +68,7 @@ function withActiveOp<T extends { id: string } | null | undefined>(bot: T): T | 
 
 // The computed health keys every bot record carries to a client, so a push
 // never replaces them with the raw record's fleetBackup config.
-function botHealth(bot: InstanceConfig): { fleetBackup: ReturnType<typeof fleetBackup.fleetBackupStatus> | null; fenceStuck: string | null; maintenanceDrift: string | null; takeBack: boolean; noAddress: boolean } {
+function botHealth(bot: InstanceConfig): { fleetBackup: ReturnType<typeof fleetBackup.fleetBackupStatus> | null; fenceStuck: string | null; maintenanceDrift: string | null; takeBack: boolean; noAddress: boolean; replacedWays: string | null } {
   return {
     fleetBackup: bot.fleetDb || bot.fleetDbReplica ? fleetBackup.fleetBackupStatus(bot) : null,
     fenceStuck: fleetBackup.getFleetFenceStuck(bot.id),
@@ -77,6 +77,8 @@ function botHealth(bot: InstanceConfig): { fleetBackup: ReturnType<typeof fleetB
     takeBack: fleetSwitch.handedOverNoAddress(bot.fleetDb?.handover),
     // A hand-over to a copy with no address in either phase: the waiting badges and Run the main here again read it.
     noAddress: fleetSwitch.handoverNoAddress(bot.fleetDb?.handover),
+    // What the records admit now under Replaced by: the badge shows the words of the Database screen's line.
+    replacedWays: fleetSwitch.replacedWays(bot),
   };
 }
 
@@ -2157,9 +2159,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         res.status(400).json({ success: false, error: 'joinCode is required' });
         return;
       }
-      const fdb = bot.fleetDb;
-      if (fdb && !fdb.replication && !fdb.replacedBy && !fdb.mainConflict && fdb.handover?.mode !== 'push' && !(fdb.handover?.mode === 'stream' && fdb.handover.phase === 'stopped')) {
-        res.json({ success: false, error: 'Replication is not enabled on this database, so it cannot rejoin as a copy from a join code; enable it in the Replication section first; nothing was changed' });
+      const codeRefused = fleetSwitch.pastedCodeRefusal(bot);
+      if (codeRefused) {
+        res.json({ success: false, error: codeRefused });
         return;
       }
       res.json(await fleetReplica.reseedStalePrimary(bot, joinCode, typeof publicHost === 'string' ? publicHost : undefined, hostPort, confirm === true, { confirmVolume: typeof confirmVolume === 'string' ? confirmVolume : undefined }));

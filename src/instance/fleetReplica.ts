@@ -26,7 +26,7 @@ import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
 import { keepFound, keptPair, newPair, PAIR_READ_SCRIPT, seedPair } from './serverCert';
-import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, handoverNoAddress, JOIN_LOGIN, joinOwed, missingTable, parseGenRow, parsePushFacts, PUSH_FACTS_SQL, pushOpenOf, pushReceivedSql, RECEIVE_MARK_LINE_SQL } from './switchSql';
+import { COPY_LOGIN_RE, copyLogin, copySlot, GEN_READ_SQL, handoverNoAddress, JOIN_LOGIN, joinOwed, missingTable, parseGenRow, parsePushFacts, PUSH_FACTS_SQL, pushOpenOf, pushReceivedSql, RECEIVE_MARK_LINE_SQL, ucFirst } from './switchSql';
 import { findAppCapabilities, CompanionDbSpec } from '../config/appCapabilities';
 import { capabilityRefusal } from './appHookClient';
 import { probeErrorTail, urlPassword, verifierAccepts } from '../config/secretText';
@@ -767,7 +767,7 @@ function startProvisioning(
     } catch (writeErr) {
       holdSeed(instance.id, now, { parked: true, lastError: err instanceof SeedSuperseded ? `${message}; nothing is left to retry, so Dismiss this` : message }, writeErr);
     }
-    if (purpose === 'reseed-stale-primary') recordRejoinStopped(instance.id, { ...record, primaryFp: intake.join.fp }, message);
+    if (purpose === 'reseed-stale-primary') recordRejoinStopped(instance.id, { ...record, primaryFp: intake.join.fp }, message, !(err instanceof RejoinRefused) || err.again);
   }).finally(() => {
     onSettled?.();
     containerManager.broadcastBotUpdated(instance.id);
@@ -1623,6 +1623,63 @@ function unknownPinsText(keys: string[]): string {
   return `the manager can't confirm whether the stored ${keys.join(', ')} names the retired database or the ones this bot joined, so nothing was removed there. Read the value in this instance's environment variables: when it names the retired database, remove it there and Finish retire again; otherwise Dismiss this`;
 }
 
+/** How a text asks an action's own check whether to name it: `stopped`, as if the bot were stopped; `laneOver`, as if the seed or the migration that writes the text had ended; `ready`, as if copyNeeds found nothing. */
+export interface WayAsk { stopped?: boolean; laneOver?: boolean; ready?: boolean }
+
+/** What this machine lacks for a live copy of any main: the refusal, and the press that ends it. The env store comes first, since a Build reads it. */
+export function copyNeeds(instance: InstanceConfig): Array<{ kind: 'store' | 'compose'; error: string; first: string }> {
+  return [
+    ...(envManager.getEnvVarsWithStatus(instance.id).corrupt ? [{
+      kind: 'store' as const, first: 'restore the env store of this instance, which cannot be read,',
+      error: 'The env store for this instance cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read); restore it before re-seeding',
+    }] : []),
+    ...(containerManager.deployedComposeExists(instance.id) ? [] : [{
+      kind: 'compose' as const, first: 'press Build, since this instance has no deployed compose file,',
+      error: 'Install/build the instance first - the standby joins its compose project',
+    }]),
+  ];
+}
+
+/** What this manager's records refuse of a rejoin as a copy, null when they admit it. Without `ask` it is the press itself, which a running operation refuses too. */
+export function reseedRefusal(instance: InstanceConfig, ask?: WayAsk): { success: false; error: string } | null {
+  if (!instance.fleetDb) {
+    return { success: false, error: 'This instance hosts no managed fleet database, so there is no stale primary to heal - use Provision instead' };
+  }
+  if (instance.fleetDbReplica) return { success: false, error: 'A replica already exists on this instance - remove it first' };
+  if (!ask?.laneOver && seedRunning(instance.id)) return { success: false, error: 'Provisioning is already running' };
+  const busyOp = ask ? null : containerManager.isBotBusy(instance.id);
+  if (busyOp) return { success: false, error: `Operation '${busyOp}' is running on this instance; wait for it to finish` };
+  const open = openOperationRefusal(instance.id, ask?.laneOver);
+  if (open) return open;
+  // Same null-record refusal as provisionFleetReplica: the re-seeded standby's
+  // record is stamped from the capability record.
+  if (!findAppCapabilities(instance.sourceUrl)?.companionDb) {
+    return { success: false, error: 'This app declares no managed database companion' };
+  }
+  if (instance.status === 'running' && !ask?.stopped) {
+    return { success: false, error: 'Stop the instance first: re-seeding deletes the database it is currently running on' };
+  }
+  // BEFORE anything destructive: a corrupt store would make the pins retire
+  // throw AFTER the stale database is destroyed, leaving the node pinned to a
+  // database that no longer exists and the lane not re-runnable.
+  const need = ask?.ready ? undefined : copyNeeds(instance).at(-1);
+  return need ? { success: false, error: need.error } : null;
+}
+
+/** What this manager's records refuse of a decommission, null when they admit it. */
+export function decommissionRefusal(instance: InstanceConfig, ask?: WayAsk): { success: false; error: string } | null {
+  const held = containerManager.keptOpRefusal(instance.id, 'db') ?? containerManager.migrationHoldRefusal(instance.id);
+  if (held) return held;
+  const refusal = capabilityRefusal(instance);
+  if (refusal) return { success: false, error: refusal };
+  if (instance.fleetDbReplica) return { success: false, error: 'This instance also holds a standby copy - remove or adopt it before decommissioning the primary database' };
+  if (!ask?.laneOver && seedRunning(instance.id)) return { success: false, error: 'Provisioning is already running on this instance' };
+  if (instance.status === 'running' && !ask?.stopped) {
+    return { success: false, error: 'Stop the instance first: decommission destroys the database it is running on' };
+  }
+  return null;
+}
+
 /**
  * Heal a stale primary (PLAN_REPLICATION.md Stage 5): the machine that used to
  * serve the fleet database comes back after the pair failed over to the other
@@ -1646,32 +1703,8 @@ export async function reseedStalePrimary(
   confirm?: boolean,
   opts: { dumpDone?: boolean; confirmVolume?: string; safetyDump?: string; held?: () => string | null } = {},
 ): Promise<{ success: boolean; error?: string; started?: boolean; needsConfirm?: boolean; confirmVolume?: string }> {
-  if (!instance.fleetDb) {
-    return { success: false, error: 'This instance hosts no managed fleet database, so there is no stale primary to heal - use Provision instead' };
-  }
-  if (instance.fleetDbReplica) return { success: false, error: 'A replica already exists on this instance - remove it first' };
-  if (seedRunning(instance.id)) return { success: false, error: 'Provisioning is already running' };
-  const busyOp = containerManager.isBotBusy(instance.id);
-  if (busyOp) return { success: false, error: `Operation '${busyOp}' is running on this instance; wait for it to finish` };
-  const open = openOperationRefusal(instance.id);
-  if (open) return open;
-  // Same null-record refusal as provisionFleetReplica: the re-seeded standby's
-  // record is stamped from the capability record.
-  if (!findAppCapabilities(instance.sourceUrl)?.companionDb) {
-    return { success: false, error: 'This app declares no managed database companion' };
-  }
-  if (instance.status === 'running') {
-    return { success: false, error: 'Stop the instance first: re-seeding deletes the database it is currently running on' };
-  }
-  if (!containerManager.deployedComposeExists(instance.id)) {
-    return { success: false, error: 'Install/build the instance first - the standby joins its compose project' };
-  }
-  // BEFORE anything destructive: a corrupt store would make the pins retire
-  // throw AFTER the stale database is destroyed, leaving the node pinned to a
-  // database that no longer exists and the lane not re-runnable.
-  if (envManager.getEnvVarsWithStatus(instance.id).corrupt) {
-    return { success: false, error: 'The env store for this instance cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read); restore it before re-seeding' };
-  }
+  const refused = reseedRefusal(instance);
+  if (refused) return refused;
 
   const decoded = decodeJoinCode(joinCode);
   if (!decoded.ok) return { success: false, error: `This is not a join code: ${decoded.why}` };
@@ -1773,8 +1806,8 @@ export async function reseedStalePrimary(
         }
       }
       if (!opts.dumpDone && fenced) {
-        const foreign = await reseedIdentityRefusal(instance, fleetDb, own.login, main.app.user);
-        if (foreign) throw new Error(`${foreign}; nothing was destroyed`);
+        const foreign = await reseedIdentityRefusal(instance, fleetDb, own.login, main.app.user, main.fp);
+        if (foreign) throw new RejoinRefused(`${foreign.why}; nothing was destroyed${foreign.ways ? `. ${foreign.ways}` : ''}`, foreign.again !== false);
       }
       // Re-check just before the destructive step: the dump above can take
       // minutes, and a store that corrupted meanwhile would make the pins
@@ -1850,8 +1883,8 @@ export async function reseedStalePrimary(
 }
 
 /** What an open migration (this bot's, or another's on its database) or an unfinished Start on a new database or Put back refuses of a re-seed. */
-const openOperationRefusal = (botId: string): { success: false; error: string } | null =>
-  containerManager.migrateRefusal(botId, 'db') ?? containerManager.keptOpRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId);
+export const openOperationRefusal = (botId: string, laneOver = false): { success: false; error: string } | null =>
+  (laneOver ? null : containerManager.migrateRefusal(botId, 'db')) ?? containerManager.keptOpRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId);
 
 /**
  * A rebuild that runs ends the mark that one is owed, a Cancel of an earlier one, and the recorded reason why one did not
@@ -1881,17 +1914,22 @@ type RejoinTarget = Pick<FleetReplicaSeedRecord, 'primaryHost' | 'primaryPort' |
 function plannedRejoin(botId: string, target: RejoinTarget): FleetDbHandover | null {
   const h = containerManager.getBot(botId)?.fleetDb?.handover;
   if (!h || h.mode !== 'stream' || h.phase !== 'stopped' || handoverNoAddress(h) || !h.host || !h.port) return null;
-  if (sameAddress({ host: h.host, port: h.port }, { host: target.primaryHost, port: target.primaryPort })) return h;
-  return h.cert && target.primaryFp && rowFp({ cert: h.cert }) === target.primaryFp ? h : null;
+  return handedTo(h, target) ? h : null;
+}
+
+/** Whether a hand-over went to this main, known by its address or its certificate. */
+function handedTo(h: FleetDbHandover, target: RejoinTarget): boolean {
+  return (!!h.host && !!h.port && sameAddress({ host: h.host, port: h.port }, { host: target.primaryHost, port: target.primaryPort }))
+    || (!!h.cert && !!target.primaryFp && rowFp({ cert: h.cert }) === target.primaryFp);
 }
 
 /** A planned move's rebuild that broke off with the old database still on record: the reason, and the time from which the switch check counts to its next try. */
-function recordRejoinStopped(botId: string, target: RejoinTarget, reason: string): void {
+function recordRejoinStopped(botId: string, target: RejoinTarget, reason: string, again = true): void {
   const h = plannedRejoin(botId, target);
   const bot = containerManager.getBot(botId);
   if (!h || h.rejoinCancelledAt || bot?.fleetDb?.retiringAt) return;
   const name = bot!.displayName;
-  const rejoinError = `Rebuilding this machine as a copy of ${h.machine || h.host} stopped: ${/[.?!]$/.test(reason) ? reason : `${reason}.`} The manager tries again in 30 minutes, or press Rejoin as a copy.`;
+  const rejoinError = `Rebuilding this machine as a copy of ${h.machine || h.host} stopped: ${/[.?!]$/.test(reason) ? reason : `${reason}.`} The manager tries again in 30 minutes${again ? ', or press Rejoin as a copy' : ''}.`;
   console.warn(`[Switch] ${name}: ${rejoinError}`);
   try {
     containerManager.updateInstanceFleetDbSwitch(botId, { handover: { ...h, rejoinTriedAt: Date.now(), rejoinError } });
@@ -1908,6 +1946,15 @@ function cancelledRejoin(botId: string, seed: FleetReplicaSeedRecord): FleetDbHa
   return { ...kept, rejoinCancelledAt: new Date().toISOString() };
 }
 
+/** A rebuild that the comparison of the two databases refused; `again`: whether a further press can pass while both stay as they are. */
+class RejoinRefused extends Error {
+  constructor(message: string, readonly again: boolean) {
+    super(message);
+  }
+}
+type Foreign = { why: string; ways?: string; again?: false };
+const because = (why: string | null): Foreign | null => (why === null ? null : { why });
+
 /**
  * Why the pasted primary must not replace this stale copy: a primary that took over from this machine is a physical
  * copy of it (the same system id) on a later timeline. A different cluster or a lower timeline is refused, and so is
@@ -1915,12 +1962,13 @@ function cancelledRejoin(botId: string, seed: FleetReplicaSeedRecord): FleetDbHa
  * another cluster: its code must name this bot's database and role, and it must answer as a main at or above the push's
  * generation that holds the push's received row. Either is refused while a push runs or broke off in it.
  */
-async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNullable<InstanceConfig['fleetDb']>, dsn: ParsedDsn, appUser: string): Promise<string | null> {
+async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNullable<InstanceConfig['fleetDb']>, dsn: ParsedDsn, appUser: string, fp?: string): Promise<Foreign | null> {
+  const compared: RejoinTarget = { primaryHost: dsn.host, primaryPort: dsn.port, primaryFp: fp };
   const push = fleetDb.handover;
   if (push?.mode === 'push' && push.host?.toLowerCase() === dsn.host.toLowerCase() && push.port === dsn.port) {
-    if (dsn.db !== fleetDb.db || appUser !== fleetDb.user) return `the join code names the database ${dsn.db} and the role ${appUser}, and this bot's are ${fleetDb.db} and ${fleetDb.user}`;
-    if (push.generation === undefined || !push.pushId) return "the record of the push holds no generation or no push id, so the manager can't confirm that it finished there";
-    return await pushReceiverRefusal(instance, dsn, push.generation, push.pushId) ?? openPushRefusal(instance, dsn);
+    if (dsn.db !== fleetDb.db || appUser !== fleetDb.user) return because(`the join code names the database ${dsn.db} and the role ${appUser}, and this bot's are ${fleetDb.db} and ${fleetDb.user}`);
+    if (push.generation === undefined || !push.pushId) return because("the record of the push holds no generation or no push id, so the manager can't confirm that it finished there");
+    return because(await pushReceiverRefusal(instance, dsn, push.generation, push.pushId) ?? await openPushRefusal(instance, dsn));
   }
   const local = await new Promise<{ ok: boolean; out: string }>(resolve => {
     execFileGuarded('docker', dbLogin.clusterPsql(fleetDb.containerName, 'SELECT (SELECT system_identifier FROM pg_control_system()), (SELECT timeline_id FROM pg_control_checkpoint())').args,
@@ -1928,7 +1976,7 @@ async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNulla
   });
   const [localId, localTl] = local.ok ? local.out.trim().split('|') : ['', ''];
   if (!/^\d+$/.test(localId) || !/^\d+$/.test(localTl)) {
-    return `this database's identity could not be read (${local.out.trim().split('\n').pop() || 'no answer'}), so it cannot be compared with the pasted primary's`;
+    return because(`this database's identity could not be read (${local.out.trim().split('\n').pop() || 'no answer'}), so it cannot be compared with the pasted primary's`);
   }
   const probeName = primaryProbeContainerName(instance);
   await dockerRmForce(probeName);
@@ -1937,15 +1985,26 @@ async function reseedIdentityRefusal(instance: InstanceConfig, fleetDb: NonNulla
   const [primaryId, primaryTl] = ident.ok ? ident.stdout.trim().split('|') : ['', ''];
   if (!/^\d+$/.test(primaryId) || !/^\d+$/.test(primaryTl)) {
     const reason = (keptLines(ident.stderr)[0] || 'no answer').split(dsn.password).join('***');
-    return `the pasted primary's identity could not be read (${reason}), so it cannot be compared with this database's`;
+    return because(`the pasted primary's identity could not be read (${reason}), so it cannot be compared with this database's`);
   }
   if (primaryId !== localId) {
-    return `the pasted primary's database (system id ${primaryId}) is not a copy of this one (system id ${localId}), so it did not take over from this machine. Paste the join code of the machine that took over, or decommission this database and provision a standby instead`;
+    const { follow } = await comparedWays(instance, compared);
+    return { why: `the pasted primary's database (system id ${primaryId}) is not a copy of this one (system id ${localId}), so it did not take over from this machine`, ways: `Paste the join code of the machine that took over${follow ? `, or, to follow the pasted primary, ${follow.text}` : ''}`, again: false };
   }
   if (Number(primaryTl) < Number(localTl)) {
-    return `the pasted primary is on timeline ${primaryTl}, below this database's timeline ${localTl}: this copy was promoted after the two parted and may hold the newer writes`;
+    const { follow, stay, closed } = await comparedWays(instance, compared);
+    const ways = [...(follow ? [`to follow that main, ${follow.text}`] : []), ...(stay ? [`to keep this database, ${stay.text}`] : [])].join('; ');
+    return { why: `the pasted primary is on timeline ${primaryTl}, below this database's timeline ${localTl}: this copy was promoted after the two parted and may hold the newer writes`, ways: ucFirst(ways || closed), again: false };
   }
-  return openPushRefusal(instance, dsn);
+  return because(await openPushRefusal(instance, dsn));
+}
+
+/** The ways on once the comparison refused the rejoin: a Cancel of a hand-over to the compared main is left out, since that machine was found to be the main. */
+async function comparedWays(instance: InstanceConfig, compared: RejoinTarget): Promise<import('./fleetSwitch').Ways> {
+  const now = containerManager.getBot(instance.id) ?? instance;
+  const h = now.fleetDb?.handover;
+  // Imported here: fleetSwitch imports this module.
+  return (await import('./fleetSwitch')).waysOn(now, { noRejoin: true, noCancel: !!h && handedTo(h, compared), laneOver: true });
 }
 
 async function pushReceiverRefusal(instance: InstanceConfig, dsn: ParsedDsn, target: number, pushId: string): Promise<string | null> {
@@ -2055,15 +2114,8 @@ export async function decommissionFleetDb(
     return await containerManager.withExternalBotOp(botId, 'decommission', async () => {
       const instance = containerManager.getBot(botId);
       if (!instance?.fleetDb) return { success: false, error: (!instance && containerManager.operationFault()) || 'This instance hosts no managed fleet database' };
-      const held = containerManager.keptOpRefusal(botId, 'db') ?? containerManager.migrationHoldRefusal(botId);
-      if (held) return held;
-      const refusal = capabilityRefusal(instance);
-      if (refusal) return { success: false, error: refusal };
-      if (instance.fleetDbReplica) return { success: false, error: 'This instance also holds a standby copy - remove or adopt it before decommissioning the primary database' };
-      if (seedRunning(instance.id)) return { success: false, error: 'Provisioning is already running on this instance' };
-      if (instance.status === 'running') {
-        return { success: false, error: 'Stop the instance first: decommission destroys the database it is running on' };
-      }
+      const refused = decommissionRefusal(instance);
+      if (refused) return refused;
       // The status record can lie after a compose down that failed but still
       // reported success, so ask docker itself. The probe excludes the
       // sidecar by exact record name, so a retry with the database running

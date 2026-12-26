@@ -32,6 +32,8 @@ export interface Bot {
   takeBack?: boolean;
   /** Served by the list: a hand-over, finished or not, to a copy with no address. */
   noAddress?: boolean;
+  /** Served by the list: the ways on of a main that another database replaced (fleetSwitch.ts replacedWays). */
+  replacedWays?: string | null;
   migrate?: MigrateRecordView | null;
   migrateLast?: MigrateLastView | null;
   updateAvailable?: boolean;

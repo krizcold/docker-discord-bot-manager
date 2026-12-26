@@ -291,6 +291,7 @@ describe('Round 2 (D51 to D54, D59): Receive, Receive again, Stop receiving and 
     fake.dbs['a-pg'].addresses = [{ ...ROW }];
   };
   const BROKEN = { at: '2026-10-29T08:00:00.000Z', safetyDump: 'pre-receive-old.dump', copies: [ROW] };
+  const OTHER = { machine: 'b.example', host: 'b.example', port: 5450, generation: 3, at: '2026-10-29T08:00:00.000Z', cert: COPY_PEM };
   const READY_BROKEN = (file: string) => `Paste this move code into Push the main in the other machine's manager within 24 hours. It replaces this machine's database with the pushed one. This database holds a push that did not finish, so no new dump was taken; the dump ${file}, taken before that push, stays with the backups. The code holds passwords: paste it only into your own managers.`;
   const later = () => Date.now() + 25 * 60 * 60_000;
   const step = (now = later()) => receiveStep(containerManager.getBot('a')!, now);
@@ -406,6 +407,16 @@ describe('Round 2 (D51 to D54, D59): Receive, Receive again, Stop receiving and 
     const r = await stopReceive('a');
     expect(r.text).toContain('restore the dump pre-receive-old.dump (taken before receiving)');
     expect(stored('a').fleetDb.pushBroken).toMatchObject({ safetyDump: 'pre-receive-old.dump', copies: [ROW] });
+  });
+  it.each([
+    ['a second main', { mainConflict: OTHER }, 'restore the dump pre-receive-old.dump (taken before that push) with the bot in Maintenance or Off.'],
+    ['a replacement', { replacedBy: { ...OTHER, generation: 5, own: 3, since: null } }, 'rejoin this machine as a copy, or restore the dump pre-receive-old.dump with the bot in Maintenance or Off.'],
+  ])('NM154: Stop beside %s, which refuses Receive: only what it admits is named', async (_n, mark, ways) => {
+    off({ fleetDb: { ...(mainFixture().fleetDb as object), pushBroken: BROKEN } });
+    await receive('a');
+    containerManager.updateInstanceFleetDbSwitch('a', mark as any);
+    expect((await stopReceive('a')).text).toBe(`Receiving stopped; the move code no longer works. A push that did not finish earlier still stands: ${ways}`);
+    expect((await receive('a')).success).toBe(false);
   });
   it('V30: after V27 nothing was pushed: Stop gives RV-STOPPED with RV-STILLBROKEN, pushBroken kept', async () => {
     off({ fleetDb: { ...(mainFixture().fleetDb as object), pushBroken: BROKEN } });

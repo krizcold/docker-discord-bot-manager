@@ -144,7 +144,7 @@ describe('N: NM10 against NM5', () => {
     await switchTick(Date.now());
     expect(stored('a').fleetDb.replacedBy).toMatchObject({ machine: 'copy.example', generation: 4, own: 3 });
     settle();
-    await refused('file', 'copy.example replaced this database as the main; rejoin this machine as a copy before migrating; nothing was changed');
+    await refused('file', 'copy.example replaced this database as the main, so nothing is migrated here; rejoin this machine as a copy, or press Keep this machine as the main; nothing was changed');
   });
   it('N3 a mainConflict mark written by the tick\'s peer check refuses MG-SWITCH-C', async () => {
     machineSlotRow();
@@ -225,7 +225,7 @@ describe('N: NM10 against NM5', () => {
     expect(stored('a').migrate).toBeUndefined();
     const last = stored('a').migrateLast;
     expect(last).toMatchObject({ to: 'file', outcome: 'failed', jobId: null });
-    expect(last.text).toMatch(/^The migration did not start: other\.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main, so the manager did not restart the bot into maintenance\. Nothing was copied, and the bot stays in Maintenance\./);
+    expect(last.text).toMatch(/^The migration did not start: other\.example replaced this database as the main, so the bot does not start here; rejoin this machine as a copy with other\.example's join code, or press Keep this machine as the main, so the manager did not restart the bot into maintenance\. Nothing was copied, and the bot stays in Maintenance\./);
     expect(events.at(-1)).toEqual({ text: last.text, final: true });
     expect(stored('a').fleetDb.replacedBy).toMatchObject({ machine: 'other.example' });
   });

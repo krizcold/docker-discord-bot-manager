@@ -241,6 +241,7 @@ describe('B: the restart into maintenance (M6)', () => {
     await press('postgres');
     closedBefore(/the managed database did not start \(b1-fleet-postgres: it did not accept connections within 30 seconds of the restart\)/);
   });
+  // The fake of fleetSwitch sets no ways on; nm10-nm5.test.ts has this row with the real ones.
   it('B24 a switch mark written after M4: no stop, F, MG-SWITCH-LATE, the login blocked again', async () => {
     seedBot({ postgres: true });
     m.saveAnswers.push(() => {
@@ -249,7 +250,7 @@ describe('B: the restart into maintenance (M6)', () => {
     });
     await press('file');
     expect(m.events.filter(e => e.startsWith('stop:'))).toEqual([]);
-    closedBefore(/^The migration did not start: other.example replaced this database as the main, so the bot does not start here; rejoin it as a copy, or press Keep this machine as the main, so the manager did not restart the bot into maintenance\./, 'postgres');
+    closedBefore(/^The migration did not start: other.example replaced this database as the main, so the bot does not start here; the Database screen says what ends this, so the manager did not restart the bot into maintenance\./, 'postgres');
     expect(m.events).toContain('login-block');
     expect(m.login.canLogin).toBe(false);
   });

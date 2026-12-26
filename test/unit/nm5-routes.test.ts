@@ -79,7 +79,7 @@ describe('W1: the synchronous shapes and statuses', () => {
     r.lane = async () => ({ success: false, status: 409, text: 'refused here' });
     expect(await call('post', '/:id/fleet-receive')).toEqual({ status: 409, body: { success: false, error: 'refused here' } });
     // The recorded hand-over refuses Keep before its lane is asked.
-    expect(await call('post', '/:id/fleet-keep-main')).toEqual({ status: 409, body: { success: false, error: 'This machine was not kept as the main and nothing was changed: a hand-over to copy.example is recorded. Cancel the hand-over ends it; when copy.example took over, Cancel is refused and this machine rejoins copy.example as a copy; then press Keep this machine as the main.' } });
+    expect(await call('post', '/:id/fleet-keep-main')).toEqual({ status: 409, body: { success: false, error: 'This machine was not kept as the main and nothing was changed: a hand-over to copy.example is recorded. Cancel the hand-over ends it; then press Keep this machine as the main. When copy.example took over, Cancel is refused and this machine rejoins copy.example as a copy.' } });
     r.lane = async () => ({ success: false, status: 409, needsConfirm: true, text: 'Take over now?' });
     expect(await call('post', '/:id/fleet-takeover')).toEqual({ status: 409, body: { success: false, error: 'Take over now?', needsConfirm: true } });
   });

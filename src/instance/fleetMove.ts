@@ -21,7 +21,7 @@ import {
 import { decodeJoinCode, decodeMoveCode, encodeJoinCode, encodeMoveCode, JoinLogin, MoveCode, sqlLiteral } from '../config/joinCode';
 import {
   copiesInsertSql, copyGroupEnsureSql, DB_OID_SQL, GEN_READ_SQL, LOCAL_COMMIT_SQL, machineNameOf, markIdOf, missingTable, OWN_COPIES_READ_SQL, parseGenRow, pushBrokenOf, raiseSql, RECEIVE_DROP_SQL,
-  RECEIVE_END_SQL, RECEIVE_NOLOGIN_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkSql, SHARD_CAP_DO_SQL,
+  RECEIVE_END_SQL, RECEIVE_NOLOGIN_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkSql, SHARD_CAP_DO_SQL, waysClause,
 } from './switchSql';
 import {
   clusterSql, DbStop, ensureMainGeneration, finishUnconnectedHandover, finishWaitingHandover, handedOverNoAddress, handoverNoAddress, LaneOutcome, mainAdmission, metaSql, noticeRefusal, ownGeneration,
@@ -515,12 +515,16 @@ export async function stopReceiving(botId: string): Promise<LaneOutcome> {
   if (cleared) return NOT_MARKED(cleared);
   sessionsLogged.delete(botId);
   endErrorLogged.delete(botId);
-  const still = containerManager.getBot(botId)?.fleetDb?.pushBroken;
+  const now = containerManager.getBot(botId);
+  const still = now?.fleetDb?.pushBroken;
   if (!check.broken && !still) await clearMarkLogged(inst, markIdOf(r));
   const back = await stoppedAgain(botId, inst.fleetDb.handover);
   if (!back) {
-    if (check.broken) return { success: true, text: `Receiving stopped; the move code no longer works. A push replaced this machine's database and did not finish, so the database is empty or holds data that was not checked, and the bot cannot run on it: restore the dump ${r.safetyDump} (taken before receiving) with the bot in Maintenance or Off, or press Receive again so the other machine can push again.` };
-    const tail = still ? ` A push that did not finish earlier still stands: restore the dump ${still.safetyDump} (taken before that push) with the bot in Maintenance or Off, or press Receive again.` : '';
+    const restore = (dump: string, taken: string) => (now?.fleetDb?.replacedBy ? waysClause(now) : `restore the dump ${dump} (taken before ${taken}) with the bot in Maintenance or Off`);
+    // Beside another main Receive is refused too.
+    const other = now?.fleetDb?.replacedBy || now?.fleetDb?.mainConflict;
+    if (check.broken) return { success: true, text: `Receiving stopped; the move code no longer works. A push replaced this machine's database and did not finish, so the database is empty or holds data that was not checked, and the bot cannot run on it: ${restore(r.safetyDump, 'receiving')}${other ? '' : ', or press Receive again so the other machine can push again'}.` };
+    const tail = still ? ` A push that did not finish earlier still stands: ${restore(still.safetyDump, 'that push')}${other ? '' : ', or press Receive again'}.` : '';
     return { success: true, text: `Receiving stopped; the move code no longer works.${tail}` };
   }
   const stop = 'stop' in back ? back.stop : null;

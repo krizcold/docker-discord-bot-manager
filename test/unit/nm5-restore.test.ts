@@ -74,6 +74,7 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
   const ev = (name: string) => { pg.events.push(name); pg.at[name]?.(); };
   return {
     ...real,
+    deployedComposeExists: () => true,
     isShuttingDown: () => pg.shutdown,
     runningInstanceContainers: async (id: string) => {
       if (pg.throwLive === id) throw new Error(`docker ps crashed for ${id}`);
@@ -320,7 +321,7 @@ describe('NM151: a restore while another main is recorded as the one that replac
   const accepts = (generation: number, receiveMark: boolean | null = false) => ({ kind: 'writable', systemId: '7', timeline: 1, gen: { generation, machine: 'new.example', since: null }, receiveMark });
   let peer: unknown = SILENT;
   const replacedMain = (over: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
-    writeRegistry({ ...MAINTAINED, fleetLogin: { password: 'ownpass' }, fleetDb: { ...primary, password: 'pw', replacedBy: W, ...over }, ...extra });
+    writeRegistry({ ...MAINTAINED, status: 'stopped', fleetLogin: { password: 'ownpass' }, fleetDb: { ...primary, password: 'pw', replacedBy: W, ...over }, ...extra });
     claimDb.generation = LIVE;
   };
   beforeEach(() => {
@@ -335,7 +336,7 @@ describe('NM151: a restore while another main is recorded as the one that replac
   const yes = async (file = 'old.dump') => go((await go(undefined, file)).confirm!.text, file);
   const recorded = () => registryA().fleetDb.replacedBy;
   const ASK = (found: string, pushed = '', above = 9) => `new.example (new.example:5434) was recorded here on 2026-10-29 10:00 UTC as the main that replaced this database, with generation 9, and ${found}. Restore old.dump here only if new.example is lost for good: this machine is then the main again, above generation ${above}, with what this dump holds. What the bot saved on new.example that is not in this dump is lost if this machine goes on.${pushed} If new.example comes back, two machines may run the bot until its manager reads this database or you choose Off for the bot there. Restore old.dump?`;
-  const SINCE = `. Another machine can have taken over from new.example since, with a higher generation. If one did, answer no and press Rejoin as a copy with that machine's join code: a restore here makes a second main beside it, without what the bot saved there`;
+  const SINCE = `. Another machine can have taken over from new.example since, with a higher generation. If one did, answer no and rejoin this machine as a copy with that machine's join code: a restore here makes a second main beside it, without what the bot saved there`;
   const NO_ANSWER = `it could not be read now: new.example did not answer${SINCE}`;
 
   it('that machine does not answer: one question names it, and nothing ran', async () => {

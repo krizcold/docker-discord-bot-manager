@@ -9,7 +9,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm86-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, listed: true, held: [] as string[], fetches: 0, onVerify: null as null | (() => string[] | void) };
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40) as string | null, mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, listed: true, held: [] as string[], fetches: 0, onVerify: null as null | (() => string[] | void) };
 });
 
 vi.mock('child_process', async (importOriginal) => (await import('./nm72-fake')).childProcessMock(await importOriginal()));
@@ -69,6 +69,7 @@ import * as sourceManager from '../../src/source/sourceManager';
 import { canApply, createApp } from '../../src/cli/tui/app';
 import { Session } from '../../src/cli/tui/session';
 import { forgetReport, recordReport } from '../../src/instance/botReport';
+import { UPDATE_TEXT } from '../../src/instance/updateOutcome';
 import { bot, fakeClient, listBody, ok, refused, script } from './m1-fake';
 import { composeCalls, fake } from './nm72-fake';
 import { DB, D_REF } from './nm72-bot';
@@ -258,7 +259,7 @@ describe.each(['docker', 'casaos'] as const)('NM86 an Update whose build fails (
     const from = fake.calls.length;
     const r = await containerManager.pullAndRebuild('b1');
     expect(r.success).toBe(false);
-    expect(r.error).toMatch(new RegExp(`^The update to bbbbbbb failed while it was built, so nothing was changed\\. ${RUNS_BEFORE.replace('.', '\\.')} `));
+    expect(r.error).toMatch(new RegExp(`^The update to bbbbbbb failed while it was built; the deployed compose file was not changed\\. ${RUNS_BEFORE.replace('.', '\\.')} `));
     expect(r.error).toContain(TS_LINE);
     expect(r.error).not.toContain('Error: Docker');
     expect(touched(from)).toEqual([]);
@@ -318,6 +319,40 @@ describe.each(['docker', 'casaos'] as const)('NM86 an Update whose build fails (
   }, 40_000);
 });
 
+describe.each(['docker', 'casaos'] as const)('NM166 an Update of a source whose commit cannot be read (%s mode)', (mode) => {
+  beforeEach(async () => {
+    h.mode = mode;
+    await onlineBot();
+    h.head = null;
+  });
+
+  it.each([
+    ['the build target', 'services:\n  app:\n    image: ghcr.io/x/app:1\n    build: .\nx-casaos:\n  main: app\n  build: app\n'],
+    ['another service', 'services:\n  app:\n    image: redis:7\n  worker:\n    build: .\n'],
+  ])('the docker build of %s fails: the text says that the update failed while it was built, and names no commit', async (_name, compose) => {
+    repoFile('docker-compose.yml', compose);
+    const before = state();
+    fake.buildFail = () => TS_LINE;
+    const from = fake.calls.length;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error!.startsWith(`The update failed while it was built; the deployed compose file was not changed. ${RUNS_BEFORE} `)).toBe(true);
+    expect(r.error).toContain(TS_LINE);
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toHaveLength(1);
+    expect(state()).toEqual(before);
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', from: A, text: r.error });
+    expect(stored().lastUpdate.to).toBeUndefined();
+  }, 40_000);
+
+  it('the failure comes before any docker build: the text says that the update did not start', async () => {
+    fs.rmSync(h.repo, { recursive: true });
+    const from = fake.calls.length;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r).toMatchObject({ success: false, error: 'The update did not start: Source repository not found.' });
+    expect(fake.calls.slice(from).filter(c => c.startsWith('build '))).toEqual([]);
+  }, 40_000);
+});
+
 describe('NM140 an Update on CasaOS whose compose files cannot be written', () => {
   const update = async (refusal: Parameters<typeof refuseComposeWrites>[0]) => {
     const lift = refuseComposeWrites(refusal);
@@ -342,7 +377,7 @@ describe('NM140 an Update on CasaOS whose compose files cannot be written', () =
     const before = state();
     const image = app().image;
     const from = fake.calls.length;
-    const text = `The update to bbbbbbb failed while it was built, so nothing was changed. ${RUNS_BEFORE} ${which === 'own' ? 'EPERM' : 'ENOSPC'}`;
+    const text = `The update to bbbbbbb failed while it was built; the deployed compose file was not changed. ${RUNS_BEFORE} ${which === 'own' ? 'EPERM' : 'ENOSPC'}`;
     expect(await update(which === 'own' ? { stuck: botCompose() } : { noSpace: f => f === deployedCompose() })).toMatchObject({ success: false, error: text });
     expect(state()).toEqual(before);
     expect(touched(from)).toEqual([]);
@@ -361,15 +396,90 @@ describe('NM140 an Update on CasaOS whose compose files cannot be written', () =
     expect(fake.images[app().image].labels!['dbm.commit']).toBe(B);
   }, 40_000);
 
-  it("the same for a bot from an image: the text says that the update failed while it was built, not that it did not start", async () => {
+  /** A bot from an image runs its first version, and the next Update takes the second. */
+  const imageBot = async (mode: 'docker' | 'casaos' = 'casaos') => {
     reset();
-    h.mode = 'casaos';
+    h.mode = mode;
     for (const tag of ['1', '2']) fake.images[`example/bot:${tag}`] = { id: `sha256:example${tag}`, digests: [] };
     writeBot(false, { sourceType: 'docker-image', sourceId: null, sourceUrl: null, imageRef: 'example/bot:1' });
     await onlineBot();
     patchRecord({ imageRef: 'example/bot:2' });
+  };
+
+  it("NM162: the platform's file cannot be put back: Apply is offered, and it runs the new version", async () => {
+    expect((await update(notPutBack())).success).toBe(false);
+    expect(stored()).toMatchObject({ pendingApply: true, lastBuiltCommit: B });
+    expect(canApply(stored(), false)).toBe(true);
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(fake.images[app().image].labels!['dbm.commit']).toBe(B);
+    expect(canApply(stored(), false)).toBe(false);
+  }, 40_000);
+
+  it('NM166: a bot from an image whose compose cannot be written after the pull: the text says that the image was pulled and that the deployed compose file was not changed', async () => {
+    await imageBot();
+    const before = state();
+    const r = await update({ stuck: botCompose() });
+    expect(r).toMatchObject({ success: false, error: `The update failed while it was built, after the image was pulled; the deployed compose file was not changed. ${RUNS_BEFORE} EPERM` });
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', text: r.error });
+    expect(fake.calls).toContain('pull example/bot:2');
+    expect(state()).toEqual(before);
+    expect(canApply(stored(), false)).toBe(false);
+  }, 40_000);
+
+  it('an update that failed after its commit was read and before docker built anything says that no build began', () => {
+    expect(UPDATE_TEXT.buildFailed(`${'b'.repeat(40)}`, 'Name substitution refused', RUNS_BEFORE)).toBe(`The update to bbbbbbb failed before its build began, so nothing was changed. ${RUNS_BEFORE} Name substitution refused`);
+    expect(UPDATE_TEXT.buildFailed(`${'b'.repeat(40)}`, 'TS2322', RUNS_BEFORE, { buildRan: true })).toBe(`The update to bbbbbbb failed while it was built; the deployed compose file was not changed. ${RUNS_BEFORE} TS2322`);
+  });
+
+  it('NM166: a bot from an image whose pull fails: the text says that the update did not start', async () => {
+    await imageBot();
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'pull' ? { code: 1, out: '', err: 'no route' } : undefined);
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^The update did not start: .*pull/i);
+    expect(r.error).not.toContain('was pulled');
+  }, 40_000);
+
+  it.each([
+    ['the pull worked', {}, 'The update failed while it was built, after the image was pulled; the deployed compose file was not changed.'],
+    ['the pull failed', { code: 1, out: '', err: 'no route' }, 'The update did not start: '],
+  ] as const)('NM166: a bot from an image on a server without CasaOS whose Update fails: %s', async (_name, pull, says) => {
+    await imageBot('docker');
+    const before = state();
+    if ('code' in pull) fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'pull' ? pull : undefined);
+    const r = await update({ noSpace: () => true });
+    expect(r.success).toBe(false);
+    expect(r.error!.startsWith(says)).toBe(true);
+    if (!('code' in pull)) expect(r.error).toBe(`${says} ${RUNS_BEFORE} ENOSPC`);
+    expect(stored().lastUpdate).toMatchObject({ result: 'failed', text: r.error });
+    expect(state()).toEqual(before);
+  }, 40_000);
+
+  it.each([
+    ['the built commit', false, 'the built commit: EROFS'],
+    ['the built commit and the mark for Apply', true, 'the built commit: EROFS; the mark for Apply, so Apply may not be offered'],
+  ] as const)('NM162: %s cannot be recorded after the file could not be put back: each save is tried, and the log names what is missing', async (_name, both, missing) => {
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      const saved = String(file).endsWith('instances.json') ? JSON.parse(String(data)).instances.b1 : {};
+      if (saved.lastBuiltCommit === B || (both && saved.pendingApply)) throw new Error('EROFS');
+      return write(file, data, ...rest);
+    });
+    try {
+      expect((await update(notPutBack())).success).toBe(false);
+    } finally {
+      refused.mockRestore();
+    }
+    expect(stored().lastBuiltCommit).toBe(A);
+    expect(stored().pendingApply).toBe(both ? undefined : true);
+    expect(canApply(stored(), false)).toBe(!both);
+    expect(logged()).toContain(`[Build] The deployed compose file has the version of this build, but this could not be recorded: ${missing}`);
+  }, 40_000);
+
+  it("the same for a bot from an image: the text says that the update failed while it was built, not that it did not start", async () => {
+    await imageBot();
     const r = await update(notPutBack());
-    expect(r).toMatchObject({ success: false, error: `The update failed while it was built. ${RUNS_BEFORE} ${AS_IT_SAYS()}` });
+    expect(r).toMatchObject({ success: false, error: `The update failed while it was built, after the image was pulled. ${RUNS_BEFORE} ${AS_IT_SAYS()}` });
     expect(stored().lastUpdate).toMatchObject({ result: 'failed', text: r.error });
     const runs = () => Object.values(fake.containers).find(c => c.service === 'bot' && c.state === 'running')?.image;
     expect(runs()).toBe('example/bot:1');
@@ -772,7 +882,7 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     await onlineBot();
     fake.buildFail = () => { show(shown); return TS_LINE; };
     const r = await containerManager.pullAndRebuild('b1');
-    expect(r.error!.startsWith(`The update to bbbbbbb failed while it was built, so nothing was changed. ${BEFORE[shown]} `), r.error).toBe(true);
+    expect(r.error!.startsWith(`The update to bbbbbbb failed while it was built; the deployed compose file was not changed. ${BEFORE[shown]} `), r.error).toBe(true);
     const unsure = UNCONFIRMED.includes(shown);
     expectEnd('failed', r.error!, unsure, unsure);
   }, 40_000);
@@ -794,7 +904,7 @@ describe("NM86 docker's one answer at the end of an Update", () => {
       if (failed && asksRestarts(args)) fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({ instances: {} }));
       return undefined;
     };
-    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: `The update to bbbbbbb failed while it was built, so nothing was changed. ${RUNS_BEFORE} Docker build failed with exit code 1: ${TS_LINE}` });
+    expect(await containerManager.pullAndRebuild('b1')).toEqual({ success: false, error: `The update to bbbbbbb failed while it was built; the deployed compose file was not changed. ${RUNS_BEFORE} Docker build failed with exit code 1: ${TS_LINE}` });
     expect(stored()).toBeUndefined();
     expect(logged().filter(l => l.includes('could not record'))).toEqual([]);
   }, 40_000);
@@ -805,7 +915,7 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     fake.onBuild = () => { delete fake.containers['b1-app-1']; };
     fake.buildFail = () => TS_LINE;
     const r = await containerManager.pullAndRebuild('b1');
-    expect(r.error!.startsWith('The update to bbbbbbb failed while it was built, so nothing was changed. The bot had stopped, so it was started again with the version in place. Docker build failed'), r.error).toBe(true);
+    expect(r.error!.startsWith('The update to bbbbbbb failed while it was built; the deployed compose file was not changed. The bot had stopped, so it was started again with the version in place. Docker build failed'), r.error).toBe(true);
     expect(app().state).toBe('running');
   }, 40_000);
 
@@ -817,7 +927,7 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     const r = await containerManager.pullAndRebuild('b1');
     const again = 'The bot had stopped, so it was started again with aaaaaaa, the version in place.';
     const says = shown === 'running' ? again : shown === 'silent' || shown === 'ended' ? AFTER[shown] : `${again} ${AFTER[shown]}`;
-    expect(r.error!.startsWith(`The update to bbbbbbb failed while it was built, so nothing was changed. ${says} Docker build failed`), r.error).toBe(true);
+    expect(r.error!.startsWith(`The update to bbbbbbb failed while it was built; the deployed compose file was not changed. ${says} Docker build failed`), r.error).toBe(true);
     const unsure = UNCONFIRMED.includes(shown);
     expectEnd('failed', r.error!, unsure, unsure);
   }, 40_000);
@@ -1415,7 +1525,7 @@ describe('NM133 instances.json stops reading while an operation runs', () => {
     fake.buildFail = () => { failed = true; return TS_LINE; };
     breaksAt(args => failed && asksRestarts(args));
     const r = await containerManager.pullAndRebuild('b1');
-    const text = `The update to bbbbbbb failed while it was built, so nothing was changed. ${RUNS_BEFORE} Docker build failed with exit code 1: ${TS_LINE}`;
+    const text = `The update to bbbbbbb failed while it was built; the deployed compose file was not changed. ${RUNS_BEFORE} Docker build failed with exit code 1: ${TS_LINE}`;
     expect(r.success).toBe(false);
     expect(r.error!.startsWith(`${text} The manager could not record how the update ended: `), r.error).toBe(true);
     expect(r.error!.slice(text.length + 1)).toMatch(new RegExp(`^The manager could not record how the update ended: ${UNREAD}$`));

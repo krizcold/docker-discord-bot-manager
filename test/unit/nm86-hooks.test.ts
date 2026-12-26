@@ -323,7 +323,7 @@ describe('NM86 9. request-update answers once the update is admitted or refused'
     await runningBot(false);
     h.headUnread = true;
     fake.buildFail = () => 'TS2322';
-    const text = 'The update did not start: Docker build failed with exit code 1: TS2322.';
+    const text = 'The update failed while it was built; the deployed compose file was not changed. The bot still runs the version from before. Docker build failed with exit code 1: TS2322';
     expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: false, error: text });
     expect(stored().lastUpdate).toMatchObject({ result: 'failed', text });
   }, 40_000);

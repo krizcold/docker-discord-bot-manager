@@ -259,6 +259,8 @@ describe.each(['git', 'docker-image'] as const)('NM140 casaos: a build that fail
     reg.instances.b1.imageRef = 'example/bot:2';
     fs.writeFileSync(file, JSON.stringify(reg));
   };
+  /** What docker did since `from` to make the bot's image: a build, or the pull of an image bot. */
+  const built = (from: number) => (sourceType === 'git' ? builds(from) : fake.calls.slice(from).filter(c => c.startsWith('pull ')));
   const leftTemps = () => [botCompose(), deployedCompose()].filter(p => fs.existsSync(`${p}.tmp`));
   const buildRefused = async (refusal: Parameters<typeof refuseComposeWrites>[0]) => {
     const lift = refuseComposeWrites(refusal);
@@ -353,17 +355,152 @@ describe.each(['git', 'docker-image'] as const)('NM140 casaos: a build that fail
     expect(imageNow()).toBe(built);
   }, 40_000);
 
-  it("the platform's new file cannot be removed: the answer names it, and the next Start builds first, as it says", async () => {
+  it("NM162: the platform's file cannot be put back while the bot runs: the built commit follows that file, and the bot is marked as not applied until an Apply runs the version of the build", async () => {
+    await running();
+    const image = imageNow();
+    expect(stored().pendingApply).toBeUndefined();
+    expect((await buildRefused({ stuck: botCompose(), noSpace: room(2) })).success).toBe(false);
+    expect(stored()).toMatchObject({ status: 'running', pendingApply: true, lastBuiltCommit: sourceType === 'git' ? 'b'.repeat(40) : null });
+    expect(imageNow()).toBe(image);
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(builds(from)).toEqual([]);
+    expect(imageNow()).toBe(services()[service].image);
+    expect(imageNow()).not.toBe(image);
+    expect(stored().pendingApply).toBeUndefined();
+  }, 40_000);
+
+  it("NM162: the same for a stopped bot: it is not marked", async () => {
+    await running();
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    expect((await buildRefused({ stuck: botCompose(), noSpace: room(2) })).success).toBe(false);
+    expect(stored().pendingApply).toBeUndefined();
+  }, 40_000);
+
+  it.each([['is put back', () => ({ stuck: botCompose() }), false], ['cannot be put back', () => ({ stuck: botCompose(), noSpace: room(2) }), true]] as const)("NM162: the platform's file %s: the record of the config file mounts and the mark follow the file that is there", async (_name, refusal, follows) => {
+    bot();
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: '{}' }]);
+    await running();
+    configFileManager.setConfigFiles('b1', [{ path: '/app/first.json', body: '{}' }, { path: '/app/second.json', body: '{}' }]);
+    expect((await buildRefused(refusal())).success).toBe(false);
+    const mounted = services()[service].volumes.map((v: any) => v.target).filter((t: string) => t?.endsWith('.json'));
+    expect(mounted).toEqual(follows ? ['/app/first.json', '/app/second.json'] : ['/app/first.json']);
+    expect(configFileManager.getBuiltMounts('b1')).toEqual(mounted.map((t: string) => `${t}:default`));
+    expect(stored().pendingApply).toBe(follows ? true : undefined);
+    const r = await containerManager.restartBot('b1');
+    expect(r).toMatchObject({ success: true });
+    if (follows) expect(r.warning).toBeUndefined();
+    else expect(r.warning).toContain('config file mounts changed since the last build (press Build, then Restart)');
+  }, 40_000);
+
+  it('NM162: the mark for Apply cannot be saved after the file could not be put back: the log says that Apply may not be offered, and the error stays the one of the build', async () => {
+    await running();
+    const write = atomicFile.writeFileAtomic;
+    const refused = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
+      if (String(file).endsWith('instances.json') && JSON.parse(String(data)).instances.b1.pendingApply) throw new Error('EROFS');
+      return write(file, data, ...rest);
+    });
+    try {
+      expect(await buildRefused({ stuck: botCompose(), noSpace: room(2) })).toMatchObject({ success: false, error: expect.stringMatching(/^Error: EPERM; .* so the next Start runs the version of this build$/) });
+    } finally {
+      refused.mockRestore();
+    }
+    expect(logged()).toContain('[Build] The deployed compose file has the version of this build, but this could not be recorded: the mark for Apply, so Apply may not be offered: EROFS');
+  }, 40_000);
+
+  it("the platform's new file cannot be removed: the answer names it, and the next Start runs the version of the build, as it says", async () => {
     bot();
     h.keepFile = deployedCompose();
-    expect(await buildRefused({ stuck: botCompose() })).toMatchObject({ success: false, error: `Error: EPERM; ${deployedCompose()} already has the version of this build and could not be removed (EBUSY), so the next Start builds the bot again first` });
+    expect(await buildRefused({ stuck: botCompose() })).toMatchObject({ success: false, error: `Error: EPERM; ${deployedCompose()} already has the version of this build and could not be removed (EBUSY), so the next Start runs the version of this build` });
     expect(state().bot).toBeNull();
     const image = services()[service].image;
-    expect(logged()).not.toContain('[Build] No compose file found, running build first...');
+    expect(stored().pendingApply).toBeUndefined();
+    expect(configFileManager.getBuiltMounts('b1')).toEqual([]);
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toEqual({ success: true });
+    expect(built(from)).toEqual([]);
+    expect(logged().filter(l => l.includes('running build first'))).toEqual([]);
+    expect(imageNow()).toBe(image);
+    expect(services()[service].image).toBe(image);
+  }, 40_000);
+
+  it.each([true, false])("NM166: a Start deploys the platform's file when it is whole, whether the bot's own is there (%s) or not", async (own) => {
+    await running();
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    const image = services()[service].image;
+    if (!own) fs.rmSync(botCompose());
+    const from = fake.calls.length;
     expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
-    expect(logged()).toContain('[Build] No compose file found, running build first...');
-    if (sourceType === 'git') expect(imageNow()).not.toBe(image);
+    expect(built(from)).toEqual([]);
+    expect(imageNow()).toBe(image);
+    expect(fs.existsSync(botCompose())).toBe(own);
+  }, 40_000);
+
+  it("NM166: a platform's file without the bot's label is deployed while the bot's own is there", async () => {
+    await running();
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    fs.writeFileSync(deployedCompose(), fs.readFileSync(deployedCompose(), 'utf-8').replace(/ +bot-id: b1\n/g, ''));
+    expect(services()[service].labels['bot-id']).toBeUndefined();
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(built(from)).toEqual([]);
+  }, 40_000);
+
+  it("NM166: a Start deploys the bot's own file when the platform's is gone", async () => {
+    await running();
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    const image = services()[service].image;
+    fs.rmSync(deployedCompose());
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(built(from)).toEqual([]);
+    expect(imageNow()).toBe(image);
+  }, 40_000);
+
+  it.each([
+    ['is empty', true, () => '', 'is not a whole compose file'],
+    ['is empty', false, () => '', 'is not a whole compose file'],
+    ['names no service', true, () => 'name: b1\nservices: {}\n', 'is not a whole compose file'],
+    ['cannot be parsed', true, (text: string) => `${text}\n  : [`, 'is not a whole compose file'],
+    ['is of a deleted bot of the same name', false, (text: string) => text.replace(/bot-id: b1/g, 'bot-id: old'), 'is not of this bot'],
+  ] as const)("NM166: the platform's file %s (the bot's own is there: %s): a Start builds first, and the log says why", async (_name, own, spoil, why) => {
+    await running();
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    const text = fs.readFileSync(deployedCompose(), 'utf-8');
+    expect(spoil(text)).not.toBe(text);
+    fs.writeFileSync(deployedCompose(), spoil(text));
+    if (!own) fs.rmSync(botCompose());
+    const from = fake.calls.length;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    expect(built(from)).toHaveLength(1);
+    expect(logged()).toContain(`[Build] ${deployedCompose()} ${why}, running build first...`);
+    expect(state().bot).not.toBeNull();
     expect(imageNow()).toBe(services()[service].image);
+  }, 40_000);
+
+  it.each([true, false])("NM166: the platform's file cannot be read (the bot's own is there: %s): a Start neither builds nor starts, and says so", async (own) => {
+    await running();
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    fs.rmSync(deployedCompose());
+    fs.mkdirSync(deployedCompose());
+    if (!own) fs.rmSync(botCompose());
+    const from = fake.calls.length;
+    const r = await containerManager.startBot('b1');
+    expect(r).toMatchObject({ success: false, error: expect.stringMatching(/docker-compose\.yml cannot be read \(EISDIR.*\), so nothing was started$/) });
+    expect(built(from)).toEqual([]);
+    expect(composeCalls(from, 'up')).toEqual([]);
+  }, 40_000);
+
+  it.each([[true, 'casaos'], [false, null]] as const)("NM166: the bot's own file is gone and the manager is in docker mode: a build is refused only when the platform's file is of this bot (%s)", async (mine, refusedFor) => {
+    if (sourceType === 'git') repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n    volumes:\n      - /DATA/AppData/$AppID/data:/data\n');
+    await running();
+    expect(await containerManager.stopBot('b1')).toMatchObject({ success: true });
+    fs.rmSync(botCompose());
+    if (!mine) fs.writeFileSync(deployedCompose(), fs.readFileSync(deployedCompose(), 'utf-8').replace(/bot-id: b1/g, 'bot-id: old'));
+    h.mode = 'docker';
+    const r = await containerManager.buildBot('b1');
+    expect(r.success).toBe(refusedFor === null);
+    if (refusedFor) expect(r.error).toContain('This instance was deployed under casaos mode, but the manager auto-detected docker mode.');
   }, 40_000);
 
   it('a good build writes the same text to both files, and the log names them in the order they are written', async () => {
@@ -614,6 +751,64 @@ describe('NM86 the generated Dockerfile', () => {
     expect(r.error).toContain('npm test: 1 failing');
     expect(builds(from)).toHaveLength(1);
     expect(state()).toEqual(before);
+  }, 40_000);
+
+  it('NM162 casaos: is not tried when a Start ran the version of the platform\'s file alone: that file and the running image stay', async () => {
+    h.mode = 'casaos';
+    app();
+    h.keepFile = deployedCompose();
+    const lift = refuseComposeWrites({ stuck: botCompose() });
+    try {
+      expect((await containerManager.buildBot('b1')).success).toBe(false);
+    } finally {
+      lift();
+    }
+    h.keepFile = null;
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    const before = state();
+    expect(before.bot).toBeNull();
+    const running = () => Object.values(fake.containers).find(c => c.service === 'bot' && c.state === 'running')?.image;
+    const image = services().bot.image;
+    expect(running()).toBe(image);
+    fake.buildFail = ownFails;
+    const from = fake.calls.length;
+    const r = await containerManager.pullAndRebuild('b1');
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('npm test: 1 failing');
+    expect(builds(from)).toHaveLength(1);
+    expect(state()).toEqual(before);
+    expect(running()).toBe(image);
+  }, 40_000);
+
+  it.each([
+    ['cannot be read', 1, () => { fs.rmSync(deployedCompose()); fs.mkdirSync(deployedCompose()); }],
+    ['is not whole', 2, () => fs.writeFileSync(deployedCompose(), '')],
+    ['is of a deleted bot of the same name', 2, () => fs.writeFileSync(deployedCompose(), fs.readFileSync(deployedCompose(), 'utf-8').replace(/bot-id: b1/g, 'bot-id: old'))],
+  ] as const)("NM162 casaos: the bot's own file is gone and the platform's %s: %i build(s)", async (_name, count, spoil) => {
+    h.mode = 'casaos';
+    app();
+    await runningBot(false);
+    fs.rmSync(botCompose());
+    spoil();
+    fake.buildFail = ownFails;
+    const from = fake.calls.length;
+    const r = await containerManager.buildBot('b1');
+    expect(r.success).toBe(count === 2);
+    if (count === 1) expect(r.error).toContain('npm test: 1 failing');
+    expect(builds(from)).toHaveLength(count);
+  }, 40_000);
+
+  it("NM162: in docker mode a file in the platform's folder does not hold the retry back", async () => {
+    h.mode = 'casaos';
+    app();
+    await runningBot(false);
+    fs.rmSync(botCompose());
+    fs.writeFileSync(deployedCompose(), 'services:\n  bot:\n    image: b1-b1:old\n    labels:\n      bot-id: b1\n');
+    h.mode = 'docker';
+    fake.buildFail = ownFails;
+    const from = fake.calls.length;
+    expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
+    expect(builds(from)).toHaveLength(2);
   }, 40_000);
 
   it('is not tried for a repository whose language is not known: the error is the one of its own Dockerfile', async () => {

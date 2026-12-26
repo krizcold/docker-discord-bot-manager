@@ -613,8 +613,8 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 
 /** fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran. */
 export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null };
-/** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back. */
-export type BuildResult = LaneResult & { commit?: string; unfetched?: true; composeChanged?: true };
+/** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed, and a docker build had run. */
+export type BuildResult = LaneResult & { commit?: string; unfetched?: true; composeChanged?: true; pulled?: true; buildRan?: true };
 /**
  * `requireFetch`: a source that cannot be fetched fails the build; without it the build takes the newest commit fetched before.
  * `commit`: builds this commit of the clone and fetches nothing; the clone is back on its branch when the build returns.
@@ -2671,19 +2671,22 @@ export function updateInstanceWebAuth(botId: string, mode: 'auto' | 'managed' | 
 /**
  * What a deployed instance left under its compose name: a compose file, CasaOS
  * metadata, a data folder or recorded volumes. A path that cannot be checked
- * counts as present.
+ * counts as present; an empty metadata folder, which a failed first build
+ * leaves, does not.
  */
 function deployedTraces(instance: InstanceConfig): string[] {
   const dataRoot = process.env.DATA_ROOT || '/DATA';
   const traces: string[] = [];
+  const metadataDir = path.join(dataRoot, 'AppData', 'casaos', 'apps', instance.sanitizedName);
   const candidates = [
     path.join(getBotDir(instance.id), 'docker-compose.yml'),
-    path.join(dataRoot, 'AppData', 'casaos', 'apps', instance.sanitizedName),
+    metadataDir,
     path.join(dataRoot, 'AppData', instance.sanitizedName),
   ];
   for (const p of candidates) {
     try {
       fs.statSync(p);
+      if (p === metadataDir && fs.readdirSync(p).length === 0) continue;
       traces.push(`${p} exists`);
     } catch (err: any) {
       if (err?.code !== 'ENOENT') traces.push(`${p} cannot be checked (${err?.code || err?.message || err})`);
@@ -3010,6 +3013,42 @@ async function removeUnnamedImages(botId: string): Promise<void> {
     }
   } catch (err) {
     say(`The images of earlier builds were not checked (${err instanceof Error ? err.message : String(err)}); the next start tries again`, 'warning');
+  }
+}
+
+/** Whether a service of this compose carries the bot's label, as those of every compose a build writes do. */
+function composeNamesBot(compose: any, botId: string): boolean {
+  return Object.values(compose?.services ?? {}).some(svc => dbPin.labelsOf(svc)['bot-id'] === botId);
+}
+
+/**
+ * Why a start on CasaOS builds first; null when the compose file it deploys is there whole. A file in the platform's folder
+ * alone counts only when it names the bot: a deleted bot of the same name can have left it.
+ */
+function casaosBuildReason(botId: string, composePath: string): string | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(composePath, 'utf-8');
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return 'No compose file found';
+    throw new Error(`${composePath} cannot be read (${errorText(err)}), so nothing was started`);
+  }
+  let compose: any = null;
+  try {
+    compose = YAML.parse(text);
+  } catch { /* answered as not whole below */ }
+  const services = compose?.services;
+  if (!services || typeof services !== 'object' || Object.keys(services).length === 0) return `${composePath} is not a whole compose file`;
+  if (!fs.existsSync(path.join(getBotDir(botId), 'docker-compose.yml')) && !composeNamesBot(compose, botId)) return `${composePath} is not of this bot`;
+  return null;
+}
+
+/** Whether a start on CasaOS has a version of this bot to deploy; a compose file that cannot be read counts as one. */
+function platformHoldsVersion(botId: string, appName: string): boolean {
+  try {
+    return casaosBuildReason(botId, resolveComposePath(botId, appName)) === null;
+  } catch {
+    return true;
   }
 }
 
@@ -5615,14 +5654,14 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
     const deploymentMode = await getDeploymentMode();
     const deployedComposePath = deploymentMode === 'casaos' ? resolveComposePath(botId, appName) : localComposePath;
 
-    const imageMissing = fs.existsSync(localComposePath) && (await builtImageMissing(latestInstance, deployedComposePath));
-    if (!fs.existsSync(localComposePath) || imageMissing) {
+    const noCompose = deploymentMode === 'casaos' ? casaosBuildReason(botId, deployedComposePath) : fs.existsSync(localComposePath) ? null : 'No compose file found';
+    if (noCompose || (await builtImageMissing(latestInstance, deployedComposePath))) {
       const migrating = activeOps.get(botId) === 'migrate' ? getBot(botId)?.migrate : null;
       if (migrating && migrating.phase !== 'finishing') {
         emit(`[Start] ${MIGRATE_GATE.needsBuild}`, 'error');
         return { success: false, error: MIGRATE_GATE.needsBuild };
       }
-      emit(imageMissing ? '[Build] The bot image is missing, running build first...' : '[Build] No compose file found, running build first...', 'info');
+      emit(`[Build] ${noCompose ?? 'The bot image is missing'}, running build first...`, 'info');
       const buildResult = await buildBotImpl(botId);
       if (!buildResult.success) {
         throw new Error(`Build failed: ${buildResult.error || 'unknown error'}`);
@@ -5865,16 +5904,17 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
     const botDir = getBotDir(botId);
     const localComposePath = path.join(botDir, 'docker-compose.yml');
 
-    if (!fs.existsSync(localComposePath)) {
-      emit('[Build] No compose file found, running build first...', 'info');
+    const appName = resolveAppName(botId);
+    const deploymentMode = await getDeploymentMode();
+
+    const noCompose = deploymentMode === 'casaos' ? casaosBuildReason(botId, resolveComposePath(botId, appName)) : fs.existsSync(localComposePath) ? null : 'No compose file found';
+    if (noCompose) {
+      emit(`[Build] ${noCompose}, running build first...`, 'info');
       const buildResult = await buildBotImpl(botId);
       if (!buildResult.success) {
         return { success: false, error: `Build failed: ${buildResult.error || 'unknown error'}` };
       }
     }
-
-    const appName = resolveAppName(botId);
-    const deploymentMode = await getDeploymentMode();
 
     if (deploymentMode === 'casaos') {
       const composePath = resolveComposePath(botId, appName);
@@ -6293,7 +6333,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
     const asItWas = answer.app === 'before' && !again && confirmedToRun(answer);
     const changed = wasRunning && !asItWas ? ` ${runs}` : '';
     const text = build.unfetched ? UPDATE_TEXT.notStartedFetch(error) + changed
-      : to || build.composeChanged ? UPDATE_TEXT.buildFailed(to, error, runs, build.composeChanged)
+      : to || build.composeChanged || build.pulled || build.buildRan ? UPDATE_TEXT.buildFailed(to, error, runs, build)
         : UPDATE_TEXT.notStarted(error) + changed;
     return finishUpdate(botId, { ...lane, to }, 'failed', text, answer, emit);
   }
@@ -6541,11 +6581,14 @@ function resolveImageDataTarget(imageRef: string): string {
  * only the more specific one tells the truth.
  */
 function deployedBindMode(instance: InstanceConfig): DeploymentMode | null {
-  const composePath = path.join(getBotDir(instance.id), 'docker-compose.yml');
+  const ownPath = path.join(getBotDir(instance.id), 'docker-compose.yml');
   let doc: any;
   try {
+    const composePath = fs.existsSync(ownPath) ? ownPath : casaosComposePath(instance.sanitizedName);
     if (!fs.existsSync(composePath)) return null;
     doc = YAML.parse(fs.readFileSync(composePath, 'utf-8'));
+    // The platform's file alone can be one that a deleted bot of the same name left.
+    if (composePath !== ownPath && !composeNamesBot(doc, instance.id)) return null;
   } catch {
     return null;
   }
@@ -6669,12 +6712,12 @@ async function finishBuild(instance: InstanceConfig, emit: EmitFn, before: Unsav
 }
 
 /** One run of a build: the caller's options (`at`: the commit to build in place of the newest one), the commit once it is pinned, and the database it added when it did. */
-interface BuildRun { requireFetch: boolean; at?: string; commit: string | null; unfetched?: true; composeChanged?: true; minted?: MintedDatabase }
+interface BuildRun { requireFetch: boolean; at?: string; commit: string | null; unfetched?: true; composeChanged?: true; pulled?: true; buildRan?: true; minted?: MintedDatabase }
 
 async function buildBotImpl(botId: string, opts: BuildOptions = {}): Promise<BuildResult> {
   const run: BuildRun = { requireFetch: opts.requireFetch === true, ...(opts.commit ? { at: opts.commit } : {}), commit: null };
   const result = await runBuild(botId, run);
-  return { ...result, ...(run.commit ? { commit: run.commit } : {}), ...(run.unfetched ? { unfetched: true } : {}), ...(run.composeChanged ? { composeChanged: true } : {}) };
+  return { ...result, ...(run.commit ? { commit: run.commit } : {}), ...(run.unfetched ? { unfetched: true } : {}), ...(run.composeChanged ? { composeChanged: true } : {}), ...(!result.success && run.pulled ? { pulled: true } : {}), ...(!result.success && run.buildRan ? { buildRan: true } : {}) };
 }
 
 async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
@@ -6707,18 +6750,21 @@ async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
     recordStatusAfterDockerStep(botId, 'building');
 
     if (sourceType === 'docker-image') {
-      return await buildDockerImageInstance(instance, emit, isCasaOS);
+      return await buildDockerImageInstance(instance, emit, isCasaOS, run);
     }
 
     return await buildGitInstance(instance, emit, isCasaOS, run);
   } catch (error) {
     const msg = String(error);
-    if (error instanceof ComposeNotPutBack) run.composeChanged = true;
     emit(`[Error] Build failed: ${msg}`, 'error');
     emit('[Fatal] Build process terminated with error', 'error');
     console.error(`[ContainerManager] Failed to build instance ${botId}:`, error);
     const minted = run.minted ?? unbuiltDatabase(botId);
     if (minted) putBackMintedDatabase(botId, instance.sanitizedName, minted, emit);
+    if (error instanceof ComposeNotPutBack) {
+      run.composeChanged = true;
+      await recordChangedCompose(botId, run.commit, emit);
+    }
     await stampFailureFromDocker(botId, instance.status);
     return { success: false, error: msg };
   }
@@ -6726,15 +6772,29 @@ async function runBuild(botId: string, run: BuildRun): Promise<LaneResult> {
 
 class ComposeNotPutBack extends Error {}
 
+/** After a failed build whose version stays in the deployed compose: the built commit and the mark for Apply follow that file. */
+async function recordChangedCompose(botId: string, commit: string | null, emit: EmitFn): Promise<void> {
+  const unrecorded: Unsaved[] = [];
+  saveBesideBuild(unrecorded, 'the built commit', () => updateLastBuiltCommit(botId, commit));
+  try {
+    await markPendingApplyIfRunning(botId);
+  } catch (err) {
+    unrecorded.push(unsavedBy('the mark for Apply, so Apply may not be offered', err));
+  }
+  if (unrecorded.length > 0) emit(`[Build] The deployed compose file has the version of this build, but this could not be recorded: ${unrecorded.reduce(joinTexts, '')}`, 'warning');
+}
+
 /**
  * Writes a build's compose. On CasaOS the bot's own text is on the disk before the platform's file is replaced, so a full
  * disk stops the build before that; when the own file still cannot be put in place, the platform's gets its old text
- * back, or goes away when it was new. A build that fails leaves both files as they were.
+ * back, or goes away when it was new. A build that fails leaves both files as they were. `recordMounts` runs once the
+ * deployed file has the build's text for good, also when that is because it could not be put back.
  */
-async function writeBuiltCompose(botDir: string, appName: string, content: string, isCasaOS: boolean, emit: EmitFn): Promise<void> {
+async function writeBuiltCompose(botDir: string, appName: string, content: string, isCasaOS: boolean, emit: EmitFn, recordMounts: () => void): Promise<void> {
   if (!isCasaOS) {
     writeComposeFile(botDir, content);
     emit('[Done] Compose file written', 'success');
+    recordMounts();
     return;
   }
   const platformPath = casaosComposePath(appName);
@@ -6759,19 +6819,21 @@ async function writeBuiltCompose(botDir: string, appName: string, content: strin
       if (before === null) fs.rmSync(platformPath, { force: true });
       else rewriteComposeFile(platformPath, before);
     } catch (backErr) {
-      const next = fs.existsSync(path.join(botDir, 'docker-compose.yml')) ? 'runs the version of this build' : 'builds the bot again first';
-      throw new ComposeNotPutBack(`${errorText(err)}; ${platformPath} already has the version of this build and could not be ${before === null ? 'removed' : 'put back as it was'} (${errorText(backErr)}), so the next Start ${next}`);
+      recordMounts();
+      throw new ComposeNotPutBack(`${errorText(err)}; ${platformPath} already has the version of this build and could not be ${before === null ? 'removed' : 'put back as it was'} (${errorText(backErr)}), so the next Start runs the version of this build`);
     }
     emit(`[PCS] ${before === null ? 'Removed' : 'Put back'} the CasaOS metadata compose, because the bot's own compose file could not be written`, 'warning');
     throw err;
   }
   emit('[Done] Compose file written', 'success');
+  recordMounts();
 }
 
 async function buildDockerImageInstance(
   instance: InstanceConfig,
   emit: EmitFn,
   isCasaOS: boolean,
+  run: BuildRun,
 ): Promise<LaneResult> {
   const botId = instance.id;
   const unrecorded: Unsaved[] = [];
@@ -6784,6 +6846,7 @@ async function buildDockerImageInstance(
 
   emit(`[Pull] Pulling image ${instance.imageRef}...`, 'info');
   await dockerClient.pullImage(instance.imageRef, (msg, key) => emit(`[Docker] ${msg}`, 'info', key));
+  run.pulled = true;
 
   emit('[Info] Generating compose file...', 'info');
   const botDir = getBotDir(botId);
@@ -6851,9 +6914,7 @@ async function buildDockerImageInstance(
   // Write .botmanager marker (CasaOS AppData folder, or the bot dir in docker mode)
   writeBotManagerMarker(instance, appName, isCasaOS);
 
-  await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit);
-
-  recordBuiltMounts(botId, configFiles, emit);
+  await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit, () => recordBuiltMounts(botId, configFiles, emit));
   return finishBuild(instance, emit, unrecorded);
 }
 
@@ -7311,6 +7372,7 @@ async function buildGitInstanceHeld(
           BUILD_MODE: 'managed',
           BUILD_DATE: stamp,
         };
+        run.buildRan = true;
         await dockerClient.buildImage(bs.context, tag, (m, key) => emit(`[Docker] ${m}`, 'info', key), svcArgs, bs.dockerfile, imageOpts(svcArgs));
         imageMap[bs.serviceName] = tag;
       }
@@ -7410,6 +7472,7 @@ async function buildGitInstanceHeld(
     }
 
     const onBuildLog: DockerLogFn = (msg, key) => emit(`[Docker] ${msg}`, 'info', key);
+    run.buildRan = true;
     try {
       await dockerClient.buildImage(repoPath, imageName, onBuildLog, buildArgs, undefined, imageOpts(buildArgs));
       emit('[Done] Docker image build completed', 'success');
@@ -7418,7 +7481,7 @@ async function buildGitInstanceHeld(
       // ARG/ENV scope, or build steps the host can't satisfy). If we can generate
       // one for the detected language, retry with it. A bot with a version in place keeps that version instead.
       const lang = languageTypeFromDetection(detection);
-      if (usedGeneratedDockerfile || lang === 'unknown' || fs.existsSync(path.join(botDir, 'docker-compose.yml'))) {
+      if (usedGeneratedDockerfile || lang === 'unknown' || fs.existsSync(path.join(botDir, 'docker-compose.yml')) || (isCasaOS && platformHoldsVersion(botId, appName))) {
         throw buildErr;
       }
       emit(`[Build] Repo Dockerfile failed: ${buildErr?.message || buildErr}`, 'warning');
@@ -7496,7 +7559,7 @@ async function buildGitInstanceHeld(
   // Docker mode: publish the bot's web UI on a host port (no gateway).
   if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance, unrecorded);
 
-  await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit);
+  await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit, () => recordBuiltMounts(botId, configFiles, emit, outsideBinds.keys()));
 
   // The deployed compose is the switch between versions: nothing after it fails the build.
   if (isCasaOS) {
@@ -7506,8 +7569,6 @@ async function buildGitInstanceHeld(
       envFileNotWritten = `the .env file (${err instanceof Error ? err.message : String(err)}; the next start writes it again)`;
     }
   }
-
-  recordBuiltMounts(botId, configFiles, emit, outsideBinds.keys());
 
   // Record the commit this was built from so the manager's record and the bot's
   // baked badge agree. Prefer the value baked into the image; otherwise (no

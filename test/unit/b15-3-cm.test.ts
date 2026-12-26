@@ -111,6 +111,31 @@ describe('R2-20: a rename that changes the compose name of a deployed bot is ref
     expect(saved.displayName).toBe('Cool Bot');
   });
 
+  const platformDir = path.join(dataRoot, 'AppData', 'casaos', 'apps', 'coolbot');
+
+  it('NM166: an empty platform folder, as a failed first build leaves it, is no deployment', async () => {
+    writeRegistry(record('b1', 'Cool Bot'));
+    fs.mkdirSync(platformDir, { recursive: true });
+    const out = await containerManager.updateBot('b1', { displayName: 'Other Bot' } as any);
+    expect(out?.sanitizedName).toBe('otherbot');
+  });
+
+  it.each(['docker-compose.yml', '.env'])('NM166: a platform folder that holds a %s is one', async (name) => {
+    writeRegistry(record('b1', 'Cool Bot'));
+    fs.mkdirSync(platformDir, { recursive: true });
+    fs.writeFileSync(path.join(platformDir, name), '');
+    await expect(containerManager.updateBot('b1', { displayName: 'Other Bot' } as any)).rejects.toThrow(`${platformDir} exists`);
+  });
+
+  it('NM166: the AppData folder that the same failed build made still refuses the rename, which names that folder alone', async () => {
+    writeRegistry(record('b1', 'Cool Bot'));
+    const dataDir = path.join(dataRoot, 'AppData', 'coolbot');
+    fs.mkdirSync(platformDir, { recursive: true });
+    fs.mkdirSync(dataDir);
+    fs.writeFileSync(path.join(dataDir, '.botmanager'), '{}');
+    await expect(containerManager.updateBot('b1', { displayName: 'Other Bot' } as any)).rejects.toThrow(`on this host (${dataDir} exists)`);
+  });
+
   it('a display change that keeps the compose name still applies', async () => {
     writeRegistry(record('b1', 'Cool Bot'));
     deploy('b1', 'services: {}\n');

@@ -11,7 +11,7 @@ import { composeCalls, fake, resetFake } from './nm72-fake';
 import { DB, D_REF } from './nm72-bot';
 import { COMPANION_URL, FLEET_DB, SMDB } from './migrate-fake';
 
-export interface Host { dir: string; repo: string; head: string; mode: 'docker' | 'casaos'; fetchError: string | null }
+export interface Host { dir: string; repo: string; head: string | null; mode: 'docker' | 'casaos'; fetchError: string | null }
 
 export const STAMP = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/;
 export const tagOf = (image: string): string => image.slice(image.lastIndexOf(':') + 1);

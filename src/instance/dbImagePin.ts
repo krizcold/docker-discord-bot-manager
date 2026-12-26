@@ -55,7 +55,7 @@ export type CompanionOwner = 'fleetDb' | 'fleetDbReplica' | null;
 export interface Companion { key: string; containerName: string; owner: CompanionOwner; image: string }
 type Records = { fleetDb?: { containerName: string } | null; fleetDbReplica?: { containerName: string } | null };
 
-function labelsOf(svc: any): Record<string, string> {
+export function labelsOf(svc: any): Record<string, string> {
   const labels = svc?.labels;
   if (Array.isArray(labels)) {
     return Object.fromEntries(labels.filter((l: unknown) => typeof l === 'string').map((l: string) => [l.split('=')[0], l.slice(l.indexOf('=') + 1)]));

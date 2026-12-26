@@ -1,8 +1,8 @@
-import { probeErrorTail } from '../../src/config/secretText';
+import { probeErrorTail, redactSecrets } from '../../src/config/secretText';
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 import {
-  backupDir, compareCounts, dailyBoundary, dumpDue, dumpFileName, errorLine, holderStdin, hourSlot, isRecoveryConflict,
+  backupDir, compareCounts, dailyBoundary, dumpDue, dumpFileName, errorLine, exitText, holderStdin, hourSlot, isRecoveryConflict,
   newestScheduled, parseCountLines, parseDfFreeKb, parseDumpName, testDue, trimVictims, validateDumpMeta,
   COUNTS_SQL, SNAP_SQL, CLOCK_SLACK_MS, DAILY_KEEP_MS, HOURLY_KEEP_MS,
 } from '../../src/instance/backupFiles';
@@ -119,8 +119,8 @@ describe('NM2 L5 d: parsers', () => {
     expect(parseDfFreeKb('h\n/dev/x 100 50 5x 50% /d')).toBeNull();
   });
 
-  it('stderr past the kept length is not read; lines are trimmed', () => {
-    expect(isRecoveryConflict(`${'x'.repeat(4000)}conflict with recovery`)).toBe(false);
+  it('NM172: a conflict is read wherever it stands in the stderr; lines are trimmed', () => {
+    expect(isRecoveryConflict(`${'x'.repeat(11_000)}conflict with recovery`)).toBe(true);
     expect(errorLine('  first\n  last  ')).toBe('last');
   });
 
@@ -128,8 +128,63 @@ describe('NM2 L5 d: parsers', () => {
     expect(errorLine('WARNING:  permission denied to set parameter "x"')).toBe('');
     expect(errorLine('psql:<stdin>:1: NOTICE:  hi\nWARNING:  w\nERROR:  boom\nDETAIL:  d')).toBe('ERROR:  boom');
     expect(errorLine('plain\nNOTICE:  n')).toBe('plain');
+    expect(errorLine('psql: error: connection to server failed: No such file or directory\n\tIs the server running locally?')).toBe('psql: error: connection to server failed: No such file or directory');
     expect(probeErrorTail('WARNING:  w')).toBe('no output');
     expect(probeErrorTail('psql: error: refused\npsql:<stdin>:3: WARNING:  w')).toBe('psql: error: refused');
+  });
+});
+
+describe('NM172: the text of a failed pg_dump or pg_restore', () => {
+  const NOTE = 'NOTICE:  relation "t" already exists, skipping\n';
+  const ERROR = 'pg_restore: error: could not execute query: ERROR:  out of memory';
+
+  it('up to 500 characters it is all of the output, trimmed', () => {
+    const text = `${NOTE}${'w '.repeat(226)}e`;
+    expect(text).toHaveLength(500);
+    expect(exitText(`\n${text}\n`)).toBe(text);
+  });
+
+  it('of more, WARNING and NOTICE lines go and the rest is shown from the top when all of it fits', () => {
+    const rest = `pg_restore: while PROCESSING TOC:\npg_restore: from TOC entry 215; 1259 16385 TABLE t app\n${ERROR}\nCommand was: CREATE TABLE t ();`;
+    expect(exitText(`${NOTE.repeat(50)}${rest}\npg_restore: WARNING:  w`)).toBe(rest);
+  });
+
+  it('an error line past 500 characters starts the text; the last one, when there are several', () => {
+    const lines = 'pg_restore: creating TABLE "public.t"\n'.repeat(50);
+    const tail = `${ERROR}\nCommand was: CREATE TABLE t ();`;
+    expect(exitText(`${lines}pg_restore: error: an earlier one\n${lines}${tail}`)).toBe(tail);
+    expect(exitText(`${lines}ERROR:  bare`)).toBe('ERROR:  bare');
+    expect(exitText(`${lines}psql:<stdin>:3: FATAL:  gone`)).toBe('psql:<stdin>:3: FATAL:  gone');
+  });
+
+  it('a detail line after the error is shown when the lines before them leave no room for it', () => {
+    const before = `DETAIL:  ${'d'.repeat(200)}\nHINT:  ${'h'.repeat(191)}\n`;
+    const error = 'pg_dump: error: Dumping the contents of table "messages" failed: PQgetResult() failed.';
+    const detail = 'pg_dump: detail: Error message from server: ERROR:  invalid page in block 7 of relation base/16384/16390';
+    expect((before + error).length).toBeLessThanOrEqual(500);
+    expect(exitText(`${NOTE.repeat(50)}${before}${error}\n${detail}\n`)).toBe(`${error}\n${detail}`);
+  });
+
+  it('with no error line it is the last lines that fit', () => {
+    const line = (i: number) => `line ${i} ${'a'.repeat(92)}`;
+    const lines = Array.from({ length: 10 }, (_, i) => line(i));
+    expect(exitText(lines.join('\n'))).toBe(lines.slice(5).join('\n'));
+    expect(exitText(`${lines.join('\n')}\nError response from daemon: gone`)).toBe([...lines.slice(6), 'Error response from daemon: gone'].join('\n'));
+  });
+
+  it('only WARNING and NOTICE lines are shown when there is nothing else', () => {
+    const shown = exitText(NOTE.repeat(50));
+    expect(shown).toBe(NOTE.repeat(10).trim());
+  });
+
+  it('the cut never leaves a part of a password', () => {
+    const secret = 'Zq7wXv93KpLm20Rt';
+    for (let at = 500 - secret.length - 3; at <= 502; at++) {
+      const head = `pg_restore: error: ${'word '.repeat(100)}`.slice(0, at - 1);
+      const shown = redactSecrets(exitText(`${head} ${secret} ${'word '.repeat(40)}`), [secret]);
+      expect(shown.length).toBeGreaterThan(470);
+      expect(shown.includes(secret.slice(0, 3)), `at ${at}`).toBe(false);
+    }
   });
 });
 

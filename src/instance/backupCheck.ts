@@ -8,11 +8,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFile } from 'child_process';
 import { startProcess } from '../docker/processStart';
+import { keepStderr } from '../docker/childOutput';
 import * as containerManager from '../docker/containerManager';
 import { BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetBackupTests, InstanceConfig } from '../types';
 import { callAppHook, hasAppHooks } from './appHookClient';
 import * as cutWork from './cutWork';
-import { alertStep, ownerMessageKey, backupDir, DumpMeta, compareCounts, COUNTS_SQL, hourSlot, parseCountLines, parseDfFreeKb, validateDumpMeta } from './backupFiles';
+import { alertStep, ownerMessageKey, backupDir, DumpMeta, compareCounts, COUNTS_SQL, exitText, hourSlot, parseCountLines, parseDfFreeKb, validateDumpMeta } from './backupFiles';
 
 export const testTiming = { readyDeadlineMs: 90_000, readyGapMs: 1_000, restoreSec: 600, backstopMs: 630_000 };
 export const alertTiming = { hookTimeoutMs: 30_000 };
@@ -125,7 +126,7 @@ function restoreInto(name: string, dumpPath: string): Promise<string | null> {
     if (!start.child) return resolve(`Failed to run docker exec: ${start.reason}`);
     const child = start.child;
     const input = fs.createReadStream(dumpPath);
-    let stderr = '';
+    const err = keepStderr(child);
     let killed = false;
     let settled = false;
     const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, testTiming.backstopMs);
@@ -143,11 +144,10 @@ function restoreInto(name: string, dumpPath: string): Promise<string | null> {
       finish(`Failed to read dump file: ${err.message}`);
     });
     child.stdin?.on('error', () => { /* EPIPE when the child dies first; close answers */ });
-    child.stderr?.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
     child.on('error', err => finish(`Failed to run docker exec: ${err.message}`));
     child.on('close', code => {
       if (killed || (code === 137 && performance.now() - started >= testTiming.restoreSec * 1000)) return finish('pg_restore did not finish within 10 minutes');
-      if (code !== 0) return finish(`pg_restore exited with code ${code}: ${stderr.trim().slice(0, 500)}`);
+      if (code !== 0) return finish(`pg_restore exited with code ${code}: ${exitText(err.stderr)}`);
       finish(null);
     });
   });

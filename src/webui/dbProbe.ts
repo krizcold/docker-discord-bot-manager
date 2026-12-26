@@ -6,6 +6,7 @@
  */
 
 import { startProcess } from '../docker/processStart';
+import { keepStderr } from '../docker/childOutput';
 import { redactSecrets, urlPassword } from '../config/secretText';
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -19,7 +20,7 @@ function runDocker(args: string[], timeoutMs: number, env: NodeJS.ProcessEnv = p
     const started = startProcess('docker', args, { env });
     if (!started.child) return resolve({ code: null, stderr: '', killed: false, spawnError: started.reason });
     const child = started.child;
-    let stderr = '';
+    const out = keepStderr(child);
     let killed = false;
     let settled = false;
     const finish = (r: RunResult) => {
@@ -32,9 +33,8 @@ function runDocker(args: string[], timeoutMs: number, env: NodeJS.ProcessEnv = p
       killed = true;
       child.kill('SIGKILL');
     }, timeoutMs);
-    child.stderr?.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
-    child.on('error', err => finish({ code: null, stderr, killed, spawnError: err.message }));
-    child.on('close', code => finish({ code, stderr, killed }));
+    child.on('error', err => finish({ code: null, stderr: out.stderr, killed, spawnError: err.message }));
+    child.on('close', code => finish({ code, stderr: out.stderr, killed }));
   });
 }
 

@@ -93,13 +93,13 @@ describe('readDumpToc', () => {
     expect(r.toc.length).toBe(big.length);
   });
 
-  it('stops reading stderr at 4000 characters', async () => {
+  it('NM172: names the error pg_restore ends with after 100,000 characters of notices', async () => {
     const p = start();
-    h.child.stderr.write(' '.repeat(4000));
-    h.child.stderr.write('y');
+    h.child.stderr.write('NOTICE:  relation "t" already exists, skipping\n'.repeat(2200));
+    h.child.stderr.write('pg_restore: error: could not read from input file: end of file\n');
     await tick(5);
     h.child.emit('close', 1);
-    expect(await p).toEqual({ ok: false, error: 'pg_restore exited with code 1: ' });
+    expect(await p).toEqual({ ok: false, error: 'pg_restore exited with code 1: pg_restore: error: could not read from input file: end of file' });
   });
 
   it('trims stderr and keeps its first 500 characters', async () => {

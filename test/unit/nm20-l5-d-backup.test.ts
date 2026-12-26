@@ -132,6 +132,7 @@ function writeRegistry(fleetDb: Record<string, unknown> = primary): void {
     a: { id: 'a', displayName: 'Bot A', sanitizedName: 'bot-a', status: 'running', sourceUrl: 'https://example.invalid/fake/app', createdAt: '2026-10-01T00:00:00.000Z', fleetDb, fleetBackup: { enabled: false, hour: 4, keep: 7 }, ...MAINTAINED },
   } }, null, 2));
 }
+const NOTICES = 'NOTICE:  relation "t" already exists, skipping\n'.repeat(2200);
 const registryA = () => JSON.parse(fs.readFileSync(REGISTRY, 'utf-8')).instances.a;
 const restore = (file = 'old.dump') => fleetBackup.restoreFleetBackup('a', file);
 
@@ -249,14 +250,14 @@ describe('readArchiveMeta: the meta read driven through its child', () => {
     expect((await p).ok).toBe(true);
   });
 
-  it('stderr past 4000 characters is not kept', async () => {
+  it('NM172: the error after 100,000 characters of notices is the answer', async () => {
     const p = start();
-    c.stderr.write(' '.repeat(4000));
+    c.stderr.write(NOTICES);
     await new Promise(r => setTimeout(r, 5));
     c.stderr.write('ERROR:  late');
     await new Promise(r => setTimeout(r, 5));
     c.emit('close', 1);
-    expect(await p).toEqual({ ok: false, error: 'pg_restore exited with code 1: ' });
+    expect(await p).toEqual({ ok: false, error: 'pg_restore exited with code 1: ERROR:  late' });
   });
 
   it('the stored stderr is trimmed and cut to 500 characters', async () => {
@@ -444,13 +445,13 @@ describe('writeInContainer: the restore list write', () => {
     expect(r.error).toBe(`${LIST_REFUSED}docker did not answer within 30 s`);
   });
 
-  it('stderr past 4000 characters is not kept; the last line kept is the answer', async () => {
+  it('NM172: the last line after 100,000 characters of notices is the answer', async () => {
     listChild(c => {
-      c.stderr.write(`${' '.repeat(3994)}early\n`);
+      c.stderr.write(`early\n${NOTICES}`);
       realSetTimeout(() => { c.stderr.write('late\n'); realSetTimeout(() => c.emit('close', 1), 2); }, 2);
     });
     const r = await restore();
-    expect(r.error).toBe(`${LIST_REFUSED}early`);
+    expect(r.error).toBe(`${LIST_REFUSED}late`);
   });
 
   it("the child's error event refuses with its message", async () => {
@@ -500,6 +501,23 @@ describe('countsToCompare', () => {
 
 describe('the restore lane', () => {
   const MOVED = 'moved-2026-11-12T10-00-00-000Z.dump';
+
+  it('NM172: a pg_restore that ends on an error after 100,000 characters of notices names it in the answer and the notice', async () => {
+    const said = 'pg_restore exited with code 1: pg_restore: error: could not execute query: ERROR:  out of memory';
+    pg.override = args => {
+      if (!args.includes('--role=app')) return null;
+      const c = child();
+      setTimeout(() => {
+        c.stderr.write(NOTICES);
+        c.stderr.write('pg_restore: error: could not execute query: ERROR:  out of memory\n');
+        setTimeout(() => c.emit('close', 1), 5);
+      }, 2);
+      return c;
+    };
+    const r = await restore();
+    expect(r.error).toContain(`Restore failed: ${said}. `);
+    expect(registryA().fleetRestoreError.text).toContain(said);
+  });
 
   it('a manager table the dump did not hold, with rows restored into it, stays in the totals', async () => {
     fs.writeFileSync(path.join(DIR, MOVED), 'dump');

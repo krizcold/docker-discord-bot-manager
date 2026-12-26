@@ -27,7 +27,9 @@ vi.mock('child_process', async (importOriginal) => {
       if (done) return;
       done = true;
       child.stdout.end();
-      child.stderr.end(h.stderr[verb] ?? '');
+      const text = h.stderr[verb] ?? '';
+      child.stderr.write(text.slice(0, 5000));
+      child.stderr.end(text.slice(5000));
       setTimeout(() => child.emit('close', code), 0);
     };
     child.kill = () => { close(null); };
@@ -116,6 +118,20 @@ describe('the database URL test on a manager without the test image', () => {
     p = probeDatabaseUrl(URL_, null);
     await vi.advanceTimersByTimeAsync(100);
     expect((await p).error).toBe('psql exited with code 2');
+  });
+
+  it('NM172: a failed test and a failed pull name the error they end with after 100,000 characters', async () => {
+    h.code.run = 2;
+    h.stderr.run = `${'NOTICE:  relation "t" already exists, skipping\n'.repeat(2200)}psql: error: password pw-secret refused`;
+    let p = probeDatabaseUrl(URL_, null);
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await p).error).toBe('psql: error: password *** refused');
+    h.code.image = 1;
+    h.code.pull = 1;
+    h.stderr.pull = `${'Pulling a layer of the image\n'.repeat(4000)}no space left on device`;
+    p = probeDatabaseUrl(URL_, null);
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await p).error).toBe('The test image postgres:16-alpine could not be downloaded (no space left on device); the database was not tested');
   });
 });
 

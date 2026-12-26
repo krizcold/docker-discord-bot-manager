@@ -16,6 +16,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { ChildProcess } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
+import { keepStderr } from '../docker/childOutput';
 import { feedStdin } from '../docker/childStdin';
 import * as containerManager from '../docker/containerManager';
 import * as dockerClient from '../docker/dockerClient';
@@ -25,7 +26,7 @@ import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
 import { flushPath } from '../config/storeFile';
 import { ContainerInfo, InstanceConfig, FleetBackupConfig, BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetDbHandover, FleetFenceStuckEntry, FleetRestoreNotice, JoinAddress } from '../types';
 import {
-  ALERT_AFTER_MS, ArchiveCountReader, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, isRecoveryConflict, STDERR_KEEP, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
+  ALERT_AFTER_MS, ArchiveCountReader, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, exitText, isRecoveryConflict, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
   RECORDED_COUNTS, ScheduledKind, stampOf, strayTrimVictims, testDue, trimVictims, UPLOADED_COUNTS, uploadedDumpMeta, utcText, validateDumpMeta,
 } from './backupFiles';
 import * as backupCheck from './backupCheck';
@@ -1635,8 +1636,7 @@ function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { fa
   return new Promise<DumpResult>(resolve => {
     let settled = false;
     let holderOut = '';
-    let holderErr = '';
-    let dumpErr = '';
+    let dumpErr = { stderr: '' };
     let holderClosed = false;
     let onHolderClose: (() => void) | null = null;
     let snapshot: { id: string; inRecovery: boolean; dbBytes: number; dataAt: number | null; counts: Record<string, number> } | null = null;
@@ -1647,6 +1647,7 @@ function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { fa
     const holderStart = startProcess('docker', dbLogin.workArgs(target.containerName, target.db, 'psql', ['-q', '-tA', '-v', 'ON_ERROR_STOP=1'], { stdin: true }));
     if (!holderStart.child) return resolve({ success: false, error: `Failed to run docker exec: ${holderStart.reason}` });
     const holder = holderStart.child;
+    const holderErr = keepStderr(holder);
     const fail = (error: string) => {
       if (settled) return;
       settled = true;
@@ -1660,9 +1661,9 @@ function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { fa
       for (const f of [tmpPath, metaTmp]) {
         try { fs.unlinkSync(f); } catch { /* already gone */ }
       }
-      const conflict = isRecoveryConflict(holderErr) || isRecoveryConflict(dumpErr);
-      const rowSecurity = rowSecurityOf(`${holderErr}
-${dumpErr}`);
+      const conflict = isRecoveryConflict(holderErr.stderr) || isRecoveryConflict(dumpErr.stderr);
+      const rowSecurity = rowSecurityOf(`${holderErr.stderr}
+${dumpErr.stderr}`);
       const result: DumpResult = { success: false, error, ...(conflict ? { conflict } : {}), ...(rowSecurity ? { rowSecurity } : {}) };
       // A stream still open can create its file after the unlink above, and the next attempt reuses the name.
       if (!out || out.closed) return resolve(result);
@@ -1725,18 +1726,18 @@ ${dumpErr}`);
       const dumpStart = startProcess('docker', dbLogin.workArgs(target.containerName, target.db, 'pg_dump', ['-Fc', '-B', `--snapshot=${snap.id}`]));
       if (!dumpStart.child) return fail(`Failed to run docker exec: ${dumpStart.reason}`);
       dump = dumpStart.child;
+      dumpErr = keepStderr(dump);
       out = fs.createWriteStream(tmpPath, { mode: PRIVATE_FILE_MODE });
       let killed = false;
       dumpTimer = setTimeout(() => { killed = true; dump?.kill('SIGKILL'); }, dumpTiming.dumpTimeoutMs);
       // A spawn that fails early (EMFILE) has no stdio, and its 'error' follows.
       dump.stdout?.pipe(out);
-      dump.stderr?.on('data', d => { if (dumpErr.length < STDERR_KEEP) dumpErr += d.toString(); });
       dump.on('error', err => fail(`Failed to run docker exec: ${err.message}`));
       out.on('error', err => fail(`Failed to write dump file: ${err.message}`));
       dump.on('close', code => {
         if (settled) return;
         if (killed) return fail(`Dump timed out after ${DUMP_TIMEOUT_MS / 60000} minutes`);
-        if (code !== 0) return fail(`pg_dump exited with code ${code}: ${dumpErr.trim().slice(0, 500)}`);
+        if (code !== 0) return fail(`pg_dump exited with code ${code}: ${exitText(dumpErr.stderr)}`);
         // Node calls back here before it emits a failed last write; the callback's own argument can be set on a good dump too.
         out!.end(() => {
           if (out!.errored) return fail(`Failed to write dump file: ${out!.errored.message}`);
@@ -1758,7 +1759,6 @@ ${dumpErr}`);
 
     holder.on('error', err => fail(`Failed to run docker exec: ${err.message}`));
     holder.stdin?.on('error', () => { /* EPIPE when the session ended first; close answers */ });
-    holder.stderr?.on('data', d => { if (holderErr.length < STDERR_KEEP) holderErr += d.toString(); });
     holder.stdout?.on('data', d => {
       holderOut += d.toString();
       if (snapshot === null && !settled && /(^|\n)end\|/.test(holderOut)) onCounts();
@@ -1766,7 +1766,7 @@ ${dumpErr}`);
     holder.on('close', () => {
       holderClosed = true;
       onHolderClose?.();
-      if (snapshot === null && !settled) snapFailed(errorLine(holderErr) || 'the session ended before its counts');
+      if (snapshot === null && !settled) snapFailed(errorLine(holderErr.stderr) || 'the session ended before its counts');
     });
     holder.stdin?.write(holderStdin(DUMP_TIMEOUT_MS / 1000 + 120));
   });
@@ -2584,7 +2584,7 @@ export function readDumpToc(containerName: string, dumpPath: string, schema?: st
     }
     const child = started.child;
     let stdout = '';
-    let stderr = '';
+    const err = keepStderr(child);
     let killed = false;
     timer = setTimeout(() => {
       killed = true;
@@ -2592,12 +2592,11 @@ export function readDumpToc(containerName: string, dumpPath: string, schema?: st
       finish({ ok: false, error: slow });
     }, tocTiming.backstopMs);
     child.stdout?.on('data', d => { if (stdout.length < TOC_MAX_CHARS) stdout += d.toString(); });
-    child.stderr?.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
     child.stdin?.on('error', () => { /* EPIPE: pg_restore -l stops reading once it has the table of contents */ });
     child.on('error', err => finish({ ok: false, error: `Failed to run docker exec: ${err.message}` }));
     child.on('close', code => {
       if (killed || (code === 137 && Date.now() - startedAt >= tocTiming.inContainerSec * 1000)) return finish({ ok: false, error: slow });
-      if (code !== 0) return finish({ ok: false, error: `pg_restore exited with code ${code}: ${stderr.trim().slice(0, 500)}` });
+      if (code !== 0) return finish({ ok: false, error: `pg_restore exited with code ${code}: ${exitText(err.stderr)}` });
       finish({ ok: true, toc: stdout });
     });
     if (child.stdin) {
@@ -2693,7 +2692,7 @@ export function readArchiveScript<R>(containerName: string, dumpPath: string, ar
       return;
     }
     const child = started.child;
-    let stderr = '';
+    const err = keepStderr(child);
     let killed = false;
     timer = setTimeout(() => {
       killed = true;
@@ -2708,13 +2707,12 @@ export function readArchiveScript<R>(containerName: string, dumpPath: string, ar
       if (settled) return;
       try { reader.push(d); } catch (err) { readerFailed(err); }
     });
-    child.stderr?.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
     child.stdin?.on('error', () => { /* EPIPE when the child dies first; close answers */ });
     child.on('error', err => finish({ ok: false, error: `Failed to run docker exec: ${err.message}` }));
     child.on('close', code => {
       if (settled) return;
       if (killed || (code === 137 && Date.now() - startedAt >= DUMP_TIMEOUT_MS)) return finish({ ok: false, error: slow });
-      if (code !== 0) return finish({ ok: false, error: `pg_restore exited with code ${code}: ${stderr.trim().slice(0, 500)}` });
+      if (code !== 0) return finish({ ok: false, error: `pg_restore exited with code ${code}: ${exitText(err.stderr)}` });
       try { finish(reader.end()); } catch (err) { readerFailed(err); }
     });
     if (child.stdin) {
@@ -2734,7 +2732,7 @@ function writeInContainer(containerName: string, file: string, text: string): Pr
     const started = startProcess('docker', ['exec', '-i', containerName, 'sh', '-c', `cat > ${file}`]);
     if (!started.child) return resolve({ ok: false, error: `Failed to run docker exec: ${started.reason}` });
     const child = started.child;
-    let stderr = '';
+    const err = keepStderr(child);
     let settled = false;
     const finish = (result: { ok: true } | { ok: false; error: string }) => {
       if (settled) return;
@@ -2746,9 +2744,8 @@ function writeInContainer(containerName: string, file: string, text: string): Pr
       child.kill('SIGKILL');
       finish({ ok: false, error: `docker did not answer within ${READ_TIMEOUT_MS / 1000} s` });
     }, READ_TIMEOUT_MS);
-    child.stderr?.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
     child.on('error', err => finish({ ok: false, error: `Failed to run docker exec: ${err.message}` }));
-    child.on('close', code => finish(code === 0 ? { ok: true } : { ok: false, error: stderr.trim() ? lastLine(stderr) : `docker exec exited with code ${code}` }));
+    child.on('close', code => finish(code === 0 ? { ok: true } : { ok: false, error: err.stderr.trim() ? lastLine(err.stderr) : `docker exec exited with code ${code}` }));
     feedStdin(child.stdin, text);
   });
 }
@@ -3651,7 +3648,7 @@ async function restoreLocked(
       if (!started.child) return resolve({ success: false, error: `Failed to run docker exec: ${started.reason}` });
       const child = started.child;
       const input = fs.createReadStream(dumpPath);
-      let stderr = '';
+      const err = keepStderr(child);
       let killed = false;
       let settled = false;
 
@@ -3674,7 +3671,6 @@ async function restoreLocked(
         finish({ success: false, error: `Failed to read dump file: ${err.message}` });
       });
       child.stdin?.on('error', () => { /* EPIPE when the child dies first; close handles it */ });
-      child.stderr?.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
       child.on('error', err => finish({ success: false, error: `Failed to run docker exec: ${err.message}` }));
       child.on('close', code => {
         // 137 = the in-container timeout's KILL; the elapsed guard keeps a
@@ -3682,7 +3678,7 @@ async function restoreLocked(
         if (killed || (code === 137 && Date.now() - restoreStartedAt >= DUMP_TIMEOUT_MS)) {
           return finish({ success: false, error: `Restore timed out after ${DUMP_TIMEOUT_MS / 60000} minutes` });
         }
-        if (code !== 0) return finish({ success: false, error: `pg_restore exited with code ${code}: ${stderr.trim().slice(0, 500)}` });
+        if (code !== 0) return finish({ success: false, error: `pg_restore exited with code ${code}: ${exitText(err.stderr)}` });
         finish({ success: true });
       });
     });

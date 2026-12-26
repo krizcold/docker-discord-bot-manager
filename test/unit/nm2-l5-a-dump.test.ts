@@ -124,6 +124,7 @@ const H = 3_600_000;
 const MIB = 1024 * 1024;
 const NAME = `pre-restore-${stampText(NOW)}.dump`;
 const CONFLICT = 'psql:<stdin>:4: ERROR:  canceling statement due to conflict with recovery\nDETAIL:  User query might have needed to see row versions that must be removed.';
+const NOTICES = 'NOTICE:  relation "t" already exists, skipping\n'.repeat(2200);
 const pgDumps = () => callsWith('pg_dump').filter(a => a.includes('pg_dump'));
 const meta = (name = NAME) => JSON.parse(fs.readFileSync(path.join(dumpsDir(), `${name}.json`), 'utf-8'));
 
@@ -398,11 +399,62 @@ describe('NM2 L5 a: one dump', () => {
     expect(again.result.error).toBe('pg_dump exited with code 1: short');
   });
 
-  it('holder stderr past the cap is not kept, so its error line is not read', async () => {
-    holder.failQueue = [CONFLICT];
-    h.onHolder = child => { child.stderr.write(`${'x'.repeat(3999)}\n`); };
+  it('NM172: a holder that ends on an error after 100,000 characters of notices names that error', async () => {
+    holder.failQueue = ['psql:<stdin>:4: ERROR:  out of memory'];
+    h.onHolder = child => { child.stderr.write(NOTICES); };
     const { result } = await dumpNow();
-    expect(result.error).toBe(`the dump's snapshot and table counts could not be taken (${'x'.repeat(3999)})`);
+    expect(result.error).toBe("the dump's snapshot and table counts could not be taken (psql:<stdin>:4: ERROR:  out of memory)");
+  });
+
+  it('NM172: a holder conflict after 100,000 characters of notices is still a conflict, so the dump is tried again', async () => {
+    holder.failQueue = [CONFLICT];
+    h.onHolder = child => { child.stderr.write(NOTICES); };
+    const { result } = await dumpNow();
+    expect(result).toStrictEqual({ success: true, file: NAME });
+    expect(holder.spawned.length).toBe(2);
+  });
+
+  it('NM172: a pg_dump that ends on an error after 100,000 characters of notices names that error', async () => {
+    docker.dumps = [{ code: 1, stderr: `${NOTICES}pg_dump: error: query failed: ERROR:  out of memory\npg_dump: detail: Query was: SELECT 1\n` }];
+    const { result } = await dumpNow();
+    expect(result.error).toBe('pg_dump exited with code 1: pg_dump: error: query failed: ERROR:  out of memory\npg_dump: detail: Query was: SELECT 1');
+  });
+
+  it('NM172: a pg_dump conflict and a row-security refusal are read after 100,000 characters of notices', async () => {
+    docker.dumps = [{ code: 1, stderr: `${NOTICES}pg_dump: detail: Error message from server: ${CONFLICT}` }];
+    const again = await dumpNow();
+    expect(again.result).toStrictEqual({ success: true, file: NAME });
+    expect(pgDumps().length).toBe(2);
+    docker.dumps = [{ code: 1, stderr: `${NOTICES}pg_dump: error: query failed: ERROR:  query would be affected by row-level security policy for table "t"\npg_dump: detail: Command was: COPY public.t (a) TO stdout;` }];
+    const refused = await dumpNow();
+    expect((refused.result as { rowSecurity?: unknown }).rowSecurity).toEqual({ schema: 'public', table: 't' });
+  });
+
+  it('NM172: a pg_dump error with 100,000 characters before it and a long statement after it is still read', async () => {
+    const statement = `pg_dump: detail: Command was: COPY public.t (${'a_column, '.repeat(2000)}b) TO stdout;\n`;
+    const failed = 'pg_dump: error: Dumping the contents of table "t" failed: PQgetResult() failed.\npg_dump: detail: Error message from server: ERROR:  ';
+    docker.dumps = [{ code: 1, stderr: `${NOTICES}${failed}canceling statement due to conflict with recovery\n${statement}` }];
+    const again = await dumpNow();
+    expect(again.result).toStrictEqual({ success: true, file: NAME });
+    expect(pgDumps().length).toBe(2);
+    docker.dumps = [{ code: 1, stderr: `${NOTICES}${failed}query would be affected by row-level security policy for table "t"\n${statement}` }];
+    const refused = await dumpNow();
+    expect((refused.result as { rowSecurity?: unknown }).rowSecurity).toEqual({ schema: 'public', table: 't' });
+    docker.dumps = [{ code: 1, stderr: `${NOTICES}${failed}out of memory\n${statement}` }];
+    const { result } = await dumpNow();
+    expect(result.error).toContain(`pg_dump exited with code 1: ${failed}out of memory\npg_dump: detail: Command was: COPY public.t (a_column, `);
+  });
+
+  it('NM172: the dump\'s bytes go to its file only', async () => {
+    let release: () => void = () => {};
+    docker.dumpHold = new Promise<void>(r => { release = r; });
+    seedBot({ fleetDb: PRIMARY });
+    const fb = await restartedManager();
+    const running = fb.runFleetDump(stored(), 'pre-restore-');
+    await vi.waitFor(() => expect(h.dumps.length).toBe(1), TEST_WAIT_MS);
+    expect(h.dumps[0].stdout.listenerCount('data')).toBe(1);
+    release();
+    expect(await running).toStrictEqual({ success: true, file: NAME });
   });
 
   it('holder output after the counts starts no extra pg_dump', async () => {
@@ -580,7 +632,7 @@ describe('NM2 L5 a: the snapshot line', () => {
     expect(fs.readdirSync(dumpsDir())).toEqual([]);
   });
 
-  it('pg_dump stderr past the cap is not kept, so the exit text keeps only the blanks', async () => {
+  it('NM172: a pg_dump error after 4000 blanks is in the exit text, in pieces too', async () => {
     let release: () => void = () => {};
     docker.dumpHold = new Promise<void>(r => { release = r; });
     docker.dumps = [{ code: 1 }];
@@ -591,7 +643,7 @@ describe('NM2 L5 a: the snapshot line', () => {
     h.dumps[0].stderr.write(' '.repeat(4000));
     h.dumps[0].stderr.write('pg_dump: error: X\n');
     release();
-    expect(await running).toStrictEqual({ success: false, error: 'pg_dump exited with code 1: ' });
+    expect(await running).toStrictEqual({ success: false, error: 'pg_dump exited with code 1: pg_dump: error: X' });
   });
 
   it('a snapshot line with trailing spaces after a blank line is read', async () => {

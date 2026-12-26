@@ -5,6 +5,7 @@
  */
 import * as path from 'path';
 import { StringDecoder } from 'string_decoder';
+import { isErrorLine, opensStatement } from '../docker/childOutput';
 import { BackupFamily, FleetBackupAlert, FleetBackupTestRecord } from '../types';
 
 export type { BackupFamily };
@@ -496,18 +497,51 @@ export class ArchiveCountReader {
   }
 }
 
-/** How much of a dump process's stderr is kept for the conflict check and the error text. */
-export const STDERR_KEEP = 4000;
-
 /** A live copy's replay cancelled a statement or ended the session. */
 export function isRecoveryConflict(stderr: string): boolean {
-  return /conflict with recovery/i.test(stderr.slice(0, STDERR_KEEP));
+  return /conflict with recovery/i.test(stderr);
 }
 
-/** psql's first ERROR or FATAL line, which names the failure (its DETAIL, HINT and later lines do not), else the last line; '' for none. */
+/** psql's first ERROR or FATAL line, which names the failure (its DETAIL, HINT and later lines do not), else its own "psql: error:" line, else the last line; '' for none. */
 export function errorLine(stderr: string): string {
   const lines = stderr.split('\n').map(l => l.trim()).filter(l => l && !/(^|: )(WARNING|NOTICE): /.test(l));
-  return lines.find(l => /\b(ERROR|FATAL):/.test(l)) ?? lines[lines.length - 1] ?? '';
+  return lines.find(l => /\b(ERROR|FATAL):/.test(l)) ?? lines.find(l => isErrorLine(l)) ?? lines[lines.length - 1] ?? '';
+}
+
+const EXIT_TEXT_MAX = 500;
+
+/**
+ * What a failed pg_dump or pg_restore printed, in 500 characters at most: all of it when it fits. Of more, the WARNING
+ * and NOTICE lines go; when the rest is still more, the text starts at the last error line, whose detail lines follow
+ * it, and with no error line it is the last lines that fit.
+ */
+export function exitText(stderr: string): string {
+  const text = stderr.trim();
+  if (text.length <= EXIT_TEXT_MAX) return text;
+  const all = text.split('\n');
+  const own = all.filter(l => l.trim() && !/(^|: )(WARNING|NOTICE): /.test(l.trim()));
+  const lines = own.length > 0 ? own : all;
+  const fits = (from: number) => lines.slice(from).join('\n').length <= EXIT_TEXT_MAX;
+  let from = -1;
+  let inStatement = false;
+  lines.forEach((l, i) => {
+    if (isErrorLine(l, inStatement)) {
+      from = i;
+      inStatement = false;
+    } else if (opensStatement(l)) inStatement = true;
+  });
+  if (from >= 0) {
+    if (fits(0)) from = 0;
+  } else {
+    from = lines.length - 1;
+    while (from > 0 && fits(from - 1)) from--;
+  }
+  const shown = lines.slice(from).join('\n').trim();
+  if (shown.length <= EXIT_TEXT_MAX) return shown;
+  // Cut at a blank, so no password is cut in two: redactSecrets finds whole ones only.
+  let cut = EXIT_TEXT_MAX;
+  while (cut > 0 && !/\s/.test(shown[cut])) cut--;
+  return shown.slice(0, cut || EXIT_TEXT_MAX).trimEnd();
 }
 
 /** One tick of an alert: what to keep, and whether to send the owner the DM now. */

@@ -244,17 +244,17 @@ describe('NM2 L5 c: backupCheck survivors', () => {
     expect(await failText()).toBe(`pg_restore exited with code 1: ${'e'.repeat(500)}`);
   });
 
-  it('pg_restore stderr past 4000 characters is not kept', async () => {
+  it('NM172: the error pg_restore ends with after 100,000 characters of notices is the reason', async () => {
     docker.restore = { code: 0, hang: true };
     const { bc, bot } = await load();
     const run = bc.runTestRestore(bot(), 'main', FILE);
     const child = await restoreChild();
-    child.stderr.write(' '.repeat(4000));
+    child.stderr.write('NOTICE:  relation "t" already exists, skipping\n'.repeat(2200));
     await new Promise(r => setTimeout(r, 10));
-    child.stderr.write('late');
+    child.stderr.write('pg_restore: error: late');
     await new Promise(r => setTimeout(r, 10));
     child.emit('close', 1);
-    expect((await run)?.text).toBe('pg_restore exited with code 1: ');
+    expect((await run)?.text).toBe('pg_restore exited with code 1: pg_restore: error: late');
   });
 
   const closeWith = async (code: number, restoreSec: number) => {

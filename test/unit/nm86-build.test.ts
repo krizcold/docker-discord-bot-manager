@@ -9,17 +9,21 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm86-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, keepFile: null as string | null, url: 'https://reader:s3cret-token@github.com/x/fully-modular-discord-bot' };
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', fetchError: null as string | null, keepFile: null as string | null, closedFile: null as string | null, url: 'https://reader:s3cret-token@github.com/x/fully-modular-discord-bot' };
 });
 
-// The one file named by h.keepFile cannot be removed.
+// The one file named by h.keepFile cannot be removed, and the one named by h.closedFile cannot be looked at.
 vi.mock('fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('fs')>();
   const rmSync: typeof real.rmSync = (p, options) => {
     if (h.keepFile !== null && p === h.keepFile) throw new Error('EBUSY');
     real.rmSync(p, options);
   };
-  return { ...real, rmSync, default: { ...real, rmSync } };
+  const lstatSync = ((p: any, options: any) => {
+    if (h.closedFile !== null && p === h.closedFile) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return real.lstatSync(p, options);
+  }) as typeof real.lstatSync;
+  return { ...real, rmSync, lstatSync, default: { ...real, rmSync, lstatSync } };
 });
 vi.mock('child_process', async (importOriginal) => (await import('./nm72-fake')).childProcessMock(await importOriginal()));
 vi.mock('../../src/casaos/detector', async (importOriginal) => ({
@@ -67,6 +71,7 @@ vi.mock('../../src/instance/fleetBackup', async (o) => ({ ...(await o<typeof imp
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { parse } from 'yaml';
 import * as configFileManager from '../../src/config/configFileManager';
 import * as atomicFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
@@ -93,7 +98,7 @@ const compose = (extra = '') => `services:\n  app:\n    image: ghcr.io/x/app:1\n
 const builds = (from: number) => fake.calls.slice(from).filter(c => c.startsWith('build '));
 const logged = () => containerManager.getBotLogCollector('b1').getLogs().map(e => e.message);
 
-beforeEach(() => { h.keepFile = null; reset(); });
+beforeEach(() => { h.keepFile = null; h.closedFile = null; reset(); });
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 
 describe.each(['docker', 'casaos'] as const)('NM86 a build that fails changes nothing (%s mode)', (mode) => {
@@ -1732,6 +1737,130 @@ describe('NM135 the record of the mounts of a build', () => {
     expect(configFileManager.mountsMatch(built, [file('')], ['/app/a.yml'])).toBe(true);
     expect(configFileManager.mountsMatch(built, [file('', { readOnly: true })], ['/app/a.yml'])).toBe(false);
     expect(configFileManager.mountsMatch(configFileManager.mountKeys([file('x')]), [file('y')])).toBe(true);
+  });
+});
+
+describe('NM135 which mounts at the path of a config file belong to the bot', () => {
+  const P = '/app/config/app.yml';
+  const FOLDER = '/srv/b1';
+  const text = (volumes: Record<string, unknown>) => JSON.stringify({ services: Object.fromEntries(Object.entries(volumes).map(([name, v]) => [name, { image: 'x', volumes: v }])) });
+  const outside = (volumes: Record<string, unknown>, local = FOLDER) => [...pcs.outsideConfigBinds(text(volumes), [P], FOLDER, local)];
+  const readers = (volumes: Record<string, unknown>, paths = [P]) => pcs.otherConfigReaders(text(volumes), paths, FOLDER);
+
+  describe('the binds from outside that an edited file would replace', () => {
+    it('two services with the same source, one of them the bot: the bot has the bind', () => {
+      expect(outside({ app: [`/etc/a.yml:${P}`], worker: [`/etc/a.yml:${P}`] })).toEqual([[P, true]]);
+    });
+
+    it('another service has the path from the folder of the bot: none', () => {
+      expect(outside({ app: [], worker: [`${FOLDER}/app.yml:${P}`], side: [`/etc/a.yml:${P}`] })).toEqual([]);
+    });
+
+    it('the bot has a volume at the path: none', () => {
+      expect(outside({ app: [`conf:${P}`], worker: [`/etc/a.yml:${P}`] })).toEqual([]);
+    });
+
+    it('a source the manager may not look at is not called missing', () => {
+      const local = path.join(h.dir, 'bots', 'b1');
+      const volumes = { app: [`/srv/shared/app.yml:${P}`] };
+      expect(outside(volumes, local)).toEqual([]);
+      h.closedFile = path.join(h.dir, 'bots', 'shared', 'app.yml');
+      expect(outside(volumes, local)).toEqual([[P, true]]);
+    });
+  });
+
+  describe('the services that read another file at the path', () => {
+    it('the bot and another service each have a file of their own in the folder of the bot: the other one is named', () => {
+      expect(readers({ app: [`${FOLDER}/app.yml:${P}`], worker: [`${FOLDER}/worker.yml:${P}`] })).toEqual([`service worker still reads ${P} from ${FOLDER}/worker.yml`]);
+    });
+
+    it('two other services have different files there and the bot has none: the one that does not get the text is named', () => {
+      expect(readers({ app: [], worker: [`${FOLDER}/worker.yml:${P}`], side: [`${FOLDER}/side.yml:${P}`] })).toEqual([`service worker still reads ${P} from ${FOLDER}/worker.yml`]);
+    });
+
+    it('no config file: no line', () => {
+      expect(readers({ app: [`/etc/a.yml:${P}`] }, [])).toEqual([]);
+    });
+  });
+
+  describe('a build that mounts the file', () => {
+    const source = () => `${process.env.DATA_ROOT}/AppData/b1/.smdb-config${P}`;
+    const own = (read_only = true) => ({ type: 'bind', source: source(), target: P, read_only });
+    const bind = (volumes: Record<string, unknown>, over: { readOnly?: boolean; repoText?: boolean } = {}) => {
+      const lines: string[] = [];
+      const report = pcs.newDeliveryReport();
+      const built = JSON.parse(JSON.stringify(parse(pcs.addConfigFileBinds(text(volumes), 'b1', [{ path: P, ...over }], m => { lines.push(m); }, report))));
+      expect(report.failed).toEqual([]);
+      return { lines, volumes: Object.fromEntries(Object.entries<any>(built.services).map(([name, s]) => [name, s.volumes])) };
+    };
+
+    it('the bot has the path twice from outside: both entries take the file', () => {
+      expect(bind({ app: [`/etc/a.yml:${P}`, `/etc/b.yml:${P}:ro`] })).toEqual({
+        volumes: { app: [`${source()}:${P}`, `${source()}:${P}:ro`] },
+        lines: [`[PCS] Bound config ${P} on service app in place of /etc/a.yml, /etc/b.yml`],
+      });
+    });
+
+    it('a file with the text of the repository replaces the bind of the bot, and the one of another service stays', () => {
+      expect(bind({ app: [`/etc/a.yml:${P}`], worker: [`/etc/a.yml:${P}`] }, { repoText: true })).toEqual({
+        volumes: { app: [`${source()}:${P}`], worker: [`/etc/a.yml:${P}`] },
+        lines: [`[PCS] Bound config ${P} on service app in place of /etc/a.yml`],
+      });
+    });
+
+    it('a mount whose path only begins with the same text is no obstacle', () => {
+      expect(bind({ app: [`/etc/a.yml:${P}.bak`] }).volumes).toEqual({ app: [`/etc/a.yml:${P}.bak`, own()] });
+    });
+
+    it('a volume written without a list stays beside the file', () => {
+      expect(bind({ app: 'data:/data' }).volumes).toEqual({ app: ['data:/data', own()] });
+    });
+
+    it.each([[undefined, true], [true, true], [false, false]])('a new mount with read-only set to %s is read-only: %s', (readOnly, want) => {
+      expect(bind({ app: [] }, { readOnly }).volumes).toEqual({ app: [own(want)] });
+    });
+
+    it('a service that has the folder around the path is told every service that gets the file', () => {
+      expect(bind({ app: [], worker: [`/etc/a.yml:${P}`], side: ['/etc/shared:/app/config'] }).lines).toEqual([
+        `[PCS] Bound config ${P} on service worker in place of /etc/a.yml`,
+        `[PCS] Bound config ${P} on service app`,
+        `[PCS] Warning: service side does not get config ${P}: it has /etc/shared mounted at /app/config, and the file is mounted on service app, worker`,
+      ]);
+    });
+
+    it('a service that has both the folder and the file mounted gets no line on the folder', () => {
+      expect(bind({ app: ['/etc/shared:/app/config', `/etc/a.yml:${P}`] }).lines).toEqual([`[PCS] Bound config ${P} on service app in place of /etc/a.yml`]);
+    });
+  });
+
+  describe('a Start that writes the text again', () => {
+    const DELIVERED = `${FOLDER}/.smdb-config${P}:${P}`;
+    const local = () => path.join(h.dir, 'nm135-start');
+    const delivered = () => path.join(local(), '.smdb-config', P);
+    const put = (file: string, body: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, body); };
+    const start = (volumes: Record<string, unknown>, body: string) => {
+      const lines: string[] = [];
+      const report = pcs.redeliverDockerConfigFiles(text(volumes), local(), FOLDER, [{ path: P, body }], pcs.newDeliveryReport(), { [delivered()]: pcs.bodyHash('mine') }, m => { lines.push(m); });
+      return { lines, failed: report.failed };
+    };
+    beforeEach(() => fs.rmSync(local(), { recursive: true, force: true }));
+
+    it.each([
+      ['once', [DELIVERED]],
+      ['after a file of its own', [`${FOLDER}/app.yml:${P}`, DELIVERED]],
+    ])('two services share the delivered file, which the bot has %s, and it was changed: the log says once that it stays', (_how, app) => {
+      put(delivered(), 'written by the bot');
+      expect(start({ app, worker: [DELIVERED] }, 'mine')).toEqual({ failed: [], lines: [`[Docker] Kept existing ${delivered()} for config ${P}: it changed since the manager delivered it`] });
+      expect(fs.existsSync(path.join(local(), 'app.yml'))).toBe(false);
+    });
+
+    it('two files of one config path cannot be written: the path is reported once', () => {
+      put(delivered(), 'written by the bot');
+      put(path.join(local(), 'app.yml'), 'written by someone else');
+      const r = start({ app: [DELIVERED], worker: [`${FOLDER}/app.yml:${P}`] }, 'edited');
+      expect(r.failed).toEqual([P]);
+      expect(r.lines).toHaveLength(2);
+    });
   });
 });
 

@@ -9,6 +9,8 @@ export interface ButtonOptions {
   safe?: boolean;
   /** Why it cannot be used now; a press shows this text and does nothing else. */
   disabled?: string;
+  /** False: no stop for Tab and never in focus, so only its key and a click press it. */
+  tab?: boolean;
   onPress: () => void;
 }
 
@@ -71,8 +73,10 @@ export function button(ui: Ui, id: string, x: number, y: number, label: string, 
   const w = Math.min(wanted, room);
   if (w < wanted) ui.problem(`the button "${label}" does not fit its place`);
   const press = () => (o.disabled ? ui.notice(o.disabled, 'warn') : o.onPress());
-  const on = ui.control(id, {
-    x, y, w, h: 1, onClick: press, autofocus: Number(o.safe ?? false),
+  const place = { x, y, w, h: 1, onClick: press };
+  if (o.tab === false) ui.area(place);
+  const on = o.tab !== false && ui.control(id, {
+    ...place, autofocus: Number(o.safe ?? false),
     onKey: (k) => {
       if (k !== 'enter' && k !== ' ') return false;
       press();

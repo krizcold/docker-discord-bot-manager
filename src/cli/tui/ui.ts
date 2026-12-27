@@ -34,6 +34,10 @@ export interface Notice {
 
 /** Clicks are ignored for this long after a layer opened or closed, so a double click answers one screen. */
 export const CLICK_HOLD_MS = 350;
+/** A key held down repeats for the first time sooner than this: the longest start delay on Windows is 1 s. */
+export const KEY_START_MS = 1_100;
+/** It repeats again sooner than this: the slowest rate is about 2.5 a second. */
+export const KEY_REPEAT_MS = 450;
 
 const KEY_LABELS: Record<string, string | undefined> = {
   enter: 'Enter', esc: 'Esc', tab: 'Tab', 'shift-tab': 'Shift+Tab', pageup: 'PgUp', pagedown: 'PgDn', up: 'Up', down: 'Down',
@@ -83,6 +87,8 @@ export class Ui {
   frame = 0;
   /** The time from which a click acts. */
   clicksFrom = 0;
+  /** Whether the key in hand is the repeat of a key held down. Only another key ends the run: a mouse stops no keyboard. */
+  repeated = false;
 
   private surface: ScreenCanvas;
   private areas: Array<Area & { id?: string }> = [];
@@ -100,6 +106,7 @@ export class Ui {
   private live = new Set<string>();
   private shape = '';
   private wanted: string | null = null;
+  private lastKey: { id: string; at: number; repeat: boolean } | null = null;
   private message: (Notice & { keep: number; until?: number }) | null = null;
 
   constructor(private readonly show: (ui: Ui) => void, public columns: number, public rows: number, options: Partial<CanvasOptions> = {}) {
@@ -201,6 +208,7 @@ export class Ui {
   }
 
   handle(event: UiEvent, now: number): void {
+    this.followKey(event, now);
     if (event.type === 'click' && now < this.clicksFrom) return;
     if (event.type !== 'wheel' && this.message?.until !== undefined && now >= this.message.until) this.message = null;
     if (event.type === 'key') this.pressKey(event.name);
@@ -278,6 +286,14 @@ export class Ui {
     if (!count) return;
     const at = this.order.findIndex((c) => c.id === this.focused);
     this.focusOf.set(this.active, this.order[(at + step + count) % count].id);
+  }
+
+  private followKey(event: UiEvent, now: number): void {
+    if (event.type !== 'key') { this.repeated = false; return; }
+    const last = this.lastKey;
+    const id = keyId(event.name);
+    this.repeated = last !== null && last.id === id && now - last.at < (last.repeat ? KEY_REPEAT_MS : KEY_START_MS);
+    this.lastKey = { id, at: now, repeat: this.repeated };
   }
 
   private pressKey(name: string): void {

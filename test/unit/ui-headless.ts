@@ -28,6 +28,14 @@ export class Headless {
     return this;
   }
 
+  /** Holds a key down for so long: it repeats after `delay`, and then `every` so many milliseconds. */
+  hold(name: string, ms: number, { delay = 500, every = 30 } = {}): this {
+    const end = this.now + ms;
+    this.key(name);
+    for (let at = this.now + delay; at <= end; at += every) this.wait(at - this.now).key(name);
+    return this.wait(end - this.now);
+  }
+
   paste(text: string): this {
     return this.send({ type: 'paste', text });
   }

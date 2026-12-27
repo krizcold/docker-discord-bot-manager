@@ -242,6 +242,19 @@ describe.each([[120, 50], [80, 24]])('m10-5 ui at %i by %i', (columns, rows) => 
     });
   });
 
+  it('tells the repeat of a key held down from a new press, by the time since the same key', () => {
+    const seen = (...presses: Array<[number, string]>) => {
+      const told: boolean[] = [];
+      const h = open((ui) => ui.answer(() => told.push(ui.repeated) > 0));
+      for (const [at, name] of presses) h.wait(at - h.now).key(name);
+      return told;
+    };
+    expect(seen([0, 'y'], [1099, 'y'], [1548, 'Y'])).toEqual([false, true, true]);
+    expect(seen([0, 'y'], [1100, 'y'], [2199, 'y'])).toEqual([false, false, true]);
+    expect(seen([0, 'y'], [500, 'y'], [950, 'y'], [1500, 'y'])).toEqual([false, true, false, true]);
+    expect(seen([0, 'y'], [10, 'x'], [20, 'y'], [30, 'y'])).toEqual([false, false, false, true]);
+  });
+
   describe('the problems', () => {
     it('reports a key and an id that two controls have on one screen, and none on two layers', () => {
       const pair = (ui: Ui, over: boolean) => {

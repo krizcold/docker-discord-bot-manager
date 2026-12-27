@@ -613,6 +613,35 @@ export function rebuildLines(rebuild: ReplicaAnswer['rebuild']): DbLine[] {
   return [err(rebuild.text), ...(rebuild.kind === 'held' ? alertOutcomeLines(rebuild, 'held') : [])];
 }
 
+const ENV_KEYS = 'E Env on the bot screen; when the bot runs, press S Stop before that and S Start after it.';
+
+function requiredNames(names: string[]): string {
+  const list = names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  return `its required variable${names.length === 1 ? '' : 's'} ${list} ${names.length === 1 ? 'is' : 'are'} not set`;
+}
+
+const requiredUnread = (why: string) => `Can't confirm the variables of the bot on this machine: ${why}.`;
+
+export function requiredEnvLines(env: ReplicaAnswer['requiredEnv']): DbLine[] {
+  if (!env) return [];
+  return [
+    ...(env.missing.length > 0 ? [err(`After a take-over the bot can't serve here: ${requiredNames(env.missing)}. Enter ${env.missing.length === 1 ? 'it' : 'them'} with ${ENV_KEYS}`)] : []),
+    ...(env.unread ? [err(requiredUnread(env.unread))] : []),
+  ];
+}
+
+/** What the question of Take over says about the bot's required variables; no read is said as one that can't confirm them. */
+export function takeOverEnvCaution(r: Outcome<ReplicaAnswer> | null): string[] {
+  if (!r) return [requiredUnread('the manager has not answered yet')];
+  if (r.ok !== true) return [requiredUnread(r.ok === null ? `no answer from the manager (${r.text})` : `the manager refused the reading${r.text ? ` (${r.text})` : ''}`)];
+  const env = r.value.requiredEnv;
+  if (!env) return [];
+  return [
+    ...(env.missing.length > 0 ? [`The bot can't serve here yet: ${requiredNames(env.missing)}. You can take over now and enter ${env.missing.length === 1 ? 'it' : 'them'} later, with ${ENV_KEYS}`] : []),
+    ...(env.unread ? [requiredUnread(env.unread)] : []),
+  ];
+}
+
 export const REPLICA_CONSENT = 'This copy follows the main and never takes over by itself.';
 
 // The copy layout's lines; its actions are rows of A Actions.
@@ -630,6 +659,7 @@ export function replicaLines(r: Outcome<ReplicaAnswer> | null, when: When): DbLi
         : rep.lastError ? [err(`The copy needs attention: ${rep.lastError}`)]
           : !rep.live && rep.probeError ? [err(`Could not read the copy (${rep.probeError}); its state is unknown.`)] : []),
     ...rebuiltLines(res.rebuild, rep),
+    ...requiredEnvLines(res.requiredEnv),
   ];
   if (rep.provisioning) {
     const p = rep.provisioning;

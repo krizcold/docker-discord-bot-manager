@@ -11,7 +11,7 @@ import { fsWriteBody } from '../fsWriteBody';
 import { pipeContainerLogs } from '../logStream';
 import * as dockerClient from '../../docker/dockerClient';
 import * as envManager from '../../env/manager';
-import { buildBotEnvList, buildBotConfigList, repoConfigDefaults } from '../../env/envList';
+import { buildBotEnvList, buildBotConfigList, repoConfigDefaults, requiredEnvView, RequiredEnvView } from '../../env/envList';
 import * as configFileManager from '../../config/configFileManager';
 import { findManifest, sanitizeSeedRows } from '../../config/installManifests';
 import { parseConfig } from '../../config/configSerializer';
@@ -100,6 +100,24 @@ function reportField(botId: string): { report?: ReturnType<typeof botReport.curr
   if (!report) return {};
   const detail = 'detail' in report && report.detail ? { detail: containerManager.scrubbedRecordText(botId, report.detail) } : {};
   return { report: { ...report, ...detail } };
+}
+
+async function envListArgs(bot: InstanceConfig): Promise<Parameters<typeof buildBotEnvList>> {
+  const repoPath = (bot.sourceType !== 'docker-image' && bot.sourceId)
+    ? sourceManager.getSourceRepoPath(bot.sourceId)
+    : null;
+  const mode = await getDeploymentMode();
+  const gateway = { dropped: frontingGatewayDropped(mode, bot.webAuth), webAuth: bot.webAuth, publicUrl: !!bot.publicUrl };
+  return [repoPath, bot.id, bot.tokenVarName, bot.sourceUrl || undefined, gateway, devSitePlace(mode)];
+}
+
+/** The required variables a copy's bot has no value for; a reading that fails never fails the copy's status. */
+async function copyRequiredEnv(bot: InstanceConfig): Promise<RequiredEnvView> {
+  try {
+    return requiredEnvView(containerManager.readDeployedCompose(bot.id, bot.sanitizedName), ...await envListArgs(bot));
+  } catch (err) {
+    return { missing: [], unread: `the manager could not read the bot's variables (${err instanceof Error ? err.message : String(err)})` };
+  }
 }
 
 type HealthPush = { id: string } & ReturnType<typeof botHealth>;
@@ -1125,13 +1143,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const repoPath = (bot.sourceType !== 'docker-image' && bot.sourceId)
-        ? sourceManager.getSourceRepoPath(bot.sourceId)
-        : null;
-
-      const mode = await getDeploymentMode();
-      const gateway = { dropped: frontingGatewayDropped(mode, bot.webAuth), webAuth: bot.webAuth, publicUrl: !!bot.publicUrl };
-      const vars = buildBotEnvList(repoPath, req.params.id, bot.tokenVarName, bot.sourceUrl || undefined, gateway, devSitePlace(mode));
+      const vars = buildBotEnvList(...await envListArgs(bot));
       const validation = envManager.hasRequiredEnvVars(req.params.id, bot.tokenVarName);
       const storePath = path.join(getEnvPath(req.params.id), 'storage.json');
 
@@ -2099,6 +2111,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         copyBackup: fleetBackup.fleetBackupStatus(bot).copy,
         join: fleetCopyWatch.joinView(bot),
         rebuild: fleetCopyWatch.rebuildView(bot),
+        ...(bot.fleetDbReplica && !bot.fleetDb ? { requiredEnv: await copyRequiredEnv(bot) } : {}),
       });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });

@@ -20,7 +20,7 @@ import {
 } from './manager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { DevSitePlace, NO_WEB_PAGES } from '../instance/devSite';
-import { declaredBindReadOnly, frontingGateway, frontingGatewayBindTargets } from '../templates/pcsProcessing';
+import { declaredBindReadOnly, frontingGateway, frontingGatewayBindTargets, getAppServiceName } from '../templates/pcsProcessing';
 import { hasExistingCompose } from '../templates/compose';
 import { parseDocument } from 'yaml';
 
@@ -319,6 +319,11 @@ export function buildBotEnvList(
   gateway?: GatewayDeploy,
   devSite?: DevSitePlace
 ): EditorEnvVar[] {
+  const detected = repoPath && fs.existsSync(repoPath) ? buildWizardEnvList(repoPath, { sourceUrl, gateway, devSite }).vars : [];
+  return botRows(detected, botId, tokenVarName);
+}
+
+function botRows(detected: WizardEnvVar[], botId: string, tokenVarName?: string): EditorEnvVar[] {
   const { vars: stored, undecryptable, encrypted } = getEnvVarsWithStatus(botId);
   for (const key of undecryptable) stored[key] = '';
   const unreadable = (key: string) => (undecryptable.includes(key) ? { undecryptable: true } : {});
@@ -327,7 +332,6 @@ export function buildBotEnvList(
 
   // WEBUI_USER/WEBUI_PASSWORD are surfaced via buildWizardEnvList (below) so they
   // appear in both the wizard and the editor without duplication.
-  const detected = repoPath && fs.existsSync(repoPath) ? buildWizardEnvList(repoPath, { sourceUrl, gateway, devSite }).vars : [];
   for (const d of detected) {
     if (d.autoWired) continue;   // deploy-injected, not user-editable
     seen.add(d.key);
@@ -385,6 +389,101 @@ export function buildBotEnvList(
   }
 
   return result;
+}
+
+/** The required variables of a bot that have no value, by name; unread says why some or all could not be checked. */
+export interface RequiredEnvView {
+  missing: string[];
+  unread?: string;
+}
+
+/** What a compose sets: the app service's environment, and the keys that only its other services have. */
+interface ComposeEnv {
+  app: Map<string, string>;
+  others: Map<string, string>;
+}
+
+function composeEnv(text: string): ComposeEnv {
+  const doc = parseDocument(text);
+  if (doc.errors.length > 0) throw new Error('the compose does not parse');
+  const compose = (doc.toJSON() ?? {}) as Record<string, any>;
+  const appName = getAppServiceName(compose);
+  const out: ComposeEnv = { app: new Map(), others: new Map() };
+  for (const [name, service] of Object.entries((compose.services ?? {}) as Record<string, any>)) {
+    const env = service?.environment ?? {};
+    const pairs = Array.isArray(env) ? env.map(e => String(e).split(/=(.*)/s)) : Object.entries(env);
+    for (const [key, value] of pairs) (name === appName ? out.app : out.others).set(key, String(value ?? ''));
+  }
+  for (const key of out.app.keys()) out.others.delete(key);
+  return out;
+}
+
+/** The value a compose entry gives the key; null for a $ reference. One to the key itself is blank: it is asked only for a key that is not stored. */
+function settledValue(key: string, raw: string): string | null {
+  const text = raw.trim();
+  if ([`$${key}`, `\${${key}}`, `\${${key}:-}`, `\${${key}-}`].includes(text)) return '';
+  return text.replaceAll('$$', '').includes('$') ? null : text;
+}
+
+interface RepoRows {
+  stamp: string;
+  detected: WizardEnvVar[];
+  compose: ComposeEnv;
+}
+const repoRows = new Map<string, RepoRows>();
+const STAMPED = ['.git/index', '.env.example', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
+
+// The Database screen asks every few seconds, and a detection scans the source and logs a line: it runs again only when the source changed.
+function readRepoRows(repoPath: string, options: { sourceUrl?: string; gateway?: GatewayDeploy; devSite?: DevSitePlace }): RepoRows {
+  const key = JSON.stringify([repoPath, options]);
+  const stamp = STAMPED.map(name => {
+    const stat = fs.statSync(path.join(repoPath, name), { throwIfNoEntry: false });
+    return stat ? `${stat.mtimeMs}:${stat.size}` : '';
+  }).join('|');
+  const held = repoRows.get(key);
+  if (held?.stamp === stamp) return held;
+  // The list builder reads an unreadable .env.example as an empty one.
+  const example = path.join(repoPath, '.env.example');
+  if (fs.existsSync(example)) fs.readFileSync(example);
+  const composePath = hasExistingCompose(repoPath);
+  const read = { stamp, compose: composeEnv(composePath ? fs.readFileSync(composePath, 'utf-8') : ''), detected: buildWizardEnvList(repoPath, options).vars };
+  repoRows.set(key, read);
+  return read;
+}
+
+/** Which required rows of the Env screen have no value at the next start, which runs on the deployed compose when there is one. */
+export function requiredEnvView(deployed: string | null, ...args: Parameters<typeof buildBotEnvList>): RequiredEnvView {
+  const [repoPath, botId, tokenVarName, sourceUrl, gateway, devSite] = args;
+  const { vars: stored, undecryptable, corrupt } = getEnvVarsWithStatus(botId);
+  const lost = undecryptable.length > 0 ? [`the stored value of ${undecryptable.join(' and ')} no longer decrypts, and the bot does not start until it is entered again with E Env or the encryption key is restored`] : [];
+  const cant = (why: string): RequiredEnvView => ({ missing: [], unread: [...lost, why].join('; ') });
+  if (corrupt) return cant("the bot's env store could not be read");
+  if (!repoPath || !fs.existsSync(repoPath)) return cant("the bot's source is not on this machine");
+  // git writes the index last, so a clone in progress or cut short has none.
+  if (!fs.existsSync(path.join(repoPath, '.git', 'index'))) return cant("the bot's source is not complete on this machine");
+  let repo: RepoRows;
+  try {
+    repo = readRepoRows(repoPath, { sourceUrl, gateway, devSite });
+  } catch {
+    return cant("the files of the bot's source could not be read");
+  }
+  let env = repo.compose.app;
+  try {
+    if (deployed !== null) env = composeEnv(deployed).app;
+  } catch {
+    return cant("the bot's deployed compose file could not be read");
+  }
+  const rows = botRows(repo.detected, botId, tokenVarName);
+  const valueOf = (key: string) => stored[key]?.trim() ?? settledValue(key, env.get(key) ?? repo.compose.others.get(key) ?? '');
+  const holds = (when: { key: string; equals: string | string[] }) => [when.equals].flat().includes((stored[when.key] ?? rows.find(r => r.key === when.key)?.value ?? '').trim());
+  const required = rows.filter(r => !r.inactive && (!r.showWhen || holds(r.showWhen)) && (r.requiredWhen ? holds(r.requiredWhen) : r.required));
+  const readable = required.filter(r => !r.undecryptable).map(r => r.key);
+  const open = readable.filter(key => valueOf(key) === null);
+  const unread = [
+    ...lost,
+    ...(open.length > 0 ? [`the compose file sets ${open.join(' and ')} with a $ reference, which the manager does not work out`] : []),
+  ];
+  return { missing: readable.filter(key => valueOf(key) === ''), ...(unread.length > 0 ? { unread: unread.join('; ') } : {}) };
 }
 
 export interface EditorConfigFile {

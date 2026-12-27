@@ -114,7 +114,7 @@ describe('NM3 L5 j: fleet-join', () => {
 
 describe('NM3 L5 j: fleet-replica GET and POST', () => {
   it('GET answers success true with the views', async () => {
-    expect((await call('get', '/:id/fleet-replica')).body).toEqual({ success: true, replica: { phase: 'idle' }, copyBackup: { c: 1 }, join: { j: 1 }, rebuild: { r: 1 } });
+    expect((await call('get', '/:id/fleet-replica')).body).toEqual({ success: true, replica: { phase: 'idle' }, copyBackup: { c: 1 }, join: { j: 1 }, rebuild: { r: 1 }, requiredEnv: { missing: [], unread: "the bot's source is not on this machine" } });
   });
 
   it('a blank joinCode does not join', async () => {

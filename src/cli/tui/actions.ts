@@ -555,9 +555,10 @@ export const handOverQuestion = (machine: string) => [
 ];
 
 // takeOverFleet and the start checkbox.
-export const takeOverQuestion = (start: boolean) => [
+export const takeOverQuestion = (start: boolean, caution: string[] = []) => [
   'Make this copy the main database?',
   'The manager checks the old main first; if it handed over to this copy, nothing is lost.',
+  ...caution,
   `[${start ? 'x' : ' '}] Start the bot here when done (Space changes it)`,
 ];
 

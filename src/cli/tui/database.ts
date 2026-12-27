@@ -20,7 +20,7 @@ import { FieldKey } from './field';
 import {
   backUpNowOutcome, connectionLineText, copyInText, DbLayout, DbLine, dbImageLines, dbImageOutcome, DECOMMISSION_LINES, decommissionOutcome, DISMISS_LINES, dismissOutcome, emptyBackupsText,
   restoreConfirmLines, restoreOutcome, restoreSharersText, RESTORE_TIP, scheduleOutcome, fleetBackupErrorLines, formatBackupSize, hostDataRoot, hostPathLines, layoutOf,
-  memoryLineText, moveOutText, placeText, replicaLines, replicationLines, seedBannerLines, stateLineText, switchLines, timeIn, When,
+  memoryLineText, moveOutText, placeText, replicaLines, replicationLines, seedBannerLines, stateLineText, switchLines, takeOverEnvCaution, timeIn, When,
   keptAgainQuestion, keptDataLines, keptDeleteQuestion, keptDoing, keptKeepQuestion, keptOpName, keptOutcome, keptPutBackQuestion, keptStartQuestion,
 } from './dbtext';
 import { clock } from './format';
@@ -862,7 +862,7 @@ export class DatabaseScreen {
     }
     if (row.kind === 'takeover') {
       let start = true;
-      this.ask(() => takeOverQuestion(start), 'Y Take over', () => this.lane('take-over', 'POST', 'fleet-takeover', { start }, false, 'Taking over.'),
+      this.ask(() => takeOverQuestion(start, takeOverEnvCaution((this.got.replica as never) ?? null)), 'Y Take over', () => this.lane('take-over', 'POST', 'fleet-takeover', { start }, false, 'Taking over.'),
         'Cancelled: nothing was sent.', { label: 'Space Start on/off', press: () => { start = !start; } });
       return;
     }

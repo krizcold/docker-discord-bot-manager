@@ -1589,6 +1589,8 @@ export interface ReplicaAnswer {
   copyBackup?: BackupFamilyStatus | null;
   join?: { host?: string; port?: number; machine?: string; codeUnreadable?: boolean; addressesError?: string | null; listSource?: string; owed?: string } | null;
   rebuild?: { kind?: string | null; text?: string | null; alerts?: Record<string, { outcome?: string | null }>; rebuilt?: string | null } | null;
+  /** On a copy: the bot's required variables without a value, and why some could not be checked. */
+  requiredEnv?: { missing: string[]; unread?: string };
 }
 
 /** GET /api/bots/:id/fleet-replica. */

@@ -19,7 +19,7 @@ import { StateExit, StateOptions, StateScreen } from './statescreen';
 import { EditRequest } from './editbody';
 import { EditorExit, EditorOptions, EnvEditor } from './envedit';
 import { FilesExit, FilesOptions, FilesScreen } from './files';
-import { InstallWizard, MIN_COLUMNS, noticeLines, noticeUnderBody, smallWindowLines, WizardExit, WizardOptions, wrap } from './install';
+import { fitLines, InstallWizard, MIN_COLUMNS, noticeLines, noticeOnLine, noticeUnderBody, smallWindowLines, WizardExit, WizardOptions, wrap } from './install';
 import { ManagerExit, ManagerScreen } from './manager';
 import { Session } from './session';
 import { BotSettingsScreen, SettingsExit, SettingsOptions, startSettingsText } from './botsettings';
@@ -76,6 +76,8 @@ export interface View {
   cursor?: { line: number; col: number };
   keys: string;
   notice?: string;
+  /** The notice is already cut to the notice line. */
+  placed?: boolean;
   /** Tells an open question that this view was not drawn. */
   unseen?: () => void;
 }
@@ -90,6 +92,11 @@ export function bodyRows(rows: number): number {
   return rows - 5;
 }
 
+/** A view whose body fits the window; one cut to fit ends with the count of the lines left out, and a marked line stays in sight. */
+export function fitBody(view: View, columns: number, rows: number): View {
+  return fitLines(view, bodyRows(rows) - (keyLines(view.keys, columns - 5).length - 1));
+}
+
 export function frameLines(machine: string, view: View, columns: number, rows: number): string[] {
   // One column short of the edge: some terminals wrap a line that fills the last column.
   const width = columns - 1;
@@ -98,7 +105,7 @@ export function frameLines(machine: string, view: View, columns: number, rows: n
   const top = fit(titleText + '-'.repeat(Math.max(width - titleText.length - 1, 0)), width - 1) + '+';
   const keys = keyLines(view.keys, inner);
   const room = bodyRows(rows) - (keys.length - 1);
-  const body = view.body.slice(0, room);
+  const body = fitBody(view, columns, rows).body.slice(0, room);
   while (body.length < room) body.push('');
   body.push(view.notice ?? '');
   body.push(...keys);
@@ -1125,7 +1132,8 @@ export function createApp(ink: InkApi) {
         if (session.list.readAt === null) return { body: ['Reading the bot list.'], keys: listKeys(false), notice };
         const orphans = orphanLines(session.orphans, hostDataRoot(databaseOptions?.env ?? process.env)).flatMap((l) => wrap(l, innerWidth(size.columns)));
         // A notice longer than the notice line (a delete's outcome) goes under the rows, above the removed instances' dumps.
-        const longNotice = room < 5 ? [] : longNoticeLines(notice, innerWidth(size.columns), room - 4);
+        // In a body of 5 lines the frame's count of the dumps would take the notice's last line, so noticeUnderBody places it.
+        const longNotice = room < (orphans.length ? 6 : 5) ? [] : longNoticeLines(notice, innerWidth(size.columns), room - 4);
         if (longNotice.length) {
           orphans.unshift(...longNotice, ...(orphans.length ? [''] : []));
           notice = undefined;
@@ -1168,30 +1176,29 @@ export function createApp(ink: InkApi) {
         if (readFailed) body.push('', readFailed, `The values above were read at ${clock(session.list.readAt ?? t)}.`);
         const says = (free: number) => cutLines('Bot says', (max) => reportText(bot, max), (bot.report?.detail ?? '').length, inner, free);
         const updatedIn = (free: number) => cutLines('Last update', (max) => lastUpdateText(bot, max), (bot.lastUpdate?.text ?? '').length + 30, inner, free);
-        // A route's text can be longer than the notice line; it goes under the values, before the badge lines, in the lines the values leave.
-        const least = head.length + body.length + says(0).length + updatedIn(0).length;
-        const longNotice = room < 5 ? [] : longNoticeLines(notice, innerWidth(size.columns), room - least - 1);
-        const values = body.length;
-        if (longNotice.length) body.push('', ...longNotice);
         const when = timeIn(databaseOptions?.timeZone);
         const badges = [...botNoteBadges(bot, when), ...databaseBadges(bot, when)];
-        if (badges.length) body.push('');
+        const badgeLines: string[] = badges.length ? [''] : [];
         for (const b of badges) {
-          body.push(`${b.danger ? '! ' : ''}${b.text}`);
-          for (const part of b.title.split('\n')) if (part) body.push(...wrap(part, innerWidth(size.columns), '  '));
+          badgeLines.push(`${b.danger ? '! ' : ''}${b.text}`);
+          for (const part of b.title.split('\n')) if (part) badgeLines.push(...wrap(part, innerWidth(size.columns), '  '));
         }
-        const free = room - head.length - body.length;
+        const free = room - head.length - body.length - badgeLines.length;
         const updated = updatedIn(free - says(0).length);
-        body.splice(lastUpdateAt, 0, ...updated);
         const said = says(free - updated.length);
+        body.splice(lastUpdateAt, 0, ...updated);
         body.unshift(...head, ...said);
-        if (longNotice.length) {
-          const noticeAt = head.length + said.length + updated.length + values;
-          const over = Math.min(Math.max(noticeAt + 1 + longNotice.length - room, 0), noticeAt);
-          body.splice(noticeAt - over, over);
-        }
+        // A route's text can be longer than the notice line; it goes under the values, before the badge lines, in the lines the values leave.
+        const whole = longNoticeLines(notice, inner, Infinity);
+        const left = room - body.length - 1;
+        // Badge lines that do not fit leave one line to the frame's count of them, which would else take the notice's last line.
+        const most = badgeLines.length && whole.length + badgeLines.length > left ? left - 1 : left;
+        const longNotice = most < 2 ? [] : longNoticeLines(notice, inner, most);
+        if (longNotice.length) body.push('', ...longNotice);
+        body.push(...badgeLines);
         const keys = botKeys(bot, session.busy(bot.id), !!run, canHandOff, session.deleting.has(bot.id));
         if (longNotice.length) return { body, keys };
+        if (notice && whole.length) return { body, keys, notice: noticeOnLine(notice, inner), placed: true };
         return { body, keys, notice };
       }
       if (state.screen === 'shell') {
@@ -1293,7 +1300,8 @@ export function createApp(ink: InkApi) {
       view?.unseen?.();
       return null;
     };
-    const view = drawView();
+    const drawn = drawView();
+    const view = drawn && fitBody(drawn, size.columns, size.rows);
     screenHidden.current = !view;
     const lines = view ? frameLines(machine, view, size.columns, size.rows) : smallWindowLines(size.columns, size.rows);
     const marked = view?.highlight === undefined ? -1 : view.highlight + 1;

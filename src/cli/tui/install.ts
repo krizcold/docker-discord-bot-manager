@@ -141,6 +141,17 @@ export function noticeLines(notice: string, width: number, most: number): string
   return [...lines.slice(0, kept), `${lines.length - kept} lines hidden`];
 }
 
+// The longest count noticeOnLine puts after the text: ' (1200 lines hidden)'.
+const COUNT_ROOM = 20;
+
+/** The start of a notice of several lines and the count of its other lines, on one line; the count alone where both do not fit. */
+export function noticeOnLine(notice: string, width: number): string {
+  const lines = wrap(notice.trim(), width - COUNT_ROOM);
+  const hidden = lines.length - 1;
+  const text = `${lines[0]} (${hidden} line${hidden === 1 ? '' : 's'} hidden)`;
+  return text.length <= width ? text : noticeLines(notice, width, 1)[0];
+}
+
 interface NoticePlace {
   space: number;
   tail: string[];
@@ -167,7 +178,7 @@ function placeNotice(notice: string | null | undefined, width: number, room: num
 /** A view cut to `space` lines; a marked line past them stays in sight, as the last line under the title. */
 function shortened<V extends NoticeView>(v: V, space: number): V {
   const mark = v.cursor?.line ?? v.highlight ?? 0;
-  const top = space >= 3 ? 1 : 0;
+  const top = space >= 2 ? 1 : 0;
   const skip = mark >= space && mark < v.body.length ? mark + 1 - space : 0;
   const moved = (line: number): number | undefined => {
     if (skip === 0 || line < top) return line < space ? line : undefined;
@@ -182,13 +193,22 @@ function shortened<V extends NoticeView>(v: V, space: number): V {
   };
 }
 
+/** A view whose body fits `space` lines; one cut to fit ends with the count of the lines left out, and a marked line stays in sight. One line alone is the marked line, with no count. */
+export function fitLines<V extends NoticeView>(v: V, space: number): V {
+  if (v.body.length <= space) return shortened(v, space);
+  const mark = v.cursor?.line ?? v.highlight ?? v.body.length;
+  if (space === 1 && mark < v.body.length) return shortened(v, space);
+  const cut = shortened(v, Math.max(space - 1, 0));
+  return { ...cut, body: [...cut.body, `${v.body.length - cut.body.length} more lines do not fit: make the window taller.`] };
+}
+
 /** A screen with its notice; one that the notice line cannot hold takes the last body lines. */
 export function noticeAtBottom<V extends NoticeView>(notice: string | null | undefined, width: number, room: number, draw: (room: number, notice?: string) => V): V {
   const at = placeNotice(notice, width, room);
   if (!at) return draw(room, notice?.trim());
-  const v = shortened(draw(Math.max(at.space, 1)), at.space);
-  while (v.body.length < at.space) v.body.push('');
-  v.body.push(...at.tail);
+  const drawn = fitLines(draw(Math.max(at.space, 1)), at.space);
+  const pad = Array<string>(at.space - drawn.body.length).fill('');
+  const v = { ...drawn, body: [...drawn.body, ...pad, ...at.tail] };
   return at.last === undefined ? v : { ...v, notice: at.last, placed: true };
 }
 
@@ -201,7 +221,7 @@ export function noticeUnderBody<V extends NoticeView>(width: number, room: numbe
   const drawn = v.body.length <= at.space ? v : draw(Math.max(at.space, 1));
   // The notice line cannot take a second text once it holds the count of the first.
   if (drawn.placed) return v;
-  const above = shortened(drawn, at.space);
+  const above = fitLines(drawn, at.space);
   const pad = at.last === undefined ? 0 : at.space - above.body.length;
   return { ...above, body: [...above.body, ...Array<string>(pad).fill(''), ...at.tail], notice: at.last };
 }
@@ -1078,11 +1098,12 @@ export class InstallWizard {
         : `${s.branch ?? ''}${s.isCloned ? '' : s.cloneError ? `, clone failed: ${s.cloneError}` : ', not cloned'}`;
       return `${i === this.pick ? '>' : ' '} ${sourceName(s).padEnd(28)} ${what}`.slice(0, inner);
     });
-    const space = room - 3;
+    const below = this.busy ? ['', this.busy] : [];
+    const space = Math.max(room - 2 - below.length, 1);
     const first = Math.max(0, Math.min(this.pick - space + 1, rows.length - space));
     const shown = rows.slice(first, first + space);
     return {
-      body: ['Sources', '', ...shown, ...(this.busy ? ['', this.busy] : [])],
+      body: ['Sources', '', ...shown, ...below],
       highlight: this.pick - first + 2,
       keys: this.busy ? 'Esc Back  Q Quit' : keys,
       notice,

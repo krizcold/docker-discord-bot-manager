@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { pollUntil } from './wait';
 import { createElement } from 'react';
+// The copy ink colours with; the test folder has one of its own.
+import chalk from '../../node_modules/chalk/source/index.js';
 import * as ink from 'ink';
 import { render } from 'ink-testing-library';
-import { createApp, frameLines, FrameState, scrollWindow } from '../../src/cli/tui/app';
+import { createApp, fitBody, frameLines, FrameState, scrollWindow, View } from '../../src/cli/tui/app';
 import { handOffCommand, screenModes } from '../../src/cli/tui/run';
 import { Session } from '../../src/cli/tui/session';
 import { bot, FakeScript, fakeClient, listBody, nextOpId, ok, refused, script } from './m1-fake';
@@ -444,6 +446,80 @@ describe('m1 frame layout and setup', () => {
     const lines = frameLines('box1', { body: ['a'], keys: 'Q Quit' }, 100, 30);
     expect(lines).toHaveLength(29);
     for (const l of lines) expect(l).toHaveLength(99);
+  });
+
+  // 60 by 15 leaves ten body lines under a key bar of one line.
+  const drawn = (count: number, over: Partial<View> = {}) =>
+    frameLines('box1', { body: Array.from({ length: count }, (_, i) => `line ${i + 1}`), keys: 'Q Quit', ...over }, 60, 15).slice(1, 11).map((l) => l.slice(2, -2).trimEnd());
+  const numbered = (count: number) => Array.from({ length: count }, (_, i) => `line ${i + 1}`);
+
+  it('NM194: a body longer than the window ends with the count of the lines that are not shown', () => {
+    expect(drawn(13)).toEqual([...numbered(9), '4 more lines do not fit: make the window taller.']);
+    expect(drawn(11)).toEqual([...numbered(9), '2 more lines do not fit: make the window taller.']);
+    // One body line, taken by the count of itself and the other one; with a body of one line nothing is cut.
+    expect(frameLines('box1', { body: ['a', 'b'], keys: 'Q Quit' }, 60, 6)[1]).toContain('2 more lines do not fit');
+    expect(frameLines('box1', { body: ['a'], keys: 'Q Quit' }, 60, 6)[1]).toMatch(/^\| a +\|$/);
+  });
+
+  it('NM194: a body that fits exactly has no such line', () => {
+    expect(drawn(10)).toEqual(numbered(10));
+  });
+
+  it('NM194: a marked row or a typed field at or past the cut stays in sight, and the count is still the true one', () => {
+    for (let line = 0; line < 13; line++) {
+      for (const over of [{ highlight: line }, { cursor: { line, col: 2 } }]) {
+        const v = fitBody({ body: numbered(13), keys: 'Q Quit', ...over }, 60, 15);
+        expect(v.body).toHaveLength(10);
+        expect(v.body[0]).toBe('line 1');
+        expect(v.body[v.highlight ?? v.cursor!.line]).toBe(`line ${line + 1}`);
+        expect(v.body.at(-1)).toBe('4 more lines do not fit: make the window taller.');
+      }
+    }
+  });
+
+  it('NM194: with one body line the marked row or the typed field is that line, with no count', () => {
+    for (let line = 0; line < 13; line++) {
+      const row = `line ${line + 1}`;
+      expect(fitBody({ body: numbered(13), keys: 'Q Quit', highlight: line }, 60, 6)).toMatchObject({ body: [row], highlight: 0 });
+      expect(fitBody({ body: numbered(13), keys: 'Q Quit', cursor: { line, col: 2 } }, 60, 6)).toMatchObject({ body: [row], cursor: { line: 0, col: 2 } });
+    }
+  });
+
+  it('NM194: the picked container is on the screen, title above it, when the containers do not fit', async () => {
+    const names = Array.from({ length: 25 }, (_, i) => `mybot-c${i + 1}`);
+    const sc = withRoute(twoBots(), 'GET', '/api/bots/b1/containers',
+      () => ok({ success: true, containers: names.map((name) => ({ name, state: 'running', status: 'Up' })), appName: 'mybot' }));
+    const v = await start(sc);
+    await v.press('\r', 'l');
+    await v.until('mybot-c1 ');
+    expect(v.frame()).toContain('9 more lines do not fit: make the window taller.');
+    for (let i = 0; i < 24; i++) await v.press(DOWN);
+    expect(selectedRow(v.frame())).toBe('mybot-c25');
+    expect(v.frame()).toContain('Containers of mybot');
+    const level = chalk.level;
+    chalk.level = 1;
+    try {
+      await v.press(UP);
+      const inverse = v.frame().split('\n').filter((l) => l.includes('\u001B[7m'));
+      expect(inverse).toHaveLength(1);
+      expect(inverse[0]).toContain('> mybot-c24 ');
+    } finally {
+      chalk.level = level;
+      v.unmount();
+    }
+  });
+
+  it('NM194: a list of more bots than rows scrolls to the picked one, with no line about a cut', async () => {
+    const many = Array.from({ length: 40 }, (_, i) => bot({ id: `b${i + 1}`, displayName: `bot${i + 1}` }));
+    const v = await start(withRoute(twoBots(), 'GET', '/api/bots', () => ok(listBody(many))));
+    for (let i = 0; i < 39; i++) {
+      expect(selectedRow(v.frame())).toBe(`bot${i + 1}`);
+      expect(v.frame()).not.toContain('not fit');
+      await v.press(DOWN);
+    }
+    expect(selectedRow(v.frame())).toBe('bot40');
+    expect(v.frame()).not.toContain('not fit');
+    v.unmount();
   });
 
   it('scrolls back from the end and follows at 0', () => {

@@ -152,7 +152,7 @@ describe('NM86: the Last update field', () => {
     const base = { status: 'starting', lane: { op: 'update', ended: true, wasRunning: true, startedAt: ENDED }, statusCheckedAt: new Date(AT).toISOString() };
     const plain = await open(base);
     const { frame, flat } = await open({ ...base, ...update('not-online', 'word '.repeat(200).trim()), report: { state: 'held', detail: 'crash '.repeat(80).trim(), at: AT } });
-    for (const text of ['Bot says held off: crash', 'Fix the cause, then press R Restart. State', 'Last update 2026-12-22 10:05 UTC: word', 'word... Version', 'Web page', 'last checked', 'Update unfinished', 'ended before the manager could confirm that the bot runs']) expect(flat).toContain(text);
+    for (const text of ['Bot says held off: crash', 'Fix the cause, then press R Restart. State', 'Last update 2026-12-22 10:05 UTC: word', 'word... Version', 'Web page', 'last checked', 'Update unfinished', 'ended before the manager 2 more lines do not fit: make the window taller.']) expect(flat).toContain(text);
     expect(frame.split('\n').length).toBe(plain.frame.split('\n').length);
   });
 

@@ -2,10 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { frameLines } from '../../src/cli/tui/app';
 import { codeScreen } from '../../src/cli/tui/codes';
 import { Dialog } from '../../src/cli/tui/dialog';
-import { noticeAtBottom, noticeLines, noticeUnderBody, smallWindowLines, wrap } from '../../src/cli/tui/install';
+import { noticeAtBottom, noticeLines, noticeOnLine, noticeUnderBody, smallWindowLines, wrap } from '../../src/cli/tui/install';
 import { botList, ok, sourceList, gitSource } from './m2-fake';
 import { JOIN_CODE, joinCodeBody } from './m5-fake';
-import { B, calls, closeAll, DOWN, ENTER, flat, inside, mainLaneBot, mainRoutes, readWhole, start, tick, V } from './m5-lanekit';
+import { B, calls, closeAll, DOWN, ENTER, flat, held, inside, mainLaneBot, mainRoutes, readWhole, start, tick, V } from './m5-lanekit';
 
 const UP = '\x1b[A';
 
@@ -130,6 +130,25 @@ describe('NM160 a text in lines', () => {
         for (const v of [noticeAtBottom(LONG, 40, room, typed), noticeUnderBody(40, room, (space) => typed(space, LONG))]) {
           expect(v.body[v.cursor!.line], `room ${room}, line ${line}`).toBe(`row ${line}`);
           expect(v.cursor!.col).toBe(4);
+        }
+      }
+    }
+  });
+
+  it('NM194: a screen that a notice cuts ends with the count of its own lines left out; one that fits or scrolls has none', () => {
+    const body = Array.from({ length: 12 }, (_, i) => `row ${i}`);
+    for (const notice of ['one\ntwo', LONG]) {
+      for (let room = 1; room <= 60; room++) {
+        const whole = (_room: number, text?: string) => ({ body, notice: text });
+        const scrolls = (space: number, text?: string) => ({ body: body.slice(0, space), notice: text });
+        for (const v of [noticeAtBottom(notice, 40, room, whole), noticeUnderBody(40, room, (space) => whole(space, notice))]) {
+          const shown = v.body.filter((l) => l.startsWith('row ')).length;
+          const counts = v.body.filter((l) => l.includes('not fit'));
+          expect(counts, `room ${room}`).toEqual(shown === 12 ? [] : [`${12 - shown} more lines do not fit: make the window taller.`]);
+          if (counts.length) expect(v.body.indexOf(counts[0])).toBe(shown);
+        }
+        for (const v of [noticeAtBottom(notice, 40, room, scrolls), noticeUnderBody(40, room, (space) => scrolls(space, notice))]) {
+          expect(v.body.join(' '), `room ${room}`).not.toContain('not fit');
         }
       }
     }
@@ -429,6 +448,202 @@ describe('NM160 the notice of each screen', () => {
     await v.untilFn(() => calls(f, 'POST', `${B}/restart`).length === 1);
   });
 
+  const SITE = 'https://mybot.dev.dbot.example.com';
+  const BACK = `${SITE}/auth/discord/callback`;
+  const sited = (over: Record<string, unknown> = {}) => mainLaneBot({}, {
+    status: 'running', hasBeenStarted: true, devSite: { place: 'served', url: SITE, next: SITE, returnAddress: BACK, missing: [] }, ...over,
+  });
+  const NOTHING_CUT = /not fit/;
+
+  for (const [what, over] of [['no notes', {}], ['a note', { pendingApply: true }]] as const) {
+    it(`NM194: the bot screen with a dev site and ${what}: a long notice takes no value line away at any height`, async () => {
+      const v = await start(routes(sited(over)), { columns: 100, rows: 50 });
+      await v.press(ENTER);
+      await v.untilFn(() => inside(v.frame()).includes(BACK));
+      const under: number[] = [];
+      const onLine: number[] = [];
+      for (let rows = 50; rows >= 12; rows--) {
+        await v.resize(100, rows);
+        v.session.notice = null;
+        v.session.changed();
+        await tick();
+        const before = inside(v.frame());
+        const last = before.findIndex((l) => NOTHING_CUT.test(l) || l === '');
+        const values = before.slice(0, last);
+        v.session.notice = LONG;
+        v.session.changed();
+        await tick();
+        const lines = inside(v.frame());
+        expect(lines.slice(0, values.length), `${rows} rows\n${v.frame()}`).toEqual(values);
+        const at = lines.indexOf('notice row 1.');
+        if (at >= 0) {
+          under.push(rows);
+          expect(lines.indexOf(BACK)).toBeGreaterThan(0);
+          expect(lines.indexOf(BACK)).toBeLessThan(at);
+          expect(lines.some((l) => l.startsWith('Dev site     '))).toBe(true);
+          const end = lines.findIndex((l) => MORE.test(l));
+          if (end >= 0) expect(end - at + Number(MORE.exec(lines[end])![1]), `${rows} rows`).toBe(40);
+          else expect(lines).toContain('notice row 40.');
+        } else {
+          onLine.push(rows);
+          expect(lines, `${rows} rows`).toContain('notice row 1. (39 lines hidden)');
+        }
+      }
+      expect(under.length).toBeGreaterThan(5);
+      expect(onLine.length).toBeGreaterThan(5);
+      expect(Math.min(...under)).toBeGreaterThan(Math.max(...onLine));
+      // The tallest window with no lines for the notice under the values still holds every value.
+      await v.resize(100, Math.max(...onLine));
+      const lines = inside(v.frame());
+      expect(lines).toContain(BACK);
+      expect(lines.some((l) => l.startsWith('Dev site     '))).toBe(true);
+      expect(lines).toContain('notice row 1. (39 lines hidden)');
+    });
+  }
+
+  for (const [what, over] of [['no notes', {}], ['a note', { pendingApply: true }]] as const) {
+    it(`NM194: a long Bot says and a long Last update, with ${what}, have the same lines with a long notice as without one`, async () => {
+      const at = '2026-12-22T10:05:00.000Z';
+      const v = await start(routes(sited({
+        ...over,
+        report: { state: 'held', detail: 'crash '.repeat(80).trim(), at: Date.parse(at) },
+        lastUpdate: { outcome: 'not-online', text: 'word '.repeat(200).trim(), finishedAt: at },
+      })), { columns: 100, rows: 60 });
+      await v.press(ENTER);
+      await v.untilFn(() => inside(v.frame()).includes(BACK));
+      const show = async (notice: string | null) => {
+        v.session.notice = notice;
+        v.session.changed();
+        await tick();
+        return inside(v.frame());
+      };
+      const places = new Set<string>();
+      let cut = 0;
+      for (let rows = 60; rows >= 12; rows--) {
+        await v.resize(100, rows);
+        const before = await show(null);
+        const values = before.slice(0, before.findIndex((l) => NOTHING_CUT.test(l) || l === ''));
+        if (values.includes(BACK)) {
+          expect(values.some((l) => l.startsWith('Bot says     held off: crash'))).toBe(true);
+          expect(values.some((l) => l.startsWith('Last update  '))).toBe(true);
+          if (values.some((l) => l.endsWith('word...'))) cut++;
+        }
+        const lines = await show(LONG);
+        expect(lines.slice(0, values.length), `${rows} rows\n${v.frame()}`).toEqual(values);
+        const under = lines.includes('notice row 1.');
+        if (!under) expect(lines, `${rows} rows`).toContain('notice row 1. (39 lines hidden)');
+        places.add(under ? 'under' : 'line');
+      }
+      expect(cut).toBeGreaterThan(5);
+      expect([...places]).toEqual(['under', 'line']);
+    });
+  }
+
+  it('NM194: notes that the notice pushes off the bot screen are counted, and the count does not replace that of the notice', async () => {
+    const v = await start(routes(sited({ pendingApply: true })), { columns: 100, rows: 32 });
+    await v.press(ENTER);
+    await v.untilFn(() => inside(v.frame()).includes(BACK));
+    expect(v.frame()).not.toMatch(NOTHING_CUT);
+    v.session.notice = LONG;
+    v.session.changed();
+    await tick();
+    const lines = inside(v.frame());
+    const count = lines.findIndex((l) => MORE.test(l));
+    expect(count).toBeGreaterThan(0);
+    expect(lines[count + 1]).toMatch(/^\d+ more lines do not fit: make the window taller\.$/);
+  });
+
+  for (const [name, keys, title] of [['Manager', ['m'], 'Bot Manager'], ['Source and updates', [ENTER, 'n'], 'Source and updates of mybot']] as const) {
+    it(`NM194: ${name} under a notice of two lines counts the lines that the notice pushes off`, async () => {
+      const v = await start(routes(running), { columns: 100, rows: 50 });
+      await v.press(...keys);
+      await v.untilFn(() => inside(v.frame())[0] === title);
+      await tick(100);
+      const plain = inside(v.frame()).slice(0, -4);
+      while (plain.at(-1) === '') plain.pop();
+      v.session.notice = 'one\ntwo';
+      let cut = 0;
+      for (let rows = plain.length + 12; rows >= 12; rows--) {
+        await v.resize(100, rows);
+        const lines = inside(v.frame());
+        const at = lines.indexOf('one');
+        expect(lines[at + 1], `${rows} rows\n${v.frame()}`).toBe('two');
+        const count = lines.findIndex((l) => NOTHING_CUT.test(l));
+        if (count < 0) expect(lines.slice(0, plain.length), `${rows} rows`).toEqual(plain);
+        else {
+          cut++;
+          expect(count).toBeLessThan(at);
+          expect(lines[count], `${rows} rows`).toBe(`${plain.length - count} more lines do not fit: make the window taller.`);
+        }
+      }
+      expect(cut).toBeGreaterThan(0);
+    });
+  }
+
+  it("NM194: the wizard's source list, longer than the window, shows the running fetch and no line about a cut", async () => {
+    const reply = held();
+    const many = Array.from({ length: 12 }, (_, i) => gitSource({ id: `s${i}`, url: `https://github.com/acme/src${i}.git` }));
+    const f = routes(running).on('GET', '/api/sources', sourceList(many)).on('POST', '/api/sources/s11/fetch', reply.answer);
+    const v = await start(f, { columns: 100, rows: 14 });
+    await v.press('i');
+    await v.until('src0');
+    for (let i = 0; i < 11; i++) await v.press(DOWN);
+    const picked = () => inside(v.frame()).filter((l) => l.startsWith('> '));
+    expect(picked()).toEqual([expect.stringContaining('src11')]);
+    expect(v.frame()).not.toMatch(NOTHING_CUT);
+    await v.press('f');
+    for (let rows = 14; rows >= 10; rows--) {
+      await v.resize(100, rows);
+      const lines = inside(v.frame());
+      expect(lines.some((l) => /^Fetching .*src11\.$/.test(l)), `${rows} rows\n${v.frame()}`).toBe(true);
+      expect(v.frame()).not.toMatch(NOTHING_CUT);
+      expect(picked()).toEqual([expect.stringContaining('src11')]);
+    }
+    reply.release(ok({ success: true }));
+  });
+
+  it('NM194: the bot list with one body line shows the picked bot, with a long notice and without one', async () => {
+    const f = routes(running).on('GET', '/api/bots', botList([running, { ...running, id: 'b2', displayName: 'other', name: 'other' }]));
+    const v = await start(f, { columns: 160, rows: 6 });
+    for (const notice of [null, LONG]) {
+      v.session.notice = notice;
+      v.session.changed();
+      await tick();
+      expect(inside(v.frame())[0]).toMatch(/^> mybot /);
+      await v.press(DOWN);
+      expect(inside(v.frame())[0]).toMatch(/^> other /);
+      expect(v.frame()).not.toMatch(NOTHING_CUT);
+      expect(inside(v.frame()).some((l) => l === '40 lines hidden')).toBe(notice !== null);
+      await v.press(UP);
+    }
+  });
+
+  it('NM194: the list with dumps of removed bots keeps the count of a long notice at every height', async () => {
+    const f = routes(running).on('GET', '/api/bots/fleet/orphan-backups', ok({
+      success: true, folders: [1, 2, 3].map((n) => ({ id: `gone${n}`, dumps: 2, folder: `backups/gone${n}/fleet-postgres` })),
+    }));
+    const v = await start(f, { columns: 100, rows: 30 });
+    await v.until('Database dumps of removed instances');
+    v.session.notice = LONG;
+    for (let rows = 30; rows >= 8; rows--) {
+      await v.resize(100, rows);
+      const lines = inside(v.frame());
+      const more = lines.map((l) => MORE.exec(l)).find((m) => m);
+      expect(more, `${rows} rows\n${v.frame()}`).toBeTruthy();
+      expect(lines.filter((l) => /^notice row \d+\.$/.test(l)).length + Number(more![1]), `${rows} rows`).toBe(40);
+      expect(lines.some((l) => NOTHING_CUT.test(l)), `${rows} rows`).toBe(true);
+      expect(lines.some((l) => l.startsWith('> mybot'))).toBe(true);
+    }
+  });
+
+  it('NM194: a notice on one line keeps its start and the count of its other lines; a line too narrow for both has the count', () => {
+    expect(noticeOnLine('one\ntwo', 60)).toBe('one (1 line hidden)');
+    expect(noticeOnLine('one\ntwo\nthree\n', 60)).toBe('one (2 lines hidden)');
+    expect(noticeOnLine('Could not stop mybot: the disk is full and nothing was changed', 50)).toBe('Could not stop mybot: the disk (2 lines hidden)');
+    expect(noticeOnLine('Could not stop mybot', 16)).toBe('2 lines hidden');
+    for (let width = 16; width <= 100; width++) expect(noticeOnLine(LONG, width).length).toBeLessThanOrEqual(width);
+  });
+
   for (const [name, bot, keys, title, put] of SCREENS) {
     it(`${name}: the notice is split at its line breaks, a cut one says so, and the frame keeps its size`, async () => {
       const v = await start(routes(bot), { columns: 100, rows: 40 });
@@ -458,9 +673,11 @@ describe('NM160 the notice of each screen', () => {
         await show(LONG);
         sized(columns, rows);
         const lines = inside(v.frame());
-        const more = lines.map((l) => MORE.exec(l)).find((m) => m);
+        // The bot screen keeps its values: where they leave no lines, the notice's first row and its count share the notice line.
+        const oneLine = name === 'the bot screen' ? lines.map((l) => /^notice row 1\. \((\d+) lines hidden\)$/.exec(l)).find((m) => m) : undefined;
+        const more = oneLine ?? lines.map((l) => MORE.exec(l)).find((m) => m);
         expect(more, `${name} ${columns} by ${rows}\n${v.frame()}`).toBeTruthy();
-        const whole = lines.filter((l) => /^notice row \d+\.$/.test(l)).length;
+        const whole = oneLine ? 1 : lines.filter((l) => /^notice row \d+\.$/.test(l)).length;
         expect(whole + Number(more![1])).toBe(40);
         // Three lines of the screen and the empty line stay above it; the list of one bot has two.
         if (rows >= 24) expect(lines.indexOf('notice row 1.'), `${columns} by ${rows}`).toBeGreaterThanOrEqual(keys.length ? 4 : 3);

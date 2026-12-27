@@ -122,15 +122,15 @@ describe('F: the close after a failure', () => {
     seedBot({ postgres: true });
     seedSharer('s1');
     failedJob();
-    m.sharerStart = { success: false, error: 'The file cannot be read.' };
+    m.sharerStart = { success: false, error: 'The file instances.json cannot be read.' };
     await press();
-    expect(last().text).toMatch(/ S1 did not start again \(The file cannot be read\); start it by hand\.$/);
+    expect(last().text).toMatch(/ S1 did not start again \(The file instances\.json cannot be read\); start it by hand\.$/);
     resetMigrate();
     seedBot({ postgres: true });
     seedSharer('s1');
-    m.sharerStop = { success: false, error: 'The file cannot be read.' };
+    m.sharerStop = { success: false, error: 'The file instances.json cannot be read.' };
     await press();
-    expect(last().text).toContain('S1 uses the same database and could not be stopped (The file cannot be read). Nothing was copied');
+    expect(last().text).toContain('S1 uses the same database and could not be stopped (The file instances.json cannot be read). Nothing was copied');
   });
   it('F7 closed: Maintenance unchanged, the env the source', async () => {
     seedBot({ postgres: true });

@@ -75,7 +75,7 @@ import { fsList, handleTerminalMessage } from '../../src/webui/terminal';
 import { takeUpCutWork } from '../../src/instance/cutWork';
 import * as selfUpdate from '../../src/manager/selfUpdate';
 import { breakAtLookup, countReads } from './nm165-registry';
-import { resetMigrate } from './migrate-fake';
+import { m, resetMigrate } from './migrate-fake';
 import { fake } from './nm72-fake';
 import { DB, D_REF, E_REF } from './nm72-bot';
 import { buildBench } from './nm86-bot';
@@ -421,6 +421,28 @@ describe('NM147 a state order whose instances.json stops reading when its bot st
     expect(result.text).toMatch(/^Running is not confirmed\. The bot was started and runs\. /);
     expect(result.text).toMatch(TOLD);
   }, LONG);
+
+  it('an app with hooks that ends right after it answered: the answer does not say that the bot runs', async () => {
+    await stoppedBot();
+    m.saveAnswers = [() => {
+      fake.containers['b1-app-1'].state = 'exited';
+      return { ok: true, status: 200, body: { success: true, saved: true } };
+    }];
+    const { result } = await order('running');
+    expect(result.settled).toBe(false);
+    expect(result.text).toMatch(/^Running is not confirmed\. The manager could not record this: /);
+    expect(result.text).toMatch(TOLD);
+  }, LONG);
+
+  it('a file that stops reading just before the order begins: the refusal says that nothing was changed', async () => {
+    writeBot(false);
+    breakAtLookup(() => cm.isBotBusy('b1') !== null);
+    try {
+      expect(await order('off')).toEqual({ admission: { accepted: false, status: 503, error: REFUSED } });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe('NM147 the removal of env keys', () => {

@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
 
 // A disk that fills mid-write: a write lands half its bytes and throws, a
 // rename throws. failInPlace fails once, on a write to a file whose name does
@@ -329,5 +330,110 @@ describe('T-CFGW a config write keeps the inode a running bind holds', () => {
     expect(fs.readFileSync(casaosSrc(), 'utf8')).toBe(NEW);
     expect(fs.statSync(casaosSrc()).uid).toBe(999);
     expect(fs.statSync(casaosSrc()).gid).toBe(999);
+  });
+});
+
+describe('NM180 a file that stays although the manager would write it: what the record and the log say', () => {
+  const P = '/app/application.yml';
+  const outside = (own: string) => `services:\n  app:\n    image: x\n    volumes:\n      - /etc/shared/application.yml:${P}\n  worker:\n    image: y\n    volumes:\n      - ${own}:${P}\n`;
+  const CHANGED = 'it changed since the manager delivered it';
+  const NO_RECORD = 'it holds content the manager has no record of delivering';
+  type Run = (compose: string, file: { path: string; body: string; leftToRepo?: boolean }, record: Record<string, string>) => Promise<ReturnType<typeof newDeliveryReport>>;
+  const lanes: Array<[string, { own: () => string; at: () => string; tag: string; next: string; run: Run }]> = [
+    ['docker build', {
+      own: () => '/host/bot/application.yml', at: local, tag: '[Docker]', next: 'build again',
+      run: async (compose, file, record) => { const report = newDeliveryReport(); prepareDockerBotFiles(compose, bot(), '/host/bot', null, [file], log, report, record); return report; },
+    }],
+    ['docker Start', {
+      own: () => '/host/bot/application.yml', at: local, tag: '[Docker]', next: 'start again',
+      run: async (compose, file, record) => redeliverDockerConfigFiles(compose, bot(), '/host/bot', [file], newDeliveryReport(), record, log),
+    }],
+    ['platform build and Start', {
+      own: casaosSrc, at: casaosSrc, tag: '[PCS]', next: 'build again',
+      run: async (compose, file, record) => { const report = newDeliveryReport(); await applyUserConfigOverrides(compose, 'app1', [file], log, report, record); return report; },
+    }],
+  ];
+
+  it.each(lanes)('%s: a file the bot changed, with nothing new to deliver, keeps its delivery record', async (_name, { own, at, tag, run }) => {
+    putFile(at(), BOT);
+    const report = await run(`services:\n  app:\n    image: x\n    volumes:\n      - ${own()}:${P}\n`, { path: P, body: OLD }, { [at()]: sha(OLD) });
+    expect(fs.readFileSync(at(), 'utf8')).toBe(BOT);
+    expect(report).toEqual({ failed: [], delivered: { [at()]: sha(OLD) }, unbound: [] });
+    expect(logs).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${CHANGED}`]);
+  });
+
+  it.each(lanes)('%s: a text left to the repository that does not reach the changed file of another service is not recorded as delivered, and nothing is asked of the user', async (_name, { own, at, tag, run }) => {
+    putFile(at(), BOT);
+    const report = await run(outside(own()), { path: P, body: NEW, leftToRepo: true }, { [at()]: sha(OLD) });
+    expect(fs.readFileSync(at(), 'utf8')).toBe(BOT);
+    expect(report).toEqual({ failed: [], delivered: {}, unbound: [] });
+    expect(logs).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${CHANGED}`]);
+  });
+
+  it.each(lanes)('%s: a text of the user that finds a file of somebody else says what to do with it', async (_name, { own, at, tag, next, run }) => {
+    putFile(at(), BOT);
+    const report = await run(`services:\n  app:\n    image: x\n    volumes:\n      - ${own()}:${P}\n`, { path: P, body: NEW }, {});
+    expect(report).toEqual({ failed: [P], delivered: {}, unbound: [] });
+    expect(logs).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${NO_RECORD}. Move it away or copy it into the config editor, then ${next}`]);
+  });
+});
+
+describe('NM180 docker: a config file with no bind in the compose', () => {
+  const APP = 'services:\n  app:\n    image: x\n';
+  const NEW_PATH = '/app/new.yml';
+  const build = (compose: string, list: Array<{ path: string; body: string; leftToRepo?: boolean }>, dropped: string[] = []) => {
+    const report = newDeliveryReport();
+    const text = prepareDockerBotFiles(compose, bot(), '/host/bot', null, list, log, report, {}, dropped);
+    return { report, volumes: parse(text).services.app.volumes };
+  };
+  const bind = (p: string) => ({ type: 'bind', source: `/host/bot/.smdb-config${p}`, target: p, read_only: true });
+
+  it('a build that cannot write it reports the file and does not mount it', () => {
+    h.full = true;
+    const { report, volumes } = build(APP, [{ path: NEW_PATH, body: NEW }]);
+    h.full = false;
+    expect(report).toEqual({ failed: [NEW_PATH], delivered: {}, unbound: [] });
+    expect(volumes).toBeUndefined();
+  });
+
+  it('a Start names it as not mounted and writes nothing', () => {
+    fs.mkdirSync(bot());
+    const report = redeliverDockerConfigFiles(APP, bot(), '/host/bot', [{ path: NEW_PATH, body: NEW }], newDeliveryReport(), {}, log);
+    expect(report).toEqual({ failed: [], delivered: {}, unbound: [NEW_PATH] });
+    expect(fs.readdirSync(bot())).toEqual([]);
+  });
+
+  const worker = (source: string) => `${APP}  worker:\n    image: y\n    volumes:\n      - ${source}:/app/settings\n`;
+  it.each([
+    ['whose text is left to the repository', worker('/etc/shared/settings'), { leftToRepo: true }, []],
+    ['which that service has from the folder of the bot', worker('/host/bot/settings'), {}, []],
+    ['of a gateway that is not deployed', APP, {}, ['/app/settings']],
+  ])('a build mounts it also when another service has a file at the path of its folder, %s', (_name, compose, other, dropped) => {
+    const { report, volumes } = build(compose, [{ path: '/app/settings', body: OLD, ...other }, { path: '/app/settings/a.yml', body: NEW }], dropped);
+    expect(report.failed).toEqual([]);
+    expect(volumes).toEqual([bind('/app/settings/a.yml')]);
+  });
+
+  describe('what the log says of a folder from outside', () => {
+    const P = '/app/config/app.yml';
+    const inside = (target: string) => `[Docker] Config ${P} is mounted inside ${target}, which the compose mounts from /etc/shared: a file of that name there is not read`;
+    it.each(['/app/config', '/app/config/', '/app/config//'])('mounted at %s, which holds the file: the log names the folder', (target) => {
+      build(`${APP}    volumes:\n      - /etc/shared:${target}\n`, [{ path: P, body: NEW }]);
+      expect(logs).toEqual([`[Docker] Bound config ${P} on service app`, inside(target)]);
+    });
+
+    it('mounted at a path the name of the file only begins with: the log does not name it', () => {
+      build(`${APP}    volumes:\n      - /etc/shared:/app/config\n`, [{ path: '/app/config.yml', body: NEW }]);
+      expect(logs).toEqual(['[Docker] Bound config /app/config.yml on service app']);
+    });
+
+    it('a file mounted on two services: the warning for a third one names both', () => {
+      const from = `    volumes:\n      - /etc/one/app.yml:${P}\n`;
+      build(`${APP}${from}  worker:\n    image: y\n${from}  other:\n    image: z\n    volumes:\n      - /etc/shared:/app/config\n`, [{ path: P, body: NEW }]);
+      expect(logs).toEqual([
+        `[Docker] Bound config ${P} on service app, worker in place of /etc/one/app.yml`,
+        `[Docker] Warning: service other does not get config ${P}: it has /etc/shared mounted at /app/config, and the file is mounted on service app, worker`,
+      ]);
+    });
   });
 });

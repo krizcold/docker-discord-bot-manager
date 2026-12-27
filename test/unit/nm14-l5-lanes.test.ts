@@ -129,6 +129,7 @@ import { disableFleetReplication as disableInLane, enableFleetReplication, fleet
 import { composeJoinCode } from '../../src/instance/fleetSwitch';
 import { adoptPromotedReplica as adoptInLane, fleetDbPasswordFallback } from '../../src/instance/fleetReplica';
 import { FIXTURE_PEM, fakeJoinRecord } from './join-fake';
+import { holdJoinPassword } from './roles-fake';
 
 const lanes = trackLanes();
 const adoptPromotedReplica = lanes.wrap(adoptInLane);
@@ -189,6 +190,7 @@ const VR_ITER = "the database's SCRAM-SHA-256 password for smdb uses 2147483647 
 
 const logs: string[] = [];
 beforeEach(() => {
+  holdJoinPassword('Repl-Secret-0123456789');
   h.sql = []; h.running = 'true'; h.cert = FIXTURE_PEM; h.authid = `v|${VERIFIER}`; h.authidFail = ''; h.authidReads = 0;
   h.exec = 'f|||\n'; h.runs = []; h.openssl = 0; h.onText = null; h.refuseSave = false; h.noAppEnvFile = false;
   logs.length = 0;

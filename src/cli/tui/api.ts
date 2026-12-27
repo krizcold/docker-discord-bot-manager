@@ -1543,6 +1543,7 @@ export type ListReadsState = { state: 'recorded'; since: string } | { state: 'no
 export interface ReplicationStatus {
   enabled?: boolean;
   disablingSince?: string;
+  enableUnfinished?: boolean;
   publicHost?: string;
   hostPort?: number;
   live?: { sslOn?: boolean; slots?: ReplicationSlot[]; slotWalKeep?: string; logins?: MachineLogin[]; reads?: ListReadsState };

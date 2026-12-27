@@ -121,7 +121,7 @@ import * as envManager from '../../src/env/manager';
 import { scramSha256Verifier } from '../../src/config/secretText';
 import { parseRolesRead } from '../../src/instance/dbLogin';
 import { FIXTURE_PEM } from './join-fake';
-import { SET_UP_ROLES_READ } from './roles-fake';
+import { holdJoinPassword, SET_UP_ROLES_READ } from './roles-fake';
 
 const ROLE_PW = 'Db-Secret-0123456789';
 const REC_PW = 'Record-Pw-0123456789';
@@ -147,6 +147,7 @@ const JC_ROLES = (why: string) => `The bot's database login could not be confirm
 const callText = (call: any) => JSON.stringify(call);
 
 beforeEach(() => {
+  holdJoinPassword('Repl-Secret-0123456789');
   h.running = 'true'; h.cert = FIXTURE_PEM; h.authid = `v|${VERIFIER}`;
   h.prov = [OK]; h.provCalls = []; h.confirmed = [true]; h.runCall = null; h.metaOpts = []; h.save = 'real'; h.storeThrow = false;
   for (const level of ['log', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => {});

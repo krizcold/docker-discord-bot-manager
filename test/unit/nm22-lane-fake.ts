@@ -1,11 +1,12 @@
 // NM22 part 4: a fake docker for the main's replication lane (Enable, Disable, the join code, New join code, Remove,
 // the status read). Every psql call is recorded with its argv and stdin; reads answer as real psql -tA prints them
-// (out/NM22/p1-fix.txt, pg-claims*.txt): command tags on stdout, NOTICE and ERROR lines on stderr.
+// (out/NM22/p1-fix.txt, pg-claims*.txt): command tags on stdout, NOTICE and ERROR lines on stderr. smdb_join holds the
+// join password of roles-fake's joinRole until a role step or New join code writes another.
 import { EventEmitter } from 'events';
 import * as nodeFs from 'fs';
 import { PassThrough } from 'stream';
 import { FIXTURE_KEY, FIXTURE_PEM } from './join-fake';
-import { rolesReadAnswer } from './roles-fake';
+import { holdJoinPassword, noteJoinWrite, rolesReadAnswer } from './roles-fake';
 
 /** `hang`: the call never answers, so the caller's own time limit ends it (the kill closes the child). */
 export interface Rule { match: string | RegExp; code?: number; out?: string; err?: string; once?: boolean; hang?: boolean }
@@ -56,6 +57,7 @@ export function resetLane(): void {
   lane.listReads = LIST_READS_OLD;
   lane.slots = '';
   lane.dockerCalls = 0;
+  holdJoinPassword();
 }
 
 /** The stdin or -c text of every psql call so far, in order. */
@@ -129,6 +131,7 @@ export function laneChildProcess(real: typeof import('child_process')): typeof i
       const text = args.join(' ');
       lane.calls.push({ args: text, stdin });
       const a = answer(`${text} ${stdin}`);
+      if (a.code === 0 && !a.hang) noteJoinWrite(stdin);
       if (a.hang) {
         child.kill = () => { setTimeout(() => child.emit('close', null), 1); return true; };
         return;

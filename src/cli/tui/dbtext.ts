@@ -744,6 +744,7 @@ export function replicationLines(r: Outcome<{ replication?: ReplicationStatus }>
   return [
     tip(`Replication endpoint ${rep.publicHost}:${rep.hostPort} (TLS required off this machine)${dbState}${keepTip}`),
     ...(rep.disablingSince ? [err(`A Disable of replication started on ${when(Date.parse(rep.disablingSince))} did not finish: some of its steps may already have run (the join login and the machines' logins may be closed, the copies' slots dropped). Press Disable replication to finish it.`)] : []),
+    ...(rep.enableUnfinished ? [err('Enable replication has not finished on this database, so other machines may not be able to join or copy it. Disable replication, then Enable replication, runs all of its steps again.')] : []),
     ...reachLines,
     ...slotLines,
     ...loginLines,

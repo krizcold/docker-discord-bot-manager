@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { trackLanes } from './lanes';
+import { holdJoinPassword } from './roles-fake';
 
 const h = vi.hoisted(() => {
   const os = require('os') as typeof import('os');
@@ -99,6 +100,7 @@ lanes.settleAfterEach(['aaaaaaaa-0000-4000-8000-00000000000a']);
 const addressScript = () => h.sql.find(s => s.includes('CREATE TABLE IF NOT EXISTS smdb_manager.addresses'))!;
 
 beforeEach(() => {
+  holdJoinPassword('Repl-Secret-0123456789');
   h.sql = []; h.running = 'true'; h.cert = FIXTURE_PEM; h.fail = ''; h.failErr = ''; h.slots = ''; h.addresses = '[]'; h.listFail = false;
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
   fs.mkdirSync(path.join(h.dir, 'bots', 'aaaaaaaa-0000-4000-8000-00000000000a', 'env'), { recursive: true });

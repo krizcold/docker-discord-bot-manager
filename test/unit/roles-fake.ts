@@ -4,11 +4,27 @@
 // fake, which answered them when they went through spawn.
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
+import { scramSha256Verifier } from '../../src/config/secretText';
 
 export const SET_UP_ROLES_READ = 'false|false|false|true|false|true|ok|ok|ok|ok|ok|ok|4';
 
-/** The answer of a set-up cluster to a provisioning or drift read, or null for any other SQL. */
+/** The verifier the fake database keeps for smdb_join; `''` is a role with no password, null a role that does not exist. */
+export const joinRole: { verifier: string | null } = { verifier: scramSha256Verifier('Join-Secret-0123456789') };
+
+/** The fake database holds this join password; getJoinCode makes a code only for a record that carries the same one. */
+export function holdJoinPassword(password = 'Join-Secret-0123456789'): void {
+  joinRole.verifier = scramSha256Verifier(password);
+}
+
+/** A role step that ran: the fake database keeps the verifier it wrote for smdb_join. */
+export function noteJoinWrite(sql: string): void {
+  const m = /(?:CREATE|ALTER) ROLE smdb_join LOGIN[A-Z ]* PASSWORD '(SCRAM-SHA-256\$[^']+)'/.exec(sql);
+  if (m) joinRole.verifier = m[1];
+}
+
+/** The answer of a set-up cluster to a provisioning or drift read, or to the read of smdb_join's verifier; null for any other SQL. */
 export function rolesReadAnswer(text: string): string | null {
+  if (text.includes("'v|'") && text.includes("rolname = 'smdb_join'")) return joinRole.verifier === null ? 'missing\n' : `v|${joinRole.verifier}\n`;
   if (text.includes('pg_catalog.pg_is_in_recovery()::text,')) return `${SET_UP_ROLES_READ}\n`;
   if (text.includes("'owner|'")) return 'owner|dbm_meta|ok\n';
   if (text.includes("'drift|'")) return 'drift|0|0|0\n';

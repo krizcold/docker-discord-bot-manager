@@ -292,11 +292,11 @@ export async function readBotLogin(t: DbTarget): Promise<{ ok: true; login: BotL
   return { ok: true, login };
 }
 
-function verifierSql(user: string): string {
+export function verifierSql(user: string): string {
   return `SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_authid WHERE rolname = '${user}') THEN 'missing' ELSE 'v|' || coalesce((SELECT rolpassword FROM pg_authid WHERE rolname = '${user}'), '') END`;
 }
 
-function parseVerifier(user: string, stdout: string): { ok: true; verifier: string } | { ok: false; why: string } {
+export function parseVerifier(user: string, stdout: string): { ok: true; verifier: string } | { ok: false; why: string } {
   const out = stdout.trim();
   if (out === 'missing') return { ok: false, why: `the role ${user} does not exist in the database` };
   if (out.startsWith('v|SCRAM-SHA-256$')) return { ok: true, verifier: out.slice(2) };

@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { trackLanes } from './lanes';
+import { holdJoinPassword } from './roles-fake';
 
 // NM20 part 3: where provisionRoles runs (the start, the start lane, the maintenance check, Enable, the join code) and
 // fleetReplication's statements by login. docker is a fake that answers psql by its SQL and records the login; the
@@ -54,6 +55,7 @@ vi.mock('child_process', async (importOriginal) => {
   const { EventEmitter } = await import('events');
   const { PassThrough } = await import('stream');
   const { FIXTURE_PEM } = await import('./join-fake');
+  const { rolesReadAnswer } = await import('./roles-fake');
   const answer = (args: string[], stdin: string | undefined): { code: number; out: string; err: string } => {
     const i = args.indexOf('psql');
     if (i < 0) {
@@ -82,6 +84,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (sql.includes("'copyroles|'")) return { code: 0, out: 'copyroles|ok\n', err: '' };
     if (sql.includes("'owner|'")) return { code: 0, out: 'owner|dbm_meta|ok\n', err: '' };
     if (sql.includes("'drift|'")) return { code: 0, out: 'drift|0|0|0\n', err: '' };
+    if (sql.includes("rolname = 'smdb_join') THEN 'missing'")) return { code: 0, out: rolesReadAnswer(sql)!, err: '' };
     if (sql.includes("'v|'")) return { code: 0, out: 'missing\n', err: '' };
     if (sql.includes('pg_read_file')) return { code: 0, out: '0\n', err: '' };
     if (sql.includes("FROM pg_roles WHERE rolname = 'smdb_join'")) return { code: 0, out: '1\n', err: '' };
@@ -238,6 +241,7 @@ lanes.settleAfterEach(['b1', ENABLE_ID], { after: () => { vi.restoreAllMocks(); 
 
 let warned: string[] = [];
 beforeEach(() => {
+  holdJoinPassword('Repl-Secret-0123456789');
   h.shell = []; h.psql = []; h.other = []; h.events = []; h.roles = []; h.notReady = false; h.running = 'true';
   h.fail = () => undefined; h.reply = () => undefined; h.env = { DATABASE_URL: '' }; h.saveFails = '';
   botId = 'b1';

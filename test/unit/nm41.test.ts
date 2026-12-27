@@ -1009,7 +1009,7 @@ describe('NM41 fix 2: rows for branches that had none (F5)', () => {
     h.dbStart = { success: false, error: 'compose failed' };
     h.events.length = 0;
     const r = await receive('a');
-    expect(r).toEqual({ success: false, status: 409, text: "Receiving was refused: this machine's database did not start (compose failed); receiving stays recorded. Press Receive a main again." });
+    expect(r).toEqual({ success: false, status: 409, text: "Receiving was refused: this machine's database did not start (compose failed); receiving stays recorded. Press Make a new move code again." });
     expect(h.events).toEqual(['db-start:override']);
     expect(stored('a').fleetDb.receive).toEqual(receiving);
   });

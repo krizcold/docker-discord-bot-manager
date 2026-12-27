@@ -333,6 +333,8 @@ export async function receiveMain(botId: string): Promise<LaneOutcome> {
   return { ...out, text: out.success ? `${out.text}${note}` : `${sentence(withoutNothing(out.text))}${note}` };
 }
 
+const RENEWED = ' The join password on record did not fit this database or could not be checked against it, so the manager made a new one; join codes made earlier add no more machines.';
+
 /** Receive past the checks that read no state of the bot: the state test, and under a hand-over with no address the start and the stop-again. */
 async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOutcome> {
   const db = inst.fleetDb!;
@@ -356,7 +358,7 @@ async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOut
   let tried = false;
   let startError: string | null = null;
   let threw = false;
-  const flow: { proven?: boolean } = {};
+  const flow: { proven?: boolean; renewed?: boolean } = {};
   let out: LaneOutcome;
   try {
     if (await dbLogin.sidecarRunning(container) !== true) {
@@ -369,13 +371,14 @@ async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOut
     threw = true;
     out = { success: false, status: 500, text: `Receiving stopped on an unexpected error (${errText(err)}).` };
   }
+  if (flow.renewed) out = { ...out, text: `${out.success ? out.text : sentence(withoutNothing(out.text))}${RENEWED}` };
   if (tried && !out.success && containerManager.registryFault()) {
     const runs = startError === null ? 'The database was started for Receive and was not stopped again.' : "The manager can't confirm whether its container runs now.";
     return { ...out, text: `${sentence(withoutNothing(out.text))} ${runs} Once instances.json reads again, press Receive a main again.` };
   }
   const now = containerManager.getBot(botId)?.fleetDb;
   if (now?.receive || !handedOverNoAddress(now?.handover)) {
-    if (startError !== null) return refusal(`${out.text}; receiving stays recorded. Press Receive a main again.`);
+    if (startError !== null) return refusal(`${out.text}; receiving stays recorded. Press ${now?.receive ? 'Make a new move code' : 'Receive a main'} again.`);
     if (!out.success || !out.moveCode) return out;
     return { ...out, text: `${out.text} This machine's database ${tried ? 'was started' : 'runs'} to receive it; the hand-over to ${from} stays recorded until the push finishes.` };
   }
@@ -394,7 +397,7 @@ async function receiveFrom(botId: string, inst: InstanceConfig): Promise<LaneOut
 }
 
 /** Receive past its admission: the login proof, the dump, the record, the mark, the logins and the move code. */
-async function receiveAdmitted(botId: string, inst: InstanceConfig, flow: { proven?: boolean }): Promise<LaneOutcome> {
+async function receiveAdmitted(botId: string, inst: InstanceConfig, flow: { proven?: boolean; renewed?: boolean }): Promise<LaneOutcome> {
   const db = inst.fleetDb!;
   const prior = db.receive;
   const proof = await maintenance.requireMaintenance(botId, 'database');
@@ -450,6 +453,7 @@ async function receiveAdmitted(botId: string, inst: InstanceConfig, flow: { prov
     copies = broken?.copies ?? await ownCopies(inst);
   }
   const join = await getJoinCode(containerManager.getBot(botId) ?? inst, { forReceive: true });
+  if (join.renewed) flow.renewed = true;
   const decoded = join.success && join.joinCode ? decodeJoinCode(join.joinCode) : null;
   if (!decoded || !decoded.ok) {
     const error = join.success ? 'the join code did not decode' : join.error || 'the join code did not decode';

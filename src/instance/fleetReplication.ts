@@ -39,7 +39,7 @@ import { hasHostParam, namesDatabaseOf, readDatabaseUrl, URL_FORM } from '../con
 import {
   ADDRESS_DDL_SQL, COMMITTING_SQL, COPY_GROUP, COPY_LOGIN_RE, COPY_ROLES_READ_SQL, JOIN_LOGIN, LOGINS_READ_SQL, OWN_ADDRESS_SQL, REMOVE_BLOCK_SQL,
   DISABLE_CLOSE_SQL, ROLE_LOCK_LIMIT_SQL, ROLE_SETTINGS_RESET_SQL, SETTINGS_HOLDERS_SQL, closedCount,
-  LIST_READ_OF_SQL, LIST_READS_READ_SQL, ListRead, RECENT_READ_SECONDS, agoText, missingTable, parseListReads, readWho, copyLogin, copyLoginsLoopSql, lockedRoleWriteSql, copyRolesStepSql, copySlot, parseCopyRoles, hasPsqlStopLine, parseRemoveBlock, stoppedBeforeCommit,
+  LIST_READ_OF_SQL, LIST_READS_READ_SQL, ListRead, RECENT_READ_SECONDS, agoText, missingTable, parseListReads, readWho, copyLogin, copyLoginsLoopSql, lockedRoleWriteSql, copyRolesStepSql, copySlot, parseCopyRoles, hasPsqlStopLine, parseRemoveBlock, stoppedBeforeCommit, handedOverNoAddress,
 } from './switchSql';
 
 /** Every fleet standby's slot begins with this; the standby's manager appends its instance id (20.19 F1/F2). */
@@ -1011,6 +1011,8 @@ export interface FleetReplicationStatus {
   enabled: boolean;
   /** Set while a Disable that began changing the database has not finished; pressing Disable again finishes it. */
   disablingSince?: string;
+  /** The record a take-over writes, before an Enable has finished on this database. */
+  enableUnfinished?: true;
   publicHost?: string;
   hostPort?: number;
   live?: {
@@ -1093,6 +1095,7 @@ export async function getFleetReplicationStatus(
     hostPort: repl.hostPort,
   };
   if (repl.disablingSince) status.disablingSince = repl.disablingSince;
+  else if (repl.slotWalKeepMb === undefined) status.enableUnfinished = true;
   const fleetDb = instance.fleetDb!;
   const dbState = await containerState(fleetDb.containerName);
   if (dbState.running === null) status.probeError = dbState.error;
@@ -1230,7 +1233,7 @@ export function addressTableSql(host: string, port: number, certPem: string, mac
  * While the database waits for a push or a push left it unfinished, nothing is provisioned (a push makes
  * smdb_manager itself): Receive's own code is made without it, and any other caller is refused.
  */
-export async function getJoinCode(instance: InstanceConfig, opts: { forReceive?: boolean } = {}): Promise<{ success: boolean; error?: string; joinCode?: string; note?: string }> {
+export async function getJoinCode(instance: InstanceConfig, opts: { forReceive?: boolean } = {}): Promise<{ success: boolean; error?: string; joinCode?: string; note?: string; renewed?: true }> {
   const fleetDb = instance.fleetDb;
   const repl = fleetDb?.replication;
   const refused = joinCodeRefusal(fleetDb, { renew: false, forReceive: opts.forReceive });
@@ -1253,28 +1256,40 @@ export async function getJoinCode(instance: InstanceConfig, opts: { forReceive?:
     const found = keys ? keys.join(', ') : copyRoles.stdout.trim().slice(0, 200);
     return { success: false, error: `The logins that machines get with the join code are not set up as the manager needs (${found}), so no join code was made; press Enable replication to set them up again` };
   }
+  let joinPassword = repl.password;
+  const fault = await joinPasswordFault(fleetDb.containerName, repl.password);
+  if (fault?.kind === 'unread') return { success: false, error: fault.text };
+  if (fault && opts.forReceive && handedOverNoAddress(fleetDb.handover)) {
+    const made = await renewForReceive(instance, fleetDb.containerName, repl);
+    if (!made.ok) return { success: false, error: `${fault.text}; ${made.error}` };
+    joinPassword = made.password;
+  } else if (fault) {
+    return { success: false, error: opts.forReceive ? `${fault.text}; ${receiveCodeWay(fleetDb)}`
+      : `${fault.text}; press New join code${fault.kind === 'dead' ? '. Machines that joined before keep their logins.' : ''}` };
+  }
+  const renewed = fault ? { renewed: true as const } : {};
   let note: string | undefined;
   if (keys.includes('role-settings')) {
     const holders = await clusterSql(fleetDb.containerName, SETTINGS_HOLDERS_SQL);
     note = settingsNote(instance, holders.ok ? holders.stdout.trim() : null);
   }
   const cert = await dbExec(fleetDb.containerName, ['cat', `${PGDATA}/server.crt`]);
-  if (!cert.ok) return { success: false, error: `The database's certificate could not be read, so no join code was made: ${probeErrorTail(cert.stderr)}` };
+  if (!cert.ok) return { success: false, ...renewed, error: `The database's certificate could not be read, so no join code was made: ${probeErrorTail(cert.stderr)}` };
   let fp: string;
   try {
     fp = certFingerprint(cert.stdout);
   } catch (err) {
-    return { success: false, error: `The database's certificate could not be read, so no join code was made: ${err instanceof Error ? err.message : String(err)}` };
+    return { success: false, ...renewed, error: `The database's certificate could not be read, so no join code was made: ${err instanceof Error ? err.message : String(err)}` };
   }
   const app = await managedDbPasswordFilled(instance, { record: true });
   if (!app.ok) {
-    return { success: false, error: app.why === 'lost'
+    return { success: false, ...renewed, error: app.why === 'lost'
       ? "The managed database's password on record no longer decrypts (the manager's encryption key changed or was lost), so no join code was made; restore the key"
       : `The managed database's password is not on record (${app.detail}), so no join code was made` };
   }
   if (!pushPending) {
     const refusedAgain = rolesRefusal(await confirmedAfterFill(instance));
-    if (refusedAgain) return refusedAgain;
+    if (refusedAgain) return { ...refusedAgain, ...renewed };
   }
   const appPassword = app.password;
   const joinCode = encodeJoinCode({
@@ -1284,10 +1299,10 @@ export async function getJoinCode(instance: InstanceConfig, opts: { forReceive?:
     db: fleetDb.db,
     fp,
     machine: machineText(repl.publicHost),
-    repl: { user: JOIN_LOGIN, password: repl.password },
+    repl: { user: JOIN_LOGIN, password: joinPassword },
     app: { user: fleetDb.user, password: appPassword },
   });
-  return { success: true, joinCode, ...(note ? { note } : {}) };
+  return { success: true, joinCode, ...(note ? { note } : {}), ...renewed };
 }
 
 /** getJoinCode's and New join code's refusals from the record; the lost join password refuses a code but not its renewal (R23). */
@@ -1304,6 +1319,56 @@ export function joinCodeRefusal(fleetDb: InstanceConfig['fleetDb'], opts: { rene
     return 'The stored join password no longer decrypts (the manager encryption key changed or was lost). Restore the key, or press New join code to make a new one; machines that joined keep their own logins.';
   }
   return null;
+}
+
+/** `unread`: a new password would not help; `unchecked` and `dead`: it repairs the role. */
+type JoinPasswordFault = { text: string; kind: 'unread' | 'unchecked' | 'dead' };
+
+/** Why no code is made with the join password on record: smdb_join in the database does not hold it, or that could not be checked; null when it fits. */
+async function joinPasswordFault(containerName: string, password: string): Promise<JoinPasswordFault | null> {
+  const fault = (kind: 'unread' | 'unchecked', why: string) => ({ text: `The join password on record could not be checked against the database (${why}), so no join code was made`, kind });
+  const read = await clusterSql(containerName, dbLogin.verifierSql(JOIN_LOGIN));
+  if (!read.ok) return fault('unread', sqlReason(read.stderr));
+  const held = dbLogin.parseVerifier(JOIN_LOGIN, read.stdout);
+  if (!held.ok) return fault(read.stdout.trim() === 'missing' ? 'unread' : 'unchecked', held.why);
+  const verdict = await verifierAccepts(held.verifier, password, JOIN_LOGIN);
+  if (typeof verdict === 'object') return fault('unchecked', verdict.why);
+  if (verdict) return null;
+  return { text: 'The database does not accept the join password on record (an Enable replication or a New join code that did not finish can leave this), so no join code was made', kind: 'dead' };
+}
+
+/** The presses that lead to New join code and back to Receive: it is refused while a receive or a broken push is recorded. */
+function receiveCodeWay(fleetDb: NonNullable<InstanceConfig['fleetDb']>): string {
+  const again = 'New join code, then Receive a main again';
+  const stop = fleetDb.receive ? 'press Stop receiving, then ' : '';
+  if (fleetDb.pushBroken) return `${stop}restore the dump ${fleetDb.pushBroken.safetyDump}, then press ${again}`;
+  return stop ? `${stop}${again}` : `press ${again}`;
+}
+
+/**
+ * A new join password for Receive under a hand-over with no address: the database runs only inside Receive's lane
+ * there, so New join code cannot be pressed. Saved before the role changes: no code is made with the password it
+ * replaces, and a write whose result is not read then leaves a record that fits if it was applied.
+ */
+async function renewForReceive(instance: InstanceConfig, containerName: string, repl: FleetDbReplication): Promise<{ ok: true; password: string } | { ok: false; error: string }> {
+  const password = crypto.randomBytes(24).toString('base64url');
+  const verifier = scramSha256Verifier(password);
+  const reason = (text: string) => redactSecrets(text, [password, verifier]);
+  const again = `press ${instance.fleetDb?.receive ? 'Make a new move code' : 'Receive a main'} again`;
+  try {
+    if (!containerManager.updateInstanceFleetDbReplication(instance.id, { ...repl, password })) return { ok: false, error: `a new join password could not be saved (the bot's record is no longer in the registry); ${again}` };
+  } catch (err) {
+    return { ok: false, error: `a new join password could not be saved (${reason(err instanceof Error ? err.message : String(err))}); ${again}` };
+  }
+  const run = await clusterSql(containerName, `${QUIET_ROLE_SESSION_SQL}BEGIN;
+${lockedRoleWriteSql([JOIN_LOGIN])}ALTER ROLE ${JOIN_LOGIN} LOGIN PASSWORD '${verifier}';
+${COMMITTING_SQL}COMMIT;
+SELECT 'renewed';
+`, true);
+  if (run.stdout.split('\n').some(l => l.trim() === 'renewed')) return { ok: true, password };
+  if (stoppedBeforeCommit(run.stdout, run)) return { ok: false, error: `a new join password could not be written into the database (${reason(sqlReason(run.stderr))}); ${again}` };
+  const why = !run.ok && run.timedOut ? `the database did not answer within ${dbLogin.PSQL_TIMEOUT_MS / 1000} s` : 'the manager did not read the result';
+  return { ok: false, error: `the manager can't confirm whether a new join password was written into the database (${why}); ${again}` };
 }
 
 /** Enable's role step as one transaction under the 5 s lock limit; it ends no session, since it writes every machine's login. */

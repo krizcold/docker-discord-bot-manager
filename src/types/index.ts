@@ -209,7 +209,7 @@ export interface FleetDbReplication {
   hostPort: number;                    // published host port (container 5432)
   publicHost: string;                  // operator-provided host workers/replicas dial
   certHost: string;                    // host the pinned cert names; differing publicHost forces regeneration
-  slotWalKeepMb?: number;              // max_slot_wal_keep_size bound; absent on old records = default applied on next enable
+  slotWalKeepMb?: number;              // max_slot_wal_keep_size bound; written by a finished Enable, absent on the record a take-over writes before it
   disablingSince?: string;             // ISO time a Disable began changing the database; leaves with the record once Disable finishes
   keptPlain?: string[];                // addresses Enable left non-TLS access for (a running bot on its old URL); the next start narrows them
 }

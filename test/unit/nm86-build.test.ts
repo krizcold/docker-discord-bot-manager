@@ -1303,6 +1303,52 @@ describe.each(['docker', 'casaos'] as const)('NM135 a config file at a path the 
     } finally { h.url = url; }
   }, 60_000);
 
+  if (mode === 'docker') describe('the record of the text the repository offered, when config files are saved', () => {
+    const hash = configFileManager.textHash;
+    const OTHER = '/app/other.yml';
+    const records = () => configFileManager.getConfigFiles('b1').map(f => [f.path, f.defaultHash]);
+    beforeEach(() => {
+      bot(compose(SHORT));
+      configFileManager.setConfigFiles('b1', []);
+      template('token: y\n');
+    });
+
+    it('a file saved with the record of an older text keeps it after the repository changed', async () => {
+      expect(await put([{ path: P, body: 'mine', defaultHash: hash('token: x\n') }])).toMatchObject({ success: true });
+      expect(records()).toEqual([[P, hash('token: x\n')]]);
+    });
+
+    it('a file saved without a record keeps the one stored for its path, also when the path is sent with spaces around it', async () => {
+      store('token: x\n', { offered: 'token: x\n' });
+      expect(await put([{ path: ` ${P} `, body: 'mine' }])).toMatchObject({ success: true });
+      expect(records()).toEqual([[P, hash('token: x\n')]]);
+    });
+
+    it('a file with no record at all gets the text the repository has now, beside a file that has one', async () => {
+      expect(await put([{ path: ` ${P} `, body: 'mine' }, { path: OTHER, body: 'b', defaultHash: hash('a') }])).toMatchObject({ success: true });
+      expect(records()).toEqual([[P, hash('token: y\n')], [OTHER, hash('a')]]);
+    });
+
+    it.each([['an empty entry', null], ['an entry whose path is not text', { path: 5, body: 'x' }]])('%s is left out and the other file is saved', async (_what, entry) => {
+      expect(await put([entry, { path: P, body: 'mine' }])).toMatchObject({ success: true });
+      expect(records()).toEqual([[P, hash('token: y\n')]]);
+    });
+
+    it('a bot that runs a ready image gets no record from the repository of a source it was assigned', async () => {
+      writeBot(false, { sourceType: 'docker-image', imageRef: 'x/y:1' });
+      expect(await put([{ path: P, body: 'mine' }])).toMatchObject({ success: true });
+      expect(records()).toEqual([[P, undefined]]);
+    });
+  });
+
+  if (mode === 'docker') it('the wizard is told whether the compose mounts each config file read-only or writable', async () => {
+    template('token: x\n');
+    for (const name of ['rw', 'free']) repoFile(`config/${name}.example.yml`, 'a: 1\n');
+    bot(compose(`    volumes:\n      - ./config/app.yml:${P}:ro\n      - ./config/rw.yml:/app/config/rw.yml\n`));
+    const { configFiles } = await call(createSourceRoutes({ clients: new Set() } as any), 'get', '/:id/envs', 'src1');
+    expect(Object.fromEntries(configFiles.map((f: any) => [f.inContainerPath, f.repoReadOnly]))).toEqual({ [P]: true, '/app/config/rw.yml': false, '/app/config/free.yml': undefined });
+  }, 40_000);
+
   it('a bind on another service only: the bot gets the file and that bind is replaced', async () => {
     bot(compose(worker(SHORT)));
     expect(await build()).toMatchObject({ success: true });

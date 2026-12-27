@@ -28,7 +28,7 @@ vi.mock('fs', async (importOriginal) => {
   return { ...wrapped, default: wrapped };
 });
 
-import { createVolumeDirectories, processComposeForCasaOS } from '../../src/templates/pcsProcessing';
+import { applyUserConfigOverrides, createVolumeDirectories, newDeliveryReport, processComposeForCasaOS } from '../../src/templates/pcsProcessing';
 import { substituteComposeNames } from '../../src/compose/nameSubstitution';
 
 let tmp: string;
@@ -180,5 +180,33 @@ describe('FU-3bn casaos repo delivery leaves the mode of a folder another uid ow
     h.uids.set(plugins, 4242);
     await createVolumeDirectories(compose(), 'app1', repo(), () => {});
     expect(h.modes.filter(m => m.p === plugins)).toEqual([{ p: plugins, mode: 0o775 }]);
+  });
+});
+
+describe('casaos: the modes of a config file of the user written over a bind of the compose', () => {
+  const folder = (): string => `${process.env.DATA_ROOT}/AppData/app1/conf`;
+  const file = (): string => `${folder()}/app.yml`;
+  const deliver = async (): Promise<string[]> => {
+    const lines: string[] = [];
+    const report = newDeliveryReport();
+    await applyUserConfigOverrides(`services:\n  app:\n    image: x\n    volumes:\n      - ${file()}:/app/app.yml\n`, 'app1', [{ path: '/app/app.yml', body: 'mine' }], (m) => lines.push(m), report);
+    expect(report.failed).toEqual([]);
+    expect(fs.readFileSync(file(), 'utf-8')).toBe('mine');
+    return lines;
+  };
+  beforeEach(() => { Object.defineProperty(process, 'platform', { ...realPlatform, value: 'linux' }); });
+
+  it('the folder made for it gets 755 and the file 644, with no warning', async () => {
+    const lines = await deliver();
+    expect(h.modes.filter(m => m.p === folder())).toEqual([{ p: folder(), mode: 0o755 }]);
+    expect(h.modes.filter(m => m.p === file())).toEqual([{ p: file(), mode: 0o644 }]);
+    expect(lines.filter(l => l.includes('Warning'))).toEqual([]);
+  });
+
+  it('a folder that is already there keeps its mode', async () => {
+    fs.mkdirSync(folder(), { recursive: true });
+    h.uids.set(folder(), 4242);
+    await deliver();
+    expect(h.modes.filter(m => m.p === folder())).toEqual([]);
   });
 });

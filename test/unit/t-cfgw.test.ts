@@ -61,6 +61,8 @@ const savedDataRoot = process.env.DATA_ROOT;
 const fwd = (p: string) => p.replace(/\\/g, '/');
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const log = (m: string) => { logs.push(m); };
+// Run as root, a build also names the paths it handed to the bot's user.
+const configLogs = () => logs.filter((l) => !l.startsWith('[Docker] Fixed ownership of '));
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't-cfgw-'));
@@ -359,7 +361,7 @@ describe('NM180 a file that stays although the manager would write it: what the 
     const report = await run(`services:\n  app:\n    image: x\n    volumes:\n      - ${own()}:${P}\n`, { path: P, body: OLD }, { [at()]: sha(OLD) });
     expect(fs.readFileSync(at(), 'utf8')).toBe(BOT);
     expect(report).toEqual({ failed: [], delivered: { [at()]: sha(OLD) }, unbound: [] });
-    expect(logs).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${CHANGED}`]);
+    expect(configLogs()).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${CHANGED}`]);
   });
 
   it.each(lanes)('%s: a text left to the repository that does not reach the changed file of another service is not recorded as delivered, and nothing is asked of the user', async (_name, { own, at, tag, run }) => {
@@ -367,14 +369,14 @@ describe('NM180 a file that stays although the manager would write it: what the 
     const report = await run(outside(own()), { path: P, body: NEW, leftToRepo: true }, { [at()]: sha(OLD) });
     expect(fs.readFileSync(at(), 'utf8')).toBe(BOT);
     expect(report).toEqual({ failed: [], delivered: {}, unbound: [] });
-    expect(logs).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${CHANGED}`]);
+    expect(configLogs()).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${CHANGED}`]);
   });
 
   it.each(lanes)('%s: a text of the user that finds a file of somebody else says what to do with it', async (_name, { own, at, tag, next, run }) => {
     putFile(at(), BOT);
     const report = await run(`services:\n  app:\n    image: x\n    volumes:\n      - ${own()}:${P}\n`, { path: P, body: NEW }, {});
     expect(report).toEqual({ failed: [P], delivered: {}, unbound: [] });
-    expect(logs).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${NO_RECORD}. Move it away or copy it into the config editor, then ${next}`]);
+    expect(configLogs()).toEqual([`${tag} Kept existing ${at()} for config ${P}: ${NO_RECORD}. Move it away or copy it into the config editor, then ${next}`]);
   });
 });
 
@@ -419,18 +421,18 @@ describe('NM180 docker: a config file with no bind in the compose', () => {
     const inside = (target: string) => `[Docker] Config ${P} is mounted inside ${target}, which the compose mounts from /etc/shared: a file of that name there is not read`;
     it.each(['/app/config', '/app/config/', '/app/config//'])('mounted at %s, which holds the file: the log names the folder', (target) => {
       build(`${APP}    volumes:\n      - /etc/shared:${target}\n`, [{ path: P, body: NEW }]);
-      expect(logs).toEqual([`[Docker] Bound config ${P} on service app`, inside(target)]);
+      expect(configLogs()).toEqual([`[Docker] Bound config ${P} on service app`, inside(target)]);
     });
 
     it('mounted at a path the name of the file only begins with: the log does not name it', () => {
       build(`${APP}    volumes:\n      - /etc/shared:/app/config\n`, [{ path: '/app/config.yml', body: NEW }]);
-      expect(logs).toEqual(['[Docker] Bound config /app/config.yml on service app']);
+      expect(configLogs()).toEqual(['[Docker] Bound config /app/config.yml on service app']);
     });
 
     it('a file mounted on two services: the warning for a third one names both', () => {
       const from = `    volumes:\n      - /etc/one/app.yml:${P}\n`;
       build(`${APP}${from}  worker:\n    image: y\n${from}  other:\n    image: z\n    volumes:\n      - /etc/shared:/app/config\n`, [{ path: P, body: NEW }]);
-      expect(logs).toEqual([
+      expect(configLogs()).toEqual([
         `[Docker] Bound config ${P} on service app, worker in place of /etc/one/app.yml`,
         `[Docker] Warning: service other does not get config ${P}: it has /etc/shared mounted at /app/config, and the file is mounted on service app, worker`,
       ]);

@@ -1,5 +1,5 @@
 /**
- * The bots' five hooks, the only routes on the manager's network port. Each one requires the bot's own token.
+ * The bots' six hooks, the only routes on the manager's network port. Each one requires the bot's own token.
  */
 
 import crypto from 'crypto';
@@ -8,6 +8,7 @@ import { WebSocketServer } from 'ws';
 import * as containerManager from '../../docker/containerManager';
 import * as sourceManager from '../../source/sourceManager';
 import { recordReport, REPORT_STATES, ReportState } from '../../instance/botReport';
+import { schemaBackup, SchemaBackupRequest } from '../../instance/schemaBackup';
 import { tellOwner, updateStatus } from '../../instance/updateOutcome';
 import { broadcastToClients } from '../server';
 import { InstanceConfig } from '../../types';
@@ -93,7 +94,34 @@ function tokenBot(req: Request, res: Response): InstanceConfig | null {
 }
 
 const REPORT_DETAIL_MAX = 500;
-const parseReport = express.json({ limit: 4096, type: () => true });
+const parseBody = express.json({ limit: 4096, type: () => true });
+
+/**
+ * Hands on the JSON body of a request whose token passed. Parsed after the token check: a parser on the app would read
+ * bodies of callers without a token, and the app's error handler answers its 4xx as 404.
+ */
+function withBody(req: Request, res: Response, take: (bot: InstanceConfig, body: unknown) => void | Promise<void>): void {
+  const failed = (error: unknown) => { res.status(500).json({ success: false, error: String(error) }); };
+  try {
+    if (!tokenBot(req, res)) return;
+    parseBody(req, res, async (err?: unknown) => {
+      try {
+        if (err) {
+          const tooLarge = (err as { type?: string }).type === 'entity.too.large';
+          res.status(400).json({ success: false, error: tooLarge ? 'The body is over 4 KB' : 'The body is not valid JSON' });
+          return;
+        }
+        // The bot can be deleted while its body arrives.
+        const bot = tokenBot(req, res);
+        if (bot) await take(bot, req.body);
+      } catch (error) {
+        failed(error);
+      }
+    });
+  } catch (error) {
+    failed(error);
+  }
+}
 
 /** The report a status body holds, or the text of its refusal. */
 function readReport(body: unknown): { state: ReportState; detail?: string } | string {
@@ -104,6 +132,20 @@ function readReport(body: unknown): { state: ReportState; detail?: string } | st
   if (typeof detail !== 'string') return 'detail must be text';
   if (detail.length > REPORT_DETAIL_MAX) return `detail is over ${REPORT_DETAIL_MAX} characters`;
   return { state: known, detail };
+}
+
+const SCHEMA_VERSION_MAX = 99_999;
+const isSchemaVersion = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= SCHEMA_VERSION_MAX;
+
+/** The request a schema-backup body holds, or the text of its refusal. */
+function readSchemaBackup(body: unknown): SchemaBackupRequest | string {
+  const { from, to, server, ask } = (body ?? {}) as Record<string, unknown>;
+  if (!isSchemaVersion(from)) return `from must be a whole number from 1 to ${SCHEMA_VERSION_MAX}`;
+  if (!isSchemaVersion(to)) return `to must be a whole number from 1 to ${SCHEMA_VERSION_MAX}`;
+  if (from >= to) return 'from must be lower than to';
+  if (typeof server !== 'string' || !/^\d+$/.test(server)) return 'server must be text that holds only digits';
+  if (typeof ask !== 'string' || !/^[a-z0-9-]{8,64}$/.test(ask)) return 'ask must be 8 to 64 characters of a-z, 0-9 and -';
+  return { from, to, server, ask };
 }
 
 export function createHookApp(wss: WebSocketServer): Express {
@@ -133,36 +175,26 @@ export function createHookApp(wss: WebSocketServer): Express {
     }
   });
 
-  // Parsed here, after the token check: a parser on the app would read bodies of callers without a token, and the error handler below answers its 4xx as 404.
-  app.post('/api/bots/:id/status', (req: Request, res: Response) => {
-    try {
-      if (!tokenBot(req, res)) return;
-      parseReport(req, res, (err?: unknown) => {
-        try {
-          if (err) {
-            const tooLarge = (err as { type?: string }).type === 'entity.too.large';
-            res.status(400).json({ success: false, error: tooLarge ? 'The body is over 4 KB' : 'The body is not valid JSON' });
-            return;
-          }
-          // The bot can be deleted while its body arrives.
-          const bot = tokenBot(req, res);
-          if (!bot) return;
-          const report = readReport(req.body);
-          if (typeof report === 'string') {
-            res.status(400).json({ success: false, error: report });
-            return;
-          }
-          recordReport(bot.id, report.state, report.detail);
-          if (report.state === 'online') void tellOwner(bot.id);
-          res.json({ success: true });
-        } catch (error) {
-          res.status(500).json({ success: false, error: String(error) });
-        }
-      });
-    } catch (error) {
-      res.status(500).json({ success: false, error: String(error) });
+  app.post('/api/bots/:id/status', (req: Request, res: Response) => withBody(req, res, (bot, body) => {
+    const report = readReport(body);
+    if (typeof report === 'string') {
+      res.status(400).json({ success: false, error: report });
+      return;
     }
-  });
+    recordReport(bot.id, report.state, report.detail);
+    if (report.state === 'online') void tellOwner(bot.id);
+    res.json({ success: true });
+  }));
+
+  // The bot asks this before it changes its database to another schema version, and repeats it until the dump ended.
+  app.post('/api/bots/:id/schema-backup', (req: Request, res: Response) => withBody(req, res, async (bot, body) => {
+    const request = readSchemaBackup(body);
+    if (typeof request === 'string') {
+      res.status(400).json({ success: false, error: request });
+      return;
+    }
+    res.json({ success: true, ...await schemaBackup(bot.id, request) });
+  }));
 
   app.post('/api/bots/:id/request-update', async (req: Request, res: Response) => {
     try {

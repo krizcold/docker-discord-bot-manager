@@ -147,7 +147,7 @@ async function onlineBot(): Promise<void> {
 }
 
 describe('NM147 a hook whose token cannot be checked, because instances.json does not read', () => {
-  const HOOKS: Array<[string, string]> = [['GET', 'updates'], ['POST', 'webui-ready'], ['POST', 'status'], ['POST', 'request-update'], ['GET', 'update-status']];
+  const HOOKS: Array<[string, string]> = [['GET', 'updates'], ['POST', 'webui-ready'], ['POST', 'status'], ['POST', 'request-update'], ['GET', 'update-status'], ['POST', 'schema-backup']];
   it.each(HOOKS)('%s %s answers 503 and not that the token is invalid, and nothing runs', async (method, name) => {
     writeBot(false);
     fs.writeFileSync(path.join(h.dir, 'instances.json'), '{ not json');

@@ -32,6 +32,8 @@ export interface DumpMeta {
   readFromFile?: true;
   /** Taken while the database waited for a push or held one that did not finish. */
   unfinishedPush?: true;
+  /** Of a schema dump: the server's start time in microseconds and the oid of the dumped database, as `<start>|<oid>`. */
+  database?: string;
 }
 
 const HOUR_MS = 3_600_000;
@@ -68,6 +70,27 @@ export function parseDumpName(file: string): ParsedDump {
   }
   if (file.startsWith('pre-')) return { file, family: 'main', kind: 'safety', stamp: null };
   return { file, family: file.startsWith(COPY_FILE_PREFIX) ? 'copy' : 'main', kind: 'other', stamp: null };
+}
+
+/** The start of the name of a dump made before a bot changes its database from one schema version to another. */
+export const schemaDumpPrefix = (from: number, to: number): string => `pre-schema-${from}-to-${to}-`;
+const SCHEMA_DUMP_RE = /^(pre-schema-\d+-to-\d+-)\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.dump$/;
+
+/** The schema dumps in a folder listing, oldest first; only those of one change when its prefix is given. */
+export function schemaDumps(files: string[], prefix?: string): string[] {
+  return files.filter(f => {
+    const own = SCHEMA_DUMP_RE.exec(f)?.[1];
+    return own !== undefined && (prefix === undefined || own === prefix);
+  }).sort();
+}
+
+/**
+ * The dumps of one change to delete once `written` is complete: all but the newest two before it and the protected names.
+ * Nothing when one is dated after `written`: the clock was set back, so the names no longer tell which is newer.
+ */
+export function schemaTrimVictims(files: string[], prefix: string, written: string, protect: Array<string | null | undefined>): string[] {
+  const dumps = schemaDumps(files, prefix);
+  return dumps.at(-1) === written ? dumps.filter(f => f !== written && !protect.includes(f)).slice(0, -2) : [];
 }
 
 /** The family's hourly and daily dumps in a folder listing. */
@@ -316,6 +339,7 @@ export function validateDumpMeta(value: unknown): { ok: true; meta: DumpMeta } |
   if (!values.every(isCount)) return { ok: false, error: 'a count in the counts file is not a whole number of 0 or more' };
   if (m.tables !== values.length || m.rows !== values.reduce((a, b) => a + b, 0)) return { ok: false, error: 'the totals in the counts file do not match its counts' };
   if ([m.readFromFile, m.unfinishedPush].some(mark => mark !== undefined && mark !== true)) return { ok: false, error: 'the counts file has a mark that is not true' };
+  if (m.database !== undefined && typeof m.database !== 'string') return { ok: false, error: 'the counts file names its database in another form than text' };
   return { ok: true, meta: m };
 }
 

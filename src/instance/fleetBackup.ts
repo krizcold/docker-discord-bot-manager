@@ -27,7 +27,7 @@ import { flushPath } from '../config/storeFile';
 import { ContainerInfo, InstanceConfig, FleetBackupConfig, BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetDbHandover, FleetFenceStuckEntry, FleetRestoreNotice, JoinAddress } from '../types';
 import {
   ALERT_AFTER_MS, ArchiveCountReader, backupDir, compareCounts, COPY_FILE_PREFIX, COUNTS_SQL, DumpKind, errorLine, exitText, isRecoveryConflict, DumpMeta, dumpDue, dumpFileName, hourSlot, holderStdin, metaTocGaps, newestScheduled, parseCountLines, parseDumpName,
-  RECORDED_COUNTS, ScheduledKind, stampOf, strayTrimVictims, testDue, trimVictims, UPLOADED_COUNTS, uploadedDumpMeta, utcText, validateDumpMeta,
+  RECORDED_COUNTS, ScheduledKind, schemaDumpPrefix, schemaDumps, schemaTrimVictims, stampOf, strayTrimVictims, testDue, trimVictims, UPLOADED_COUNTS, uploadedDumpMeta, utcText, validateDumpMeta,
 } from './backupFiles';
 import * as backupCheck from './backupCheck';
 import { probeErrorTail, redactSecrets } from '../config/secretText';
@@ -87,6 +87,8 @@ const lastErrors: Map<string, string> = new Map();
 const attemptedSlots: Map<string, number> = new Map();
 // The hour slot each bot's trim of a family it does not back up last ran in.
 const strayTrimSlots: Map<string, number> = new Map();
+// Bots whose backup slot an hourly or daily dump holds, the schedule's or one a person asked for.
+const slotOfHourly: Set<string> = new Set();
 // When a tick last found the family's database stopped.
 const pausedAt: Map<string, number> = new Map();
 const pausedNow: Set<string> = new Set();
@@ -1531,7 +1533,7 @@ const PRE_RESTORE_PREFIX = 'pre-restore-';
 
 /**
  * One pg_dump of the instance's sidecar into a safety dump named `prefix` and the time (pre-restore-, pre-reseed-,
- * pre-decommission-), with its counts file. Fails when the container is not running.
+ * pre-decommission-, pre-schema-10-to-12-), with its counts file. Fails when the container is not running.
  */
 export async function runFleetDump(
   instance: InstanceConfig,
@@ -1821,6 +1823,8 @@ const NO_BACKUP: Record<'scope' | 'seed' | 'kept' | 'aside' | 'notice', string> 
   notice: 'Backups wait while the notice of the last restore stands: restore a dump again, or dismiss the notice to keep the database as it is now',
 };
 
+const SLOT_TAKEN = 'A backup, a restore or another operation on this database is in progress; wait for it to finish';
+
 /**
  * One backup at once: the schedule's own dump under the slot and checks a scheduled one takes, named as the one that is
  * due or as another hourly one, whether the schedule is on or off. A failed one leaves this hour to the schedule.
@@ -1835,7 +1839,7 @@ export async function backupNow(botId: string): Promise<BackupNow> {
   if (!plan) return no('This manager holds no database of this bot');
   if ('skip' in plan) return no(NO_BACKUP[plan.skip]);
   if ('error' in plan) return no(scrubbed(botId, plan.error));
-  if (busy.has(botId)) return no('A backup, a restore or another operation on this database is in progress; wait for it to finish');
+  if (busy.has(botId)) return no(SLOT_TAKEN);
   const now = Date.now();
   const key = familyKey(botId, family);
   let kind: ScheduledKind;
@@ -1846,16 +1850,104 @@ export async function backupNow(botId: string): Promise<BackupNow> {
   }
   const attempted = attemptedSlots.get(key);
   busy.add(botId);
+  slotOfHourly.add(botId);
   let result: DumpResult | null;
   try {
     result = await runFamilyDump(instance, family, plan.target, kind, now);
   } finally {
+    slotOfHourly.delete(botId);
     busy.delete(botId);
   }
   if (result?.success && result.file) return { success: true, file: result.file };
   if (attempted === undefined) attemptedSlots.delete(key);
   else attemptedSlots.set(key, attempted);
   return { success: false, error: result ? `The backup failed: ${scrubbed(botId, result.error || 'unknown error')}` : 'The database container is not running, so no backup was made' };
+}
+
+/** How long a schema dump counts as the backup of its change, and holds back the schedule's dumps of that database. */
+const SCHEMA_DUMP_MS = 10 * 60_000;
+
+/** The last ended of these schema dumps that ended within the last 10 minutes. */
+function lastRecentDump(botId: string, files: string[]): { file: string; endedAt: number } | null {
+  let last: { file: string; endedAt: number } | null = null;
+  for (const file of files) {
+    let endedAt: number;
+    try { endedAt = Math.round(fs.statSync(path.join(backupDir(botId), file)).mtimeMs); } catch { continue; }
+    const age = Date.now() - endedAt;
+    if (age >= 0 && age < SCHEMA_DUMP_MS && (!last || endedAt > last.endedAt)) last = { file, endedAt };
+  }
+  return last;
+}
+
+/** The backup that stands now for this change of this database (DumpMeta's `database`); throws when the folder cannot be read. */
+export function recentDumpOfChange(botId: string, from: number, to: number, database: string): { file: string; endedAt: number } | null {
+  return lastRecentDump(botId, schemaDumps(readFolder(botId), schemaDumpPrefix(from, to)).filter(f => readMeta(botId, f)?.database === database));
+}
+
+/** `refused`: no dump can start and nothing was tried. `waits`: an hourly dump holds the slot. `ended` never rejects. */
+export type SchemaDump = { refused: string } | { waits: true } | { ended: Promise<{ file: string } | { error: string }> };
+
+/**
+ * The dump of the main database before its bot changes it from one schema version to another, whether the schedule is on
+ * or off; its counts file records `database` once the dump is synced to disk. The checks and the slot claim share one
+ * synchronous segment.
+ */
+export function schemaDump(botId: string, from: number, to: number, database: string): SchemaDump {
+  if (containerManager.isShuttingDown()) return { refused: containerManager.SHUTDOWN_REFUSAL };
+  const instance = containerManager.getBot(botId);
+  const plan = instance ? familyPlan(instance, 'main') : null;
+  if (!instance || !plan) return { refused: 'This manager holds no database of this bot' };
+  if ('skip' in plan) return { refused: NO_BACKUP[plan.skip] };
+  if ('error' in plan) return { refused: scrubbed(botId, plan.error) };
+  if (busy.has(botId)) return slotOfHourly.has(botId) ? { waits: true } : { refused: SLOT_TAKEN };
+  try {
+    const dir = backupDir(botId);
+    ensurePrivateDir(dir);
+    const disk = diskRefusal(botId, 'main', dir);
+    if (disk) return { refused: disk };
+  } catch (err) {
+    return { refused: `the backup folder could not be made (${err instanceof Error ? err.message : String(err)})` };
+  }
+  busy.add(botId);
+  return { ended: runSchemaDump(instance, from, to, database).finally(() => { busy.delete(botId); }) };
+}
+
+/** runFleetDump, then `database` in its counts file, which makes the dump the backup of the change; a dump without it is none. */
+async function markedSchemaDump(instance: InstanceConfig, prefix: string, database: string): Promise<{ file: string } | { error: string }> {
+  try {
+    const result = await runFleetDump(instance, prefix);
+    if (!result.success || !result.file) return { error: result.error || 'unknown error' };
+    try {
+      const meta = readMeta(instance.id, result.file);
+      if (!meta) throw new Error('it could not be read back');
+      await writeCountsFile(path.join(backupDir(instance.id), `${result.file}.json`), { ...meta, database });
+    } catch (err) {
+      return { error: `The dump ${result.file} was written, but which database it holds could not be recorded in its counts file: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    return { file: result.file };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function runSchemaDump(instance: InstanceConfig, from: number, to: number, database: string): Promise<{ file: string } | { error: string }> {
+  const prefix = schemaDumpPrefix(from, to);
+  const label = backupCheck.familyText(instance, 'main');
+  const result = await markedSchemaDump(instance, prefix, database);
+  if ('error' in result) {
+    const error = scrubbed(instance.id, result.error).trim().replace(/\s*\n\s*/g, ' ');
+    console.error(`[FleetBackup] Dump of ${label} before its change from schema version ${from} to ${to} failed: ${error}`);
+    return { error };
+  }
+  console.log(`[FleetBackup] Dumped ${label} before its change from schema version ${from} to ${to} -> ${result.file}`);
+  try {
+    const notice = restoreNotice(instance.id);
+    const testing = runningTest?.botId === instance.id ? runningTest.file : null;
+    deleteDumps(instance.id, label, schemaTrimVictims(readFolder(instance.id), prefix, result.file, [notice?.file, notice?.asWas?.file, testing]));
+  } catch (err) {
+    console.warn(`[FleetBackup] Kept every backup of ${label}: ${err instanceof Error ? err.message : err}`);
+  }
+  return { file: result.file };
 }
 
 /** The scheduled dump of one family when one is due; the seed check, the due check and the slot claim share one synchronous segment. */
@@ -1880,11 +1972,15 @@ async function scheduledDump(instance: InstanceConfig, family: BackupFamily): Pr
     console.error(`[FleetBackup] No scheduled dump of ${backupCheck.familyText(instance, family)}: ${plan.error}`);
     return;
   }
+  // The bot may be changing its database in these minutes, and a dump would hold the tables it locks.
+  if (family === 'main' && lastRecentDump(instance.id, schemaDumps(names))) return;
   if (busy.has(instance.id) || containerManager.isShuttingDown()) return;
   busy.add(instance.id);
+  slotOfHourly.add(instance.id);
   try {
     await runFamilyDump(instance, family, plan.target, due, now);
   } finally {
+    slotOfHourly.delete(instance.id);
     busy.delete(instance.id);
   }
 }

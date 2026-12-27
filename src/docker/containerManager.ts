@@ -6477,11 +6477,23 @@ async function startBuilt(botId: string, appName: string, compared: Compared, em
   return { started, failed: answer };
 }
 
-/** The report that ends the check of the version whose start just returned; null when none came within the bound. */
-function checkStarted(botId: string, version: string, emit: EmitFn): Promise<botReport.BotReport | null> {
+/**
+ * The report that ends the check of the version whose start just returned; null when none came within the bound. Both
+ * bounds count once more from the end of the first schema backup the bot asked for after the start; `clockMoved`: one
+ * did so before in this Update, and no second one does.
+ */
+async function checkStarted(botId: string, version: string, emit: EmitFn, clockMoved = false): Promise<{ report: botReport.BotReport | null; clockMoved: boolean }> {
   const since = Date.now();
-  emit(`[Update] ${version} was started; the update waits until the bot reports that it is online, ${Math.round(UPDATE_CHECK.boundMs / 60_000)} minutes at most`, 'info');
-  return botReport.waitForReport(botId, since, UPDATE_CHECK.boundMs, UPDATE_CHECK.waitingMs);
+  const minutes = Math.round(UPDATE_CHECK.boundMs / 60_000);
+  emit(`[Update] ${version} was started; the update waits until the bot reports that it is online, ${minutes} minutes at most`, 'info');
+  const report = await botReport.waitForReport(botId, since, UPDATE_CHECK.boundMs, UPDATE_CHECK.waitingMs);
+  if (clockMoved || (report && report.state !== 'waiting')) return { report, clockMoved };
+  const backupEnd = await (await import('../instance/schemaBackup')).firstEndAfter(botId, since);
+  if (backupEnd === null) return { report, clockMoved };
+  emit(`[Update] The bot asked for a backup of its database first; the ${minutes} minutes count from the end of that backup`, 'info');
+  // A clock set back since then must not make this wait longer than the bound.
+  const left = Math.min(UPDATE_CHECK.boundMs, Math.max(0, backupEnd + UPDATE_CHECK.boundMs - Date.now()));
+  return { report: await botReport.waitForReport(botId, backupEnd, left, UPDATE_CHECK.waitingMs), clockMoved: true };
 }
 
 /** The Update from its step start on: the start, the check of the new version, going back when it is not online, and the recorded end. */
@@ -6493,9 +6505,12 @@ async function startAndCheck(botId: string, appName: string, lane: InstanceLane,
   let why: string | null = null;
   let online = false;
   let detail: string | undefined;
+  let clockMoved = false;
   if (lane.expect) {
     setUpdatePhase(botId, lane, 'checking');
-    const report = await checkStarted(botId, 'The new version', emit);
+    const checked = await checkStarted(botId, 'The new version', emit);
+    clockMoved = checked.clockMoved;
+    const { report } = checked;
     online = report?.state === 'online';
     if (report?.state === 'online') detail = report.detail;
     else if (!report) why = UPDATE_TEXT.silent(UPDATE_CHECK.boundMs);
@@ -6509,7 +6524,7 @@ async function startAndCheck(botId: string, appName: string, lane: InstanceLane,
     } catch (err) {
       unsaved = errorText(err);
     }
-    if (unsaved === null) return goBack(botId, appName, back);
+    if (unsaved === null) return goBack(botId, appName, back, clockMoved);
     emit(`[Update] The version from before is not built again, because that step could not be recorded: ${unsaved}`, 'warning');
   }
   const answer = await appAfterUpdate(botId, appName, { container: lane.container });
@@ -6524,7 +6539,7 @@ async function startAndCheck(botId: string, appName: string, lane: InstanceLane,
 const isGoingBack = (lane: InstanceLane): lane is BackLane => lane.step === 'back' && !!lane.from && !!lane.reason;
 
 /** The Update from its step back on: the commit that ran before is built again, started and checked, and the end is recorded. */
-async function goBack(botId: string, appName: string, lane: BackLane): Promise<LaneResult> {
+async function goBack(botId: string, appName: string, lane: BackLane, clockMoved = false): Promise<LaneResult> {
   const emit = updateEmit(botId);
   setUpdatePhase(botId, lane, 'going-back');
   emit(`[Update] The new version did not come online; the version from before, ${lane.from.slice(0, 7)}, is built again`, 'warning');
@@ -6547,7 +6562,7 @@ async function goBack(botId: string, appName: string, lane: BackLane): Promise<L
   }
   const { started, failed } = await startBuilt(botId, appName, 'swapped', emit);
   if (failed) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backNotStarted(lane, started.error || 'no reason given', runText(failed, true)), failed, emit);
-  const report = await checkStarted(botId, 'The version from before', emit);
+  const { report } = await checkStarted(botId, 'The version from before', emit, clockMoved);
   const answer = await appAfterUpdate(botId, appName, 'swapped');
   const online = report?.state === 'online';
   if ((online || !report) && (answer.app === 'down' || isRestarting(answer))) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backWentDown(lane, runText(answer, true)), answer, emit);

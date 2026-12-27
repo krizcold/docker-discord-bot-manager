@@ -340,7 +340,7 @@ function tocChild(args: string[]): any {
 }
 
 export const isMetaRead = (args: string[]): boolean => args.includes('pg_restore') && args.includes('--data-only') && args.includes('-f');
-export const isListWrite = (args: string[]): boolean => args.includes('sh') && args.join(' ').includes('/tmp/smdb-restore.list');
+export const isListWrite = (args: string[]): boolean => args.includes('sh') && args.includes('cat > /tmp/smdb-restore.list');
 export const isMetaTx = (args: string[]): boolean => args.includes('psql') && args.includes('dbm_meta') && args.includes('-i');
 
 /** A child that reads its stdin to the end, then prints out and exits 0, or prints the failing step's stderr and exits 1. */

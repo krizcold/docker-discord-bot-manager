@@ -17,7 +17,7 @@ import * as path from 'path';
 import type { ChildProcess } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
 import { keepStderr } from '../docker/childOutput';
-import { feedStdin } from '../docker/childStdin';
+import { feedStdin, wholeInput } from '../docker/childStdin';
 import * as containerManager from '../docker/containerManager';
 import * as dockerClient from '../docker/dockerClient';
 import * as envManager from '../env/manager';
@@ -2670,14 +2670,15 @@ export async function capClaims(fleetDb: RestoreFleetDb): Promise<{ ok: true; ex
   return parseClaimCap(cap.stdout);
 }
 
-export const tocTiming = { inContainerSec: 60, backstopMs: 90_000 };
+export const tocTiming = { inContainerSec: 60, backstopMs: DUMP_TIMEOUT_MS + 30_000 };
 export const TOC_MAX_CHARS = 8 * 1024 * 1024;
 /** The count of the restored tables, bounded as the test restore's count is. */
 export const restoreCountTiming = { ms: 300_000 };
 
 /**
  * A dump's table of contents: `pg_restore -l` in the sidecar, the file on stdin, with `-n schema` when a schema is
- * given. pg_restore -l connects to no database.
+ * given. pg_restore -l connects to no database and stops after the list; the rest of the file is read all the same
+ * (wholeInput), so inContainerSec bounds pg_restore and backstopMs the whole file.
  */
 export function readDumpToc(containerName: string, dumpPath: string, schema?: string): Promise<{ ok: true; toc: string } | { ok: false; error: string }> {
   return new Promise(resolve => {
@@ -2693,7 +2694,7 @@ export function readDumpToc(containerName: string, dumpPath: string, schema?: st
       input?.destroy();
       resolve(result);
     };
-    const started = startProcess('docker', ['exec', '-i', containerName, 'timeout', '-s', 'KILL', String(tocTiming.inContainerSec), 'pg_restore', '-l', ...(schema ? ['-n', schema] : [])]);
+    const started = startProcess('docker', ['exec', '-i', containerName, ...wholeInput(['timeout', '-s', 'KILL', String(tocTiming.inContainerSec), 'pg_restore', '-l', ...(schema ? ['-n', schema] : [])])]);
     if (!started.child) {
       finish({ ok: false, error: `Failed to run docker exec: ${started.reason}` });
       return;
@@ -2701,17 +2702,15 @@ export function readDumpToc(containerName: string, dumpPath: string, schema?: st
     const child = started.child;
     let stdout = '';
     const err = keepStderr(child);
-    let killed = false;
     timer = setTimeout(() => {
-      killed = true;
       child.kill('SIGKILL');
-      finish({ ok: false, error: slow });
+      finish({ ok: false, error: `sending the dump to the database container took more than ${DUMP_TIMEOUT_MS / 60000} minutes` });
     }, tocTiming.backstopMs);
     child.stdout?.on('data', d => { if (stdout.length < TOC_MAX_CHARS) stdout += d.toString(); });
-    child.stdin?.on('error', () => { /* EPIPE: pg_restore -l stops reading once it has the table of contents */ });
+    child.stdin?.on('error', () => { /* EPIPE when the child dies first; close answers */ });
     child.on('error', err => finish({ ok: false, error: `Failed to run docker exec: ${err.message}` }));
     child.on('close', code => {
-      if (killed || (code === 137 && Date.now() - startedAt >= tocTiming.inContainerSec * 1000)) return finish({ ok: false, error: slow });
+      if (code === 137 && Date.now() - startedAt >= tocTiming.inContainerSec * 1000) return finish({ ok: false, error: slow });
       if (code !== 0) return finish({ ok: false, error: `pg_restore exited with code ${code}: ${exitText(err.stderr)}` });
       finish({ ok: true, toc: stdout });
     });
@@ -2801,8 +2800,8 @@ export function readArchiveScript<R>(containerName: string, dumpPath: string, ar
       input?.destroy();
       resolve(result);
     };
-    const started = startProcess('docker', ['exec', '-i', containerName, 'timeout', '-s', 'KILL', String(Math.floor(DUMP_TIMEOUT_MS / 1000)),
-      'pg_restore', ...args, '-f', '-']);
+    const started = startProcess('docker', ['exec', '-i', containerName, ...wholeInput(['timeout', '-s', 'KILL', String(Math.floor(DUMP_TIMEOUT_MS / 1000)),
+      'pg_restore', ...args, '-f', '-'])]);
     if (!started.child) {
       finish({ ok: false, error: `Failed to run docker exec: ${started.reason}` });
       return;
@@ -3817,7 +3816,8 @@ async function restoreLocked(
     // R3.6: as dbm_work with the bot's role, so code in the dump runs with the bot's rights and no more.
     const restoreArgs = dbLogin.workArgs(fleetDb.containerName, fleetDb.db, 'pg_restore',
       [`--role=${fleetDb.user}`, '--no-owner', '--no-privileges', '--exit-on-error', '-L', RESTORE_LIST_PATH], { stdin: true, exempt: true });
-    restoreArgs.splice(restoreArgs.indexOf('pg_restore'), 0, 'timeout', '-s', 'KILL', String(inContainerTimeoutSec));
+    const pgRestore = restoreArgs.splice(restoreArgs.indexOf('pg_restore'));
+    restoreArgs.push(...wholeInput(['timeout', '-s', 'KILL', String(inContainerTimeoutSec), ...pgRestore]));
     const restore = await new Promise<{ success: boolean; error?: string }>(resolve => {
       const restoreStartedAt = Date.now();
       const started = startProcess('docker', restoreArgs);

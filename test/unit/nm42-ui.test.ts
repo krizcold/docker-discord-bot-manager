@@ -94,6 +94,6 @@ describe('NM42 row 21: the terminal\'s limit', () => {
       + 2 * tocTiming.backstopMs
       + 2 * START_DB_READY.deadlineMs;
     expect(RUN_AGAIN_LIMIT_MS).toBeGreaterThanOrEqual(sum);
-    expect(RUN_AGAIN_LIMIT_MS).toBe(60 * 60_000);
+    expect(RUN_AGAIN_LIMIT_MS).toBe(90 * 60_000);
   });
 });

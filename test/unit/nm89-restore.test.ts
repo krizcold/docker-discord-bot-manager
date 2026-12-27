@@ -78,6 +78,7 @@ import { answerDatabase, app, composePathOf, CONTAINER, dataDirOf, db, patchRegi
 import { claimDb, resetClaimDb, writeDumpMeta } from './restore-fake';
 import { fenceOwners } from './fence-fake';
 import { breakAtLookup, breakRegistry, fault, mendRegistry, reason } from './nm165-registry';
+import { WHOLE } from './whole-input';
 
 const FILE = 'daily-2026-12-20T04-00-00-000Z.dump';
 const PANIC = 'PANIC:  could not locate a valid checkpoint record';
@@ -1959,7 +1960,7 @@ describe('NM89 H8: a dump of another install', () => {
   it('reads the store id from the data of the one table, with a time limit', async () => {
     h.storeRows = metaRows('store-other');
     await restore();
-    expect(h.storeReads).toEqual([['exec', '-i', CONTAINER, 'timeout', '-s', 'KILL', '600', 'pg_restore', '--data-only', '-n', 'smdb_data', '-t', 'meta', '-f', '-']]);
+    expect(h.storeReads).toEqual([['exec', '-i', CONTAINER, ...WHOLE, 'timeout', '-s', 'KILL', '600', 'pg_restore', '--data-only', '-n', 'smdb_data', '-t', 'meta', '-f', '-']]);
   });
 
   it('a read of the store id that runs past its limit refuses with that reason', async () => {

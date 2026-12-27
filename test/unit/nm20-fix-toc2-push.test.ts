@@ -57,6 +57,7 @@ import { push } from '../../src/instance/fleetMove';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { getBotDir } from '../../src/git/repoManager';
 import { fake, fakeJoin, freshDb, mainFixture, resetHarness, writeRegistry } from './switch-harness';
+import { WHOLE } from './whole-input';
 
 const FILE = 'pre-push-2026-10-28T12-00-00-000Z.dump';
 const SUM = 'checksum|"public"."t"|0123456789abcdef0123456789abcdef';
@@ -112,8 +113,8 @@ describe('the push reads its dump\'s table of contents in full and with -n smdb_
   it('runs pg_restore -l twice, the second with -n smdb_manager, and sends every bot entry without the manager\'s', async () => {
     expect((await push('a', CODE)).success).toBe(true);
     expect(tmp.tocArgs).toEqual([
-      ['exec', '-i', 'a-pg', 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l'],
-      ['exec', '-i', 'a-pg', 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l', '-n', 'smdb_manager'],
+      ['exec', '-i', 'a-pg', ...WHOLE, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l'],
+      ['exec', '-i', 'a-pg', ...WHOLE, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l', '-n', 'smdb_manager'],
     ]);
     const listed = sent.text!.split('\n');
     for (const line of KEPT) expect(listed).toContain(line);

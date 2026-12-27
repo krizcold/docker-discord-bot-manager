@@ -112,6 +112,7 @@ import * as path from 'path';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import { FENCE_SETTINGS, fenceOwners } from './fence-fake';
 import { MAINTAINED, TOC, writeDumpMeta } from './restore-fake';
+import { WHOLE } from './whole-input';
 import * as containerManager from '../../src/docker/containerManager';
 import { MANAGER_SESSION_OPTIONS } from '../../src/instance/dbLogin';
 
@@ -342,7 +343,7 @@ describe('NM1 L5: restoreFleetBackup argv', () => {
   const psql = (db: string) => ['psql', '-X', '-U', 'dbm_admin', '-d', db, '-tA', '-v', 'ON_ERROR_STOP=1'];
   const ex = ['exec', '-e', 'PGOPTIONS=-c default_transaction_read_only=off', C];
   const restores = () => callWith('pg_restore').filter(a => !a.includes('-l') && !a.includes('--data-only'));
-  const pgRestoreArgv = ['exec', '-e', PIN_EXEMPT, '-i', C, 'timeout', '-s', 'KILL', '600', 'pg_restore', '-U', 'dbm_work', '-d', `sm'"db`,
+  const pgRestoreArgv = ['exec', '-e', PIN_EXEMPT, '-i', C, ...WHOLE, 'timeout', '-s', 'KILL', '600', 'pg_restore', '-U', 'dbm_work', '-d', `sm'"db`,
     '--role=smu', '--no-owner', '--no-privileges', '--exit-on-error', '-L', '/tmp/smdb-restore.list'];
 
   it('a restore runs the TOC read, the existence check, the recreate, pg_restore and the claim raise with the exact argv', async () => {
@@ -352,8 +353,8 @@ describe('NM1 L5: restoreFleetBackup argv', () => {
     expect(h.calls).toContainEqual([...ex, ...psql('postgres'), '-c', copyGroupEnsureSql(), '-c', `DROP DATABASE IF EXISTS "sm'""db" WITH (FORCE)`, '-c', `CREATE DATABASE "sm'""db" OWNER "smu"`,
       '-c', `GRANT CONNECT, CREATE ON DATABASE "sm'""db" TO dbm_meta; GRANT CONNECT ON DATABASE "sm'""db" TO dbm_work;`]);
     expect(restores()).toEqual([pgRestoreArgv]);
-    expect(callWith('pg_restore').filter(a => a.includes('-l'))).toEqual([['exec', '-i', C, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l'],
-      ['exec', '-i', C, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l', '-n', 'smdb_manager']]);
+    expect(callWith('pg_restore').filter(a => a.includes('-l'))).toEqual([['exec', '-i', C, ...WHOLE, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l'],
+      ['exec', '-i', C, ...WHOLE, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l', '-n', 'smdb_manager']]);
     expect(h.calls).toContainEqual(['exec', '-e', PIN_EXEMPT, C, 'psql', '-X', '-U', 'dbm_work', '-d', `sm'"db`, '-tA', '-v', 'ON_ERROR_STOP=1', '-c', fleetBackup.claimRaiseSql(7, { seq: true, table: true, claim: true, shards: false, clock: false }) as string]);
     expect(roleChecks()).toBe(0);
   });

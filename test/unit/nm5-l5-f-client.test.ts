@@ -42,6 +42,7 @@ import { MANAGER_SESSION_OPTIONS } from '../../src/instance/dbLogin';
 import { hostBotDirFor } from '../../src/docker/containerManager';
 import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { fake, fakeJoin, freshDb, h, mainFixture, resetHarness, writeRegistry } from './switch-harness';
+import { WHOLE } from './whole-input';
 
 const FILE = 'pre-push-2026-10-28T12-00-00-000Z.dump';
 const SUM = 'checksum|"public"."t"|0123456789abcdef0123456789abcdef';
@@ -104,7 +105,8 @@ describe('L5 f: the receiver client', () => {
     const pushed = runs('push')[0].args;
     const list = `${hostBotDirFor('a')}/fleet-join/push-restore.list:/tmp/smdb-restore.list:ro`;
     expect(pushed.slice(0, 17)).toEqual(HEAD('push', true, [list]));
-    expect(pushed.slice(18)).toEqual(['sh', DSN('app'), 'app']);
+    expect(pushed.slice(17)).toEqual([...WHOLE.slice(2), 'sh', '-c',
+      'pg_restore -d "$1" --role="$2" --no-owner --no-privileges --single-transaction --exit-on-error -L /tmp/smdb-restore.list', 'sh', DSN('app'), 'app']);
     expect(seen.find(s => s.step === 'probe')!.env.PGPASSWORD).toBe('metapw');
     expect(seen.find(s => s.step === 'push')!.env.PGPASSWORD).toBe('recvpw');
     expect(seen.find(s => s.step === 'push')!.input).toBe('PGDMP');

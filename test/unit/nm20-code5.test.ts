@@ -108,6 +108,7 @@ import { GENERATION_SCHEMA_SQL } from '../../src/instance/switchSql';
 import { fenceOwners } from './fence-fake';
 import { claimDb, resetClaimDb, MAINTAINED, writeDumpMeta, COUNTS_OF, TOC, managerTocOf } from './restore-fake';
 import { holder, resetHolder } from './dump-fake';
+import { WHOLE } from './whole-input';
 
 const fb = fleetBackup as any;
 const REGISTRY = path.join(tmp.dir, 'instances.json');
@@ -233,7 +234,7 @@ describe('the restore in its final order (Part 5)', () => {
 
   it('the meta read is pg_restore with no database, the dump on stdin, killed in the container', async () => {
     await restore();
-    expect(claimDb.metaReadArgs).toEqual(['exec', '-i', C, 'timeout', '-s', 'KILL', '600', 'pg_restore', '--data-only', '-n', 'smdb_manager', '-f', '-']);
+    expect(claimDb.metaReadArgs).toEqual(['exec', '-i', C, ...WHOLE, 'timeout', '-s', 'KILL', '600', 'pg_restore', '--data-only', '-n', 'smdb_manager', '-f', '-']);
   });
 
   it('A3 reset: dbm_admin on postgres, fence-exempt, the database statements and grants of step 4 (R3.6, U1)', async () => {
@@ -313,7 +314,7 @@ describe('the restore in its final order (Part 5)', () => {
   it('the pg_restore runs as dbm_work with the bot role, no owner, no privileges and the list (R3.6)', async () => {
     await restore();
     expect(claimDb.restoreArgs).toHaveLength(1);
-    expect(claimDb.restoreArgs[0]).toEqual(['exec', '-e', PINNED_EXEMPT, '-i', C, 'timeout', '-s', 'KILL', '600',
+    expect(claimDb.restoreArgs[0]).toEqual(['exec', '-e', PINNED_EXEMPT, '-i', C, ...WHOLE, 'timeout', '-s', 'KILL', '600',
       'pg_restore', '-U', 'dbm_work', '-d', 'app', '--role=app', '--no-owner', '--no-privileges', '--exit-on-error', '-L', '/tmp/smdb-restore.list']);
   });
 

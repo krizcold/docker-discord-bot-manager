@@ -9,6 +9,7 @@ import * as path from 'path';
 import { execFile } from 'child_process';
 import { startProcess } from '../docker/processStart';
 import { keepStderr } from '../docker/childOutput';
+import { wholeInput } from '../docker/childStdin';
 import * as containerManager from '../docker/containerManager';
 import { BackupFamily, FleetBackupAlert, FleetBackupTestRecord, FleetBackupTests, InstanceConfig } from '../types';
 import { callAppHook, CUT_REASON, hasAppHooks } from './appHookClient';
@@ -121,8 +122,8 @@ export type Verdict = { passed: true; tables: number; rows: number } | { passed:
 function restoreInto(name: string, dumpPath: string): Promise<string | null> {
   return new Promise(resolve => {
     const started = performance.now();
-    const start = startProcess('docker', ['exec', '-i', name, 'timeout', '-s', 'KILL', String(testTiming.restoreSec),
-      'pg_restore', '-U', 'postgres', '--no-owner', '--no-privileges', '--exit-on-error', '-d', 'restorecheck']);
+    const start = startProcess('docker', ['exec', '-i', name, ...wholeInput(['timeout', '-s', 'KILL', String(testTiming.restoreSec),
+      'pg_restore', '-U', 'postgres', '--no-owner', '--no-privileges', '--exit-on-error', '-d', 'restorecheck'])]);
     if (!start.child) return resolve(`Failed to run docker exec: ${start.reason}`);
     const child = start.child;
     const input = fs.createReadStream(dumpPath);

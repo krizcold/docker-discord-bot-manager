@@ -6,6 +6,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { wholeInput } from '../docker/childStdin';
 import * as containerManager from '../docker/containerManager';
 import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
@@ -599,15 +600,18 @@ interface ClientCall { as: ReceiverLogin; suffix: PushStep; script: string; args
 
 /**
  * A client tool against the receiver as one of the move code's logins, in a throwaway client container, with the
- * manager's session pins (U2). Stdin is `input`, or a file streamed in from `inputPath`; both passwords are scrubbed.
+ * manager's session pins (U2). Stdin is `input`, or a file streamed in from `inputPath` and read to its end
+ * (wholeInput); both passwords are scrubbed.
  */
 async function receiverClient(inst: InstanceConfig, code: MoveCode, pem: string, call: ClientCall) {
   const mounts = [`${fleetJoin.ensureProbeCert(inst.id, code.fp, pem)}:/primary-ca.crt:ro`, ...(call.mounts ?? [])];
   const name = pushStepContainer(inst, call.suffix);
   const stdin = call.input !== undefined || call.inputPath !== undefined;
+  const script = ['sh', '-c', call.script, 'sh', ...call.args];
+  const [entrypoint, ...command] = call.inputPath ? wholeInput(script) : script;
   await runGuarded('docker', ['rm', '-f', name], { timeoutMs: 30_000 });
   const r = await runGuarded('docker', ['run', '--rm', ...(stdin ? ['-i'] : []), '--name', name, '-e', 'PGPASSWORD', '-e', `PGOPTIONS=${dbLogin.MANAGER_SESSION_OPTIONS}`,
-    ...mounts.flatMap(m => ['-v', m]), '--entrypoint', 'sh', 'postgres:16-alpine', '-c', call.script, 'sh', ...call.args],
+    ...mounts.flatMap(m => ['-v', m]), '--entrypoint', entrypoint, 'postgres:16-alpine', ...command],
     { timeoutMs: call.timeoutMs, env: { ...process.env, PGPASSWORD: loginOfCode(code, call.as).password }, ...(call.input !== undefined ? { input: call.input } : {}), ...(call.inputPath ? { inputPath: call.inputPath } : {}) });
   if (!r.ok && r.code === null) await runGuarded('docker', ['rm', '-f', name], { timeoutMs: 30_000 });
   const scrub = (s: string) => [code.recv.password, code.recvMeta.password].reduce((text, p) => text.split(p).join('***'), s);

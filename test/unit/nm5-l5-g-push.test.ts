@@ -40,6 +40,7 @@ import { releaseFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import * as containerManager from '../../src/docker/containerManager';
 import { fake, fakeJoin, freshDb, h, mainFixture, resetHarness, stored, writeRegistry } from './switch-harness';
 import { breakRegistry, fault, mendRegistry, reason } from './nm165-registry';
+import { WHOLE } from './whole-input';
 
 const NOTHING = '; nothing was changed';
 const FILE = 'pre-push-2026-10-28T12-00-00-000Z.dump';
@@ -196,8 +197,8 @@ describe('pushLocked clients', () => {
     expect(meta.script).toBe('psql -X "$1" -v ON_ERROR_STOP=1 -q');
     expect(meta.rest).toEqual([META_DSN('app')]);
     const pushed = client('push');
-    expect(pushed.script).toBe('pg_restore -d "$1" --role="$2" --no-owner --no-privileges --single-transaction --exit-on-error -L /tmp/smdb-restore.list');
-    expect(pushed.rest).toEqual([DSN('app'), 'app']);
+    expect(pushed.script).toBe(WHOLE[2]);
+    expect(pushed.rest).toEqual(['sh', '-c', 'pg_restore -d "$1" --role="$2" --no-owner --no-privileges --single-transaction --exit-on-error -L /tmp/smdb-restore.list', 'sh', DSN('app'), 'app']);
     for (const step of ['counts', 'sums'] as const) {
       const c = client(step);
       expect(c.script).toBe('psql -X "$1" -v ON_ERROR_STOP=1 -Atc "$2"');

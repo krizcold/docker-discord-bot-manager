@@ -9,6 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { startProcess } from '../docker/processStart';
+import { wholeInput } from '../docker/childStdin';
 import * as containerManager from '../docker/containerManager';
 import { flushPath } from '../config/storeFile';
 import { CONSOLE_STDOUT_MAX, ConsoleExit, consoleArgv, readBody, readEnvelope, runConsoleVerb, verbWordRefusal } from './botConsole';
@@ -433,7 +434,7 @@ export function startRestoreFile(t: BotTarget, file: unknown): StartAnswer {
 
 function sendArchive(t: BotTarget, job: FileJob, p: string): Promise<ConsoleExit & { readError?: string }> {
   return new Promise(resolve => {
-    const started = startProcess('docker', ['exec', '-i', t.container, ...t.command, 'backups', 'restore-file']);
+    const started = startProcess('docker', ['exec', '-i', t.container, ...wholeInput([...t.command, 'backups', 'restore-file'])]);
     if (!started.child) {
       resolve({ code: null, stdout: '', stderr: '', timedOut: false, capped: false, startError: started.error });
       return;

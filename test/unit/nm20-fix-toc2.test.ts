@@ -105,6 +105,7 @@ import * as fleetBackup from '../../src/instance/fleetBackup';
 import { fenceOwners } from './fence-fake';
 import { claimDb, resetClaimDb, MAINTAINED, writeDumpMeta, TOC, managerTocOf } from './restore-fake';
 import { resetHolder } from './dump-fake';
+import { WHOLE } from './whole-input';
 
 const fb = fleetBackup as any;
 const REGISTRY = path.join(tmp.dir, 'instances.json');
@@ -272,8 +273,8 @@ describe('the restore reads the table of contents in full and with -n smdb_manag
     const r = await restore();
     expect(r.error).toBeUndefined();
     expect(claimDb.tocArgs).toEqual([
-      ['exec', '-i', C, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l'],
-      ['exec', '-i', C, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l', '-n', 'smdb_manager'],
+      ['exec', '-i', C, ...WHOLE, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l'],
+      ['exec', '-i', C, ...WHOLE, 'timeout', '-s', 'KILL', '60', 'pg_restore', '-l', '-n', 'smdb_manager'],
     ]);
   });
 

@@ -250,7 +250,7 @@ describe('NM20 part 6: the push (R3.6, X1, Y1, Y6, Z5, U2, U7)', () => {
   it('S2: pg_restore runs as smdb_receive with only the other list mounted, and the list file is gone after the push', async () => {
     expect((await push('a', CODE)).success).toBe(true);
     const p = run('push');
-    expect(scriptOf(p)).toMatch(/pg_restore .*--role="\$2" --no-owner --no-privileges --single-transaction --exit-on-error -L \/tmp\/smdb-restore\.list/);
+    expect(p.args[p.args.length - 4]).toMatch(/^pg_restore .*--role="\$2" --no-owner --no-privileges --single-transaction --exit-on-error -L \/tmp\/smdb-restore\.list$/);
     expect(p.args[p.args.length - 1]).toBe('app');
     const mounts = p.args.flatMap((a, i) => (a === '-v' ? [p.args[i + 1]] : []));
     expect(mounts).toEqual(['/host/probe.crt:/primary-ca.crt:ro', `${containerManager.hostBotDirFor('a')}/fleet-join/push-restore.list:/tmp/smdb-restore.list:ro`]);

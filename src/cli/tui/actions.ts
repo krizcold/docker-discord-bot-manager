@@ -508,9 +508,9 @@ export const PUSH_LIMIT_MS = 110 * 60_000;
 
 // How long an accepted Run the main here again is waited for: the pre-restore dump (dumpTiming.snapshotTimeoutMs 5 min,
 // dumpTimeoutMs 10, conflictBudgetMs 10), the meta write (DUMP_TIMEOUT_MS 10), pg_restore (DUMP_TIMEOUT_MS + 30 s), the
-// count (restoreCountTiming 5 min), two table-of-contents reads (tocTiming.backstopMs 90 s each) and two database starts
-// (START_DB_READY 30 s each) are about 54.5 min, rounded up for the stops and the lift.
-export const RUN_AGAIN_LIMIT_MS = 60 * 60_000;
+// count (restoreCountTiming 5 min), two table-of-contents reads (tocTiming.backstopMs 10.5 min each) and two database
+// starts (START_DB_READY 30 s each) are about 72.5 min, rounded up for the stops and the lift.
+export const RUN_AGAIN_LIMIT_MS = 90 * 60_000;
 
 const capitalized = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 

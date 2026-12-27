@@ -138,6 +138,7 @@ import { restoreOutcome } from '../../src/cli/tui/dbtext';
 import { fenceOwners } from './fence-fake';
 import { resetHolder } from './dump-fake';
 import { claimDb, resetClaimDb, MAINTAINED } from './restore-fake';
+import { WHOLE } from './whole-input';
 
 const REGISTRY = path.join(tmp.dir, 'instances.json');
 const DIR = path.join(tmp.dir, 'backups', 'a', 'fleet-postgres');
@@ -544,7 +545,7 @@ const restore = (file = FILE) => {
   running = run;
   return run;
 };
-const COUNT_ARGS = ['exec', '-i', 'bot-a-postgres', 'timeout', '-s', 'KILL', '600', 'pg_restore', '-f', '-'];
+const COUNT_ARGS = ['exec', '-i', 'bot-a-postgres', ...WHOLE, 'timeout', '-s', 'KILL', '600', 'pg_restore', '-f', '-'];
 const UP_CT = '1 table(s) differ from the counts read from the dump file itself: smdb_data.meta: 1 recorded, 0 restored';
 
 describe('NM52 the restore of a placed file counts it and compares', { timeout: DISK_WAIT_MS }, () => {

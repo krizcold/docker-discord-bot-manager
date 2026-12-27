@@ -40,6 +40,7 @@ vi.mock('child_process', async (importOriginal) => {
 import * as fs from 'fs';
 import * as path from 'path';
 import * as fleetBackup from '../../src/instance/fleetBackup';
+import { WHOLE } from './whole-input';
 
 const fleetDb = { containerName: 'pg', user: 'postgres', db: 'smdb', volume: 'v' };
 const DUMP = path.join(h.dir, 'x.dump');
@@ -145,10 +146,14 @@ describe('readDumpToc', () => {
     expect(await p).toEqual({ ok: true, toc: 'toc' });
   });
 
-  it('the backstop kills the child and says it was slow', async () => {
+  it('NM188: the backstop is the other whole reads\' 10 minutes and 30 seconds', () => {
+    expect(fleetBackup.tocTiming).toEqual({ inContainerSec: 60, backstopMs: 630_000 });
+  });
+
+  it('the backstop kills the child and says the dump took too long to send', async () => {
     fleetBackup.tocTiming.backstopMs = 10;
     const p = start();
-    expect(await p).toEqual({ ok: false, error: 'reading it took more than 60 seconds' });
+    expect(await p).toEqual({ ok: false, error: 'sending the dump to the database container took more than 10 minutes' });
     expect(h.kills).toEqual(['SIGKILL']);
   });
 
@@ -162,7 +167,7 @@ describe('readDumpToc', () => {
   it('a code 137 after the in-container limit is slowness', async () => {
     fleetBackup.tocTiming.inContainerSec = 0.01;
     const p = start();
-    expect(h.spawnArgs[0]).toEqual(['exec', '-i', 'side', 'timeout', '-s', 'KILL', '0.01', 'pg_restore', '-l']);
+    expect(h.spawnArgs[0]).toEqual(['exec', '-i', 'side', ...WHOLE, 'timeout', '-s', 'KILL', '0.01', 'pg_restore', '-l']);
     await tick(30);
     h.child.emit('close', 137);
     expect(await p).toEqual({ ok: false, error: 'reading it took more than 0.01 seconds' });

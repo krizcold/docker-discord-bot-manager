@@ -49,6 +49,7 @@ import { holder } from './dump-fake';
 import { fenceOwners } from './fence-fake';
 import { PRIMARY, REPLICA, seedBot, clearRegistry, stored, dumps, dumpsDir, putDump, stampText, restartedManager, startedWithTick, tickOnce, localAt, logged } from './nm2-harness';
 import { setNow, realNow } from './nm2-harness';
+import { WHOLE } from './whole-input';
 
 const NOW = localAt(10, 30);
 const H = 3_600_000;
@@ -196,7 +197,7 @@ describe('NM2 B: the daily test restore', () => {
     const { bc, bot } = await check();
     const rec = await bc.runTestRestore(bot(), 'main', FILE);
     expect(rec?.text).toBe('pg_restore exited with code 1: pg_restore: error: could not execute query');
-    expect(callsWith('pg_restore')[0]).toEqual(['exec', '-i', T, 'timeout', '-s', 'KILL', '600', 'pg_restore', '-U', 'postgres', '--no-owner', '--no-privileges', '--exit-on-error', '-d', 'restorecheck']);
+    expect(callsWith('pg_restore')[0]).toEqual(['exec', '-i', T, ...WHOLE, 'timeout', '-s', 'KILL', '600', 'pg_restore', '-U', 'postgres', '--no-owner', '--no-privileges', '--exit-on-error', '-d', 'restorecheck']);
   });
 
   it('B11 pg_restore past its bound fails with X-RESTTIME', async () => {

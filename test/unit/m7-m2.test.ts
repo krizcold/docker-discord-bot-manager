@@ -6,6 +6,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { TEST_WAIT_MS } from './wait';
+import { WHOLE } from './whole-input';
 
 // M7 lane M2 (decisions 12, 13 and 15): a files bot's backups downloaded into the manager's backups folder and
 // restored from an archive there, through the settings routes, with docker exec replaced by a scripted child.
@@ -372,7 +373,7 @@ describe('restore from a file (decision 13)', () => {
     h.scripts.push(envelope(200, { success: true, imported: NAME, reused: false }, 0));
     const { start, job } = await restore();
     expect(start.status).toBe(200);
-    expect(h.calls[0].args).toEqual(['exec', '-i', 'c1', 'node', '/app/dist/cli/smdb.js', 'backups', 'restore-file']);
+    expect(h.calls[0].args).toEqual(['exec', '-i', 'c1', ...WHOLE, 'node', '/app/dist/cli/smdb.js', 'backups', 'restore-file']);
     expect(h.calls[0].stdin.equals(ARCHIVE)).toBe(true);
     expect(job.state).toBe('done');
     expect(job.text).toBe(`The bot took ${FILE} as the backup ${NAME} and started its restore.`);

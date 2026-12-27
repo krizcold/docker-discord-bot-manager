@@ -13,7 +13,7 @@ const h = vi.hoisted(() => ({
   want: '' as string, stack: [] as string[], imageIds: {} as Record<string, string>,
   helper: '' as string, helperExit: 0, build: true as boolean, hashArgs: [] as string[], runningImage: '', helperErr: '', helperLog: null as null | ((args: string[]) => string),
   authelia: 'true 2026-02-01T00:00:00.5Z', hashOf: null as null | ((value: (name: string) => string) => string), hashEnv: null as NodeJS.ProcessEnv | null,
-  helperLogFails: false, configText: '', dotenvBase: null as string | null, spawned: [] as string[][],
+  helperLogFails: false, configText: '', dotenvBase: null as string | null, spawned: [] as string[][], buildEnv: null as NodeJS.ProcessEnv | null,
   // compose is this image's compose; made is the version that made the containers, ids their ids (c0, c1, ... when empty).
   compose: '2.40.3', made: '2.40.3', ids: [] as string[], workingDir: '/srv/dbm', psFails: false, hashWait: null as null | Promise<void>,
   // What compose answers for a file that requires BOT_DOMAIN_BASE: its environment goes before .env, also when empty.
@@ -80,6 +80,7 @@ vi.mock('child_process', async (importOriginal) => {
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     h.spawned.push([cmd, ...args]);
+    if (args.includes('build')) h.buildEnv = (opts as { env?: NodeJS.ProcessEnv }).env ?? null;
     if (cmd === 'git' && args.includes('pull')) h.head = h.newHead;
     setImmediate(() => child.emit('close', cmd === 'docker' && h.refusal(args, opts) ? 1 : 0));
     return child;
@@ -167,6 +168,7 @@ beforeEach(() => {
   h.hashOf = null;
   h.dotenvBase = null;
   h.spawned = [];
+  h.buildEnv = null;
   h.compose = '2.40.3';
   h.made = '2.40.3';
   h.ids = [];
@@ -268,6 +270,42 @@ describe('nothing to apply is decided from the whole stack', () => {
     h.helperExit = 1;
     const { err } = await update(await load());
     expect(err?.message).toMatch(/docker compose -f docker-compose\.remote\.yml up -d$/);
+  });
+});
+
+describe('what an update asks of docker compose', () => {
+  const READ = ['docker', 'compose', '-p', 'dbm', '-f', 'docker-compose.remote.yml', 'config', '--format', 'json'];
+  const reads = () => h.calls.filter((c) => c[1] === 'compose' && c.includes('json'));
+
+  it('the check before an update reads the compose file of its own project as JSON', async () => {
+    expect(await (await load()).updateBlocker()).toBeNull();
+    expect(h.calls.filter((c) => c[1] === 'compose')).toEqual([READ]);
+  });
+
+  it('an update reads the pulled compose file of its own project as JSON before the build', async () => {
+    h.newHead = B;
+    expect((await update(await load())).err).toBeNull();
+    expect(h.calls.find((c) => c[1] === 'compose')).toEqual(READ);
+    expect(reads()).toEqual([READ]);
+  });
+
+  it("the images are built with BuildKit, also when the manager's environment turns it off, and with the rest of that environment", async () => {
+    vi.stubEnv('DOCKER_BUILDKIT', '0');
+    vi.stubEnv('DOCKER_HOST', 'tcp://proxy:2375');
+    h.newHead = B;
+    expect((await update(await load())).err).toBeNull();
+    expect(h.buildEnv).toMatchObject({ DOCKER_BUILDKIT: '1', DOCKER_HOST: 'tcp://proxy:2375' });
+  });
+
+  it.each([
+    ['ends with the text of docker, without its line end', 'yaml: line 3: did not find expected key\n', 'yaml: line 3: did not find expected key'],
+    ['says that docker compose config failed when docker printed an empty line', '\n', 'docker compose config failed'],
+  ])('the refusal of a compose file that cannot be read %s', async (_what, printed, shown) => {
+    const refusal = h.refusal;
+    h.refusal = (args) => (args[0] === 'compose' ? printed : '');
+    try {
+      expect((await update(await load())).err?.message).toBe(`The stack was not rebuilt or recreated: could not read the compose file docker-compose.remote.yml: ${shown}`);
+    } finally { h.refusal = refusal; }
   });
 });
 

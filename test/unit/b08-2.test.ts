@@ -112,6 +112,24 @@ describe('a fetch that moves the checkout', () => {
     expect(sourceManager.getSource(id)!.lastCommitHash).toBe('b'.repeat(40));
     expect(await sourceManager.readSourceHead(id)).toBe('b'.repeat(40));
   });
+
+  it.each([
+    ['the first 7 characters of the commit it moved to', '0123456789'.repeat(4), '0123456'],
+    ['unknown when git does not say the commit', 'no commit', 'unknown'],
+  ])('logs %s', async (_what, remote, shown) => {
+    const id = await newSource();
+    const before = h.head;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      h.remote = remote;
+      await sourceManager.fetchSource(id);
+      expect(log.mock.calls.map(c => String(c[0])).filter(line => line.includes(id)).at(-1)).toBe(`[SourceManager] Source ${id} updated to ${shown}`);
+    } finally {
+      log.mockRestore();
+      h.head = before;
+      h.remote = before;
+    }
+  });
 });
 
 describe('NM92: a fetch that brings nothing new', () => {

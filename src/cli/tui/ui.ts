@@ -89,6 +89,8 @@ export class Ui {
   clicksFrom = 0;
   /** Whether the key in hand is the repeat of a key held down. Only another key ends the run: a mouse stops no keyboard. */
   repeated = false;
+  /** Whether the mouse is off while a field has the focus, so that a right-click pastes; the field then says so. */
+  mousePauses = false;
 
   private surface: ScreenCanvas;
   private areas: Array<Area & { id?: string }> = [];
@@ -185,6 +187,14 @@ export class Ui {
     this.wanted = id;
   }
 
+  /** Moves the focus so many controls on in drawing order, or back. */
+  move(step: number): void {
+    const count = this.order.length;
+    if (!count) return;
+    const at = this.order.findIndex((c) => c.id === this.focused);
+    this.focusOf.set(this.active, this.order[(at + step + count) % count].id);
+  }
+
   /** Shows a text until the next key or click, and for `keep` milliseconds at least. */
   notice(text: string, style: Style = 'accent', keep = 0): void {
     this.message = { text, style, keep };
@@ -279,13 +289,6 @@ export class Ui {
 
   private topArea(x: number, y: number, fits: (a: Area) => boolean = () => true): (Area & { id?: string }) | undefined {
     return [...this.areas].reverse().find((a) => within(a, x, y) && fits(a));
-  }
-
-  private move(step: number): void {
-    const count = this.order.length;
-    if (!count) return;
-    const at = this.order.findIndex((c) => c.id === this.focused);
-    this.focusOf.set(this.active, this.order[(at + step + count) % count].id);
   }
 
   private followKey(event: UiEvent, now: number): void {

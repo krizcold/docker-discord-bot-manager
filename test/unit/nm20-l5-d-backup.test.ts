@@ -361,6 +361,14 @@ describe('readArchiveScript: an exception of the reader is the error of that rea
     expect(settled).toHaveBeenCalledTimes(1);
   });
 
+  it('a push that throws is the error of the read also when pg_restore then ends with code 0', async () => {
+    const p = script({ push: () => { throw new Error('bad piece'); }, end: () => ({ ok: true }) });
+    c.stdout.write('one');
+    await tick();
+    c.emit('close', 0);
+    expect(await p).toEqual({ ok: false, error: 'Failed to read the output of pg_restore: bad piece' });
+  });
+
   it('NM141 an end that throws ends the read the same way', async () => {
     const reader = { push: vi.fn(), end: vi.fn(() => { throw new Error('bad end'); }) };
     const p = script(reader);

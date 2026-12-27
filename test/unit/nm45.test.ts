@@ -653,6 +653,52 @@ describe('NM85: the switch check tries the rebuild of a finished push again', ()
     expect(h.events).toEqual([]);
     expect(lines()).toEqual([]);
   });
+  const warnedBy = async (run: () => Promise<void>) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await run();
+      return warn.mock.calls.map(c => String(c[0]));
+    } finally { warn.mockRestore(); }
+  };
+  it.each([
+    ['a machine and a host', {}, 'srv'],
+    ['a host alone', { machine: undefined }, 'srv.example'],
+    ['neither', { machine: undefined, host: undefined }, 'the main'],
+  ])('NM180 a second main recorded while the re-seed read the main, the push recorded with %s: no reason is saved, and the log names what the record holds', async (_n, over, named) => {
+    failed(over);
+    h.onReseed = () => containerManager.updateInstanceFleetDbSwitch('a', { mainConflict: { machine: 'b', host: 'b.example', port: 1, generation: 3, at: 'x', cert: COPY_PEM } });
+    const warned = await warnedBy(() => switchTick(T0 + 31 * MIN));
+    expect(h.reseedCalls).toEqual([]);
+    expect(mark()).toMatchObject({ rejoinError: OLD, rejoinTriedAt: T0 });
+    expect(warned).toEqual([`[Switch] A: rejoining as a copy of ${named} did not start: the record of the move changed`]);
+  });
+  it('NM180 a re-seed refused with no reason, the push recorded with neither a machine nor a host: the screen says both', async () => {
+    failed({ machine: undefined, host: undefined });
+    h.reseed = { success: false };
+    await switchTick(T0 + 31 * MIN);
+    expect(mark().rejoinError).toBe('Rejoining the main as a copy did not start: no reason given. The manager tries again in 30 minutes, or press Rejoin as a copy.');
+  });
+  it('NM180 a push recorded with neither a machine nor a join code: the screen asks for the code of another machine', async () => {
+    failed({ machine: undefined, code: undefined });
+    await switchTick(T0 + 31 * MIN);
+    expect(mark().rejoinError).toBe("The manager can't rebuild this machine as a copy of another machine by itself: the join code recorded with the push is missing or no longer decrypts. Copy another machine's join code and paste it into Rejoin as a copy.");
+  });
+  it('NM180 a re-seed that breaks off with an error: it is recorded and logged as not started', async () => {
+    h.onReseed = () => { throw new Error('EMFILE'); };
+    const text = 'Rejoining srv as a copy did not start: EMFILE. The manager tries again in 30 minutes, or press Rejoin as a copy.';
+    expect(await warnedBy(() => switchTick(T0 + 31 * MIN))).toEqual([`[Switch] A: ${text}`]);
+    expect(mark()).toMatchObject({ rejoinError: text, rejoinTriedAt: T0 + 31 * MIN });
+  });
+  it("NM180 this database holds the push's own generation: that is not above it, so the rebuild starts", async () => {
+    fake.dbs['a-pg'].generation = { generation: 4, machine: 'main.example', since: '2026-12-01T10:05:00Z' };
+    await switchTick(T0 + 31 * MIN);
+    expect(h.reseedCalls).toHaveLength(1);
+  });
+  it('NM180 an earlier rebuild that stopped is still on record: it does not hold back the next try', async () => {
+    writeRegistry({ a: { ...stored('a'), fleetDbReplicaSeed: { purpose: 'reseed-stale-primary', phase: 'preparing', startedAt: 1, updatedAt: 1, primaryHost: 'srv.example', primaryPort: 5440, slot: 's', parked: true, lastError: 'x' } } });
+    await switchTick(T0 + 31 * MIN);
+    expect(h.reseedCalls).toHaveLength(1);
+  });
   it('the record that went during the read is not written back', async () => {
     h.peer = () => { writeRegistry({ a: mainFixture() }); return answers('writable', 4)(); };
     await switchTick(T0 + 31 * MIN);

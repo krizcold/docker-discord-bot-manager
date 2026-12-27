@@ -595,7 +595,11 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
     expect(gen()).toBe(5);
     mark({ mainConflict: null });
     h.reseedCalls.length = 0;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     await switchTick(Date.now() + 60 * 60_000);
+    const logs = log.mock.calls.map(c => String(c[0]));
+    log.mockRestore();
+    expect(logs).toContain('[Switch] A: this database holds generation 5, above the push to srv, so the manager does not rebuild it by itself; Rejoin as a copy does');
     expect(h.reseedCalls).toEqual([]);
     expect(containerManager.getBot('a')!.fleetDb!.handover).toEqual(push);
     await rejoinsTo('srv.example')[1]();

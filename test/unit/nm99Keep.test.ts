@@ -141,6 +141,16 @@ describe('K1: a main with nothing recorded and no other database', () => {
     expect(h.events.indexOf('raise')).toBeLessThan(h.events.indexOf('open'));
     expect(db().generation?.machine).toBe('main.example');
   });
+  it('NM180 the yes is logged with the generation it left, and the press is not', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const kepts = () => log.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[Switch]'));
+    try {
+      const q = await press();
+      expect(kepts()).toEqual([]);
+      expect((await answer(q.confirmRead)).success).toBe(true);
+      expect(kepts()).toEqual(["[Switch] A: kept as the main on the owner's choice (generation 3)"]);
+    } finally { log.mockRestore(); }
+  });
   it('a settled Maintenance: the login stays blocked', async () => {
     main({}, { maintenance: state('maintenance') });
     await keeps([
@@ -507,6 +517,14 @@ describe('K13: the raise does not answer as done', () => {
     db().fail.raise = 'docker exec failed';
     db().failCodes = { raise: code };
     expect(await answer(q.confirmRead)).toMatchObject({ success: false, text: text('docker exec failed') });
+  });
+  it('NM180 the raise answers a line that is no generation row: can\'t confirm, with that line', async () => {
+    const q = await press();
+    db().raiseAnswer = 'COMMIT';
+    const registry = stored('a');
+    expect(await answer(q.confirmRead)).toMatchObject({ success: false, text: UNSURE("the raise answered 'COMMIT'") });
+    expect(h.events).not.toContain('open');
+    expect(stored('a')).toEqual(registry);
   });
   it('NM180 the docker process of the raise does not start: nothing was changed', async () => {
     const q = await press();

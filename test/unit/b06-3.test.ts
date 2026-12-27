@@ -88,6 +88,16 @@ describe('R19-J4: a bot compose is private to the manager', () => {
     if (!onWindows) expect(fs.statSync(composePath).mode & 0o777).toBe(0o600);
   });
 
+  it('the log names the compose that was written', () => {
+    const botDir = path.join(tmp.dir, 'bots', 'b2');
+    fs.mkdirSync(botDir, { recursive: true });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      writeComposeFile(botDir, 'services: {}\n');
+      expect(log.mock.calls).toEqual([[`[Compose] Wrote docker-compose.yml to ${path.join(botDir, 'docker-compose.yml')}`]]);
+    } finally { log.mockRestore(); }
+  });
+
   it('writePrivateFile tightens an existing group-readable file', () => {
     const p = path.join(tmp.dir, 'secret.env');
     fs.writeFileSync(p, 'A=1\n', { mode: 0o644 });

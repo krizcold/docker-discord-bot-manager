@@ -1763,6 +1763,7 @@ describe('NM135 the source and the target of a volume in the short form', () => 
   it.each([
     ['/a:/b', '/a', '/b'], ['/a:/b:ro', '/a', '/b'], ['data:/b:rw,z', 'data', '/b'], ['C:/a:/b:ro', 'C:/a', '/b'], ['C:\\a:/b', 'C:\\a', '/b'], ['C:/a', 'C', '/a'],
     ['/a$$:/b}:ro', '/a$$', '/b}'],
+    ['/a$${x:/b:ro', '/a$${x', '/b'],
     ['${A:-/x}/f:/b:ro', '${A:-/x}/f', '/b'], ['${A:-${B:-/x}}/f:/b', '${A:-${B:-/x}}/f', '/b'], ['/a:${T:-/b}/f:ro', '/a', '${T:-/b}/f'], ['C:/${A:-x}/f:/b', 'C:/${A:-x}/f', '/b'],
   ])('%s', (volume, source, dest) => {
     expect(pcs.splitDockerVolume(volume)).toEqual({ source, dest });
@@ -1806,6 +1807,27 @@ describe('NM135 which mounts at the path of a config file belong to the bot', ()
       expect(outside({ app: [`conf:${P}`], worker: [`/etc/a.yml:${P}`] })).toEqual([]);
     });
 
+    it('the bot has a volume with a dot in its name at the path: none', () => {
+      expect(outside({ app: [`app.conf:${P}`] })).toEqual([]);
+    });
+
+    it('a file of a Windows folder is a bind from outside', () => {
+      expect(outside({ app: [`C:/shared/app.yml:${P}`] })).toEqual([[P, true]]);
+    });
+
+    it('an entry in the object form without a type is a bind', () => {
+      expect(outside({ app: [{ source: '/etc/a.yml', target: P }] })).toEqual([[P, true]]);
+    });
+
+    it('an entry in the object form without a source is no bind', () => {
+      expect(outside({ app: [{ type: 'bind', target: P }] })).toEqual([]);
+    });
+
+    it('a $ in the name of the folder of the bot itself is no variable: a file in there is its own', () => {
+      const folder = '/srv/a$b/b1';
+      expect([...pcs.outsideConfigBinds(text({ app: [`${folder}/app.yml:${P}`] }), [P], folder)]).toEqual([]);
+    });
+
     it('a source the manager may not look at is not called missing', () => {
       const local = path.join(h.dir, 'bots', 'b1');
       const volumes = { app: [`/srv/shared/app.yml:${P}`] };
@@ -1818,6 +1840,10 @@ describe('NM135 which mounts at the path of a config file belong to the bot', ()
   describe('the services that read another file at the path', () => {
     it('the bot and another service each have a file of their own in the folder of the bot: the other one is named', () => {
       expect(readers({ app: [`${FOLDER}/app.yml:${P}`], worker: [`${FOLDER}/worker.yml:${P}`] })).toEqual([`service worker still reads ${P} from ${FOLDER}/worker.yml`]);
+    });
+
+    it('another service has the file of the bot, written with a . in the path: no line', () => {
+      expect(readers({ app: [`${FOLDER}/./app.yml:${P}`], worker: [`${FOLDER}/app.yml:${P}`] })).toEqual([]);
     });
 
     it('two other services have different files there and the bot has none: the one that does not get the text is named', () => {
@@ -1871,6 +1897,15 @@ describe('NM135 which mounts at the path of a config file belong to the bot', ()
         `[PCS] Bound config ${P} on service worker in place of /etc/a.yml`,
         `[PCS] Bound config ${P} on service app`,
         `[PCS] Warning: service side does not get config ${P}: it has /etc/shared mounted at /app/config, and the file is mounted on service app, worker`,
+      ]);
+    });
+
+    it.each([
+      ['/etc/shared/conf/..', '/etc/shared'], ['/etc/shared/.', '/etc/shared'], ['/etc/${SUB}/..', '/etc/${SUB}/..'],
+    ])('the folder around the path is written %s: the line names %s', (written, named) => {
+      expect(bind({ app: [`${written}:/app/config`] }).lines).toEqual([
+        `[PCS] Bound config ${P} on service app`,
+        `[PCS] Config ${P} is mounted inside /app/config, which the compose mounts from ${named}: a file of that name there is not read`,
       ]);
     });
 

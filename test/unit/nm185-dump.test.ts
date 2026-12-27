@@ -53,8 +53,8 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM185 the backup b
     if (!parsed.ok) throw new Error(parsed.error);
     return parsed.counts;
   };
-  const ask = (start: string): Promise<{ status: number; body: any }> => new Promise((resolve, reject) => {
-    const text = JSON.stringify({ from: 10, to: 12, server: start, ask: 'nm185-ask-0001' });
+  const ask = (database: string): Promise<{ status: number; body: any }> => new Promise((resolve, reject) => {
+    const text = JSON.stringify({ from: 10, to: 12, database, ask: 'nm185-ask-0001' });
     const req = http.request({
       host: '127.0.0.1', port: (server.address() as net.AddressInfo).port, method: 'POST', path: `/api/bots/${BOT}/schema-backup`, agent: false,
       headers: { 'x-bot-token': TOKEN, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) },
@@ -92,18 +92,22 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM185 the backup b
     fs.rmSync(h.dir, { recursive: true, force: true });
   }, 120000);
 
-  it('another start time makes no dump; the right one makes a dump that restores with the counts it recorded', async () => {
+  it('another start time or another database makes no dump; the right one makes a dump that restores with the counts it recorded', async () => {
     const start = sql(ADMIN, START_SQL, 'postgres');
     expect(start).toMatch(/^\d{16}$/);
-    expect(await ask(`${BigInt(start) + 1n}`)).toEqual({ status: 200, body: { success: true, state: 'other-database' } });
+    const oidOf = (db: string) => sql(ADMIN, `SELECT oid FROM pg_database WHERE datname = '${db}';`, 'postgres');
+    const own = `${start}|${oidOf(DB)}`;
+    for (const other of [`${BigInt(start) + 1n}|${oidOf(DB)}`, `${start}|${oidOf('postgres')}`]) {
+      expect(await ask(other)).toEqual({ status: 200, body: { success: true, state: 'other-database' } });
+    }
     expect(fs.existsSync(backupDir(BOT))).toBe(false);
 
     const before = countsOf(DB);
-    let last = await ask(start);
+    let last = await ask(own);
     expect(last).toEqual({ status: 200, body: { success: true, state: 'running' } });
     for (let i = 0; i < 480 && last.body.state === 'running'; i++) {
       await new Promise((r) => setTimeout(r, 250));
-      last = await ask(start);
+      last = await ask(own);
     }
     expect(last).toEqual({ status: 200, body: { success: true, state: 'done', file: expect.stringMatching(/^pre-schema-10-to-12-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.dump$/), endedAgoMs: expect.any(Number) } });
     expect(last.body.endedAgoMs).toBeGreaterThanOrEqual(0);
@@ -111,8 +115,7 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM185 the backup b
 
     const file: string = last.body.file;
     const meta = JSON.parse(fs.readFileSync(path.join(backupDir(BOT), `${file}.json`), 'utf-8'));
-    const oid = sql(ADMIN, `SELECT oid FROM pg_database WHERE datname = '${DB}';`, 'postgres');
-    expect(meta).toMatchObject({ file, family: 'main', kind: 'safety', inRecovery: false, database: `${start}|${oid}` });
+    expect(meta).toMatchObject({ file, family: 'main', kind: 'safety', inRecovery: false, database: own });
     expect(compareCounts(before, meta.counts)).toEqual({ ok: true, text: '' });
 
     // What the change of the layout and the bot do after the dump is not in it.

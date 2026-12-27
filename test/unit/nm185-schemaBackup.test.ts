@@ -60,6 +60,8 @@ const H = 60 * MIN;
 const TOKEN = 'tok-a-0123456789';
 const SERVER = '1793097000123456';
 const OTHER_SERVER = '1793097000123457';
+const OID = '16384';
+const idOf = (server: string, oid = OID) => `${server}|${oid}`;
 const START_SQL = '(extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint::text';
 const BUSY = 'A backup, a restore or another operation on this database is in progress; wait for it to finish';
 const NOTICE = 'Backups wait while the notice of the last restore stands: restore a dump again, or dismiss the notice to keep the database as it is now';
@@ -70,7 +72,7 @@ let fb: typeof import('../../src/instance/fleetBackup');
 let tick: () => void;
 let server: http.Server | null = null;
 let serverStart = SERVER;
-let databaseOid = '16384';
+let databaseOid = OID;
 let startReadFails: string | null = null;
 
 async function closeServer(): Promise<void> {
@@ -107,7 +109,7 @@ function post(text: string, token: string | null = TOKEN, id = 'a'): Promise<Ans
   });
 }
 
-const request = (extra: Record<string, unknown> = {}) => ({ from: 10, to: 12, server: SERVER, ask: 'ask-one-0001', ...extra });
+const request = (extra: Record<string, unknown> = {}) => ({ from: 10, to: 12, database: idOf(SERVER), ask: 'ask-one-0001', ...extra });
 const ask = (extra: Record<string, unknown> = {}): Promise<Answer> => post(JSON.stringify(request(extra)));
 
 const ok = (rest: Record<string, unknown>): Answer => ({ status: 200, body: { success: true, ...rest } });
@@ -161,7 +163,7 @@ beforeEach(async () => {
   fenceOwners.clear();
   Object.assign(h, { url: 'postgresql://app:pw@bot-a-postgres:5432/app', corrupt: false, freeBytes: null, readDelayMs: 0, failSecondCounts: false });
   serverStart = SERVER;
-  databaseOid = '16384';
+  databaseOid = OID;
   startReadFails = null;
   docker.overrides.push({
     match: a => a.join(' ').includes('pg_postmaster_start_time'),
@@ -204,10 +206,14 @@ describe('NM185 M1: who may ask, and with what', () => {
     ['to as text', { to: '12' }, /to/],
     ['from equal to to', { from: 12 }, /from/],
     ['from above to', { from: 13 }, /from/],
-    ['no server', { server: undefined }, /server/],
-    ['server as a number', { server: 1793097000123456 }, /server/],
-    ['server empty', { server: '' }, /server/],
-    ['server with more than digits', { server: '1793097000123456.5' }, /server/],
+    ['no database', { database: undefined }, /database/],
+    ['database as a number', { database: 1793097000123456 }, /database/],
+    ['database empty', { database: '' }, /database/],
+    ['database with no oid', { database: SERVER }, /database/],
+    ['database with an empty oid', { database: `${SERVER}|` }, /database/],
+    ['database with no start time', { database: `|${OID}` }, /database/],
+    ['database with more than digits', { database: `${SERVER}.5|${OID}` }, /database/],
+    ['database with a third part', { database: `${SERVER}|${OID}|1` }, /database/],
     ['no ask', { ask: undefined }, /ask/],
     ['ask of 7 characters', { ask: 'a'.repeat(7) }, /ask/],
     ['ask of 65 characters', { ask: 'a'.repeat(65) }, /ask/],
@@ -249,7 +255,7 @@ describe('NM185 M1: the answers', () => {
     expect(await ask({ ask: 'ask-two-0002' })).toEqual(done(file, 3 * MIN));
     expect(pgDumps()).toHaveLength(1);
     expect(files()).toEqual([file, `${file}.json`]);
-    expect(JSON.parse(fs.readFileSync(path.join(dumpsDir(), `${file}.json`), 'utf-8'))).toMatchObject({ file, takenAt: NOW, family: 'main', kind: 'safety', counts: { '"public"."t"': 3 }, database: `${SERVER}|16384` });
+    expect(JSON.parse(fs.readFileSync(path.join(dumpsDir(), `${file}.json`), 'utf-8'))).toMatchObject({ file, takenAt: NOW, family: 'main', kind: 'safety', counts: { '"public"."t"': 3 }, database: idOf(SERVER) });
   });
 
   it("the server's start time is read as dbm_work in the bot's database", async () => {
@@ -378,22 +384,36 @@ describe('NM185 M1: other-database', () => {
     expect(files()).toEqual([]);
   });
 
+  it('the bot uses another database of the same server: this manager makes no dump of its own one for it', async () => {
+    expect(await ask({ database: idOf(SERVER, '16999') })).toEqual(OTHER);
+    expect(pgDumps()).toEqual([]);
+    expect(files()).toEqual([]);
+    expect(await askToEnd()).toEqual(done(schemaFile(NOW), 0));
+    expect(await ask({ database: idOf(SERVER, '16999'), ask: 'ask-two-0002' })).toEqual(OTHER);
+    expect(pgDumps()).toHaveLength(1);
+  });
+
+  it('a dump that runs is not answered to a bot that uses another database of the same server', async () => {
+    expect(await ask()).toEqual(RUNNING);
+    expect(await ask({ database: idOf(SERVER, '16999'), ask: 'ask-two-0002' })).toEqual(OTHER);
+  });
+
   it('a dump of a few minutes ago is not answered to a bot whose database has another start time', async () => {
     const file = schemaFile(NOW);
     expect(await askToEnd()).toEqual(done(file, 0));
     setNow(NOW + MIN);
-    expect(await ask({ server: OTHER_SERVER, ask: 'ask-two-0002' })).toEqual(OTHER);
+    expect(await ask({ database: idOf(OTHER_SERVER), ask: 'ask-two-0002' })).toEqual(OTHER);
     expect(await ask({ ask: 'ask-two-0002' })).toEqual(done(file, MIN));
     expect(pgDumps()).toHaveLength(1);
   });
 
   it.each<[string, () => string]>([
-    ['another dump was restored: the same server, a new database', () => { databaseOid = '16999'; return SERVER; }],
-    ['a kept database was put back: another server, a database with the same oid', () => { serverStart = OTHER_SERVER; return OTHER_SERVER; }],
+    ['another dump was restored: the same server, a new database', () => { databaseOid = '16999'; return idOf(SERVER, '16999'); }],
+    ['a kept database was put back: another server, a database with the same oid', () => { serverStart = OTHER_SERVER; return idOf(OTHER_SERVER); }],
   ])('a dump of a few minutes ago is no backup of the database that took the place of the dumped one: %s', async (_name, replace) => {
     expect(await askToEnd()).toEqual(done(schemaFile(NOW), 0));
     setNow(NOW + 7 * MIN);
-    const asks = { server: replace(), ask: 'ask-two-0002' };
+    const asks = { database: replace(), ask: 'ask-two-0002' };
     expect(await askToEnd(asks)).toEqual(done(schemaFile(NOW + 7 * MIN), 0));
     expect(pgDumps()).toHaveLength(2);
     await startManager();
@@ -404,7 +424,7 @@ describe('NM185 M1: other-database', () => {
   it.each<[string, Record<string, unknown> | null]>([
     ['no counts file', null],
     ['a counts file that names no database', {}],
-    ['a counts file whose totals are wrong', { database: `${SERVER}|16384`, rows: 99 }],
+    ['a counts file whose totals are wrong', { database: idOf(SERVER), rows: 99 }],
   ])('a recent dump with %s is not answered', async (_name, meta) => {
     putDump(schemaFile(NOW - MIN), { takenAt: NOW - MIN, mtime: NOW - MIN, meta });
     expect(await askToEnd()).toEqual(done(schemaFile(NOW), 0));
@@ -413,7 +433,7 @@ describe('NM185 M1: other-database', () => {
 
   it("the machine of the main from before: the bot's URL names the new main, and the start time is that one's", async () => {
     h.url = 'postgresql://app:pw@new-main.example:5432/app';
-    expect(await ask({ server: OTHER_SERVER })).toEqual(OTHER);
+    expect(await ask({ database: idOf(OTHER_SERVER) })).toEqual(OTHER);
     expect(files()).toEqual([]);
   });
 });
@@ -541,10 +561,10 @@ describe('NM185: lastEnd and waitEnd, which the check of an Update reads', () =>
 
   it('the module answers as the hook does', async () => {
     const sb = await schemaBackupModule();
-    expect(await sb.schemaBackup('a', { from: 10, to: 12, server: OTHER_SERVER, ask: 'ask-one-0001' })).toEqual({ state: 'other-database' });
+    expect(await sb.schemaBackup('a', { from: 10, to: 12, database: idOf(OTHER_SERVER), ask: 'ask-one-0001' })).toEqual({ state: 'other-database' });
     await askToEnd();
     setNow(NOW + MIN);
-    expect(await sb.schemaBackup('a', { from: 10, to: 12, server: SERVER, ask: 'ask-one-0001' })).toEqual({ state: 'done', file: schemaFile(NOW), endedAgoMs: MIN });
+    expect(await sb.schemaBackup('a', { from: 10, to: 12, database: idOf(SERVER), ask: 'ask-one-0001' })).toEqual({ state: 'done', file: schemaFile(NOW), endedAgoMs: MIN });
   });
 });
 
@@ -602,7 +622,7 @@ describe('NM185 M2: one dump per change, and which dumps stay', () => {
     ['a counts file whose dump is gone', ['.json']],
   ])('%s is no backup, and holds back no dump of the schedule', async (_name, left) => {
     const whole = schemaFile(NOW - MIN);
-    putDump(whole, { takenAt: NOW - MIN, meta: { database: `${SERVER}|16384` } });
+    putDump(whole, { takenAt: NOW - MIN, meta: { database: idOf(SERVER) } });
     const counts = fs.readFileSync(path.join(dumpsDir(), `${whole}.json`));
     fs.rmSync(path.join(dumpsDir(), whole));
     for (const end of left) {

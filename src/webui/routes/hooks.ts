@@ -139,13 +139,13 @@ const isSchemaVersion = (n: unknown): n is number => Number.isInteger(n) && (n a
 
 /** The request a schema-backup body holds, or the text of its refusal. */
 function readSchemaBackup(body: unknown): SchemaBackupRequest | string {
-  const { from, to, server, ask } = (body ?? {}) as Record<string, unknown>;
+  const { from, to, database, ask } = (body ?? {}) as Record<string, unknown>;
   if (!isSchemaVersion(from)) return `from must be a whole number from 1 to ${SCHEMA_VERSION_MAX}`;
   if (!isSchemaVersion(to)) return `to must be a whole number from 1 to ${SCHEMA_VERSION_MAX}`;
   if (from >= to) return 'from must be lower than to';
-  if (typeof server !== 'string' || !/^\d+$/.test(server)) return 'server must be text that holds only digits';
+  if (typeof database !== 'string' || !/^\d+\|\d+$/.test(database)) return 'database must be the start time of its server and its oid, as <digits>|<digits>';
   if (typeof ask !== 'string' || !/^[a-z0-9-]{8,64}$/.test(ask)) return 'ask must be 8 to 64 characters of a-z, 0-9 and -';
-  return { from, to, server, ask };
+  return { from, to, database, ask };
 }
 
 export function createHookApp(wss: WebSocketServer): Express {

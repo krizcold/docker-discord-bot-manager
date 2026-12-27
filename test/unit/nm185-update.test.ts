@@ -195,7 +195,7 @@ function call(name: string, body: unknown): Promise<{ status: number; body: any 
   });
 }
 
-const askBody = (ask: string) => ({ from: 10, to: 12, server: SERVER, ask });
+const askBody = (ask: string) => ({ from: 10, to: 12, database: `${SERVER}|16384`, ask });
 /** `sinceBackup`: how long ago the first dump ended, null before; `file`: the dump the hook named. */
 type Script = (now: { sinceStart: number; sinceBackup: number | null; file: string }) => Says;
 /** `asksAgain`: a process that starts anew asks at once with a new id after a failed backup; one that goes on asks after an hour. */

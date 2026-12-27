@@ -8,8 +8,8 @@ import * as containerManager from '../docker/containerManager';
 import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
 
-/** `server`: the start time of the bot's database server in microseconds. `ask`: the id of one request, repeated until it ends. */
-export interface SchemaBackupRequest { from: number; to: number; server: string; ask: string }
+/** `database`: what DATABASE_SQL answers in the bot's database. `ask`: the id of one request, repeated until it ends. */
+export interface SchemaBackupRequest { from: number; to: number; database: string; ask: string }
 export type SchemaBackupAnswer =
   | { state: 'running' } | { state: 'done'; file: string; endedAgoMs: number } | { state: 'failed'; error: string }
   | { state: 'refused'; reason: string } | { state: 'other-database' };
@@ -31,7 +31,7 @@ const slotAsks = new Map<string, NodeJS.Timeout>();
 /** The error of each failed dump, by the request it was made for. */
 const failures = new Map<string, string>();
 
-const changeKey = (r: SchemaBackupRequest): string => `${r.from} ${r.to} ${r.server}`;
+const changeKey = (r: SchemaBackupRequest): string => `${r.from} ${r.to} ${r.database}`;
 const requestKey = (botId: string, r: SchemaBackupRequest): string => `${botId} ${changeKey(r)} ${r.ask}`;
 
 /** The answer to one request, at once: a dump it starts goes on by itself. */
@@ -50,9 +50,9 @@ export async function schemaBackup(botId: string, request: SchemaBackupRequest):
   const database = read.stdout.trim();
   if (!read.ok || !/^\d+\|\d+$/.test(database)) {
     const why = read.ok ? `it answered '${database.slice(0, 100)}'` : read.error;
-    return { state: 'refused', reason: `the start time of the database server could not be read (${containerManager.scrubbedRecordText(botId, why)})` };
+    return { state: 'refused', reason: `which database this manager runs for the bot could not be read (${containerManager.scrubbedRecordText(botId, why)})` };
   }
-  if (database.split('|')[0] !== request.server) return { state: 'other-database' };
+  if (database !== request.database) return { state: 'other-database' };
 
   // Another request can have started the dump while this one read.
   const meanwhile = known();

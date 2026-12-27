@@ -139,7 +139,7 @@ beforeEach(() => {
   fs.mkdirSync(path.join(h.repo, '.git'), { recursive: true });
   fs.rmSync(path.join(h.repo, 'package.json'), { force: true });
   fs.writeFileSync(path.join(h.repo, 'docker-compose.yml'), 'services:\n  app:\n    build: .\n');
-  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:20\n');
+  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:24\n');
   containerManager.START_DB_READY.deadlineMs = 200;
   containerManager.START_DB_READY.pauseMs = 1;
 });

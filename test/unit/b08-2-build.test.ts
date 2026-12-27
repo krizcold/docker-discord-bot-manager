@@ -110,7 +110,7 @@ beforeEach(() => {
   fs.mkdirSync(path.join(h.dir, 'bots', 'b1', 'env'), { recursive: true });
   fs.mkdirSync(h.repo, { recursive: true });
   fs.writeFileSync(path.join(h.repo, 'docker-compose.yml'), 'services:\n  app:\n    build: .\n');
-  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:20\n');
+  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:24\n');
   fs.writeFileSync(path.join(h.dir, 'instances.json'), JSON.stringify({
     instances: {
       b1: {

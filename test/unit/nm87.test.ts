@@ -126,7 +126,7 @@ beforeEach(() => {
   for (const d of ['bots', 'repo', 'backups', 'vault.json', 'instances.json']) fs.rmSync(path.join(h.dir, d), { recursive: true, force: true });
   fs.mkdirSync(h.repo, { recursive: true });
   fs.writeFileSync(path.join(h.repo, 'docker-compose.yml'), 'services:\n  app:\n    build: .\n');
-  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:20\n');
+  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:24\n');
 });
 afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 

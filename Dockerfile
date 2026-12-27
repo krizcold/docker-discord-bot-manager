@@ -6,7 +6,7 @@
 # for arm64 builds in CI.
 
 # Stage 1: Build (runs natively on the CI runner's architecture)
-FROM --platform=$BUILDPLATFORM node:20-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -23,7 +23,7 @@ COPY . .
 RUN npm run build
 
 # Stage 2: Runtime (built for each target platform)
-FROM node:20-alpine
+FROM node:24-alpine
 
 # Install Docker CLI (to communicate with host Docker). docker-cli-buildx
 # provides BuildKit support, required to build Dockerfiles that use

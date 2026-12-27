@@ -213,7 +213,7 @@ describe('m1 progress and logs', () => {
         streams: {
           '/api/bots/b1/build-logs': {
             frames: [
-              { event: 'message', data: { message: 'Step 1/4 : FROM node:20-alpine', type: 'info', timestamp: 1 } },
+              { event: 'message', data: { message: 'Step 1/4 : FROM node:24-alpine', type: 'info', timestamp: 1 } },
               { event: 'message', data: { type: 'done', op: 'build', finalStatus: 'stopped', currentStatus: 'stopped', timestamp: 2 } },
             ],
             then: 'end',
@@ -225,7 +225,7 @@ describe('m1 progress and logs', () => {
     const v = await start(sc);
     await v.press('\r', 'b');
     await v.until('Built mybot.');
-    await v.until('Step 1/4 : FROM node:20-alpine');
+    await v.until('Step 1/4 : FROM node:24-alpine');
     await v.until('The build finished. Bot status: stopped.');
     expect(keyBar(v.frame())).toMatch(/Up\/Down Scroll {2}End Follow {2}Esc Back {2}Q Quit/);
     await v.press(ESC);

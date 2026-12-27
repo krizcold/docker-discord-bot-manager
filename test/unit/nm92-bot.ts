@@ -29,7 +29,7 @@ export function goingBackBench(h: Host) {
     git(origin, 'init', '-q', '-b', 'main');
     for (const name of ['older', 'from', 'to', 'next'] as const) {
       fs.writeFileSync(path.join(origin, 'docker-compose.yml'), `services:\n  app:\n    build: .\n    command: run-${name}\n`);
-      fs.writeFileSync(path.join(origin, 'Dockerfile'), 'FROM node:20\n');
+      fs.writeFileSync(path.join(origin, 'Dockerfile'), 'FROM node:24\n');
       fs.writeFileSync(path.join(origin, 'version.txt'), name);
       git(origin, 'add', '.');
       git(origin, 'commit', '-q', '-m', name);

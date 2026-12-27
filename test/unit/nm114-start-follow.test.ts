@@ -106,12 +106,12 @@ describe('NM114 a start or restart whose end comes after minutes', () => {
       const { m, seen, run } = begin(c.kind);
       await vi.advanceTimersByTimeAsync(10);
       m.frame(status(c.kind));
-      m.frame(line('Step 1/4 : FROM node:20-alpine'));
+      m.frame(line('Step 1/4 : FROM node:24-alpine'));
       await vi.advanceTimersByTimeAsync(29 * MINUTE);
       expect(seen.result).toBeUndefined();
       await vi.advanceTimersByTimeAsync(MINUTE);
       expect(seen.result).toEqual({ ok: null, text: `can't confirm whether mybot ${c.kind}ed: no completion event within 1800 s; it may still be running.` });
-      expect(run().progress).toEqual({ lines: ['Step 1/4 : FROM node:20-alpine'], end: null });
+      expect(run().progress).toEqual({ lines: ['Step 1/4 : FROM node:24-alpine'], end: null });
     });
   }
 });
@@ -199,12 +199,12 @@ describe('NM118 an Apply whose end comes after minutes', () => {
     const { m, seen, run } = begin('apply');
     await vi.advanceTimersByTimeAsync(10);
     m.frame(status('start'));
-    m.frame(line('Step 1/4 : FROM node:20-alpine'));
+    m.frame(line('Step 1/4 : FROM node:24-alpine'));
     await vi.advanceTimersByTimeAsync(29 * MINUTE);
     expect(seen.result).toBeUndefined();
     await vi.advanceTimersByTimeAsync(MINUTE);
     expect(seen.result).toEqual({ ok: null, text: "can't confirm whether the pending change was applied to mybot: no completion event within 1800 s; it may still be running." });
-    expect(run().progress).toEqual({ lines: ['Step 1/4 : FROM node:20-alpine'], end: null });
+    expect(run().progress).toEqual({ lines: ['Step 1/4 : FROM node:24-alpine'], end: null });
   });
 });
 
@@ -242,12 +242,12 @@ describe('NM114 build and update', () => {
       const sc = script({
         reply: (method) => (method === 'POST' ? ok({ success: true, opId: nextOpId() }) : ok(listBody([bot()]))),
         events: (_path, opId) => [{ type: success, data: { ...bot(), opId } }],
-        streams: { [LOG]: { frames: [line('Step 1/4 : FROM node:20-alpine'), done(kind, 'stopped')], then: 'end' } },
+        streams: { [LOG]: { frames: [line('Step 1/4 : FROM node:24-alpine'), done(kind, 'stopped')], then: 'end' } },
       });
       const s = new Session(fakeClient(sc), () => 0);
       expect(await s.act(b1, kind)).toEqual({ ok: true, text });
       await pollUntil(() => s.runs.get('b1')?.progress?.end, 20);
-      expect(s.runs.get('b1')?.progress).toEqual({ lines: ['Step 1/4 : FROM node:20-alpine'], end: { ok: true, text: end } });
+      expect(s.runs.get('b1')?.progress).toEqual({ lines: ['Step 1/4 : FROM node:24-alpine'], end: { ok: true, text: end } });
     });
   }
 });
@@ -280,10 +280,10 @@ describe('NM114 the Start screen', () => {
 
   it('shows the build lines, the end line and the result on one screen', async () => {
     const v = await pressStart((opId) => ({ type: 'bot:started', data: { ...bot(), opId } }), [
-      line('[Build] No compose file found, running build first...'), line('Step 1/4 : FROM node:20-alpine'), done('start'),
+      line('[Build] No compose file found, running build first...'), line('Step 1/4 : FROM node:24-alpine'), done('start'),
     ]);
     await v.until('The start finished. Bot status: running.');
-    await v.until('Step 1/4 : FROM node:20-alpine');
+    await v.until('Step 1/4 : FROM node:24-alpine');
     await v.until('Started mybot.');
     v.close();
   });
@@ -367,7 +367,7 @@ describe('NM142 the event channel drops while the log goes on', () => {
     for (const last of [null, { event: 'message', data: { type: 'idle', status: 'running', timestamp: 1505 } }, { event: 'message', data: { type: 'idle', status: 'running', cutOp: { op: 'start' }, timestamp: 1505 } }]) {
       const { m, session, run, drop, settle } = await accepted('start');
       await drop();
-      m.frame(line('Step 1/4 : FROM node:20-alpine'));
+      m.frame(line('Step 1/4 : FROM node:24-alpine'));
       if (last) m.frame(last);
       m.endLog();
       await settle();

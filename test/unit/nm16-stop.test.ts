@@ -297,7 +297,7 @@ beforeEach(() => {
   fs.rmSync(registryPath(), { force: true });
   fs.mkdirSync(d.repo, { recursive: true });
   fs.writeFileSync(path.join(d.repo, 'docker-compose.yml'), 'services:\n  app:\n    build: .\n');
-  fs.writeFileSync(path.join(d.repo, 'Dockerfile'), 'FROM node:20\n');
+  fs.writeFileSync(path.join(d.repo, 'Dockerfile'), 'FROM node:24\n');
   m.login = { inRecovery: false, canLogin: true, sessions: 0 };
 });
 afterEach(async () => {

@@ -173,7 +173,7 @@ beforeEach(() => {
   fs.writeFileSync(path.join(botDir, 'docker-compose.yml'), compose);
   fs.mkdirSync(h.repo, { recursive: true });
   fs.writeFileSync(path.join(h.repo, 'docker-compose.yml'), 'services:\n  app:\n    build: .\n');
-  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:20\n');
+  fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'FROM node:24\n');
 });
 
 afterAll(() => {

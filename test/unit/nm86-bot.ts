@@ -57,7 +57,7 @@ export function buildBench(h: Host) {
     fs.rmSync(registryPath(), { force: true });
     fs.mkdirSync(path.join(h.repo, '.git'), { recursive: true });
     repoFile('docker-compose.yml', 'services:\n  app:\n    build: .\n');
-    repoFile('Dockerfile', 'FROM node:20\n');
+    repoFile('Dockerfile', 'FROM node:24\n');
     fake.images['postgres:16-alpine'] = { id: 'sha256:pg', digests: [D_REF] };
     fake.images['redis:7'] = { id: 'sha256:redis', digests: [] };
     // The status page a CasaOS compose of a bot without a web port gets.

@@ -133,8 +133,8 @@ async function openForm(f: Fake) {
   return { ...view, frame, press, until };
 }
 
-// Tabs from the name field: CLIENT_ID key and value, the file line, its path, Writable and body, then the form in order.
-const AT = { token: 7, serverId: 8, admins: 9, color: 10, language: 11, prefix: 12, slash: 13, maximum: 14, categories: 15, logs: 16 };
+// Tabs from the name field: the CLIENT_ID value, the file line, its path, Writable and body, then the form in order.
+const AT = { token: 6, serverId: 7, admins: 8, color: 9, language: 10, prefix: 11, slash: 12, maximum: 13, categories: 14, logs: 15 };
 const tabs = (n: number) => Array(n).fill(TAB);
 const serializeCalls = (f: Fake) => f.calls.filter((c) => c.path === '/api/config/serialize').map((c) => c.body as Serialized);
 const keyBar = (frame: string) => frame.split('\n').at(-2) ?? '';

@@ -217,11 +217,13 @@ export class EnvEditor {
     return this.parts.flatMap((p) => (p.kind === 'row' ? [this.row(p.id)].filter((r): r is Row => !!r) : []));
   }
 
+  // A name the route listed is a stop only while Ctrl+R has the cursor in it.
   private focusables(): string[] {
     const out: string[] = [];
     for (const row of this.orderedRows()) {
       if (!this.live(row) || !this.shown(row)) continue;
-      out.push(`k${row.id}`);
+      const name = `k${row.id}`;
+      if (!row.originalKey || this.focus === name) out.push(name);
       if (row.items) row.items.forEach((_, n) => out.push(`i${row.id}:${n}`));
       else out.push(`v${row.id}`);
     }
@@ -302,6 +304,11 @@ export class EnvEditor {
     if (c === 'd') {
       if (part === 'i') this.removeItem(row, item);
       else this.removeRow(row);
+      return undefined;
+    }
+    if (c === 'r' && row.originalKey) {
+      this.focus = `k${row.id}`;
+      this.changed();
       return undefined;
     }
     if (c === 'a' && row.items) {
@@ -602,6 +609,8 @@ export class EnvEditor {
     const keys = ['Tab Next'];
     if (at?.part === 'v' && at.row.hint?.options?.length) keys.unshift('Left/Right Choose');
     if (at?.part === 'v' && at.row.vault) keys.push('Ctrl+P Vault');
+    // "Name" keeps the bar of a row with the vault key to 75 columns.
+    if (at && at.part !== 'k' && at.row.originalKey) keys.push('Ctrl+R Name');
     if (at?.part === 'i') keys.push('Ctrl+A Add item', 'Ctrl+D Remove item', 'Ctrl+N Add');
     else keys.push('Ctrl+N Add', 'Ctrl+D Remove');
     keys.push('Esc Cancel');

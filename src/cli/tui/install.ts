@@ -30,6 +30,10 @@ interface EnvRow {
   id: number;
   hint: EnvHint | null;
   key: Field;
+  /** The key the form listed the row with, '' for an added row; an added row's name is a stop of the walk. */
+  originalKey: string;
+  /** The generic token row, listed when nothing was detected: Ctrl+R moves the cursor into its name. */
+  guess?: boolean;
   value: Field;
   /** A blank value is left out of the save. */
   sensitive: boolean;
@@ -391,7 +395,7 @@ export class InstallWizard {
     this.imageNote = false;
     if (hints.length > 0) for (const h of hints) this.rows.push(this.hintRow(h));
     else if (isImageSource(this.source)) this.imageNote = true;
-    else this.rows.push(this.plainRow('DISCORD_TOKEN', '', { key: 'DISCORD_TOKEN', label: 'Discord Bot Token', required: true }, true, true));
+    else this.rows.push({ ...this.plainRow('DISCORD_TOKEN', '', { key: 'DISCORD_TOKEN', label: 'Discord Bot Token', required: true }, true, true), guess: true });
     for (const row of this.rows) {
       if (row.hint?.generate && !row.value.text.trim()) row.value = field(this.secret());
     }
@@ -414,11 +418,11 @@ export class InstallWizard {
       value = hit ? String(hit.value) : value !== '' ? value : String(h.options[0].value);
     }
     const vault = !(h.options && h.options.length) && !h.list && !h.autoWired && !h.inactive;
-    return { id: this.nextRow++, hint: h, key: field(h.key), value: field(value), sensitive: !!h.sensitive, mask: !!h.sensitive, vault };
+    return { id: this.nextRow++, hint: h, key: field(h.key), originalKey: h.key, value: field(value), sensitive: !!h.sensitive, mask: !!h.sensitive, vault };
   }
 
   private plainRow(key: string, value: string, hint: EnvHint | null = null, mask = false, vault = false): EnvRow {
-    return { id: this.nextRow++, hint, key: field(key), value: field(value), sensitive: false, mask, vault };
+    return { id: this.nextRow++, hint, key: field(key), originalKey: key, value: field(value), sensitive: false, mask, vault };
   }
 
   // A row built from a hint looks up the vault by the hint's key, not the key as typed.
@@ -448,7 +452,12 @@ export class InstallWizard {
 
   private focusables(): string[] {
     const out = ['name'];
-    for (const row of this.rows) if (this.editable(row) && this.shown(row)) out.push(`k${row.id}`, `v${row.id}`);
+    for (const row of this.rows) {
+      if (!this.editable(row) || !this.shown(row)) continue;
+      const name = `k${row.id}`;
+      if (!row.originalKey || this.focus === name) out.push(name);
+      out.push(`v${row.id}`);
+    }
     out.push(...this.cfg.focusables(), 'addcf');
     if (this.takesRepos) out.push(...this.repos.flatMap((r) => REPO_PARTS.map(({ part }) => `repo:${part}:${r.id}`)), 'addrepo');
     out.push('install');
@@ -933,16 +942,22 @@ export class InstallWizard {
     if (c === 'd') {
       if (row) {
         const list = this.focusables();
-        const at = list.indexOf(this.focus);
+        // From a value the cursor goes to the next row; an added row has one more stop, its name, before the value.
+        const at = list.indexOf(this.focus) - (row.originalKey ? 0 : 1);
         this.rows = this.rows.filter((r) => r !== row);
         const after = this.focusables();
-        this.focus = after[Math.min(Math.max(at - 1, 0), after.length - 1)];
+        this.focus = after[Math.min(Math.max(at, 0), after.length - 1)];
       }
       this.changed();
       return undefined;
     }
     if (c === 'p' && row?.vault && this.focus.startsWith('v')) {
       this.pickInto(row);
+      return undefined;
+    }
+    if (c === 'r' && row?.guess) {
+      this.focus = `k${row.id}`;
+      this.changed();
       return undefined;
     }
     if (c === 'g' && row?.hint?.generate) {
@@ -1228,9 +1243,10 @@ export class InstallWizard {
     if (this.focusedRepo()) return 'Ctrl+D Remove repository  Tab Next  Esc Back';
     if (this.cfg.owns(this.focus)) return [this.cfg.keys(this.focus), 'Tab Next', 'Esc Back'].filter(Boolean).join('  ');
     const choose = this.focus.startsWith('v') && row?.hint?.options?.length ? ['Left/Right Choose'] : [];
-    // Ctrl+G is named on the line under a generate row, so the bar keeps to 75 columns with the vault key.
+    // Ctrl+G is named on the line under a generate row, so the bar keeps to 75 columns with the vault key; the generic token row's bar, with Ctrl+R, takes a second line.
     const vault = this.focus.startsWith('v') && row?.vault ? ['Ctrl+P Vault'] : [];
-    return [...choose, 'Tab Next', ...vault, 'Ctrl+N Add', 'Ctrl+D Remove', scan, 'Esc Back'].join('  ');
+    const rename = this.focus.startsWith('v') && row?.guess ? ['Ctrl+R Name'] : [];
+    return [...choose, 'Tab Next', ...vault, ...rename, 'Ctrl+N Add', 'Ctrl+D Remove', scan, 'Esc Back'].join('  ');
   }
 }
 

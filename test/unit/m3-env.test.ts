@@ -70,8 +70,8 @@ async function openEditor(f: Fake) {
 
 const putBody = (f: Fake) => f.calls.filter((c) => c.method === 'PUT' && c.path === ENV).map((c) => c.body);
 
-// Focus steps from the token's key: token value, STORAGE key and value, DEVS key, its two items, SHARDS key and value.
-const TO_SHARDS_VALUE = [TAB, TAB, TAB, TAB, TAB, TAB, TAB, TAB];
+// Focus steps from the token's value: the STORAGE value, the two DEVS items, the SHARDS value.
+const TO_SHARDS_VALUE = [TAB, TAB, TAB, TAB];
 const TO_SAVE = Array(30).fill(TAB) as string[];
 
 describe('m3 env editor: opening and reading', () => {
@@ -174,7 +174,7 @@ describe('m3 env editor: rows', () => {
     (vars[1] as Record<string, unknown>).value = 'mongo';
     const v = await openEditor(base(vars));
     await v.until('< mongo (current) >');
-    await v.press(TAB, TAB, TAB, RIGHT);
+    await v.press(TAB, RIGHT);
     await v.until('< JSON files >');
     await v.press(RIGHT);
     await v.until('< Postgres >');
@@ -186,7 +186,7 @@ describe('m3 env editor: rows', () => {
   it('shows the conditional row and its required mark when STORAGE becomes postgres, and hides it again', async () => {
     const v = await openEditor(base());
     expect(flat(v.frame())).not.toContain('Database URL');
-    await v.press(TAB, TAB, TAB, RIGHT);
+    await v.press(TAB, RIGHT);
     await v.until('Database URL (required)');
     await v.press(LEFT);
     await pollUntil(() => !flat(v.frame()).includes('Database URL'), 20);
@@ -197,7 +197,7 @@ describe('m3 env editor: rows', () => {
   it('a list row adds, edits and removes items, and saves them joined with commas', async () => {
     const f = base().on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(TAB, TAB, TAB, TAB, TAB);
+    await v.press(TAB, TAB);
     expect(keyBar(v.frame())).toContain('Ctrl+A Add item');
     await v.press(CTRL('a'));
     await v.type('333');
@@ -212,7 +212,7 @@ describe('m3 env editor: rows', () => {
   it('Ctrl+G puts a generated secret in, masked in every frame, and the save sends it', async () => {
     const f = base().on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(...TO_SHARDS_VALUE, TAB, TAB);
+    await v.press(...TO_SHARDS_VALUE, TAB);
     expect(keyBar(v.frame())).toContain('Ctrl+P Vault');
     await v.press(CTRL('g'));
     await v.until('*'.repeat(20));
@@ -227,7 +227,6 @@ describe('m3 env editor: rows', () => {
   it('a typed secret never appears in any frame, and is sent as typed', async () => {
     const f = base().on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(TAB);
     await v.type('Typed.Secret.Token');
     await v.until('*'.repeat(18));
     await v.press(...TO_SAVE, ENTER);
@@ -244,7 +243,7 @@ describe('m3 env editor: save', () => {
     const f = base().on('PUT', ENV, saved({ removed: ['LOG_LEVEL'] }));
     const v = await openEditor(f);
     await v.press(...TO_SAVE);
-    for (let i = 0; i < 4; i++) await v.press(UP);
+    for (let i = 0; i < 2; i++) await v.press(UP);
     expect(keyBar(v.frame())).toContain('Ctrl+D Remove');
     const reads = f.paths().filter((p) => p === 'GET /api/bots').length;
     await v.press(CTRL('d'));
@@ -265,7 +264,7 @@ describe('m3 env editor: save', () => {
   it('a renamed blank secret goes in renamed, and the old key in removed', async () => {
     const f = base().on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(...Array(13).fill(BACKSPACE));
+    await v.press(CTRL('r'), ...Array(13).fill(BACKSPACE));
     await v.type('NEW_TOKEN');
     await v.press(...TO_SAVE, ENTER);
     await v.until('Environment variables of mybot saved');
@@ -350,7 +349,7 @@ describe('m3 env editor: save', () => {
   it('tests a changed database URL first; a failed test asks, another key cancels, Y saves', async () => {
     const f = base().on('POST', '/api/bots/b1/validate-db', dbFailed()).on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(TAB, TAB, TAB, RIGHT, TAB, TAB);
+    await v.press(TAB, RIGHT, TAB);
     await v.type('x');
     await v.press(...TO_SAVE, ENTER);
     await v.until('Database connection test failed: connection refused Hint: Check the host and port. Save anyway?');
@@ -370,13 +369,13 @@ describe('m3 env editor: save', () => {
   it('an unchanged database URL is not tested, a passing test saves at once, and an unanswered test asks', async () => {
     const f = base().on('POST', '/api/bots/b1/validate-db', dbOk()).on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(TAB, TAB, TAB, RIGHT, ...TO_SAVE, ENTER);
+    await v.press(TAB, RIGHT, ...TO_SAVE, ENTER);
     await v.until('Environment variables of mybot saved');
     expect(f.paths()).not.toContain('POST /api/bots/b1/validate-db');
     v.unmount();
     const g = base().on('POST', '/api/bots/b1/validate-db', dbOk()).on('PUT', ENV, saved());
     const w = await openEditor(g);
-    await w.press(TAB, TAB, TAB, RIGHT, TAB, TAB);
+    await w.press(TAB, RIGHT, TAB);
     await w.type('y');
     await w.press(...TO_SAVE, ENTER);
     await w.until('Environment variables of mybot saved');
@@ -384,7 +383,7 @@ describe('m3 env editor: save', () => {
     w.unmount();
     const h = base().on('POST', '/api/bots/b1/validate-db', noAnswer()).on('PUT', ENV, saved());
     const x = await openEditor(h);
-    await x.press(TAB, TAB, TAB, RIGHT, TAB, TAB);
+    await x.press(TAB, RIGHT, TAB);
     await x.type('z');
     await x.press(...TO_SAVE, ENTER);
     await x.until('The database connection test got no answer from the manager, so whether this URL works is unknown. Save anyway?');
@@ -408,7 +407,7 @@ describe('m3 vault picker in the env editor', () => {
   it('lists matching entries once each by key and source, never the value, and the pick is sent masked', async () => {
     const f = base().on('GET', '/api/vault/all-values', vaultValues()).on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(TAB, CTRL('p'));
+    await v.press(CTRL('p'));
     await v.until('Pick from the vault for DISCORD_TOKEN');
     const text = flat(v.frame());
     expect(text).toContain('DISCORD_TOKEN Standalone');
@@ -441,17 +440,17 @@ describe('m3 vault picker in the env editor', () => {
   it('an empty vault, a refused read and no answer each say so', async () => {
     const f = base().on('GET', '/api/vault/all-values', vaultBody([]));
     const v = await openEditor(f);
-    await v.press(TAB, CTRL('p'));
+    await v.press(CTRL('p'));
     await v.until('The vault holds no entries to pick from.');
     v.unmount();
     const g = base().on('GET', '/api/vault/all-values', refused(500, { success: false, error: 'vault.json is damaged' }));
     const w = await openEditor(g);
-    await w.press(TAB, CTRL('p'));
+    await w.press(CTRL('p'));
     await w.until("can't read the vault: vault.json is damaged");
     w.unmount();
     const h = base().on('GET', '/api/vault/all-values', noAnswer());
     const x = await openEditor(h);
-    await x.press(TAB, CTRL('p'));
+    await x.press(CTRL('p'));
     await x.until("can't read the vault: the manager did not answer (connect ECONNREFUSED 127.0.0.1:8080).");
     x.unmount();
   });
@@ -460,7 +459,7 @@ describe('m3 vault picker in the env editor', () => {
     const botsError = 'The instance registry (instances.json) cannot be read.';
     const f = base().on('GET', '/api/vault/all-values', vaultBody([{ key: 'DISCORD_TOKEN', value: VAULT_TOKEN, source: 'Standalone' }], { botsError }));
     const v = await openEditor(f);
-    await v.press(TAB, CTRL('p'));
+    await v.press(CTRL('p'));
     await v.until(`Pick from the vault for DISCORD_TOKEN The values of the bots are missing from this list: ${botsError} > DISCORD_TOKEN`);
     await v.press(ESC);
     f.on('GET', '/api/vault/all-values', vaultBody([], { botsError }));
@@ -472,9 +471,11 @@ describe('m3 vault picker in the env editor', () => {
   it('offers no picker on a select, a list or an added row', async () => {
     const f = base().on('GET', '/api/vault/all-values', vaultValues());
     const v = await openEditor(f);
-    await v.press(TAB, TAB, TAB);
+    await v.press(TAB);
+    expect(keyBar(v.frame())).toContain('Left/Right Choose');
     expect(keyBar(v.frame())).not.toContain('Ctrl+P');
-    await v.press(CTRL('p'), TAB, TAB);
+    await v.press(CTRL('p'), TAB);
+    expect(keyBar(v.frame())).toContain('Ctrl+A Add item');
     expect(keyBar(v.frame())).not.toContain('Ctrl+P');
     await v.press(...TO_SAVE, CTRL('n'), TAB);
     expect(keyBar(v.frame())).not.toContain('Ctrl+P');
@@ -490,9 +491,8 @@ describe('m3 hidden values', () => {
       .on('GET', '/api/vault/all-values', vaultValues())
       .on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(TAB);
     await v.type('Hidden.One');
-    await v.press(TAB, TAB, CTRL('p'));
+    await v.press(TAB, CTRL('p'));
     await v.until('Pick from the vault for API_KEY');
     await v.press(ENTER, ...TO_SAVE, ENTER);
     await v.until('Environment variables of mybot saved');
@@ -505,12 +505,117 @@ describe('m3 hidden values', () => {
   });
 });
 
+describe('NM193 the cursor in the env editor', () => {
+  const SHIFT_TAB = '\u001B[Z';
+  type Opened = Awaited<ReturnType<typeof openEditor>>;
+  const names = (v: Opened) => v.session.held.env!.rows.map((r) => r.key.text);
+  // The stop the cursor is on: `name KEY`, `value KEY`, `item KEY 0` or `save`.
+  const stop = (v: Opened) => {
+    const e = v.session.held.env!;
+    const m = /^([kvi])(\d+)(?::(\d+))?$/.exec(e.focus);
+    if (!m) return e.focus;
+    const key = e.rows.find((r) => r.id === Number(m[2]))!.key.text;
+    return m[1] === 'i' ? `item ${key} ${m[3]}` : `${m[1] === 'k' ? 'name' : 'value'} ${key}`;
+  };
+  // Every stop from the one the cursor is on until `key` no longer moves it.
+  const walk = async (v: Opened, key: string) => {
+    const seen = [stop(v)];
+    for (let i = 0; i < 40; i++) {
+      await v.press(key);
+      if (stop(v) === seen[seen.length - 1]) break;
+      seen.push(stop(v));
+    }
+    return seen;
+  };
+
+  it('opens on the first value: typed and pasted text go into it, masked, and into no name', async () => {
+    const f = base().on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    expect(stop(v)).toBe('value DISCORD_TOKEN');
+    const before = names(v);
+    await v.type('Typed.');
+    await v.press('Pasted.Secret');
+    await v.until('*'.repeat(19));
+    expect(names(v)).toEqual(before);
+    await v.press(...TO_SAVE, ENTER);
+    await v.until('Environment variables of mybot saved');
+    expect(putBody(f)[0]).toMatchObject({ vars: { DISCORD_TOKEN: 'Typed.Pasted.Secret' }, removed: [], renamed: {} });
+    expect(v.frames.join('\n')).not.toMatch(/Typed|Pasted/);
+    v.unmount();
+  });
+
+  it('walks forward and back over the values, the list items and Save, past the hidden and the inactive row, on no listed name', async () => {
+    const v = await openEditor(base());
+    expect(names(v)).toEqual(expect.arrayContaining(['DATABASE_URL', 'GATEWAY_PASS']));
+    const stops = [
+      'value DISCORD_TOKEN', 'value STORAGE', 'item DEVS 0', 'item DEVS 1', 'value SHARDS', 'value SESSION_SECRET', 'value WEBUI_USER',
+      'value LOG_LEVEL', 'value CACHE_TTL', 'save',
+    ];
+    expect(await walk(v, TAB)).toEqual(stops);
+    expect(await walk(v, SHIFT_TAB)).toEqual([...stops].reverse());
+    await v.press(TAB, RIGHT, UP);
+    const all = [...stops.slice(0, 2), 'value DATABASE_URL', ...stops.slice(2)];
+    expect(await walk(v, DOWN)).toEqual(all);
+    expect(await walk(v, UP)).toEqual([...all].reverse());
+    v.unmount();
+  });
+
+  it('a variable the person adds takes its name and then its value, and its name stays a stop', async () => {
+    const f = base().on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    await v.press(CTRL('n'));
+    expect(stop(v)).toBe('name ');
+    await v.type('EXTRA');
+    await v.press(TAB, 'v1');
+    expect(stop(v)).toBe('value EXTRA');
+    expect(keyBar(v.frame())).not.toContain('Ctrl+R');
+    await v.press(CTRL('r'));
+    expect(stop(v)).toBe('value EXTRA');
+    await v.press(UP);
+    expect(stop(v)).toBe('name EXTRA');
+    await v.press('S', UP);
+    expect(stop(v)).toBe('value CACHE_TTL');
+    await v.press(...TO_SAVE, ENTER);
+    await v.until('Environment variables of mybot saved');
+    expect(putBody(f)[0]).toMatchObject({ vars: { EXTRAS: 'v1' }, removed: [], renamed: {} });
+    v.unmount();
+  });
+
+  it('Ctrl+R on a value or a list item puts the cursor in the name, which is a stop only until the cursor leaves it', async () => {
+    const f = base().on('PUT', ENV, saved({ removed: ['STORAGE', 'DEVS'] }));
+    const v = await openEditor(f);
+    expect(keyBar(v.frame())).toMatch(/^\| Tab Next {2}Ctrl\+P Vault {2}Ctrl\+R Name {2}Ctrl\+N Add {2}Ctrl\+D Remove {2}Esc Cancel\s+\|$/);
+    await v.press(TAB, CTRL('r'));
+    expect(stop(v)).toBe('name STORAGE');
+    expect(keyBar(v.frame())).not.toContain('Ctrl+R');
+    await v.press('2', UP);
+    expect(stop(v)).toBe('value DISCORD_TOKEN');
+    await v.press(TAB);
+    expect(stop(v)).toBe('value STORAGE2');
+    await v.press(CTRL('r'), TAB);
+    expect(stop(v)).toBe('value STORAGE2');
+    await v.press(TAB, TAB);
+    expect(stop(v)).toBe('item DEVS 1');
+    expect(keyBar(v.frame())).toContain('Ctrl+R Name');
+    await v.press(CTRL('r'));
+    expect(stop(v)).toBe('name DEVS');
+    await v.press(CTRL('d'));
+    expect(stop(v)).toBe('value STORAGE2');
+    await v.press(...TO_SAVE, ENTER);
+    await v.until('Environment variables of mybot saved');
+    const body = putBody(f)[0] as { vars: Record<string, string>; removed: string[] };
+    expect(body.vars.STORAGE2).toBe('json');
+    expect(body.vars.DEVS).toBeUndefined();
+    expect(body.removed).toEqual(['STORAGE', 'DEVS']);
+    v.unmount();
+  });
+});
 
 describe('m3 fix 1: a database test the route refuses', () => {
   it('asks with the route error, and saves only after Y', async () => {
     const f = base().on('POST', '/api/bots/b1/validate-db', refused(500, { success: false, error: 'Error: spawn docker ENOENT' })).on('PUT', ENV, saved());
     const v = await openEditor(f);
-    await v.press(TAB, TAB, TAB, RIGHT, TAB, TAB);
+    await v.press(TAB, RIGHT, TAB);
     await v.type('x');
     await v.press(...TO_SAVE, ENTER);
     await v.until('Database connection test failed: Error: spawn docker ENOENT Save anyway?');

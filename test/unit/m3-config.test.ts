@@ -418,8 +418,8 @@ describe('m3 install form: config pieces', () => {
     await v.until('coolbot');
     await v.press(ENTER);
     await v.until('Compose name: coolbot');
-    // From the name: the generic token row's key and value, then the file line and its path.
-    await v.press(TAB, TAB, TAB, TAB);
+    // From the name: the generic token row's value, then the file line and its path.
+    await v.press(TAB, TAB, TAB);
     await v.type('5');
     await v.press(TAB);
     expect(flat(v.frame())).toContain("Untouched, the file keeps the mode the repo's compose gives it (read-only).");
@@ -507,8 +507,8 @@ describe('m3 fix 1: a guided body waits for its form before nano opens', () => {
     await v.until('coolbot');
     await v.press(ENTER);
     await v.until('Compose name: coolbot');
-    // From the name: the token row's key and value, the file line, path, Writable, body, then the form.
-    await v.press(...tabs(7), RIGHT, '\u001B[A', ENTER, ESC);
+    // From the name: the token row's value, the file line, path, Writable, body, then the form.
+    await v.press(...tabs(6), RIGHT, '\u001B[A', ENTER, ESC);
     expect(keyBar(v.frame())).toContain('Waiting for the manager');
     expect(flat(v.frame())).toContain('Install from Source: coolbot');
     await v.until('Took the edited body of /app/general.json; it is sent when you install.');
@@ -585,7 +585,7 @@ describe('m3 fix 1b: a serialize that never answers', () => {
     await until('coolbot');
     await press(ENTER);
     await until('Compose name: coolbot');
-    await press(...tabs(7), RIGHT, '\u001B[A', ENTER);
+    await press(...tabs(6), RIGHT, '\u001B[A', ENTER);
     await until('A form change could not be written into the file (see the warning on the file), so its raw body was not opened.');
     expect(edits).toEqual([]);
     await press(ESC);

@@ -74,9 +74,9 @@ async function openForm(f: Fake) {
   return v;
 }
 
-// From the name field: the token's key and value, the client id's key and value, the config file's line, path,
-// Writable and body, Add config file, Install.
-const TO_INSTALL = Array(10).fill(TAB) as string[];
+// From the name field: the token's value, the client id's value, the config file's line, path, Writable and body,
+// Add config file, Install.
+const TO_INSTALL = Array(8).fill(TAB) as string[];
 
 describe('m2 sources screen', () => {
   it('I opens Install from the bot list, the bar shows it, and Esc comes back', async () => {
@@ -314,7 +314,7 @@ describe('m2 name check', () => {
     await v.until('Loaded 2 env(s) into the form (2 from vault). Review before saving.');
     expect(v.frame()).toMatch(/\[PREFIX\s*\] \[\?/);
     expect(v.frames.join('\n')).not.toContain('Recovered.Token.Value');
-    await v.press(...Array(7).fill(TAB));
+    await v.press(...Array(4).fill(TAB));
     expect(v.frame()).toContain('[ ] /app/config.json');
     expect(flat(v.frame())).toContain('A data folder kept under this name may hold edited copies of these files, so they start off');
     await v.press(' ');
@@ -334,7 +334,7 @@ describe('m2 name check', () => {
     await v.press(TAB);
     await v.until('A data folder kept from an earlier install of acme/coolbot exists under this name');
     expect(flat(v.frame())).not.toContain(FAULT);
-    await v.press(...Array(6).fill(TAB));
+    await v.press(...Array(4).fill(TAB));
     expect(v.frame()).toContain('[ ] /app/config.json');
     v.unmount();
   });
@@ -350,7 +350,7 @@ describe('NM87 a kept data folder and the new default backend', () => {
       .on('GET', NAME_PATH('coolbot'), nameOk('coolbot', { reuseAvailable: true, keptSource: 'acme/coolbot' }));
     const v = await openForm(f);
     await v.until(HINT);
-    await v.press(TAB, TAB, RIGHT);
+    await v.press(TAB, RIGHT);
     await v.until('< file >');
     expect(flat(v.frame())).not.toContain('If the earlier bot ran on file');
     v.unmount();
@@ -368,7 +368,7 @@ describe('m2 env rows', () => {
   it('edits, adds and removes rows', async () => {
     const f = base();
     const v = await openForm(f);
-    await v.press(TAB, TAB, TAB, TAB);
+    await v.press(TAB, TAB);
     await v.type('1234');
     await v.press(LEFT, LEFT, BACKSPACE, DEL);
     expect(v.frame()).toMatch(/\[CLIENT_ID\s*\] \[14 /);
@@ -389,10 +389,10 @@ describe('m2 env rows', () => {
       ],
     }));
     const v = await openForm(f);
-    await v.press(TAB, TAB);
+    await v.press(TAB);
     await v.type('S3cret');
     await v.press('Value.Pasted');
-    await v.press(TAB, TAB, CTRL('g'));
+    await v.press(TAB, CTRL('g'));
     const all = v.frames.join('\n');
     expect(all).not.toContain('S3cret');
     expect(all).not.toContain('Pasted');
@@ -418,6 +418,98 @@ describe('m2 env rows', () => {
   });
 });
 
+describe('NM193 the cursor in the install form', () => {
+  const SHIFT_TAB = '\u001B[Z';
+  type Opened = Awaited<ReturnType<typeof openForm>>;
+  const names = (v: Opened) => v.session.held.install!.rows.map((r) => r.key.text);
+  // The stop the cursor is on: `name KEY` or `value KEY` for a variable, the form's own word for any other.
+  const stop = (v: Opened) => {
+    const w = v.session.held.install!;
+    const m = /^([kv])(\d+)$/.exec(w.focus);
+    return m ? `${m[1] === 'k' ? 'name' : 'value'} ${w.rows.find((r) => r.id === Number(m[2]))!.key.text}` : w.focus;
+  };
+  const walk = async (v: Opened, key: string) => {
+    const seen = [stop(v)];
+    for (let i = 0; i < 40; i++) {
+      await v.press(key);
+      if (stop(v) === seen[seen.length - 1]) break;
+      seen.push(stop(v));
+    }
+    return seen;
+  };
+
+  it('text typed and pasted after one Tab from Name goes into the first value, masked, and into no name', async () => {
+    const v = await openForm(base());
+    await v.press(TAB);
+    await v.type('Typed.');
+    await v.press('Pasted.Secret');
+    expect(v.frame()).toMatch(/\[DISCORD_TOKEN\s*\] \[\*{19} /);
+    expect(names(v)).toEqual(['DISCORD_TOKEN', 'CLIENT_ID', 'DATABASE_URL']);
+    expect(v.frames.join('\n')).not.toMatch(/Typed|Pasted/);
+    v.unmount();
+  });
+
+  it('walks forward and back over the values and every other stop, on no name the form listed, scanned or loaded', async () => {
+    const f = base()
+      .on('GET', '/api/sources/s1/envs', repoEnvs({
+        moduleRepos: true,
+        vars: [
+          envVar({ key: 'STORAGE', options: [{ value: 'json' }, { value: 'postgres' }] }),
+          envVar({ key: 'DB_URL', showWhen: { key: 'STORAGE', equals: 'postgres' } }),
+          envVar({ key: 'DEVS', list: true, defaultValue: '1,2' }),
+          envVar({ key: 'GATEWAY_PASS', inactive: 'Not used here.' }),
+          envVar({ key: 'DATABASE_URL', autoWired: true }),
+        ],
+      }))
+      .on('GET', '/api/sources/s1/envs?scan=true', repoEnvs({ vars: [envVar({ key: 'OWNER_ID' })] }))
+      .on('GET', NAME_PATH('coolbot'), nameOk('coolbot', { envsAvailable: true }))
+      .on('GET', RECOVER_PATH('coolbot'), ok({
+        success: true, name: 'coolbot', sources: { vault: 1, compose: 0 }, vaultBroken: false,
+        envs: [{ key: 'PREFIX', value: '?', sensitive: false, source: 'vault' }],
+      }));
+    const v = await openForm(f);
+    await v.press(CTRL('l'));
+    await v.until('Loaded 1 env(s) into the form');
+    await v.press(TAB, CTRL('f'));
+    await v.until('Found 1 additional variable(s)');
+    await v.press(UP);
+    const rest = ['value DEVS', 'value PREFIX', 'value OWNER_ID', 'c0', 'p0', 'w0', 'b0', 'addcf', 'addrepo', 'install'];
+    const stops = ['name', 'value STORAGE', ...rest];
+    expect(await walk(v, TAB)).toEqual(stops);
+    expect(await walk(v, SHIFT_TAB)).toEqual([...stops].reverse());
+    await v.press(TAB, RIGHT, UP);
+    const all = ['name', 'value STORAGE', 'value DB_URL', ...rest];
+    expect(await walk(v, DOWN)).toEqual(all);
+    expect(await walk(v, UP)).toEqual([...all].reverse());
+    v.unmount();
+  });
+
+  it('a variable the person adds takes its name and then its value, and its name stays a stop', async () => {
+    const v = await openForm(base());
+    await v.press(TAB, CTRL('n'));
+    expect(stop(v)).toBe('name ');
+    await v.press('EXTRA', TAB, 'v1');
+    expect(v.frame()).toMatch(/\[EXTRA\s*\] \[v1/);
+    await v.press(UP);
+    expect(stop(v)).toBe('name EXTRA');
+    await v.press('S', UP);
+    expect(stop(v)).toBe('value CLIENT_ID');
+    expect(names(v)).toEqual(['DISCORD_TOKEN', 'CLIENT_ID', 'DATABASE_URL', 'EXTRAS']);
+    v.unmount();
+  });
+
+  it('Ctrl+D on a value leaves the cursor on the next variable', async () => {
+    const v = await openForm(base());
+    await v.press(TAB, CTRL('d'));
+    expect(names(v)).toEqual(['CLIENT_ID', 'DATABASE_URL']);
+    expect(stop(v)).toBe('value CLIENT_ID');
+    await v.press(CTRL('n'), 'EXTRA', TAB, CTRL('d'));
+    expect(names(v)).toEqual(['CLIENT_ID', 'DATABASE_URL']);
+    expect(stop(v)).toBe('c0');
+    v.unmount();
+  });
+});
+
 describe('m2 install', () => {
   function installRoutes(f: Fake) {
     return f.on('POST', '/api/bots', created()).on('PUT', '/api/bots/b9/env', envSaved()).on('PUT', '/api/bots/b9/config', configSaved())
@@ -427,7 +519,7 @@ describe('m2 install', () => {
   it("makes doInstall's calls in its order with its bodies, and only then says the bot was created", async () => {
     const f = installRoutes(base());
     const v = await openForm(f);
-    await v.press(TAB, TAB, 'tok.en', TAB, TAB, '1234');
+    await v.press(TAB, 'tok.en', TAB, '1234');
     await v.press(...TO_INSTALL);
     expect(keyBar(v.frame())).toContain('Enter Install');
     await v.press(ENTER);
@@ -464,7 +556,7 @@ describe('m2 install', () => {
       const f = installRoutes(base());
       breakIt(f);
       const v = await openForm(f);
-      await v.press(TAB, TAB, 'tok', ...TO_INSTALL.slice(2), ENTER);
+      await v.press(TAB, 'tok', ...TO_INSTALL.slice(1), ENTER);
       await v.until(text);
       expect(v.frames.map(flat).join(' ')).not.toContain('Bot instance coolbot (b9) created');
       expect(keyBar(v.frame())).toContain('Enter Install');
@@ -477,7 +569,7 @@ describe('m2 install', () => {
   it('retries after a failed env save without creating a second bot', async () => {
     const f = installRoutes(base()).on('PUT', '/api/bots/b9/env', refused(500, { success: false, error: 'Error: EACCES' }));
     const v = await openForm(f);
-    await v.press(TAB, TAB, 'tok', ...TO_INSTALL.slice(2), ENTER);
+    await v.press(TAB, 'tok', ...TO_INSTALL.slice(1), ENTER);
     await v.until('its environment variables were not saved: Error: EACCES');
     f.on('PUT', '/api/bots/b9/env', envSaved());
     await v.press(ENTER);
@@ -493,11 +585,11 @@ describe('m2 install', () => {
       configFiles: [],
     }));
     const v = await openForm(f);
-    await v.press(TAB, TAB, '40', TAB, TAB, ENTER);
+    await v.press(TAB, '40', TAB, TAB, ENTER);
     await v.until('Shard count takes a whole number from 1 to 16. Nothing was created.');
     await v.press(UP, UP, BACKSPACE, BACKSPACE, 'many', TAB, TAB, ENTER);
     await v.until('Not a number: SHARDS. Fix the value, then create. Nothing was created.');
-    await v.press(UP, UP, UP, UP, ...Array(8).fill(BACKSPACE), TAB, TAB, TAB, TAB, ENTER);
+    await v.press(UP, UP, UP, ...Array(8).fill(BACKSPACE), TAB, TAB, TAB, ENTER);
     await v.until('Name is required.');
     expect(f.paths().filter((p) => !p.startsWith('GET'))).toEqual([]);
     v.unmount();
@@ -524,9 +616,9 @@ describe('NM93 an install tried again after something was taken out of the form'
   const BUSY = refused(409, { success: false, error: 'Bot operation in progress (build); nothing was saved, retry when it completes' });
   const ups = (n: number) => Array(n).fill(UP) as string[];
   const END = Array(14).fill(TAB) as string[];
-  // Rows up from Install: Add config file, the config file's four parts, then the client id's value and key, the token's.
+  // Rows up from Install: Add config file, the config file's four parts, then the client id's value and the token's.
   const TO_CLIENT_ID = ups(6);
-  const TO_TOKEN = ups(8);
+  const TO_TOKEN = ups(7);
   const bodies = (f: Fake, path: string) => f.calls.filter((c) => c.method === 'PUT' && c.path === path).map((c) => c.body);
   const CREATED = 'Bot instance coolbot (b9) created.';
 
@@ -538,7 +630,7 @@ describe('NM93 an install tried again after something was taken out of the form'
   // The first try saves both env values and stops at the config files.
   async function firstTry(f: Fake, until = 'its config files were not saved: Error: EROFS') {
     const v = await openForm(f);
-    await v.press(TAB, TAB, 'tok', TAB, TAB, '12', ...END, ENTER);
+    await v.press(TAB, 'tok', TAB, '12', ...END, ENTER);
     await v.until(until);
     return v;
   }
@@ -575,7 +667,7 @@ describe('NM93 an install tried again after something was taken out of the form'
     const f = routes();
     const v = await firstTry(f);
     f.on('PUT', CONFIG, configSaved()).on('PUT', ENV, BUSY);
-    await v.press(...TO_CLIENT_ID, BACKSPACE, BACKSPACE, UP, UP, BACKSPACE, BACKSPACE, BACKSPACE, ...END, ENTER);
+    await v.press(...TO_CLIENT_ID, BACKSPACE, BACKSPACE, UP, BACKSPACE, BACKSPACE, BACKSPACE, ...END, ENTER);
     await v.until('The bot coolbot (b9) was created; its environment variables were not removed: Bot operation in progress (build); nothing was saved, retry when it completes. Move to Install and press Enter to retry.');
     f.on('PUT', ENV, noAnswer());
     await v.press(ENTER);
@@ -603,7 +695,7 @@ describe('NM93 an install tried again after something was taken out of the form'
     const f = routes({ vars: [envVar({ key: 'PREFIX' }), backend] })
       .on('POST', '/api/bots', ok({ success: true, bot: { id: 'b9', displayName: 'coolbot', envVars: { DATA_BACKEND: 'postgres' } } }));
     const v = await openForm(f);
-    await v.press(TAB, TAB, '!', TAB, TAB, RIGHT, ...END, ENTER);
+    await v.press(TAB, '!', TAB, RIGHT, ...END, ENTER);
     await v.until('its config files were not saved');
     f.on('PUT', CONFIG, configSaved());
     await v.press(...TO_CLIENT_ID, CTRL('d'), ...ups(14), TAB, CTRL('d'), ...END, ENTER);
@@ -755,7 +847,7 @@ describe('NM93 an install tried again after something was taken out of the form'
     await v.until('Sources');
     await v.press(ENTER);
     await v.until('Compose name: coolbot');
-    await v.press(TAB, TAB, 'new', ...END, ENTER);
+    await v.press(TAB, 'new', ...END, ENTER);
     await v.until('its config files were not saved: Error: EROFS');
     expect(f.paths().filter((p) => p === 'POST /api/bots').length).toBe(2);
     expect(bodies(f, ENV)[1]).toEqual({ vars: { DISCORD_TOKEN: 'new', CLIENT_ID: '' } });

@@ -67,15 +67,15 @@ async function openForm(f: Fake) {
   return v;
 }
 
-// From the name field: two rows of key and value, the config file's four parts, Add config file, Add a module repository.
-const TO_ADD_REPO = Array(10).fill(TAB) as string[];
+// From the name field: the values of two rows, the config file's four parts, Add config file, Add a module repository.
+const TO_ADD_REPO = Array(8).fill(TAB) as string[];
 const sentPaths = (f: Fake) => f.calls.filter((c) => c.method !== 'GET').map((c) => `${c.method} ${c.path}`);
 
 describe('test 26: the install form asks for the module repositories', () => {
   it('two entries, one with a token, go to the manager as the fourth step; the token is never shown', async () => {
     const f = installFake();
     const v = await openForm(f);
-    await v.press(TAB, TAB, 'abc', ...TO_ADD_REPO.slice(2));
+    await v.press(TAB, 'abc', ...TO_ADD_REPO.slice(1));
     await v.until("The bot's devs can install modules only from these repositories and the official one. You can change the list later: open the bot, K, Module repositories.");
     await v.press(ENTER, 'Community', TAB, 'https://github.com/acme/modules', TAB, TAB, TAB);
     await v.press(ENTER, 'Private', TAB, 'https://github.com/acme/private', TAB, '-dev', TAB, TOKEN);

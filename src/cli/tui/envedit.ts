@@ -203,7 +203,8 @@ export class EnvEditor {
 
   private shown(row: Row): boolean {
     const when = row.hint?.showWhen;
-    return !when || matches(when.equals, this.rowValue(when.key));
+    // A refused save can put the cursor in a hidden row; the row shows until the cursor leaves it.
+    return !when || this.focused()?.row === row || matches(when.equals, this.rowValue(when.key));
   }
 
   private required(row: Row): boolean {
@@ -391,6 +392,12 @@ export class EnvEditor {
 
   // The form's checks, the database test, then PUT env with the kept, removed and renamed keys.
   private async save(): Promise<EditorExit> {
+    const nameless = this.orderedRows().find((r) => this.live(r) && !r.key.text.trim() && r.value.text !== '');
+    if (nameless) {
+      this.focus = `k${nameless.id}`;
+      this.say('A value has no name: type its name first, or remove the row. Nothing was saved.');
+      return undefined;
+    }
     const vars: Record<string, string> = {};
     const badNumbers: string[] = [];
     const outOfBounds: string[] = [];
@@ -570,12 +577,13 @@ export class EnvEditor {
     const kf = `k${row.id}`;
     const vf = `v${row.id}`;
     const valueWidth = Math.max(inner - VALUE_COL, 12);
+    const mask = row.mask || !keyText.trim();
     const options = h?.options && h.options.length ? h.options : null;
     if (row.items) {
       lines.push(this.focus === kf ? { text: `  ${keyField.text}`, focus: kf, col: 2 + keyField.col } : { text: `  ${keyField.text}`, focus: kf });
       row.items.forEach((f, n) => {
         const id = `i${row.id}:${n}`;
-        const shown = showField(f, valueWidth, row.mask);
+        const shown = showField(f, valueWidth, mask);
         lines.push({ text: `${' '.repeat(VALUE_COL)}${shown.text}`, focus: id, ...(this.focus === id ? { col: VALUE_COL + shown.col } : {}) });
       });
     } else {
@@ -585,7 +593,7 @@ export class EnvEditor {
         const hit = options.find((o) => String(o.value) === row.value.text);
         valueText = `< ${hit ? hit.label || hit.value : `${row.value.text} (current)`} >`;
       } else {
-        const v = showField(row.value, valueWidth, row.mask);
+        const v = showField(row.value, valueWidth, mask);
         valueText = v.text;
         valueCol = v.col;
       }

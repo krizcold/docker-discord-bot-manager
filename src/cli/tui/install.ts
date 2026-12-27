@@ -697,6 +697,12 @@ export class InstallWizard {
       this.say('Name is required.');
       return undefined;
     }
+    const nameless = this.rows.find((r) => this.editable(r) && !r.key.text.trim() && r.value.text.trim() !== '');
+    if (nameless) {
+      this.focus = `k${nameless.id}`;
+      this.say('A value has no name: type its name first, or remove the row. Nothing was sent to the manager.');
+      return undefined;
+    }
     const vars: Record<string, string> = {};
     const badNumbers: string[] = [];
     const outOfBounds: string[] = [];
@@ -1166,7 +1172,7 @@ export class InstallWizard {
       const hit = options.find((o) => String(o.value) === row.value.text);
       valueText = `< ${hit ? hit.label || hit.value : `${row.value.text} (current)`} >`;
     } else {
-      const v = showField(row.value, valueWidth, row.mask);
+      const v = showField(row.value, valueWidth, row.mask || !keyText.trim());
       valueText = v.text;
       valueCol = v.col;
     }

@@ -611,6 +611,94 @@ describe('NM193 the cursor in the env editor', () => {
   });
 });
 
+describe('NM196 a value with no name in the env editor', () => {
+  const NOTICE = 'A value has no name: type its name first, or remove the row. Nothing was saved.';
+  type Opened = Awaited<ReturnType<typeof openEditor>>;
+  const inName = (v: Opened, at: number) => expect(v.session.held.env!.focus).toBe(`k${v.session.held.env!.rows[at].id}`);
+
+  it('refuses the save, sends nothing and puts the cursor in the name; once named, the same save sends the value', async () => {
+    const f = base([]).on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    await v.press(TAB, 'v1', TAB, ENTER);
+    await v.until(NOTICE);
+    inName(v, 0);
+    expect(putBody(f)).toEqual([]);
+    expect(v.frames.map(flat).join(' ')).not.toContain('mybot saved');
+    await v.press('NEWKEY');
+    expect(v.frame()).toMatch(/\[NEWKEY\s*\] \[v1 /);
+    await v.press(...TO_SAVE, ENTER);
+    await v.until('Environment variables of mybot saved.');
+    expect(putBody(f)).toEqual([{ vars: { NEWKEY: 'v1' }, removed: [], renamed: {} }]);
+    v.unmount();
+  });
+
+  it('counts a name of spaces as no name, and goes to the first such row', async () => {
+    const f = base().on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    const listed = v.session.held.env!.rows.length;
+    await v.press(CTRL('n'), ' ', TAB, 'v1', CTRL('n'), TAB, 'v2', TAB, ENTER);
+    await v.until(NOTICE);
+    inName(v, listed);
+    expect(putBody(f)).toEqual([]);
+    v.unmount();
+  });
+
+  it('skips a row with no name and no value, and says saved', async () => {
+    const f = base([editorVar({ key: 'LOG_LEVEL', value: 'info', isSet: true })]).on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    await v.press(CTRL('n'), ...TO_SAVE, ENTER);
+    await v.until('Environment variables of mybot saved.');
+    expect(putBody(f)).toEqual([{ vars: { LOG_LEVEL: 'info' }, removed: [], renamed: {} }]);
+    v.unmount();
+  });
+
+  it('draws a value typed and pasted into a nameless row as asterisks in every frame', async () => {
+    const f = base([]).on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    await v.press(TAB);
+    await v.type('Typed.');
+    await v.press('Pasted.Secret');
+    await v.until(`[${'*'.repeat(19)} `);
+    await v.press(TAB, ENTER);
+    await v.until(NOTICE);
+    expect(v.frames.join('\n')).not.toMatch(/Typed|Pasted/);
+    v.unmount();
+  });
+
+  it('masks the items of a list whose name was cleared, and refuses its save', async () => {
+    const f = base([editorVar({ key: 'DEVS', list: true, value: '111,222', isSet: true })]).on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    await v.until('[111');
+    await v.press(CTRL('r'), ...Array(4).fill(BACKSPACE));
+    expect(v.frame().match(/\[\*{3} /g)).toHaveLength(2);
+    expect(v.frame()).not.toMatch(/111|222/);
+    await v.press(...TO_SAVE, ENTER);
+    await v.until(NOTICE);
+    inName(v, 0);
+    expect(putBody(f)).toEqual([]);
+    v.unmount();
+  });
+
+  it('shows a hidden row whose name was cleared when the save is refused for it, until the cursor leaves the row', async () => {
+    const f = base().on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    await v.press(TAB, RIGHT, TAB, CTRL('r'), ...Array(12).fill(BACKSPACE), UP, LEFT);
+    expect(flat(v.frame())).not.toContain('Database URL');
+    await v.press(...TO_SAVE, ENTER);
+    await v.until(NOTICE);
+    inName(v, 2);
+    expect(flat(v.frame())).toContain('Database URL');
+    await v.type('DB');
+    expect(v.frame()).toMatch(/\[DB\s*\] \[postgres:/);
+    await v.press(TAB);
+    expect(flat(v.frame())).toContain('Database URL');
+    await v.press(TAB);
+    expect(flat(v.frame())).not.toContain('Database URL');
+    expect(putBody(f)).toEqual([]);
+    v.unmount();
+  });
+});
+
 describe('m3 fix 1: a database test the route refuses', () => {
   it('asks with the route error, and saves only after Y', async () => {
     const f = base().on('POST', '/api/bots/b1/validate-db', refused(500, { success: false, error: 'Error: spawn docker ENOENT' })).on('PUT', ENV, saved());

@@ -595,6 +595,36 @@ describe('m2 install', () => {
     v.unmount();
   });
 
+  it('NM196: refuses a value with no name, masked, with the cursor in the name; once named, the same install sends it', async () => {
+    const f = installRoutes(base());
+    const v = await openForm(f);
+    await v.press(TAB, CTRL('n'), TAB);
+    await v.type('Typed.');
+    await v.press('Pasted.Secret');
+    expect(v.frame()).toMatch(/\[\s+\] \[\*{19} /);
+    await v.press(...TO_INSTALL, ENTER);
+    await v.until('A value has no name: type its name first, or remove the row. Nothing was sent to the manager.');
+    const w = v.session.held.install!;
+    expect(w.focus).toBe(`k${w.rows[w.rows.length - 1].id}`);
+    expect(f.paths().filter((p) => !p.startsWith('GET'))).toEqual([]);
+    expect(v.frames.join('\n')).not.toMatch(/Typed|Pasted/);
+    await v.press('EXTRA');
+    expect(v.frame()).toMatch(/\[EXTRA\s*\] \[Typed\.Pasted\.Secret /);
+    await v.press(...TO_INSTALL, ENTER);
+    await v.until('Bot instance coolbot (b9) created.');
+    expect(f.calls.find((c) => c.path === '/api/bots/b9/env')?.body).toEqual({ vars: { CLIENT_ID: '', EXTRA: 'Typed.Pasted.Secret' } });
+    v.unmount();
+  });
+
+  it('NM196: skips an added row with no name and no value', async () => {
+    const f = installRoutes(base());
+    const v = await openForm(f);
+    await v.press(TAB, CTRL('n'), ...TO_INSTALL, ENTER);
+    await v.until('Bot instance coolbot (b9) created.');
+    expect(f.paths()).not.toContain('PUT /api/bots/b9/env');
+    v.unmount();
+  });
+
   it('Esc goes back one screen at a time, and after a partial install says what stays created', async () => {
     const f = installRoutes(base()).on('PUT', '/api/bots/b9/config', refused(500, { success: false, error: 'Error: EROFS' }));
     const v = await openForm(f);

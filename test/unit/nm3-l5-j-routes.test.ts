@@ -20,6 +20,10 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/docker/containerManager')>()),
   getBot: (id: string) => (id === 'b1' ? ({ id: 'b1', name: 'b1', fleetDbReplica: { slot: 'slot_a' } } as any) : undefined),
 }));
+vi.mock('../../src/casaos/detector', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/casaos/detector')>()),
+  getDeploymentMode: async () => 'docker',
+}));
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: (_w: unknown, type: string) => { s.broadcasts.push(type); } }));
 vi.mock('../../src/instance/fleetReplica', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/instance/fleetReplica')>()),

@@ -1,0 +1,312 @@
+import { Canvas, CanvasNote, CanvasOptions, Style } from './canvas';
+import { InputEvent } from './input';
+
+/** A click is a press of the left button. Columns and rows count from 0. */
+export type UiEvent =
+  | InputEvent
+  | { type: 'click'; x: number; y: number }
+  | { type: 'wheel'; dir: WheelDir; x: number; y: number };
+export type WheelDir = 'up' | 'down';
+
+export interface Area {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Gets the place of the click inside the area. */
+  onClick?: (dx: number, dy: number) => void;
+  onWheel?: (dir: WheelDir) => void;
+}
+
+export interface Control extends Area {
+  /** Answers true for a key it used. */
+  onKey?: (key: string) => boolean;
+  /** Makes the control a field: only a field gets pastes, and the arrows do not leave it. */
+  onPaste?: (text: string) => void;
+  /** The control with the highest number has the focus whenever its screen or layer opens. */
+  autofocus?: number;
+}
+
+export interface Notice {
+  text: string;
+  style: Style;
+}
+
+/** Clicks are ignored for this long after a layer opened or closed, so a double click answers one screen. */
+export const CLICK_HOLD_MS = 350;
+
+const KEY_LABELS: Record<string, string | undefined> = {
+  enter: 'Enter', esc: 'Esc', tab: 'Tab', 'shift-tab': 'Shift+Tab', pageup: 'PgUp', pagedown: 'PgDn', up: 'Up', down: 'Down',
+  left: 'Left', right: 'Right', home: 'Home', end: 'End', delete: 'Del', backspace: 'Backspace', ' ': 'Space',
+};
+const NEXT_KEYS = ['right', 'down'];
+const BACK_KEYS = ['left', 'up'];
+const MARK_CELLS = 3;
+const MAX_PASSES = 5;
+
+/** A key as a button shows it. */
+export function keyLabel(key: string): string {
+  return KEY_LABELS[key] ?? (key.startsWith('ctrl-') ? `Ctrl+${key.slice(5).toUpperCase()}` : key.toUpperCase());
+}
+
+const keyId = (key: string) => (key.length === 1 ? key.toLowerCase() : key);
+const within = (a: Area, x: number, y: number) => x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h;
+
+/** Tells the texts that were cut with their whole mark from the ones that lost something without it. */
+class ScreenCanvas extends Canvas {
+  private readonly marked = new Set<CanvasNote>();
+
+  text(x: number, y: number, text: string, style?: Style, max?: number): number {
+    const from = this.notes.length;
+    const cells = super.text(x, y, text, style, max);
+    if (cells >= MARK_CELLS) for (const note of this.notes.slice(from)) this.marked.add(note);
+    return cells;
+  }
+
+  lost(): string[] {
+    return this.notes.filter((n) => !this.marked.has(n)).map((n) =>
+      `${n.kind === 'cut' ? 'cut without its mark' : 'outside the window'} at column ${n.x}, row ${n.y}: "${n.text}"`);
+  }
+}
+
+/**
+ * The state of the one screen: what is drawn, which control stands where, and the focus of each layer. `show` draws the
+ * whole screen and may run several times for one event, so it changes nothing but what it draws.
+ *
+ * There is no timer in it: every call that needs the time gets it, in milliseconds from a clock that only goes forward.
+ */
+export class Ui {
+  readonly options: CanvasOptions;
+  /** The frame of the last draw. */
+  canvas: Canvas;
+  /** Counts the draws, so that a control can tell whether it stood in the frame before. */
+  frame = 0;
+  /** The time from which a click acts. */
+  clicksFrom = 0;
+
+  private surface: ScreenCanvas;
+  private areas: Array<Area & { id?: string }> = [];
+  private keys = new Map<string, () => void>();
+  private order: Array<Control & { id: string }> = [];
+  private answerKey: ((key: string) => boolean) | null = null;
+  private found: string[] = [];
+  private layers: string[] = [];
+  private noticeShown = false;
+
+  private readonly memories = new Map<string, object>();
+  private readonly focusOf = new Map<string, string | undefined>();
+  /** The layer that the last draw left on top. */
+  private active = '';
+  private live = new Set<string>();
+  private shape = '';
+  private wanted: string | null = null;
+  private message: (Notice & { keep: number; until?: number }) | null = null;
+
+  constructor(private readonly show: (ui: Ui) => void, public columns: number, public rows: number, options: Partial<CanvasOptions> = {}) {
+    this.options = { colours: true, borders: 'lines', spacing: 'roomy', ...options };
+    this.canvas = this.surface = new ScreenCanvas(columns, rows, this.options);
+  }
+
+  // What a screen calls while it draws
+
+  /** Names the screen, before anything is drawn on it. Each name keeps a focus of its own. */
+  screen(name: string): void {
+    this.layers = [`screen ${name}`];
+  }
+
+  /** Opens a form or a question over what was drawn so far, which takes no click and no key from here on. */
+  layer(name: string): void {
+    this.layers.push(`over ${name}`);
+    this.areas = [];
+    this.keys = new Map();
+    this.order = [];
+    this.answerKey = null;
+    this.noticeShown = false;
+  }
+
+  /** A rectangle that takes the mouse and no focus. The one drawn last is on top. */
+  area(area: Area): void {
+    this.areas.push(area);
+  }
+
+  key(name: string, press: () => void): void {
+    const id = keyId(name);
+    if (this.keys.has(id)) this.problem(`two controls on one screen use the key ${keyLabel(id)}`);
+    this.keys.set(id, press);
+  }
+
+  /** Registers a control in the Tab order and says whether it has the focus. */
+  control(id: string, control: Control): boolean {
+    if (this.order.some((c) => c.id === id)) this.problem(`two controls on one screen have the id "${id}"`);
+    const own = { ...control, id };
+    this.order.push(own);
+    this.areas.push(own);
+    return this.onTop() && this.focused === id;
+  }
+
+  /** What the screen or the layer does with a key that no control and no button used; true means that it was used. */
+  answer(onKey: (key: string) => boolean): void {
+    this.answerKey = onKey;
+  }
+
+  /** The notice for the place where it is drawn, or null when there is none or another layer is on top. */
+  takeNotice(): Notice | null {
+    if (!this.onTop()) return null;
+    this.noticeShown = true;
+    return this.message;
+  }
+
+  /** What is remembered for a control of this screen or layer from one draw to the next. */
+  memory<T extends object>(id: string, first: T): T {
+    const key = `${this.layers[this.layers.length - 1]}\n${id}`;
+    if (!this.memories.has(key)) this.memories.set(key, first);
+    return this.memories.get(key) as T;
+  }
+
+  problem(text: string): void {
+    this.found.push(text);
+  }
+
+  // What a handler calls
+
+  get focused(): string | undefined {
+    return this.focusOf.get(this.active);
+  }
+
+  /** Moves the focus to a control of the next draw. */
+  focus(id: string): void {
+    this.wanted = id;
+  }
+
+  /** Shows a text until the next key or click, and for `keep` milliseconds at least. */
+  notice(text: string, style: Style = 'accent', keep = 0): void {
+    this.message = { text, style, keep };
+  }
+
+  // What the program around it calls
+
+  /** What the last draw did wrong; every test demands an empty list. */
+  get problems(): string[] {
+    return [...this.found, ...this.surface.lost()];
+  }
+
+  takesClick(x: number, y: number): boolean {
+    return this.topArea(x, y)?.onClick !== undefined;
+  }
+
+  resize(columns: number, rows: number, now: number): void {
+    this.columns = columns;
+    this.rows = rows;
+    this.draw(now);
+  }
+
+  handle(event: UiEvent, now: number): void {
+    if (event.type === 'click' && now < this.clicksFrom) return;
+    if (event.type !== 'wheel' && this.message?.until !== undefined && now >= this.message.until) this.message = null;
+    if (event.type === 'key') this.pressKey(event.name);
+    else if (event.type === 'paste') this.paste(event.text);
+    else if (event.type === 'wheel') this.wheel(event.x, event.y, event.dir);
+    else this.click(event.x, event.y);
+    this.draw(now);
+  }
+
+  draw(now: number): void {
+    this.frame++;
+    const before = this.live;
+    // What has the focus is known only after a draw, so a draw that moves it is done again.
+    for (let pass = 0; pass < MAX_PASSES; pass++) {
+      this.clear();
+      this.show(this);
+      const top = this.layers[this.layers.length - 1];
+      const old = this.focusOf.get(top);
+      const next = this.nextFocus(old, pass === 0 && !before.has(top));
+      const settled = next === old && top === this.active;
+      this.wanted = null;
+      this.live = new Set(this.layers);
+      this.focusOf.set(top, next);
+      this.active = top;
+      if (settled) break;
+    }
+    const shape = this.layers.join('\n');
+    if (shape !== this.shape) this.clicksFrom = now + CLICK_HOLD_MS;
+    this.shape = shape;
+    if (!this.message) return;
+    this.message.until ??= now + this.message.keep;
+    if (this.noticeShown) return;
+    const y = this.rows - 2;
+    for (const c of this.order) if (y >= c.y && y < c.y + c.h) this.problem(`the notice covers the control "${c.id}"`);
+    this.area({ x: 0, y, w: this.columns, h: 1 });
+    this.canvas.fill(0, y, this.columns, 1);
+    this.canvas.text(0, y, this.message.text, this.message.style);
+  }
+
+  private clear(): void {
+    this.canvas = this.surface = new ScreenCanvas(this.columns, this.rows, this.options);
+    this.areas = [];
+    this.keys = new Map();
+    this.order = [];
+    this.answerKey = null;
+    this.found = [];
+    this.layers = ['screen'];
+    this.noticeShown = false;
+  }
+
+  private onTop(): boolean {
+    return this.layers[this.layers.length - 1] === this.active;
+  }
+
+  private nextFocus(old: string | undefined, opened: boolean): string | undefined {
+    const drawn = (id: string | null | undefined) => this.order.some((c) => c.id === id);
+    if (this.wanted !== null && drawn(this.wanted)) return this.wanted;
+    if (drawn(old) && !opened) return old;
+    const highest = Math.max(0, ...this.order.map((c) => c.autofocus ?? 0));
+    if (highest > 0) return this.order.find((c) => c.autofocus === highest)?.id;
+    // A screen that comes back has the focus it had; a form or a question starts anew.
+    return drawn(old) && this.layers.length === 1 ? old : this.order[0]?.id;
+  }
+
+  private inFocus(): Control | undefined {
+    return this.order.find((c) => c.id === this.focused);
+  }
+
+  private topArea(x: number, y: number, fits: (a: Area) => boolean = () => true): (Area & { id?: string }) | undefined {
+    return [...this.areas].reverse().find((a) => within(a, x, y) && fits(a));
+  }
+
+  private move(step: number): void {
+    const count = this.order.length;
+    if (!count) return;
+    const at = this.order.findIndex((c) => c.id === this.focused);
+    this.focusOf.set(this.active, this.order[(at + step + count) % count].id);
+  }
+
+  private pressKey(name: string): void {
+    const control = this.inFocus();
+    if (control?.onKey?.(name)) return;
+    const press = this.keys.get(keyId(name));
+    if (press) press();
+    else if (name === 'tab') this.move(1);
+    else if (name === 'shift-tab') this.move(-1);
+    else if (this.answerKey?.(name) || control?.onPaste) return;
+    else if (NEXT_KEYS.includes(name)) this.move(1);
+    else if (BACK_KEYS.includes(name)) this.move(-1);
+  }
+
+  private paste(text: string): void {
+    const field = this.inFocus();
+    if (field?.onPaste) field.onPaste(text);
+    else this.notice('Nothing here takes pasted text. Go to a field first, then paste.', 'warn');
+  }
+
+  private wheel(x: number, y: number, dir: WheelDir): void {
+    const area = this.topArea(x, y, (a) => a.onWheel !== undefined) ?? this.inFocus();
+    area?.onWheel?.(dir);
+  }
+
+  private click(x: number, y: number): void {
+    const area = this.topArea(x, y);
+    if (!area) return;
+    if (area.id !== undefined) this.focusOf.set(this.active, area.id);
+    area.onClick?.(x - area.x, y - area.y);
+  }
+}

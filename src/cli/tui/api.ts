@@ -46,6 +46,8 @@ export interface Bot {
   webOpenUrl?: string | null;
   /** Served by the list for an app that declares a dev site. */
   devSite?: DevSiteView;
+  /** The operator's choice for the dev site: off, or none needed; null when there is none. */
+  devSiteChoice?: 'off' | 'none' | null;
   hostPort?: number;
   webUiPath?: string;
   webUiReady?: boolean;

@@ -376,6 +376,26 @@ describe('a start after the build', () => {
   });
 });
 
+describe('M10-9 the stored choice for the dev site is read by no build and no start', () => {
+  it.each(['off', 'none'] as const)('%s: a build writes the whole site, a start keeps it, and both write what they wrote before', async (choice) => {
+    const id = await install(NEEDS);
+    await build(id);
+    sync(id);
+    const before = fs.readFileSync(composeFile(id), 'utf-8');
+    expect((await call('put', '/:id/dev-site-choice', { params: { id }, body: { choice } })).status).toBe(200);
+    expect(bot(id).devSiteChoice).toBe(choice);
+    sync(id);
+    expect(fs.readFileSync(composeFile(id), 'utf-8')).toBe(before);
+    await build(id);
+    expect(siteLabels(app(id))).toEqual(fullSite(id));
+    expect(app(id).environment.DEV_SITE_URL).toBe(SITE_URL);
+    const started = await containerManager.startBot(id);
+    expect(started.success, started.error).toBe(true);
+    expect(siteLabels(app(id))).toEqual(fullSite(id));
+    expect(bot(id)).toMatchObject({ devSiteUrl: SITE_URL, devSiteChoice: choice });
+  });
+});
+
 describe('a build whose record cannot be saved', () => {
   it.each([[NEEDS, true], [{}, false]] as const)('names the address of the dev site only when it changed', async (vars, told) => {
     const id = await install(vars);

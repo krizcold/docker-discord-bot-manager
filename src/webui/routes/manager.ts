@@ -5,6 +5,8 @@
  *   POST /api/manager/update   - pull + rebuild + recreate, streaming progress over /ws under the answered opId
  *   GET  /api/manager/db-images - the daily database image update: on or off, its hour and zone, the next and last run
  *   PUT  /api/manager/db-images - { enabled?, hour? }: saves the switch and the hour; the run's own record is kept
+ *   GET  /api/manager/terminal-options - the terminal program's options, each option's allowed values and default, and what is wrong with the stored file
+ *   PUT  /api/manager/terminal-options - { <option>: <value>, ... }: saves all the given options or none
  */
 import { randomUUID } from 'crypto';
 import { Router, Request, Response } from 'express';
@@ -14,6 +16,8 @@ import { getManagerVersion, runManagerUpdate, isUpdateInProgress, updateBlocker,
 import { getDeploymentMode } from '../../casaos/detector';
 import { cutWorkWaiting } from '../../instance/cutWork';
 import { dbImageStatus, isDbImageRunRunning, saveDbImageSetting } from '../../instance/dbImageSchedule';
+import { isShuttingDown, SHUTDOWN_REFUSAL } from '../../docker/containerManager';
+import { readTerminalOptions, saveTerminalOptions, TERMINAL_OPTIONS } from '../../manager/terminalOptions';
 
 export function createManagerRoutes(wss: WebSocketServer): Router {
   const router = Router();
@@ -67,6 +71,34 @@ export function createManagerRoutes(wss: WebSocketServer): Router {
       return;
     }
     res.json({ success: true, enabled: saved.enabled, hour: saved.hour, running: isDbImageRunRunning() });
+  });
+
+  router.get('/terminal-options', (_req: Request, res: Response) => {
+    try {
+      const { values, problems } = readTerminalOptions();
+      res.json({ success: true, values, options: TERMINAL_OPTIONS, problems });
+    } catch (err) {
+      res.status(500).json({ success: false, error: String(err) });
+    }
+  });
+
+  router.put('/terminal-options', (req: Request, res: Response) => {
+    if (isShuttingDown()) {
+      res.status(503).json({ success: false, error: SHUTDOWN_REFUSAL });
+      return;
+    }
+    let saved;
+    try {
+      saved = saveTerminalOptions(req.body);
+    } catch (err) {
+      res.status(500).json({ success: false, error: `The options were not saved: ${err instanceof Error ? err.message : String(err)}` });
+      return;
+    }
+    if (!saved.ok) {
+      res.status(400).json({ success: false, error: saved.error });
+      return;
+    }
+    res.json({ success: true, values: saved.values });
   });
 
   router.post('/update', async (_req: Request, res: Response) => {

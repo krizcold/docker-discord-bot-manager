@@ -2454,6 +2454,26 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
+  /** PUT /api/bots/:id/dev-site-choice - { choice: "off" | "none" | null }: kept on the bot's record; no start and no build reads it. */
+  router.put('/:id/dev-site-choice', (req: Request, res: Response) => {
+    try {
+      if (!containerManager.getBot(req.params.id)) {
+        res.status(404).json({ success: false, error: 'Bot not found' });
+        return;
+      }
+      const choice = (req.body as { choice?: unknown } | undefined)?.choice;
+      if (choice !== 'off' && choice !== 'none' && choice !== null) {
+        res.status(400).json({ success: false, error: 'choice must be "off", "none" or null. Nothing was saved.' });
+        return;
+      }
+      const updated = containerManager.updateInstanceDevSiteChoice(req.params.id, choice);
+      broadcastToClients(wss, 'bot:updated', publicBot(updated));
+      res.json({ success: true, devSiteChoice: choice });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
   return router;
 }
 

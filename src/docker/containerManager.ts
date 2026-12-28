@@ -473,6 +473,7 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): (InstanceConf
   out.migrateLast = inst.migrateLast ?? null;
   out.keptOp = inst.keptOp ?? null;
   out.keptLast = inst.keptLast ?? null;
+  out.devSiteChoice = inst.devSiteChoice ?? null;
   if (out.fleetDb?.replication) {
     out.fleetDb = { ...out.fleetDb, replication: { ...out.fleetDb.replication, password: '' } };
   }
@@ -2704,6 +2705,18 @@ export function updateInstanceWebAuth(botId: string, mode: 'auto' | 'managed' | 
   instance.webAuth = mode;
   instance.updatedAt = new Date().toISOString();
   registry.instances[botId] = instance;
+  saveRegistry(registry);
+  return instance;
+}
+
+/** Keeps the operator's choice for the bot's dev site on the record; null removes it. No start and no build reads it. */
+export function updateInstanceDevSiteChoice(botId: string, choice: 'off' | 'none' | null): InstanceConfig | null {
+  const registry = loadRegistry();
+  const instance = recordToUpdate(registry, botId, false);
+  if (!instance) return null;
+  if (choice === null) delete instance.devSiteChoice;
+  else instance.devSiteChoice = choice;
+  instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
   return instance;
 }

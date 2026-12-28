@@ -1,27 +1,47 @@
-import { Client } from '../../client';
 import { help } from '../boxes';
-import { bottomRow, noticeLine, wrapText } from '../controls';
+import { wrapText } from '../controls';
 import { InputEvent, InputReader } from '../input';
+import { MANAGER_RUNNING_NOTICE } from '../manager';
 import { ANSWER_MS, MouseReader, MouseReport, TerminalSize } from '../mouse';
-import { Ui } from '../ui';
-import { FrameWriter } from '../writer';
+import type { Session } from '../session';
+import { CLICK_HOLD_MS, Ui } from '../ui';
+import { FRAME_MS, FrameWriter } from '../writer';
+import { Home, HomeHooks } from './home';
 import { Options } from './options';
+import { Views } from './view';
 
 export const MIN_COLUMNS = 80;
 export const MIN_ROWS = 24;
+/** How long a line about something that the person did not just do stays at least. */
+const NEWS_MS = 4_000;
 
-const WIDE_COLUMNS = 110;
-const LATER = 'Your bots come to this screen with a later version of the manager.';
-const BACK = 'Q or Esc goes back to the present screen, which has them.';
-const HELP = `This is the frame of the new screen. ${LATER}
+const HELP = {
+  home: `Your bots are on the left. The one you choose is on the right, and its first line says what it needs now. This version only shows: a button in round brackets comes with a later one.
 
-F1  this text
-Q or Esc  back to the present screen
+0  the manager; 1  your bots
+2 3 4  the settings, the backups, the log of the bot
+5 to 9  the other places, on their present screens
+V  all that needs doing; Z  one part in the whole window
+Tab, Shift+Tab, Up, Down, Left, Right  move
+Enter, Space or a click  open or press what is marked
 F2  the options: colours, borders, spacing, pasting
 F4  pause the mouse, so that you can mark text and copy it
-Tab, Shift+Tab and the arrows  go from one button to the next
-Enter or Space  press the button you are on; a click presses it too
-Ctrl+C  leave the program at once`;
+Q or Esc  to the present list of your bots
+Ctrl+C  leave the program at once`,
+  part: `This is the part you had in use, with the room of the whole window.
+
+Up, Down, PgUp, PgDn or the wheel  move
+End  go to the newest line of the log and follow it
+2 3 4  the settings, the backups, the log of the bot
+Z or Esc  back to the whole screen
+Ctrl+C  leave the program at once`,
+  needs: `This is everything that the bot needs, the most urgent first.
+
+Esc  back to the bot
+Ctrl+C  leave the program at once`,
+};
+/** The lines that present screens put there name their keys. */
+const NOTICES: Record<string, string | undefined> = { [MANAGER_RUNNING_NOTICE]: 'An update of the manager is running. The manager (0) follows it.' };
 
 export interface OneTerminal {
   input: MouseReader;
@@ -29,9 +49,7 @@ export interface OneTerminal {
 }
 
 /** What the frame around the screen does for it. */
-export interface OneHooks {
-  /** Shows the present bot list. */
-  back: () => void;
+export interface OneHooks extends HomeHooks {
   quit: () => void;
   fail: (err: Error) => void;
 }
@@ -45,6 +63,12 @@ export class OneScreen {
   /** Whether the read that Ink gets in pieces now was taken here, so that no other screen acts on it. */
   took = false;
   private readonly options: Options;
+  private readonly views: Views;
+  private readonly home: Home;
+  /** The number of the outcome in the Session that was last shown here. */
+  private heard = 0;
+  private telling = false;
+  private news: NodeJS.Timeout | undefined;
   private hooks: OneHooks | null = null;
   private keys = new InputReader();
   private timer: NodeJS.Timeout | undefined;
@@ -53,10 +77,15 @@ export class OneScreen {
   private handling = false;
   private clicksWaitTo = 0;
 
-  constructor(client: Client, private readonly terminal: OneTerminal, private readonly changed: () => void, private readonly now: () => number = () => performance.now()) {
+  constructor(private readonly session: Session, private readonly terminal: OneTerminal, private readonly now: () => number = () => performance.now()) {
     const { input, output } = terminal;
+    this.views = new Views(session, () => this.drawSoon(), (text, style) => {
+      this.ui.notice(text, style, NEWS_MS);
+      this.drawSoon();
+    });
+    this.home = new Home(session, this.views, { open: (screen, botId) => this.hooks?.open(screen, botId), back: () => this.leave('back') });
     this.ui = new Ui((ui) => this.show(ui), output.columns || MIN_COLUMNS, output.rows || MIN_ROWS);
-    this.options = new Options(client, (values) => this.apply(values), (text) => {
+    this.options = new Options(session.client, (values) => this.apply(values), (text) => {
       this.ui.notice(text, 'warn');
       this.draw();
     });
@@ -73,10 +102,33 @@ export class OneScreen {
     output.on('resize', () => {
       if (this.hooks) this.guard(() => this.fit());
     });
+    session.subscribe(() => {
+      if (this.telling || !this.hooks) return;
+      this.hear();
+      this.views.follow();
+      this.drawSoon();
+    });
   }
 
-  /** Begins to take the keys and the mouse; the returned function ends it and turns the mouse off. */
-  attach(hooks: OneHooks): () => void {
+  /** Shows an outcome that came to the Session, also one of a present screen that was left. */
+  private hear(): void {
+    const { notice, noticeSeq } = this.session;
+    if (noticeSeq === this.heard) return;
+    this.heard = noticeSeq;
+    if (notice) this.ui.notice(NOTICES[notice] ?? notice, 'accent', NEWS_MS);
+  }
+
+  /** News can come in many pieces at once, such as the lines of a log. */
+  private drawSoon(): void {
+    if (this.news || !this.hooks) return;
+    this.news = setTimeout(() => {
+      this.news = undefined;
+      this.draw();
+    }, FRAME_MS);
+  }
+
+  /** Begins to take the keys and the mouse, with what a present screen said when it was left; the returned function ends it and turns the mouse off. */
+  attach(hooks: OneHooks, said?: string): () => void {
     const { input, output } = this.terminal;
     this.hooks = hooks;
     this.keys = new InputReader();
@@ -90,6 +142,9 @@ export class OneScreen {
     // The given size after a resize can be late in the same way, and an answer from before it must not be the last one.
     output.on('resize', askAgain);
     void this.options.load();
+    this.hear();
+    if (said) this.ui.notice(said, 'accent', NEWS_MS);
+    this.views.show();
     this.guard(() => this.fit());
     return () => {
       output.off('drawn', ask);
@@ -98,9 +153,20 @@ export class OneScreen {
     };
   }
 
-  /** The rows of the present frame. */
-  rows(): string[] {
-    return this.ui.canvas.styledRows();
+  /** The bot that is shown. */
+  get chosen(): string | null {
+    return this.views.chosen;
+  }
+
+  /**
+   * The rows of the present frame, each as its left and its right side. Ink never forgets a text it was given, and a log
+   * that moves up gives each line to every row in turn: whole rows would be a new text each time, the right sides are not.
+   */
+  rows(): string[][] {
+    const { canvas } = this.ui;
+    const { left } = this.home;
+    const right = canvas.styledRows(left);
+    return left ? canvas.styledRows(0, left).map((row, i) => [row, right[i]]) : right.map((row) => [row]);
   }
 
   /** Called when Ink has handed the present frame to the writer. */
@@ -116,6 +182,9 @@ export class OneScreen {
 
   private detach(): void {
     clearTimeout(this.timer);
+    clearTimeout(this.news);
+    this.news = undefined;
+    this.views.hide();
     this.hooks = null;
     this.selecting = false;
     this.terminal.input.setMouse(false);
@@ -149,7 +218,11 @@ export class OneScreen {
   private draw(): void {
     if (this.handling) return;
     this.guard(() => {
-      this.ui.draw(this.now());
+      const { layout } = this.ui;
+      const now = this.now();
+      this.ui.draw(now);
+      // News can move a line away under the pointer, and a click meant for it would act on another one.
+      if (this.ui.layout !== layout) this.ui.clicksFrom = Math.max(this.ui.clicksFrom, now + CLICK_HOLD_MS);
       this.drawn();
     });
   }
@@ -157,7 +230,9 @@ export class OneScreen {
   private drawn(): void {
     if (!this.hooks) return;
     this.terminal.input.setMouse(!this.selecting && !(this.ui.mousePauses && this.ui.typing));
-    this.changed();
+    this.telling = true;
+    this.session.changed();
+    this.telling = false;
   }
 
   private apply(values: Record<string, string>): void {
@@ -233,8 +308,13 @@ export class OneScreen {
 
   private show(ui: Ui): void {
     if (this.small()) return this.showSmall(ui);
-    this.showHome(ui);
-    if (this.helping) help(ui, 'help', { title: 'Help', text: HELP, onClose: () => { this.helping = false; } });
+    this.home.draw(ui, [
+      { label: 'Help', key: 'f1', onPress: () => { this.helping = true; } },
+      { label: 'Quit', key: 'q', onPress: () => this.leave('back') },
+      { label: 'Options', key: 'f2', onPress: () => this.options.toggle() },
+      { label: 'Select text', key: 'f4', onPress: () => this.select() },
+    ]);
+    if (this.helping) help(ui, 'help', { title: 'Help', text: HELP[this.home.showing], onClose: () => { this.helping = false; } });
     if (this.options.open) this.options.draw(ui);
     if (!this.selecting) return;
     ui.canvas.fill(0, ui.rows - 1, ui.columns, 1, 'bar');
@@ -247,32 +327,5 @@ export class OneScreen {
     ui.takeNotice();
     wrapText(`This window is ${ui.columns} by ${ui.rows}. Make it at least ${MIN_COLUMNS} by ${MIN_ROWS} to go on. Ctrl+C leaves.`, ui.columns)
       .slice(0, ui.rows).forEach((row, i) => ui.canvas.text(0, i, row));
-  }
-
-  private showHome(ui: Ui): void {
-    ui.screen('home');
-    ui.canvas.fill(0, 0, ui.columns, 1, 'bar');
-    ui.canvas.text(1, 0, 'Bot manager', 'bar');
-    const bottom = bottomRow(ui, [
-      { label: 'Help', key: 'f1', onPress: () => { this.helping = true; } },
-      { label: 'Quit', key: 'q', onPress: () => this.leave('back') },
-      { label: 'Options', key: 'f2', onPress: () => this.options.toggle() },
-      { label: 'Select text', key: 'f4', onPress: () => this.select() },
-    ]);
-    const left = ui.columns >= WIDE_COLUMNS ? 32 : 28;
-    const h = ui.rows - 2 - bottom;
-    ui.canvas.box(0, 1, left, h, { title: 'Your bots (1)', style: 'muted' });
-    ui.canvas.box(left, 1, ui.columns - left, h, { title: 'The chosen bot', style: 'muted' });
-    let y = 2;
-    for (const text of [LATER, BACK]) {
-      const rows = wrapText(text, ui.columns - left - 4);
-      rows.forEach((row, i) => ui.canvas.text(left + 2, y + i, row));
-      y += rows.length + ui.canvas.gap;
-    }
-    noticeLine(ui, 0, ui.rows - 1 - bottom);
-    ui.answer((key) => {
-      if (key === 'esc') this.leave('back');
-      return key === 'esc';
-    });
   }
 }

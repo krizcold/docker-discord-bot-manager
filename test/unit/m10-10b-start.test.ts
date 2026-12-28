@@ -249,6 +249,7 @@ describe('m10-10b the option in Options', () => {
     await w.see('The program opens on the present screen the next time it starts.');
     expect(manager.options.newScreen).toBe('off');
     await w.press('Close');
-    await w.see('The chosen bot');
+    await w.gone('From the next start');
+    expect(w.text()).toContain('Your bots (1)');
   });
 });

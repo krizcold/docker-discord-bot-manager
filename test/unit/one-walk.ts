@@ -53,10 +53,19 @@ export class Walker {
   async click(text: string): Promise<void> {
     const { terminal } = this.program;
     if (!terminal.mouse) throw this.refusal(`The mouse is off, so "${text}" takes no click`);
-    const at = this.placeOf(text);
-    // Clicks wait after a box opened or closed and after a paste, and until the terminal has said its size.
+    this.placeOf(text);
+    // Clicks wait after a box opened or closed, after news that moved a control and after a paste, and until the terminal has said its size.
     await pollUntil(() => performance.now() >= Math.max(this.ui.clicksFrom, (this.program.session.one as unknown as { clicksWaitTo: number }).clicksWaitTo));
+    await this.settle();
+    const at = this.placeOf(text);
     await this.send(`\x1b[<0;${at.x + 1};${at.y + 1}M\x1b[<0;${at.x + 1};${at.y + 1}m`);
+  }
+
+  /** Turns the wheel one step over a text. */
+  async wheel(text: string, dir: 'up' | 'down'): Promise<void> {
+    if (!this.program.terminal.mouse) throw this.refusal(`The mouse is off, so the wheel does nothing over "${text}"`);
+    const at = this.placeOf(text);
+    await this.send(`\x1b[<${dir === 'up' ? 64 : 65};${at.x + 1};${at.y + 1}M`);
   }
 
   async key(name: string): Promise<void> {
@@ -96,11 +105,11 @@ export class Walker {
       .filter((b) => b.label);
   }
 
-  /** The end of a text that a click presses: a main button has no bracket, so what stands left of it runs into its label. */
+  /** The end of a text that a click presses: a main button has no bracket, so what stands left of it runs into its label, as does the line that a heading stands on. */
   private pressable(text: string, x: number, y: number): string {
     let from = text.length;
     while (from > 0 && this.ui.takesClick(x + from - 1, y)) from--;
-    return text.slice(from).trim();
+    return text.slice(from).replace(/^[-+\u2500 ]+/, '').trim();
   }
 
   /** Waits until the window shows what the screen last drew. */

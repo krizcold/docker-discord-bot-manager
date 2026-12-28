@@ -190,9 +190,10 @@ export class Canvas {
     return o.title ? this.text(x + 1, y, ` ${o.title} `, o.titleStyle ?? 'title', w - 2) : 0;
   }
 
-  /** Each row with its style codes in the text; every run of one style ends with a reset. */
-  styledRows(): string[] {
-    return this.eachRow((from, to) => {
+  /** Each row, from a column up to another, with its style codes in the text; every run of one style ends with a reset. */
+  styledRows(first = 0, end = this.columns): string[] {
+    return this.eachRow((start) => {
+      const [from, to] = [start + first, start + end];
       let row = '';
       for (let i = from; i < to;) {
         const code = this.codes[i];

@@ -166,7 +166,7 @@ export async function runTui(client: Client, deps: { ink?: InkApi; newScreen?: b
   try {
     if (newScreen) {
       program = new OneProgram();
-      session.one = new OneScreen(client, program, () => session.changed());
+      session.one = new OneScreen(session, program);
       state = { screen: 'one', index: 0 };
     }
     for (;;) {

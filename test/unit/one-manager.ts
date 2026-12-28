@@ -8,13 +8,24 @@ import { type Frame, listBody, ok, refused } from './m1-fake';
 export const OPTIONS_PATH = '/api/manager/terminal-options';
 const SILENCE = 'connect ENOENT';
 
-/** What a bot of this manager is made of; GET /api/bots sends it with the fields of its running operation, without the last three. */
+/** What a bot of this manager is made of; GET /api/bots sends the first five and `list`, with the fields of its running operation. */
 export interface MadeUpBot {
   id: string; displayName: string; status: 'running' | 'stopped'; pendingApply: boolean; updateAvailable: boolean; env: Record<string, string>;
   /** It has no image, so its next start builds first. */
   needsBuild: boolean;
   /** It reports that it is online while it runs, so an update waits for that report. */
   reportsOnline: boolean;
+  /** Further fields of the list. */
+  list: Record<string, unknown>;
+  /** The answers of its other routes: the rows of its settings beside those of `env`, its settings files, its backups, its containers. */
+  vars: Array<Record<string, unknown>>;
+  missing: string[];
+  files: Array<Record<string, unknown>>;
+  backups: Array<Record<string, unknown>>;
+  containers: Array<{ name: string; state: string; status: string; service: string; app: boolean }>;
+  /** Further fields of the answers about its settings and about its settings files. */
+  envAnswer: Record<string, unknown>;
+  filesAnswer: Record<string, unknown>;
 }
 
 /**
@@ -137,15 +148,51 @@ function checkFailure(bot: MadeUpBot, op: string, failure: { error: string; atSt
   if (!steps.some((s) => s.id === failure.atStep && s.state === 'failed')) throw new Error(`the ${op} of ${bot.displayName} has no step "${failure.atStep}": ${steps.map((s) => s.id).join(', ')}`);
 }
 
-const shown = ({ env: _env, needsBuild: _needs, reportsOnline: _reports, ...bot }: MadeUpBot) => bot;
+const shown = ({ id, displayName, status, pendingApply, updateAvailable, list }: MadeUpBot) => ({ id, displayName, status, pendingApply, updateAvailable, ...list });
 
-const madeUp = (id: string, displayName: string, over: Partial<MadeUpBot> = {}): MadeUpBot =>
-  ({ id, displayName, status: 'running', pendingApply: false, updateAvailable: false, env: { LANGUAGE: 'English' }, needsBuild: false, reportsOnline: true, ...over });
+const row = (key: string, displayLabel: string, value: string, over: Record<string, unknown> = {}) =>
+  ({ key, displayLabel, description: '', required: false, sensitive: false, value, isSet: value !== '', ...over });
+const HOUR = 3_600_000;
+/** The first backup of the made-up world: 2026-12-27 09:00 UTC. */
+const NEWEST = Date.UTC(2026, 11, 27, 9);
+const dump = (takenAt: number, kind: string) => ({ file: `${kind}-${new Date(takenAt).toISOString().replace(/[:.]/g, '-')}.dump`, size: 18 * 1048576, mtime: takenAt, kind, family: 'main', takenAt });
+/** Ten of the newest day, the night of the day before and three of its hours, and one night each of the two days before. */
+export const madeUpDumps = () => [
+  ...Array.from({ length: 10 }, (_, i) => dump(NEWEST - i * HOUR, i === 5 ? 'daily' : 'hourly')),
+  ...[10, 11, 12].map((h) => dump(NEWEST - h * HOUR, 'hourly')), dump(NEWEST - 29 * HOUR, 'daily'), dump(NEWEST - 53 * HOUR, 'daily'), dump(NEWEST - 77 * HOUR, 'daily'),
+];
+const family = (over: Record<string, unknown> = {}) => ({ family: 'main', enabled: true, hour: 4, paused: false, lastFile: dump(NEWEST, 'hourly').file, lastAt: NEWEST, lastError: null, test: null, alerts: {}, ...over });
+
+export const madeUp = (id: string, displayName: string, over: Partial<MadeUpBot> = {}): MadeUpBot => ({
+  id, displayName, status: 'running', pendingApply: false, updateAvailable: false, env: { LANGUAGE: 'English' }, needsBuild: false, reportsOnline: true,
+  vars: [
+    row('DISCORD_TOKEN', 'Discord Token', '', { required: true, sensitive: true, isSet: true }), row('GUILD_ID', 'Guild Id', '100000000000000001'), row('CLIENT_ID', 'Client Id', '200000000000000001'),
+    row('DEVS', 'Devs', '300000000000000001,300000000000000002', { list: true }), row('DISCORD_CLIENT_SECRET', 'Discord Client Secret', '', { sensitive: true }),
+    ...['Time zone', 'Command sign', 'Daily message at'].map((label, i) => row(label.toUpperCase().replace(/ /g, '_'), label, ['UTC', '/', '18:00'][i], { advanced: true })),
+  ],
+  missing: [],
+  files: [{ path: '/app/config/welcome.json', body: 'one\ntwo\nthree\n', enabled: true, format: 'json', manifest: null, parsed: null }],
+  backups: madeUpDumps(),
+  containers: [{ name: `${id}-db-1`, state: 'running', status: 'Up 2 hours', service: 'db', app: false }, { name: `${id}-app-1`, state: 'running', status: 'Up 2 hours', service: 'app', app: true }],
+  envAnswer: {},
+  filesAnswer: {},
+  ...over,
+  list: {
+    lastBuiltCommit: '1a2b3c4d5e6f', hasBeenStarted: true, publicUrl: `https://${id}-bot.example.com`, webUiReady: true, botSettings: true, fleetDb: {}, maintenance: null, cutOp: null, lane: null, behindBy: 0,
+    migrate: null, keptOp: null, fenceStuck: null, maintenanceDrift: null,
+    fleetBackup: { enabled: true, hour: 4, scoped: true, restoreError: null, main: family(over.status === 'stopped' ? { paused: true } : {}), copy: null },
+    devSite: { place: 'served', next: `https://${id}.dev.example.com`, returnAddress: `https://${id}.dev.example.com/auth/discord/callback`, missing: ['the Discord client secret'] },
+    ...over.list,
+  },
+});
 
 /** The bots of design C's made-up world. */
 export const madeUpBots = (): MadeUpBot[] => [
-  madeUp('community', 'Community Bot'), madeUp('test', 'Test Bot', { status: 'stopped' }), madeUp('music', 'Music Bot', { updateAvailable: true }),
+  madeUp('community', 'Community Bot'), madeUp('test', 'Test Bot', { status: 'stopped' }), madeUp('music', 'Music Bot', { updateAvailable: true, list: { behindBy: 3, botSettings: false } }),
 ];
+
+interface LogLine { log: string; timestamp: string }
+const STREAM = /^\/api\/bots\/([^/]+)\/containers\/([^/]+)\/logs\/stream\?lines=(\d+)$/;
 
 /** A manager that remembers what it is told. Its answers and its frames have the form of src/webui/routes. */
 export class OneManager {
@@ -156,6 +203,15 @@ export class OneManager {
   /** How long an operation halts each time; null leaves it to advance(). */
   stepMs: number | null = 10;
   readonly client: Client;
+  /** Every stream that was asked for, in order, and whether it is closed again. */
+  readonly streams: Array<{ path: string; closed: boolean }> = [];
+  /** Why the list of the bots cannot be read now; null while it can. */
+  listFails: string | null = null;
+  version: Record<string, unknown> = { supported: true, bootId: 'boot-1', currentCommit: '7c8d9e0', stamped: true, checked: true, updateAvailable: false, updateInProgress: false, lastUpdate: null };
+  secrets: string[] = [];
+  private readonly written = new Map<string, LogLine[]>();
+  private readonly readers = new Set<{ id: string; take: (line: LogLine) => void }>();
+  private seconds = 0;
   private readonly ordered = new Map<string, Failure>();
   private readonly logs = new Map<string, LogCollector>();
   private readonly work = new Map<string, Work>();
@@ -166,7 +222,11 @@ export class OneManager {
     Object.assign(this.options, o.options);
     this.client = {
       request: (method: string, path: string, opts: { body?: unknown } = {}) => this.request(method, path, opts.body),
-      sse: (path: string, onFrame: (frame: Frame) => void, opts: { signal?: AbortSignal } = {}) => this.stream(path, onFrame, opts.signal),
+      sse: (path: string, onFrame: (frame: Frame) => void, opts: { signal?: AbortSignal } = {}) => {
+        const entry = { path, closed: false };
+        this.streams.push(entry);
+        return this.stream(path, onFrame, opts.signal).finally(() => { entry.closed = true; });
+      },
       openWs: (onMessage: (msg: { type: string; data: unknown }) => void, onOpen?: () => void) => this.window(onMessage, onOpen),
     } as unknown as Client;
   }
@@ -179,6 +239,20 @@ export class OneManager {
   /** How often a method and path was called. */
   count(method: string, path: string): number {
     return this.requests.filter((r) => r.method === method && r.path === path).length;
+  }
+
+  /** The paths of the streams that are open now. */
+  open(): string[] {
+    return this.streams.filter((s) => !s.closed).map((s) => s.path);
+  }
+
+  /** The bot writes a line, a second after the one before it. */
+  write(id: string, ...texts: string[]): void {
+    for (const log of texts) {
+      const line = { log, timestamp: new Date(Date.UTC(2026, 11, 28, 9, 58, this.seconds++)).toISOString().replace('Z', '000000Z') };
+      this.written.set(id, [...(this.written.get(id) ?? []), line]);
+      for (const reader of [...this.readers]) if (reader.id === id) reader.take(line);
+    }
   }
 
   bot(id: string): MadeUpBot {
@@ -226,15 +300,52 @@ export class OneManager {
     if (path === OPTIONS_PATH && method === 'GET') return ok({ success: true, values: this.options, options: TERMINAL_OPTIONS, problems: [] });
     if (path === OPTIONS_PATH && method === 'PUT') return this.saveOptions(body as Record<string, string>);
     if (path === '/api/bots' && method === 'GET') {
-      return ok(listBody(this.bots.map((bot) => ({ ...shown(bot), sourceType: 'git', activeOp: this.work.get(bot.id)?.op ?? null }))));
+      if (this.listFails !== null) return refused(500, { success: false, error: this.listFails });
+      const at = Date.now();
+      return ok({
+        ...listBody(this.bots.map((bot) => ({
+          sourceType: 'git', activeOp: this.work.get(bot.id)?.op ?? null, statusCheckedAt: new Date(at).toISOString(),
+          ...(bot.status === 'running' && bot.reportsOnline ? { report: { state: 'online', at } } : {}), ...shown(bot),
+        }))) as object, timeZone: 'UTC',
+      });
     }
+    if (path === '/api/manager/version' && method === 'GET') return ok({ success: true, ...this.version });
+    if (path === '/api/vault' && method === 'GET') {
+      const entries = this.secrets.map((key) => ({ key, value: '', masked: '****', hidden: true }));
+      return ok({ success: true, groups: [{ id: 'standalone', name: 'Standalone', type: 'standalone', entries }] });
+    }
+    const removed = /^\/api\/bots\/([^/?]+)\?/.exec(path)?.[1];
+    if (method === 'DELETE' && removed) return this.remove(removed, new URLSearchParams(path.split('?')[1]));
     const [, id, what] = /^\/api\/bots\/([^/]+)\/([^/]+)$/.exec(path) ?? [];
-    const bot = this.bots.find((b) => b.id === id);
+    const bot =this.bots.find((b) => b.id === id);
     if (!what) return refused(404, { success: false, error: 'Not found' });
     if (!bot) return refused(404, { success: false, error: 'Bot not found' });
+    if (method === 'GET' && what === 'env') {
+      const own = Object.entries(bot.env).map(([key, value]) => row(key, key[0] + key.slice(1).toLowerCase(), value));
+      return ok({ success: true, vars: [...bot.vars, ...own], tokenVarName: 'DISCORD_TOKEN', valid: !bot.missing.length, missing: bot.missing, undecryptable: [], storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.envAnswer });
+    }
+    if (method === 'GET' && what === 'config') return ok({ success: true, files: bot.files, storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.filesAnswer });
+    if (method === 'GET' && what === 'fleet-backups') return ok({ success: true, backups: bot.backups });
+    if (method === 'GET' && what === 'containers') return ok({ success: true, containers: bot.containers, appName: id });
     if (what === 'env' && method === 'PUT') return this.saveEnv(bot, body as { vars: Record<string, string>; removed?: string[] });
+    if (what === 'web-auth' && method === 'PUT') {
+      const { mode } = body as { mode?: string };
+      if (mode !== 'auto' && mode !== 'managed' && mode !== 'public') return refused(400, { success: false, error: "mode must be 'auto', 'managed' or 'public'" });
+      bot.list.webAuth = mode;
+      return ok({ success: true, bot: shown(bot) });
+    }
     if (OPERATIONS[what] && method === 'POST') return this.begin(bot, what, failure);
     return refused(404, { success: false, error: 'Not found' });
+  }
+
+  /** The route that removes a bot, on a manager in docker mode: a kept data folder is named. */
+  private remove(id: string, asked: URLSearchParams): CliResponse {
+    if (!this.bots.some((b) => b.id === id)) return refused(404, { success: false, error: 'Bot not found' });
+    const running = this.work.get(id);
+    if (running) return refused(409, { success: false, error: `Operation '${running.op}' already in progress` });
+    this.bots = this.bots.filter((b) => b.id !== id);
+    const keepEnv = asked.get('keepEnv') !== 'false';
+    return ok({ success: true, vaulted: keepEnv, envDeleted: !keepEnv, ...(asked.get('keepData') !== 'false' ? { keptDataDir: `/data/bots/${id}` } : {}) });
   }
 
   private saveOptions(change: Record<string, string>): CliResponse {
@@ -277,8 +388,33 @@ export class OneManager {
     for (const tell of [...this.windows]) tell(error === undefined ? { type: done, data: { ...shown(bot), opId } } : { type: failed, data: { id: bot.id, opId, error } });
   }
 
+  /** The route of a container's log: the last lines, then each new one; docker logs of a container that is down ends after them. */
+  private containerLog(id: string, tail: number, onFrame: (frame: Frame) => void, signal?: AbortSignal): Promise<'end'> {
+    const take = (line: LogLine) => onFrame({ event: 'log', data: { ...line } });
+    onFrame({ event: 'connected', data: { message: 'Connected' } });
+    for (const line of (this.written.get(id) ?? []).slice(-tail)) take(line);
+    if (this.bot(id).status !== 'running') {
+      onFrame({ event: 'end', data: { code: 0 } });
+      return Promise.resolve('end');
+    }
+    return new Promise((_resolve, reject) => {
+      const reader = { id, take };
+      this.readers.add(reader);
+      signal?.addEventListener('abort', () => {
+        this.readers.delete(reader);
+        reject(new Error('This operation was aborted'));
+      });
+    });
+  }
+
   /** The build-logs route: what was logged, the steps, then the end, or the status and all that follows. */
   private stream(path: string, onFrame: (frame: Frame) => void, signal?: AbortSignal): Promise<'end'> {
+    const asked = STREAM.exec(path);
+    if (asked) {
+      const [, botId, container, tail] = asked;
+      const known = this.bots.find((b) => b.id === botId)?.containers.some((c) => c.name === container);
+      return known ? this.containerLog(botId, Number(tail), onFrame, signal) : Promise.reject(new Error(`SSE ${path} returned 404`));
+    }
     const id = /^\/api\/bots\/([^/]+)\/build-logs$/.exec(path)?.[1];
     const bot = this.bots.find((b) => b.id === id);
     if (!bot) return Promise.reject(new Error(`SSE ${path} returned 404`));

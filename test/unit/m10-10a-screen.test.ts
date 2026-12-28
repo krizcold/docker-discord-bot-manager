@@ -87,6 +87,7 @@ async function program(o: ProgramOptions = {}) {
   const p = { terminal, manager, state, done, session, send, until, click, quit, ui: () => session.one!.ui, count: (text: string) => terminal.log.filter((w) => w === text).length };
   if (o.newScreen ?? true) await until(o.until ?? 'Help (F1)');
   await until(() => !(o.newScreen ?? true) || !!o.until || manager.reads > 0);
+  if (o.newScreen ?? true) await until(() => !terminal.text().includes('reading '));
   await tick(60);
   return p;
 }
@@ -94,16 +95,22 @@ async function program(o: ProgramOptions = {}) {
 const PRESENT = '+ Bot Manager - ';
 
 const HOME_80 = `
- Bot manager
-+- Your bots (1) ----------++- The chosen bot ---------------------------------+
-|                          || Your bots come to this screen with a later       |
-|                          || version of the manager.                          |
+ Bot manager                                                         no bot yet
++- Your bots (1) ----------++- Your first bot ---------------------------------+
+|  none yet                || You have no bot yet.                             |
 |                          ||                                                  |
-|                          || Q or Esc goes back to the present screen, which  |
-|                          || has them.                                        |
-${'|                          ||                                                  |\n'.repeat(14)}+--------------------------++--------------------------------------------------+
+|- The manager (0) --------|| To add one you need:                             |
+|  can't read its version  ||   the address of its code                        |
+|  can't read saved secrets||   its Discord token                              |
+|                          ||   its application id                             |
+|                          ||   the id of your Discord server                  |
+|                          || The form says where to find each of them, and    |
+|                          || what else that bot needs.                        |
+|                          ||                                                  |
+|                          || > Add a bot (A) <                                |
+${'|                          ||                                                  |\n'.repeat(8)}+--------------------------++--------------------------------------------------+
 
-> Help (F1) < [ Quit (Q) ] [ Options (F2) ] [ Select text (F4) ]`.slice(1);
+[ Help (F1) ] [ Quit (Q) ] [ Options (F2) ] [ Select text (F4) ]`.slice(1);
 
 const ascii = () => {
   const m = new Manager();
@@ -177,12 +184,12 @@ describe('m10-10a the frame', () => {
     const p = await program();
     const lines = p.terminal.lines();
     expect(lines).toHaveLength(50);
-    expect(lines[0]).toBe(' Bot manager');
-    expect(lines[1]).toBe(`\u250c\u2500 Your bots (1) ${'\u2500'.repeat(14)}\u2510\u250c\u2500 The chosen bot ${'\u2500'.repeat(69)}\u2510`);
-    expect(lines[2]).toContain('Your bots come to this screen with a later version of the manager.');
+    expect(lines[0]).toBe(` Bot manager${'no bot yet'.padStart(107)}`);
+    expect(lines[1]).toBe(`\u250c\u2500 Your bots (1) ${'\u2500'.repeat(14)}\u2510\u250c\u2500 Your first bot ${'\u2500'.repeat(69)}\u2510`);
+    expect(lines[2]).toContain('You have no bot yet.');
     expect(lines[47]).toBe(`\u2514${'\u2500'.repeat(30)}\u2518\u2514${'\u2500'.repeat(86)}\u2518`);
     expect(lines[48]).toBe('');
-    expect(lines[49]).toBe('> Help (F1) < [ Quit (Q) ] [ Options (F2) ] [ Select text (F4) ]');
+    expect(lines[49]).toBe('[ Help (F1) ] [ Quit (Q) ] [ Options (F2) ] [ Select text (F4) ]');
     expect(p.terminal.cells[0].every((c) => c.colour === '30 47')).toBe(true);
     expect(p.ui().problems).toEqual([]);
   });
@@ -213,7 +220,8 @@ describe('m10-10a the bottom row', () => {
         if (how === 'click') await p.click(label);
         else await p.send(key);
         await p.until(shows);
-        frames.push(p.terminal.text());
+        // A click gives its button the focus, and its key does not.
+        frames.push(p.terminal.text().replace(/[<>()[\]]/g, ' '));
         await p.quit();
       }
       expect(frames[0]).toBe(frames[1]);
@@ -380,9 +388,9 @@ describe('m10-10a the options', () => {
     expect(p.ui().mousePauses).toBe(true);
     await p.send('\x1b');
     await p.until(() => !p.terminal.text().includes('- Options '));
-    await p.send('\x1b[Z', '\x1b[Z');
+    await p.send('\x1b[Z', '\x1b[Z', '\x1b[Z');
     const frame = p.terminal.text();
-    expect(frame.split('\n')[3]).toContain('Q or Esc goes back');
+    expect(frame.split('\n')[3]).toContain('To add one you need:');
     await p.quit();
 
     const again = await program({ manager, until: '+- Your bots' });

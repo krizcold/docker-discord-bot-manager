@@ -27,6 +27,7 @@ import { BackupsSection } from './settingsbackups';
 import { CredentialsSection } from './settingscreds';
 import { KeyFilesSection } from './settingskeyfiles';
 import { ReposSection } from './settingsrepos';
+import type { PresentScreen } from './one/places';
 import { SourcesExit, SourcesOptions, SourcesScreen, SourceUpdatesScreen } from './sources';
 import { VaultExit, VaultOptions, VaultScreen } from './vaultscreen';
 
@@ -42,6 +43,14 @@ export interface FrameState {
   container?: string;
   pick?: number;
   notice?: string;
+  /** The place that the new screen opened; leaving it goes back there. */
+  place?: Screen;
+}
+
+/** The new screen in place of the list or the bot screen that a place opened from there would leave to. */
+function homeward(next: FrameState): FrameState {
+  const leaves = next.place !== undefined && (next.screen === 'list' || (next.screen === 'bot' && next.place !== 'bot'));
+  return leaves ? { screen: 'one', index: 0, notice: next.notice } : next;
 }
 
 export interface AppProps {
@@ -343,7 +352,10 @@ export function createApp(ink: InkApi) {
       };
     }, [inputEvents]);
     useSyncExternalStore(session.subscribe, session.snapshot);
-    const [state, setState] = useState<FrameState>(initial ?? { screen: 'list', index: 0 });
+    const [state, setFrame] = useState<FrameState>(initial ?? { screen: 'list', index: 0 });
+    const setState = (next: FrameState | ((s: FrameState) => FrameState)) => setFrame((s) => homeward(typeof next === 'function' ? next(s) : next));
+    /** What the next change of the screen takes along: the place that is being opened, and its bot. */
+    const entering = useRef<Partial<FrameState>>({});
     const stateRef = useRef(state);
     stateRef.current = state;
     const [size, setSize] = useState({ columns: stdout.columns || 80, rows: stdout.rows || 24 });
@@ -447,7 +459,7 @@ export function createApp(ink: InkApi) {
 
     const go = (next: Partial<FrameState>) => {
       setScroll(0);
-      setState({ ...state, notice: undefined, ...next });
+      setState({ ...state, notice: undefined, ...entering.current, ...next });
     };
 
     const openShell = (container: string) => {
@@ -1069,13 +1081,28 @@ export function createApp(ink: InkApi) {
       onInputRef.current(input, key);
     }, []));
 
+    const openPlace = (place: PresentScreen, botId?: string) => {
+      const b = session.bot(botId);
+      entering.current = { place, botId };
+      if (place === 'manager') openManager();
+      else if (b && place === 'files') openFiles(b);
+      else if (b && place === 'webauth') openWebAuth(b);
+      else if (b && place === 'sourceupdates') openUpdates(b);
+      else if (b && place === 'settings') openSettings(b);
+      else if (b) go({ screen: 'bot' });
+      entering.current = {};
+    };
+    const openPlaceRef = useRef(openPlace);
+    openPlaceRef.current = openPlace;
+
     const one = state.screen === 'one' ? session.one : null;
     // After useInput, whose effect begins raw mode: only then can the terminal be asked for its size.
     useEffect(() => one?.attach({
       back: () => setState({ screen: 'list', index: 0 }),
       quit: () => exit(),
       fail: exit,
-    }), [one]);
+      open: (place, botId) => openPlaceRef.current(place, botId),
+    }, state.notice), [one]);
     useLayoutEffect(() => one?.handed());
 
     const listKeys = (rows: boolean) =>
@@ -1293,7 +1320,7 @@ export function createApp(ink: InkApi) {
       screenHidden.current = false;
       return (
         <Box flexDirection="column">
-          {one.rows().map((row, i) => <Text key={i} wrap="truncate">{row}</Text>)}
+          {one.rows().map((row, i) => <Box key={i}>{row.map((side, n) => <Text key={n} wrap="truncate">{side}</Text>)}</Box>)}
         </Box>
       );
     }

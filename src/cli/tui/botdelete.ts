@@ -132,11 +132,11 @@ export class DeleteScreen {
     this.dialog = null;
   }
 
-  private end(text: string): void {
+  private end(text: string, removed = false): void {
     this.stage = 'ended';
     this.dialog = null;
     if (this.session.held.delete === this) this.session.held.delete = undefined;
-    this.session.endDelete(this.botId, this.name, text);
+    this.session.endDelete(this.botId, this.name, text, removed);
   }
 
   // confirmDeleteBot: the toggles as they stand at this Y.
@@ -175,7 +175,7 @@ export class DeleteScreen {
       this.ask(r.text, r.flag);
       return;
     }
-    if (r.ok === true) this.end(deleteDoneText(r.value, this.sent.keepData, this.sent.keepEnv));
+    if (r.ok === true) this.end(deleteDoneText(r.value, this.sent.keepData, this.sent.keepEnv), true);
     else if (r.ok === null) this.end(DELETE_NO_ANSWER);
     else this.end(r.text);
   }

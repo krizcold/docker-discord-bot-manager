@@ -207,6 +207,11 @@ export class Ui {
     return [...this.found, ...this.surface.lost()];
   }
 
+  /** Where every control stands. */
+  get layout(): string {
+    return this.order.map((c) => `${c.id} ${c.x} ${c.y} ${c.w} ${c.h}`).join('\n');
+  }
+
   takesClick(x: number, y: number): boolean {
     return this.topArea(x, y)?.onClick !== undefined;
   }

@@ -39,6 +39,8 @@ export interface DeleteOutcome {
   name: string;
   text: string;
   listSeq: number;
+  /** The manager answered that it removed the bot. */
+  removed: boolean;
 }
 
 export interface ActionRun {
@@ -61,7 +63,9 @@ export class Session {
   portBind: PortBind | null = null;
   /** The zone of the manager's clock, from the newest list read that carried it; the bots' hours are read in it. */
   managerTimeZone: string | null = null;
-  notice: string | null = null;
+  /** Counts the outcomes given to `notice`, so that two with the same words are told apart. */
+  noticeSeq = 0;
+  private noticeText: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
   held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen; settings?: BotSettingsScreen } = {};
   /** The new screen with its Ui, when the program was started on it. */
@@ -92,6 +96,7 @@ export class Session {
   webAuthBusy = new Map<string, string>();
   /** Counts list reads that answered, so a read that started before an outcome is not taken as the one after it. */
   listSeq = 0;
+  /** The number of the newest list that had each bot. */
   /** The file write running per bot (the Files screen's guard), so a reopened screen sends nothing until it answers. */
   filesBusy = new Map<string, FilesBusy>();
   /** The dump folders of removed bots, read after each successful list read. */
@@ -120,6 +125,15 @@ export class Session {
 
   clock(): number {
     return this.now();
+  }
+
+  get notice(): string | null {
+    return this.noticeText;
+  }
+
+  set notice(text: string | null) {
+    this.noticeText = text;
+    this.noticeSeq++;
   }
 
   get isStopped(): boolean {
@@ -245,8 +259,8 @@ export class Session {
   }
 
   /** A delete's outcome, kept per bot; a read that starts after it tells whether the bot is gone. */
-  endDelete(botId: string, name: string, text: string): void {
-    this.deleteOutcomes.set(botId, { name, text, listSeq: this.listStarts + 1 });
+  endDelete(botId: string, name: string, text: string, removed: boolean): void {
+    this.deleteOutcomes.set(botId, { name, text, listSeq: this.listStarts + 1, removed });
     this.report(name, text);
   }
 
@@ -325,10 +339,10 @@ export class Session {
   }
 
   /** Follows a stream for a view; the returned function stops it. */
-  watch(path: string, parse: Parameters<typeof followStream>[2], state: StreamLines): () => void {
+  watch(path: string, parse: Parameters<typeof followStream>[2], state: StreamLines, onChange: () => void = () => this.changed()): () => void {
     const abort = new AbortController();
     this.aborts.add(abort);
-    void followStream(this.client, path, parse, state, () => this.changed(), abort.signal)
+    void followStream(this.client, path, parse, state, onChange, abort.signal)
       .finally(() => this.aborts.delete(abort));
     return () => {
       abort.abort();

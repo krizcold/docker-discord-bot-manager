@@ -19,12 +19,16 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => ({
 
 import fs from 'fs';
 import { logCollectors } from '../../src/build/logCollector';
-import { Bot, listBots, readTerminalOptions, saveTerminalOptions } from '../../src/cli/tui/api';
+import {
+  Bot, containerFrameLine, deleteBot, listBots, readBotConfig, readBotEnv, readBotList, readContainers, readFleetBackups, readManagerVersion, readTerminalOptions, readVault, saveTerminalOptions, setWebAuth,
+} from '../../src/cli/tui/api';
 import { field } from '../../src/cli/tui/fields';
 import { form } from '../../src/cli/tui/form';
 import { Session } from '../../src/cli/tui/session';
 import type { Ui } from '../../src/cli/tui/ui';
+import { parseDockerLogLine } from '../../src/docker/dockerClient';
 import { createBotRoutes } from '../../src/webui/routes/bots';
+import type { Frame } from './m1-fake';
 import { type MadeUpBot, OneManager, OPTIONS_PATH } from './one-manager';
 import { endPrograms, type Size } from './one-terminal';
 import { type How, runWalk, SIZES, startWalker, type Walk, walkCases, Walker } from './one-walk';
@@ -231,6 +235,56 @@ describe('m10-10b the fake manager', () => {
     }
   });
 
+  it('answers what the home reads of a bot and of itself, by the calls of the present screens', async () => {
+    const m = new OneManager();
+    m.secrets.push('A KEY', 'ANOTHER');
+    expect(await readBotEnv(m.client, 'community')).toMatchObject({ ok: true, value: { success: true, tokenVarName: 'DISCORD_TOKEN', missing: [], vars: expect.arrayContaining([expect.objectContaining({ key: 'LANGUAGE', value: 'English' })]) } });
+    expect(await readBotConfig(m.client, 'community')).toMatchObject({ ok: true, value: { success: true, files: [{ path: '/app/config/welcome.json' }] } });
+    expect(await readFleetBackups(m.client, 'community', 100)).toMatchObject({ ok: true, value: { backups: m.bot('community').backups } });
+    expect(await readContainers(m.client, 'community', 100)).toMatchObject({ ok: true, value: [{ app: false }, { name: 'community-app-1', app: true }] });
+    expect(await readManagerVersion(m.client, 100)).toMatchObject({ ok: true, value: { currentCommit: '7c8d9e0', updateAvailable: false } });
+    expect(await readVault(m.client)).toMatchObject({ ok: true, value: { groups: [{ type: 'standalone', entries: [{ key: 'A KEY', value: '' }, { key: 'ANOTHER' }] }] } });
+    expect(await readBotList(m.client)).toMatchObject({ timeZone: 'UTC', bots: [{ report: { state: 'online' } }, { status: 'stopped' }, {}] });
+    m.listFails = 'the registry is damaged';
+    await expect(readBotList(m.client)).rejects.toThrow('the registry is damaged');
+    await expect(readBotList(m.client)).rejects.toThrow('the registry is damaged');
+  });
+
+  it('sets the web login of a bot and removes a bot, as the calls of the present screens ask, and refuses both for a bot it does not have', async () => {
+    const m = new OneManager();
+    expect(await setWebAuth(m.client, 'community', 'managed')).toMatchObject({ ok: true });
+    expect(await named(m, 'community')).toMatchObject({ webAuth: 'managed' });
+    expect(await setWebAuth(m.client, 'community', 'other' as 'auto')).toEqual({ ok: false, text: "mode must be 'auto', 'managed' or 'public'" });
+    expect(await deleteBot(m.client, 'test', true, true, [])).toEqual({ ok: true, value: { vaulted: true, envDeleted: false, keptDataDir: '/data/bots/test' } });
+    expect(await deleteBot(m.client, 'music', false, false, [])).toEqual({ ok: true, value: { vaulted: false, envDeleted: true } });
+    expect((await listBots(m.client)).map((b) => b.id)).toEqual(['community']);
+    expect(await deleteBot(m.client, 'test', true, true, [])).toEqual({ ok: false, text: 'Bot not found' });
+    expect(await setWebAuth(m.client, 'test', 'auto')).toEqual({ ok: false, text: 'Bot not found' });
+  });
+
+  it('streams the log of a container: its last lines, each new one, and the end of one that is down; and knows which streams are open', async () => {
+    const m = new OneManager();
+    m.write('community', 'one', 'two', 'three');
+    m.write('test', 'before it stopped');
+    const path = (id: string, lines: number) => `/api/bots/${id}/containers/${id}-app-1/logs/stream?lines=${lines}`;
+    const read: Frame[] = [];
+    const stop = new AbortController();
+    const ended = m.client.sse(path('community', 2), (f) => read.push(f), { signal: stop.signal }).catch((err: Error) => err.message);
+    m.write('community', 'four');
+    expect(m.open()).toEqual([path('community', 2)]);
+    stop.abort();
+    expect(await ended).toBe('This operation was aborted');
+    m.write('community', 'five');
+    expect(m.open()).toEqual([]);
+    expect(read.map(containerFrameLine)).toEqual([{}, { line: 'two' }, { line: 'three' }, { line: 'four' }]);
+    // The form of docker logs --timestamps, which the route hands on: parseDockerLogLine reads it back.
+    for (const { data } of read.slice(1) as Array<{ data: { log: string; timestamp: string } }>) expect(parseDockerLogLine(`${data.timestamp} ${data.log}`)).toEqual({ timestamp: data.timestamp, message: data.log });
+    const down: Frame[] = [];
+    await m.client.sse(path('test', 200), (f) => down.push(f));
+    expect(down.map(containerFrameLine)).toEqual([{}, { line: 'before it stopped' }, { end: { ok: true, text: 'docker logs exited; the stream ended.' } }]);
+    await expect(m.client.sse('/api/bots/test/containers/other/logs/stream?lines=1', () => {})).rejects.toThrow('returned 404');
+  });
+
   it('fails the next call as it is told, and the one after it not', async () => {
     const m = new OneManager();
     const read = () => readTerminalOptions(m.client, 100);
@@ -272,8 +326,8 @@ describe('m10-10b the walk helper', () => {
 
   it('refuses a click on a text that is not on a control, that nothing shows, and that a box covers', async () => {
     const w = await start();
-    await refused(w, '"The chosen bot" is not on a control', () => w.click('The chosen bot'));
-    await refused(w, 'Nothing shows "Restart"', () => w.click('Restart'));
+    await refused(w, '"Bot manager" is not on a control', () => w.click('Bot manager'));
+    await refused(w, 'Nothing shows "Reboot"', () => w.click('Reboot'));
     await w.click('Help (F1)');
     await w.see(' Help \u2500');
     await refused(w, '"Quit (Q)" is not on a control', () => w.click('Quit (Q)'));
@@ -287,6 +341,18 @@ describe('m10-10b the walk helper', () => {
     await refused(w, 'The mouse is off, so "Bot manager" takes no click', () => w.click('Bot manager'));
     await w.key('x');
     await w.see('Help (F1)');
+  });
+
+  it('turns the wheel over a text that a control holds, and refuses it elsewhere and while the mouse is off', async () => {
+    const w = await start();
+    await refused(w, '"Bot manager" is not on a control', () => w.wheel('Bot manager', 'down'));
+    await refused(w, 'Nothing shows "Reboot"', () => w.wheel('Reboot', 'down'));
+    const write = vi.spyOn(w.program.terminal.input, 'write');
+    await w.wheel('Test Bot', 'down');
+    expect(write.mock.calls).toEqual([['\x1b[<65;8;6M']]);
+    write.mockRestore();
+    await w.click('Select text (F4)');
+    await refused(w, 'The mouse is off', () => w.wheel('Test Bot', 'up'));
   });
 
   it('refuses a key that the frame does not show, and one whose button lies under a box', async () => {
@@ -371,19 +437,19 @@ describe('m10-10b the walk helper', () => {
   });
 
   it('fails a walk that does not start or end where it says', async () => {
-    const walk: Walk = { goal: 'nothing', start: 'The chosen bot', steps: async () => {}, end: 'The chosen bot' };
+    const walk: Walk = { goal: 'nothing', start: 'Your bots (1)', steps: async () => {}, end: 'Your bots (1)' };
     await runWalk(walk, 'keys', [80, 24]);
     await endPrograms();
-    await expect(runWalk({ ...walk, start: 'Restart' }, 'keys', [80, 24])).rejects.toThrow('the walk does not start where it says, at "Restart"');
+    await expect(runWalk({ ...walk, start: 'Reboot' }, 'keys', [80, 24])).rejects.toThrow('the walk does not start where it says, at "Reboot"');
     await endPrograms();
-    vi.spyOn(Walker.prototype, 'see').mockRejectedValue(new Error('never showed Restart'));
-    await expect(runWalk({ ...walk, end: 'Restart' }, 'keys', [80, 24])).rejects.toThrow('never showed Restart');
+    vi.spyOn(Walker.prototype, 'see').mockRejectedValue(new Error('never showed Reboot'));
+    await expect(runWalk({ ...walk, end: 'Reboot' }, 'keys', [80, 24])).rejects.toThrow('never showed Reboot');
   });
 });
 
 walkCases({
   goal: 'read the help, turn the colours off, and have it so at the next start',
-  start: 'The chosen bot',
+  start: 'Your bots (1)',
   steps: async (w, manager) => {
     await w.press('Help');
     await w.see('Ctrl+C  leave the program at once');
@@ -397,11 +463,11 @@ walkCases({
     await w.see('< plain characters >');
     await pollUntil(() => manager.options.borders === 'ascii');
     await w.press('Close');
-    await w.see('+- The chosen bot -');
+    await w.see('+- Your bots (1) -');
     expect(manager.options).toMatchObject({ colours: 'off', borders: 'ascii', spacing: 'roomy' });
     await w.program.quit();
     const again = await startWalker(w.how, w.program.terminal.real, manager);
-    expect(again.text()).toContain('+- The chosen bot -');
+    expect(again.text()).toContain('+- Your bots (1) -');
     expect(again.program.terminal.cells.flat().every((c) => c.colour === '')).toBe(true);
     await again.press('Quit');
     return again;
@@ -411,7 +477,7 @@ walkCases({
 
 /** The screens that exist, each with the way to it by keys. */
 const SCREENS: Array<[name: string, buttons: string[], open: (w: Walker) => Promise<void>]> = [
-  ['the frame', ['Help (f1)', 'Quit (q)', 'Options (f2)', 'Select text (f4)'], async () => {}],
+  ['the home with no bot', ['The manager (0)', 'Add a bot (a)', 'Help (f1)', 'Quit (q)', 'Options (f2)', 'Select text (f4)'], async (w) => { await w.see('no saved secrets'); await w.see('up to date'); }],
   ['Help', ['Close (esc)'], async (w) => { await w.key('f1'); await w.see(' Help \u2500'); }],
   ['Options', ['Close (esc)'], async (w) => { await w.key('f2'); await w.see('< drawn lines >'); }],
 ];
@@ -434,6 +500,8 @@ describe('m10-10b every button of every screen', () => {
         const frames = [];
         for (const how of ['clicks', 'keys'] as How[]) {
           const w = await at(size, open, how);
+          // A click gives its button the focus and its key does not, which shows while the home stands under the paused mouse.
+          if (label === 'Select text') while (!w.text().includes('> Select text (F4) <')) await w.key('tab');
           await w.press(label);
           await w.settle();
           // A copy: the program draws on while it ends.

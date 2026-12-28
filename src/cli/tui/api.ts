@@ -15,8 +15,27 @@ export interface Bot {
   statusCheckedAt?: string | null;
   servicesUp?: string[] | null;
   fleetDb?: FleetDbView | null;
-  fleetDbReplica?: { copyCleared?: boolean; takeover?: unknown; slot?: string } | null;
-  fleetDbReplicaSeed?: { phase?: string } | null;
+  fleetDbReplica?: {
+    copyCleared?: boolean; takeover?: unknown; slot?: string; primaryHost?: string; primaryPort?: number; autoRebuildHeldAt?: string; rebuildDumps?: number[]; restartOwed?: string;
+  } | null;
+  /** Each volume that Remove replica left, and what it held then. */
+  fleetDbReplicaKept?: Array<{ volume?: string; held?: string }>;
+  /** Why a deployed compose still sets the database's old values. */
+  fleetDbPinsWarning?: string;
+  /** A new database list that the running bot was offered and did not confirm. */
+  addressesPush?: { state?: string; error?: string; at?: string };
+  /** When a move of the database stopped the running bot; gone once it runs. */
+  laneStoppedAt?: string;
+  projectVolumesUnverified?: boolean;
+  /** The stored records that fleetBackup and fenceStuck are made from. */
+  fleetRestoreError?: { text?: string };
+  fleetFenceStuck?: Record<string, { text?: string }>;
+  fleetBackupTests?: { main?: { last?: BackupTest }; copy?: { last?: BackupTest } };
+  fleetBackupAlerts?: Record<string, BackupAlert>;
+  /** A standby seed in flight, or one that stopped and waits for the operator: parked (src/types/index.ts FleetReplicaSeedRecord). */
+  fleetDbReplicaSeed?: { phase?: string; parked?: boolean; lastError?: string; purpose?: string; auto?: boolean; rebuildCause?: string } | null;
+  /** The owner's messages about this machine's copy that stand now. */
+  fleetCopyAlerts?: { held?: BackupAlert; stopped?: BackupAlert; rebuilt?: BackupAlert } | null;
   dataPlace?: 'json' | 'outside' | null;
   fleetBackup?: FleetBackupStatus | null;
   fleetWorker?: boolean;
@@ -26,7 +45,11 @@ export interface Bot {
   botSettings?: boolean;
   /** Module repositories of the install form the bot does not have yet. */
   firstRepos?: WaitingRepo[];
-  maintenance?: { state?: string; message?: string; settled?: boolean; orderedAt?: string; lastError?: string | null; held?: Held | null } | null;
+  maintenance?: {
+    state?: string; message?: string; settled?: boolean; orderedAt?: string; lastError?: string | null; held?: Held | null;
+    hook?: string; login?: string; savedByBot?: string | null; hookError?: string; noStart?: string; noAdmin?: boolean;
+    fleet?: { verdict?: { kind?: string; text?: string }; orderError?: { reason?: string } };
+  } | null;
   maintenanceDrift?: string | null;
   fenceStuck?: string | null;
   /** Served by the list: the hand-over stopped this database for a copy with no address. */
@@ -55,13 +78,17 @@ export interface Bot {
   /** Served by the list for a bot that has reported: what it last said about itself; state null when that is too old to confirm. */
   report?: BotReportView;
   /** How the bot's last Update ended (src/types/index.ts UpdateOutcome); absent before the first one. */
-  lastUpdate?: { finishedAt?: string; text?: string; unsure?: true };
+  lastUpdate?: { finishedAt?: string; text?: string; unsure?: true; result?: string };
   /** How the bot's last start, stop, restart, build, update or Back up now ended; null before the first one. */
   lastWork?: LastWork | null;
   /** The last of them that failed and had lines. */
   failedWork?: FailedWork | null;
   /** A Back up now that runs; it does not show in activeOp. */
   backupRunning?: { id: string; startedAt: string } | null;
+  /** The commit whose Update did not end updated: the auto-update skips it. */
+  skipCommit?: string;
+  /** The last message that an Update's end owed the owner. */
+  ownerMessage?: { sent?: boolean };
   pendingApply?: boolean;
   lane?: LaneView | null;
   cutOp?: CutOpView | null;
@@ -79,7 +106,10 @@ export interface Bot {
   /** What Start on a new database would keep (bots.ts keptStartFields); null when the list could not tell. */
   keptStartVariant?: 'main' | 'copy' | 'folder' | null;
   keptNoAdminOff?: boolean;
-  fleetJoin?: unknown;
+  /** The main that this instance joined (src/types/index.ts FleetJoinRecord). */
+  fleetJoin?: {
+    host?: string; port?: number; machine?: string; addressesReadAt?: number; addressesError?: string; readFrom?: { host?: string; port?: number; machine?: string }; pending?: { since?: string; error?: string };
+  } | null;
   /** Served by the list (containerManager getReconcileRead): the services docker runs for the bot; null before the first check. */
   containersLive?: string[] | null;
 }
@@ -227,13 +257,28 @@ export interface FleetBackupStatus {
 
 /** The switch records of a bot's fleetDb as the list route sends them (src/types/index.ts FleetDbRecord). */
 export interface FleetDbView {
-  replication?: { publicHost?: string; hostPort?: number } | null;
+  /** slotWalKeepMb: written by a finished Enable; disablingSince: a Disable began and did not finish. */
+  replication?: { publicHost?: string; hostPort?: number; slotWalKeepMb?: number; disablingSince?: string; keptPlain?: string[] } | null;
+  keptPlain?: string[];
   retiringAt?: string;
-  handover?: { mode?: string; phase?: string; machine?: string; host?: string; hasCode?: boolean; at?: string; lastCheck?: string; rejoinCancelledAt?: string; file?: string } | null;
+  handover?: {
+    mode?: string; phase?: string; machine?: string; host?: string; hasCode?: boolean; at?: string; lastCheck?: string; rejoinCancelledAt?: string; file?: string;
+    lastError?: string; rejoinOwed?: boolean; rejoinError?: string;
+  } | null;
   receive?: { expiresAt?: string; safetyDump?: string } | null;
-  replacedBy?: { machine?: string; generation?: number } | null;
-  mainConflict?: { machine?: string; blockError?: string } | null;
+  replacedBy?: { machine?: string; generation?: number; blockError?: string; off?: { state?: string; held?: Held; at?: string; error?: string }; dm?: OwnerDmView } | null;
+  mainConflict?: { machine?: string; blockError?: string; dm?: OwnerDmView } | null;
   pushBroken?: { at?: string; safetyDump?: string } | null;
+  switchNotice?: { generation?: number; state?: string; triedAt?: number; note?: string; channel?: string; tie?: boolean; pinned?: boolean; waiting?: boolean; error?: string };
+  formerMain?: { machine?: string; checkError?: { kind?: string; reason?: string } };
+  restartOwed?: string;
+  noStart?: boolean;
+}
+
+/** What became of a message to the owner about two mains (src/types/index.ts OwnerDm). */
+export interface OwnerDmView {
+  state?: string;
+  error?: string;
 }
 
 /** 'apply' is the start route on a running bot that holds a pending change (containerManager.ts startBotImpl). */
@@ -1295,6 +1340,7 @@ export interface BotEnv {
   error?: string;
   vars?: EditorVar[];
   tokenVarName?: string;
+  valid?: boolean;
   missing?: string[];
   undecryptable?: string[];
   storeBroken?: boolean;
@@ -1303,8 +1349,8 @@ export interface BotEnv {
 }
 
 // The same route as `dbm env get`.
-export async function readBotEnv(client: Client, botId: string): Promise<Outcome<BotEnv>> {
-  const r = await call(client, 'GET', `/api/bots/${botId}/env`);
+export async function readBotEnv(client: Client, botId: string, limitMs?: number): Promise<Outcome<BotEnv>> {
+  const r = await call(client, 'GET', `/api/bots/${botId}/env`, undefined, limitMs);
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as BotEnv };
 }
@@ -1387,8 +1433,8 @@ export interface BotConfig {
 }
 
 // The same route as `dbm config get`.
-export async function readBotConfig(client: Client, botId: string): Promise<Outcome<BotConfig>> {
-  const r = await call(client, 'GET', `/api/bots/${botId}/config`);
+export async function readBotConfig(client: Client, botId: string, limitMs?: number): Promise<Outcome<BotConfig>> {
+  const r = await call(client, 'GET', `/api/bots/${botId}/config`, undefined, limitMs);
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as BotConfig };
 }

@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { exec, execFile } from 'child_process';
+import { exec } from 'child_process';
 import { promisify } from 'util';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -31,6 +31,7 @@ import { AppAnswer, BackLane, InPlace, StartedAgain, clearUpdatePhase, endUpdate
 import type { AppMemory } from '../instance/memoryRoom';
 import * as dockerClient from './dockerClient';
 import { DockerLogFn } from './outputStream';
+import { execFileGuarded } from './processStart';
 import { allocateHostPort } from './portAllocator';
 import { getBotDir, getDataPath, getEnvPath } from '../git/repoManager';
 import { findImageDataPath } from '../source/imageHints';
@@ -1457,7 +1458,7 @@ export function closeKeptDeleteIf(botId: string, key: Pick<KeptOpRecord, 'op' | 
 /** `docker inspect` of one container by its exact name: null when docker did not say; "no such container" is stopped. */
 export function containerRunningExact(name: string): Promise<boolean | null> {
   return new Promise(resolve => {
-    execFile('docker', ['inspect', '-f', '{{.State.Running}}', name], { timeout: 10_000 }, (err, stdout, stderr) => {
+    execFileGuarded('docker', ['inspect', '-f', '{{.State.Running}}', name], { timeout: 10_000 }, (err, stdout, stderr) => {
       if (!err) return resolve(String(stdout).trim() === 'true');
       resolve(/no such object|no such container/i.test(String(stderr || err.message)) ? false : null);
     });
@@ -1471,7 +1472,7 @@ export function containerRunningExact(name: string): Promise<boolean | null> {
  */
 export async function stopContainerOutcome(name: string, graceSec: number): Promise<{ ok: true } | { ok: false; error: string; unconfirmed: boolean; stillRuns: boolean }> {
   const failed = await new Promise<{ error: string; unconfirmed: boolean } | null>(resolve => {
-    execFile('docker', ['stop', '--time', String(graceSec), name], { timeout: (graceSec + 30) * 1000 }, (err, _stdout, stderr) => {
+    execFileGuarded('docker', ['stop', '--time', String(graceSec), name], { timeout: (graceSec + 30) * 1000 }, (err, _stdout, stderr) => {
       if (!err) return resolve(null);
       const text = errorText({ stderr, message: err.killed ? `docker did not answer within ${graceSec + 30} s` : err.message });
       resolve(/no such container/i.test(text) ? null : { error: text, unconfirmed: err.killed === true });

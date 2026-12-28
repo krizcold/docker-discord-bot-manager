@@ -299,10 +299,10 @@ describe('nm31 l5 ad: the X0 volume read and its error line', () => {
     await refusedWith(KEPT_TEXT.xPsUnknown(OLD, 'spawn docker ENOENT'));
   });
 
-  it('execFile throws at the call: the reason says docker could not be run', async () => {
+  it('execFile throws at the call: the reason says docker could not start', async () => {
     await kept('main');
     psAnswer(() => { throw Object.assign(new Error('spawn E2BIG'), { code: 'E2BIG' }); });
-    await refusedWith(KEPT_TEXT.xPsUnknown(OLD, 'docker could not be run: spawn E2BIG'));
+    await refusedWith(KEPT_TEXT.xPsUnknown(OLD, 'docker could not start (spawn E2BIG)'));
   });
 
   it('docker ps fails with only a newline on stderr: no reason given', async () => {

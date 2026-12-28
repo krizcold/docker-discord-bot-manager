@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChildProcess, spawn, spawnSync, SpawnOptions } from 'child_process';
+import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -10,6 +10,7 @@ import { shellHandOff } from '../../src/cli/tui/run';
 import {
   dockerProgram, NO_DOCKER, runningContainers, runShell, SHELL_RETURN, SHELL_WRAP, shellBanner, shellCommand,
 } from '../../src/cli/tui/shell';
+import { startProcess } from '../../src/docker/processStart';
 import { fake, noAnswer, ok, refused } from './m2-fake';
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -117,7 +118,7 @@ describe('m6 shell: runShell', () => {
 
   it('a bad check value is a notice, and nothing is started', async () => {
     const started = vi.fn();
-    const r = await runShell('c', { env: { DBM_TUI_CHECK_DOCKER: 'docker' }, spawn: started as never, input: new PassThrough() });
+    const r = await runShell('c', { env: { DBM_TUI_CHECK_DOCKER: 'docker' }, start: started as never, input: new PassThrough() });
     expect(r).toBe('Could not open a shell in c: DBM_TUI_CHECK_DOCKER must be a JSON list of strings');
     expect(started).not.toHaveBeenCalled();
   });
@@ -134,11 +135,11 @@ describe('m6 shell: the hand-off', () => {
     }) as never);
     const { env } = fakeDocker(0);
     let atSpawn = -1;
-    const spawnSpy = (program: string, args: string[], options: SpawnOptions): ChildProcess => {
+    const startSpy: typeof startProcess = (program, args, options) => {
       atSpawn = writes.length;
-      return spawn(program, args, { ...options, stdio: 'ignore' });
+      return startProcess(program, args, { ...options, stdio: 'ignore' });
     };
-    const notice = await shellHandOff('mybot-bot-1', { enter: '<enter>', leave: '<leave>' }, { env, spawn: spawnSpy, input: new PassThrough() });
+    const notice = await shellHandOff('mybot-bot-1', { enter: '<enter>', leave: '<leave>' }, { env, start: startSpy, input: new PassThrough() });
     expect(notice).toBeUndefined();
     expect(writes[0]).toBe(PASTE_OFF);
     expect(atSpawn).toBe(2);

@@ -1,4 +1,3 @@
-import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import { createElement } from 'react';
@@ -15,6 +14,7 @@ import { editBody, editorCommand, EditRequest, EditResult } from './editbody';
 import { runShell, shellBanner, ShellDeps } from './shell';
 import { RouteDeps, runShellRoute } from './shellroute';
 import { dockerSocketPath } from '../../webui/execTty';
+import { startProcess } from '../../docker/processStart';
 
 const SHOW_CURSOR = '\x1b[?25h';
 
@@ -51,7 +51,8 @@ async function suspended<T>(modes: ScreenModes, banner: string, run: () => Promi
 // Async spawn: under spawnSync, cmd.exe on Windows never ran the lines typed into it.
 function handOff(command: string, modes: ScreenModes): Promise<string | undefined> {
   return suspended(modes, 'Type exit to return to Bot Manager.\n', () => new Promise<string | undefined>((resolve) => {
-    const child = spawn(command, [], { stdio: 'inherit' });
+    const { child, reason } = startProcess(command, [], { stdio: 'inherit' });
+    if (!child) return resolve(`Could not start ${command}: ${reason}`);
     child.once('error', (err) => resolve(`Could not start ${command}: ${err.message}`));
     child.once('exit', () => resolve(undefined));
   }));

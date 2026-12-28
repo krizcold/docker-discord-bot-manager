@@ -386,7 +386,7 @@ describe('NM2 L5 c: backupCheck survivors', () => {
       const { bc, bot } = await load();
       const record = await bc.runTestRestore(bot(), 'main', FILE);
       await new Promise(r => setTimeout(r, 50));
-      expect(record).toMatchObject({ result: 'failed', text: 'the test stopped on an error: EMFILE: too many open files; the throwaway container or volume smdb-testrestore-a could not be removed (Failed to run docker exec: spawn docker ENOMEM), and the next test removes it first' });
+      expect(record).toMatchObject({ result: 'failed', text: 'the test stopped on an error: EMFILE: too many open files; the throwaway container or volume smdb-testrestore-a could not be removed (docker could not start (spawn docker ENOMEM)), and the next test removes it first' });
       expect(stored().fleetBackupTests?.main?.last).toMatchObject({ result: 'failed', text: record?.text });
       expect(escaped).toEqual([]);
     } finally {
@@ -405,7 +405,7 @@ describe('NM2 L5 c: backupCheck survivors', () => {
       const { bc, bot } = await load();
       const record = await bc.runTestRestore(bot(), 'main', FILE);
       await new Promise(r => setTimeout(r, 50));
-      expect(record).toMatchObject({ result: 'passed', text: '; the throwaway container or volume smdb-testrestore-a could not be removed (Failed to run docker exec: spawn docker ENOMEM), and the next test removes it first' });
+      expect(record).toMatchObject({ result: 'passed', text: '; the throwaway container or volume smdb-testrestore-a could not be removed (docker could not start (spawn docker ENOMEM)), and the next test removes it first' });
       expect(stored().fleetBackupTests?.main).toMatchObject({ last: { result: 'passed' }, lastGood: FILE });
       expect(escaped).toEqual([]);
     } finally {

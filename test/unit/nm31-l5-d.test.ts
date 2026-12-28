@@ -7,7 +7,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'nm31-l5-d-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  type Answer = { err?: { message: string; killed?: boolean }; stdout?: string; stderr?: string };
+  type Answer = { throws?: true; err?: { message: string; killed?: boolean }; stdout?: string; stderr?: string };
   return { dir, calls: [] as Array<{ cmd: string; args: string[]; opts: any }>, answers: [] as Answer[] };
 });
 
@@ -16,6 +16,7 @@ vi.mock('child_process', async (importOriginal) => {
   const execFile = (cmd: string, args: string[], opts: any, cb: (err: any, out: string, errOut: string) => void) => {
     h.calls.push({ cmd, args, opts });
     const a = h.answers.shift() ?? { err: { message: 'no answer set' }, stderr: '' };
+    if (a.throws) throw Object.assign(new Error('spawn ENOMEM'), { code: 'ENOMEM' });
     setTimeout(() => {
       const err = a.err ? Object.assign(new Error(a.err.message), { killed: !!a.err.killed }) : null;
       cb(err, a.stdout ?? '', a.stderr ?? '');
@@ -84,6 +85,25 @@ describe('containerRunningExact', () => {
   it('answers null on any other failure', async () => {
     h.answers.push({ err: { message: 'Command failed' }, stderr: 'Cannot connect to the Docker daemon' });
     expect(await containerManager.containerRunningExact('botx-app')).toBeNull();
+  });
+
+  it('NM200: answers null when the start of docker throws', async () => {
+    h.answers.push({ throws: true });
+    expect(await containerManager.containerRunningExact('botx-app')).toBeNull();
+  });
+});
+
+describe('NM200: stopContainerOutcome when the start of docker throws', () => {
+  it('at the stop: the answer of a stop that failed, with no read after it', async () => {
+    h.answers.push({ throws: true });
+    expect(await containerManager.stopContainerOutcome('botx-app', 10)).toEqual({ ok: false, error: 'docker could not start (spawn ENOMEM)', unconfirmed: false, stillRuns: false });
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('at the read after the stop: unconfirmed', async () => {
+    h.answers.push({ stdout: 'botx-app\n' }, { throws: true });
+    expect(await containerManager.stopContainerOutcome('botx-app', 10)).toEqual({ ok: false, error: 'docker did not say whether botx-app stopped', unconfirmed: true, stillRuns: false });
+    expect(h.calls).toHaveLength(2);
   });
 });
 

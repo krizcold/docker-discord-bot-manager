@@ -2,8 +2,12 @@
 // Once the fake editor reports, the process gets the signal: a real one off Windows, an emitted one on Windows
 // (where a signal sent to a process ends it without running its handlers).
 import fs from 'fs';
+import { registerHooks } from 'module';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+
+// The sources import each other without an extension, which node alone does not resolve.
+registerHooks({ resolve: (name, context, next) => next(name.startsWith('.') && !path.extname(name) ? `${name}.ts` : name, context) });
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const [signal, report] = process.argv.slice(2);

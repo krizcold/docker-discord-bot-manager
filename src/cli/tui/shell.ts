@@ -1,6 +1,6 @@
-import { ChildProcess, spawn as nodeSpawn, SpawnOptions } from 'child_process';
 import { Container } from './api';
 import { wrap } from './install';
+import { startProcess } from '../../docker/processStart';
 
 // No stty line: the real TTY carries the size.
 export const SHELL_WRAP = 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi';
@@ -74,7 +74,7 @@ export function waitForEnter(input: NodeJS.ReadableStream): Promise<void> {
 
 export interface ShellDeps {
   env?: NodeJS.ProcessEnv;
-  spawn?: (program: string, args: string[], options: SpawnOptions) => ChildProcess;
+  start?: typeof startProcess;
   input?: NodeJS.ReadableStream;
   write?: (text: string) => void;
 }
@@ -91,15 +91,10 @@ export async function runShell(container: string, deps: ShellDeps = {}): Promise
   } catch (err) {
     return `Could not open a shell in ${container}: ${err instanceof Error ? err.message : String(err)}`;
   }
-  const spawn = deps.spawn ?? nodeSpawn;
+  const start = deps.start ?? startProcess;
   const end = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { error: NodeJS.ErrnoException }>((resolve) => {
-    let child: ChildProcess;
-    try {
-      child = spawn(command.program, command.args, { stdio: 'inherit' });
-    } catch (error) {
-      resolve({ error: error as NodeJS.ErrnoException });
-      return;
-    }
+    const { child, reason } = start(command.program, command.args, { stdio: 'inherit' });
+    if (!child) return resolve({ error: new Error(reason) });
     child.once('error', (error: NodeJS.ErrnoException) => resolve({ error }));
     child.once('exit', (code, signal) => resolve({ code, signal }));
   });

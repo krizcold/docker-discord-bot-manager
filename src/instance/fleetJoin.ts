@@ -3,7 +3,6 @@
  * identity and its address list, writes the certificate files the bot reads, and keeps the bot's DATA_BACKEND_URL
  * as the list of every database address.
  */
-import { execFile } from 'child_process';
 import { startProcess, execFileGuarded } from '../docker/processStart';
 import { keepOutput } from '../docker/childOutput';
 import * as fs from 'fs';
@@ -94,9 +93,7 @@ export function runPrimaryClient(name: string, dsn: Pick<PrimaryLogin, 'password
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        execFile('docker', ['rm', '-f', name], () => { try { child.kill('SIGKILL'); } catch { /* gone */ } });
-      } catch { /* the rm could not start; the close or error ends the wait */ }
+      execFileGuarded('docker', ['rm', '-f', name], {}, () => { try { child.kill('SIGKILL'); } catch { /* gone */ } });
     }, timeoutMs);
     child.on('error', () => finish({ ok: false, stdout: out.stdout, stderr: out.stderr || 'docker run failed' }));
     child.on('close', code => finish({ ok: code === 0, stdout: out.stdout, stderr: redactSecrets(out.stderr, [dsn.password, ...Object.values(extra)]) }));

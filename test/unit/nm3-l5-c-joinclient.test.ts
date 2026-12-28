@@ -124,9 +124,20 @@ describe('client argv and image pull', () => {
     let rmsAtKill = -1;
     kill.mockImplementation(() => { rmsAtKill = h.execCalls.length; return true; });
     await pollUntil(() => kill.mock.calls.length > 0);
-    expect(h.execCalls).toEqual([{ cmd: 'docker', args: ['rm', '-f', 'n2'], opts: undefined }]);
+    expect(h.execCalls).toEqual([{ cmd: 'docker', args: ['rm', '-f', 'n2'], opts: {} }]);
     expect(rmsAtKill).toBe(1);
     expect(kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('NM200: on timeout the CLI is killed when the start of the removal throws, and the answer is timed out', async () => {
+    h.autoClose = false;
+    h.execAnswer = () => { throw Object.assign(new Error('spawn ENOMEM'), { code: 'ENOMEM' }); };
+    const p = runPrimaryClient('n7', { password: PW }, [], 'psql', [], 20);
+    const child = h.children[0];
+    child.kill.mockImplementation(() => { setTimeout(() => child.emit('close', null), 1); return true; });
+    expect(await pending(p, 2000)).toEqual({ ok: false, stdout: '', stderr: '', timedOut: true });
+    expect(h.execCalls).toHaveLength(1);
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
   });
 
   it('a spawn error resolves with the fixed text and stops the timer', async () => {

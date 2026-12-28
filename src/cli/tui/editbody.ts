@@ -1,7 +1,7 @@
-import { spawn } from 'child_process';
 import { promises as fs, rmSync } from 'fs';
 import os from 'os';
 import path from 'path';
+import { startProcess } from '../../docker/processStart';
 
 /** A config file body to edit in nano: the frame hands the terminal over, then `done` takes the outcome. */
 export interface EditRequest {
@@ -64,7 +64,8 @@ export async function editBody(name: string, body: string, command: EditorComman
     const file = path.join(dir, fileName(name));
     await fs.writeFile(file, body, { mode: 0o600, flag: 'wx' });
     const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { error: NodeJS.ErrnoException }>((resolve) => {
-      const child = spawn(command.program, [...command.args, file], { stdio: 'inherit' });
+      const { child, reason } = startProcess(command.program, [...command.args, file], { stdio: 'inherit' });
+      if (!child) return resolve({ error: new Error(reason) });
       child.once('error', (error: NodeJS.ErrnoException) => resolve({ error }));
       child.once('exit', (code, signal) => resolve({ code, signal }));
     });

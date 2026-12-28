@@ -6,8 +6,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { execFile } from 'child_process';
-import { startProcess } from '../docker/processStart';
+import { startProcess, execFileGuarded } from '../docker/processStart';
 import { keepStderr } from '../docker/childOutput';
 import { wholeInput } from '../docker/childStdin';
 import * as containerManager from '../docker/containerManager';
@@ -49,13 +48,9 @@ type DockerOut = { ok: boolean; stdout: string; stderr: string };
 
 function execDocker(args: string[], timeout: number): Promise<DockerOut> {
   return new Promise(resolve => {
-    try {
-      execFile('docker', args, { maxBuffer: 16 * 1024 * 1024, timeout }, (err, stdout, stderr) => {
-        resolve({ ok: !err, stdout: String(stdout ?? ''), stderr: String(stderr || (err?.killed ? `docker did not answer within ${timeout / 1000} s` : err?.message ?? '')) });
-      });
-    } catch (err: any) {
-      resolve({ ok: false, stdout: '', stderr: `Failed to run docker exec: ${err?.message || err}` });
-    }
+    execFileGuarded('docker', args, { maxBuffer: 16 * 1024 * 1024, timeout }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: String(stdout ?? ''), stderr: String(stderr || (err?.killed ? `docker did not answer within ${timeout / 1000} s` : err?.message ?? '')) });
+    });
   });
 }
 

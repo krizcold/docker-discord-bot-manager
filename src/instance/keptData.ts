@@ -4,9 +4,9 @@
  * a checked dump and archive. Every operation records itself in the instance's keptOp before its first effect.
  */
 import * as crypto from 'crypto';
-import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { execFileGuarded } from '../docker/processStart';
 import * as containerManager from '../docker/containerManager';
 import * as dockerClient from '../docker/dockerClient';
 import * as envManager from '../env/manager';
@@ -1952,13 +1952,9 @@ type ToolOut = { ok: boolean; stdout: string; stderr: string };
 
 function runTool(cmd: 'docker' | 'tar', args: string[], timeout: number): Promise<ToolOut> {
   return new Promise(resolve => {
-    try {
-      execFile(cmd, args, { maxBuffer: 4 * 1024 * 1024, timeout }, (err, stdout, stderr) => {
-        resolve({ ok: !err, stdout: String(stdout ?? ''), stderr: String(stderr || (err?.killed ? `${cmd} did not answer within ${Math.round(timeout / 1000)} s` : err?.message ?? '')) });
-      });
-    } catch (err) {
-      resolve({ ok: false, stdout: '', stderr: `${cmd} could not be run: ${errText(err)}` });
-    }
+    execFileGuarded(cmd, args, { maxBuffer: 4 * 1024 * 1024, timeout }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: String(stdout ?? ''), stderr: String(stderr || (err?.killed ? `${cmd} did not answer within ${Math.round(timeout / 1000)} s` : err?.message ?? '')) });
+    });
   });
 }
 

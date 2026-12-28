@@ -95,7 +95,7 @@ afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 describe('NM2 L5 f run 2: the confirming gate survivors', () => {
   it('a docker call that throws a non-Error value is a failed docker line', async () => {
     h.rmThrowsNull = true;
-    expect(await testText()).toBe(`the throwaway container or volume ${T} from an earlier test could not be removed (Failed to run docker exec: null)`);
+    expect(await testText()).toBe(`the throwaway container or volume ${T} from an earlier test could not be removed (docker could not start (null))`);
   });
 
   it('a restore spawn that throws a non-Error value fails the test with that value', async () => {

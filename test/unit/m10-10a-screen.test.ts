@@ -308,7 +308,7 @@ describe('m10-10a the frame', () => {
 
 describe('m10-10a the bottom row', () => {
   const buttons: Array<[label: string, key: string, shows: string]> = [
-    ['Help (F1)', '\x1bOP', ' Help '], ['Quit (Q)', 'q', PRESENT], ['Options (F2)', '\x1bOQ', ' Options '], ['Select text (F4)', '\x1bOS', 'The mouse is paused'],
+    ['Help (F1)', '\x1bOP', '─ Help ─'], ['Quit (Q)', 'q', PRESENT], ['Options (F2)', '\x1bOQ', '─ Options ─'], ['Select text (F4)', '\x1bOS', 'The mouse is paused'],
   ];
   for (const [label, key, shows] of buttons) {
     it(`gives the same next frame for a click on ${label} and for its key`, async () => {

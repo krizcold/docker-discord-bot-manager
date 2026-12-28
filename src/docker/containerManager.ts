@@ -2948,6 +2948,12 @@ export function removeStoredEnvKeys(botId: string, keys: string[]): { removed: s
   return { removed, stillStored, composeFailures: [...composeFailures] };
 }
 
+export class ReadyImageSourceError extends Error {
+  constructor() {
+    super('This bot runs a ready image and builds nothing from a source, so it cannot be given one; nothing was changed');
+  }
+}
+
 /**
  * Reassign an instance to a different source.
  */
@@ -2960,6 +2966,7 @@ export function reassignSource(botId: string, newSourceId: string): InstanceConf
 
   const source = sourceManager.getSource(newSourceId);
   if (!source) return null;
+  if (instance.sourceType === 'docker-image') throw new ReadyImageSourceError();
 
   instance.sourceId = newSourceId;
   instance.sourceUrl = source.url;

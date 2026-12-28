@@ -430,6 +430,10 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       broadcastToClients(wss, 'bot:updated', publicBot(bot));
       res.json({ success: true, bot: publicBot(bot) });
     } catch (error) {
+      if (error instanceof containerManager.ReadyImageSourceError) {
+        res.status(409).json({ success: false, error: error.message });
+        return;
+      }
       res.status(500).json({ success: false, error: String(error) });
     }
   });

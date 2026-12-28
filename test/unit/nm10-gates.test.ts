@@ -403,3 +403,32 @@ describe('O: the gates while a record is open', () => {
     expect(containerManager.buildPreflightRefusal('b1')).toBeNull();
   });
 });
+
+describe('NM192 a source change asked for a bot with no open record', () => {
+  const REGISTRY = path.join(h.dir, 'instances.json');
+  const SOURCES = path.join(h.dir, 'sources.json');
+  const REFUSAL = 'This bot runs a ready image and builds nothing from a source, so it cannot be given one; nothing was changed';
+  beforeEach(() => {
+    fs.writeFileSync(SOURCES, JSON.stringify({ sources: { 'src-2': { id: 'src-2', url: 'https://github.com/x/other-bot', sourceType: 'git' } } }));
+    writeRegistry({
+      img: base('img', { sourceType: 'docker-image', imageRef: 'nginx:1', sourceUrl: null }),
+      g1: base('g1', { sourceType: 'git', sourceId: 'src-1', lastBuiltCommit: 'abc' }),
+    });
+  });
+  afterEach(() => fs.rmSync(SOURCES, { force: true }));
+
+  it('a bot that runs a ready image: 409 with the reason, and instances.json stays as it was', async () => {
+    const before = fs.readFileSync(REGISTRY, 'utf-8');
+    expect(await call('put', '/:id/source', { id: 'img' }, { sourceId: 'src-2' })).toEqual({ status: 409, body: { success: false, error: REFUSAL } });
+    expect(fs.readFileSync(REGISTRY, 'utf-8')).toBe(before);
+  });
+  it('(pin) a source that is not listed still answers 404 for a bot that runs a ready image', async () => {
+    expect(await call('put', '/:id/source', { id: 'img' }, { sourceId: 'gone' })).toEqual({ status: 404, body: { success: false, error: 'Bot or source not found' } });
+  });
+  it('(pin) a git bot gets its new source and needs a build', async () => {
+    const r = await call('put', '/:id/source', { id: 'g1' }, { sourceId: 'src-2' });
+    expect(r.status).toBe(200);
+    expect(r.body.success).toBe(true);
+    expect(stored('g1')).toMatchObject({ sourceType: 'git', sourceId: 'src-2', sourceUrl: 'https://github.com/x/other-bot', lastBuiltCommit: null });
+  });
+});

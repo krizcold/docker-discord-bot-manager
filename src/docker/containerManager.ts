@@ -3216,12 +3216,17 @@ function broadcastOpReleased(botId: string): void {
 // starts on that bot or the operator dismisses it.
 const OP_RECORD_FILE = path.join(DATA_DIR, 'active-ops.json');
 
-/** Of a work also its id, who began it, the id of the lastWork that stood then, and the lane it runs again after a cut. */
-interface OpRecord { op: string; startedAt: string; work?: string; by?: WorkBy; after?: string; lane?: string }
+/** Of a work also its id, who began it, the id of the lastWork that stood then, that of the cut backup without an outcome that stood then, and the lane it runs again after a cut. */
+interface OpRecord { op: string; startedAt: string; work?: string; by?: WorkBy; after?: string; before?: string; lane?: string }
 export type CutOp = { op: string; startedAt: string } | { unknown: true };
 
 const runningOpRecords = new Map<string, OpRecord>();
 const cutOps = new Map<string, OpRecord | { unknown: true }>();
+/**
+ * The notes of cut works whose outcome is not stored yet and that cutOp serves no more, since another operation began or
+ * a person dismissed them. In the file each is the `owed` of its bot's entry.
+ */
+const owedWorks = new Map<string, OpRecord>();
 // Entries that could not be read are written back as they were, so their note outlives the next restart too.
 const unreadableOpRecords = new Map<string, unknown>();
 // Set when the file at boot could not be read: it is never written over, and
@@ -3238,10 +3243,14 @@ function isOpRecord(v: any): v is OpRecord {
   return !!v && typeof v === 'object' && typeof v.op === 'string' && v.op !== '' && typeof v.startedAt === 'string' && v.startedAt !== '';
 }
 
+const opRecordOf = ({ op, startedAt, work, by, after, before, lane }: OpRecord): OpRecord =>
+  ({ op, startedAt, ...(work ? { work } : {}), ...(by ? { by } : {}), ...(after ? { after } : {}), ...(before ? { before } : {}), ...(lane ? { lane } : {}) });
+
 /** Boot pass: every record left in the file is an op the restart cut. */
 export function loadOpRecords(): void {
   runningOpRecords.clear();
   cutOps.clear();
+  owedWorks.clear();
   unreadableOpRecords.clear();
   faultClearedBots.clear();
   opRecordFault = null;
@@ -3258,12 +3267,14 @@ export function loadOpRecords(): void {
     console.error(`[Error] ${path.basename(OP_RECORD_FILE)} could not be read, so whether a restart cut an operation can't be confirmed for any bot: ${opRecordFault}`);
     return;
   }
-  for (const [botId, rec] of Object.entries(parsed)) {
+  for (const [botId, rec] of Object.entries<any>(parsed)) {
+    const owed = isOpRecord(rec?.owed) ? opRecordOf(rec.owed) : null;
+    if (owed) owedWorks.set(botId, owed);
     if (isOpRecord(rec)) {
-      const { op, startedAt, work, by, after, lane } = rec;
-      cutOps.set(botId, { op, startedAt, ...(work ? { work } : {}), ...(by ? { by } : {}), ...(after ? { after } : {}), ...(lane ? { lane } : {}) });
-      console.warn(`[Init] ${botId}: its ${rec.op} (started ${rec.startedAt}) was running when the manager stopped; its outcome can't be confirmed`);
-    } else {
+      cutOps.set(botId, opRecordOf(rec));
+      // How a work ended is told by the outcome that settleCutWork or its second run stores.
+      console.warn(`[Init] ${botId}: its ${rec.op} (started ${rec.startedAt}) was running when the manager stopped${rec.work ? '' : "; its outcome can't be confirmed"}`);
+    } else if (!owed) {
       cutOps.set(botId, { unknown: true });
       unreadableOpRecords.set(botId, rec);
       console.error(`[Error] ${botId}: its operation record could not be read, so whether a restart cut an operation can't be confirmed`);
@@ -3288,18 +3299,34 @@ function writeOpRecords(): void {
     if ('op' in cut) out[botId] = cut;
   }
   for (const [botId, rec] of runningOpRecords) out[botId] = rec;
+  for (const [botId, owed] of owedWorks) out[botId] = { ...(out[botId] as OpRecord | undefined), owed };
   writeFileAtomic(OP_RECORD_FILE, JSON.stringify(out, null, 2));
 }
 
 function recordOpBegin(botId: string, op: string, work: RunningWork | null = null): void {
   ensureOpRecordsLoaded();
+  const cut = cutOps.get(botId);
+  // The second run of a cut lane ends in the outcome that the first one owes.
+  if (work?.lane) owedWorks.delete(botId);
+  else if (cut && 'op' in cut && cut.work) owedWorks.set(botId, cut);
   cutOps.delete(botId);
   unreadableOpRecords.delete(botId);
   if (opRecordFault) faultClearedBots.add(botId);
-  runningOpRecords.set(botId, {
-    op, startedAt: work?.startedAt ?? new Date().toISOString(),
-    ...(work ? { work: work.id, by: work.by, ...(work.after ? { after: work.after } : {}), ...(work.lane ? { lane: work.lane } : {}) } : {}),
-  });
+  // A note that a stop with nothing to stop leaves must name no work: see recordOpWork.
+  runningOpRecords.set(botId, work && op !== 'stop' ? workRecord(work) : { op, startedAt: work?.startedAt ?? new Date().toISOString() });
+  writeRunningOp(botId, op);
+}
+
+const workRecord = ({ id, kind, by, startedAt, after, before, lane }: RunningWork): OpRecord => opRecordOf({ op: kind, startedAt, work: id, by, after, before, lane });
+
+/** Names the work in the note of its operation: for a stop once there is something to stop, or once it has an outcome. */
+function recordOpWork(work: RunningWork): void {
+  if (runningOpRecords.get(work.botId)?.work === work.id) return;
+  runningOpRecords.set(work.botId, workRecord(work));
+  writeRunningOp(work.botId, work.kind);
+}
+
+function writeRunningOp(botId: string, op: string): void {
   try {
     writeOpRecords();
   } catch (err) {
@@ -3325,12 +3352,16 @@ export function dismissCutOp(botId: string): { success: true; dismissed: boolean
     return { success: true, dismissed: true, warning: `${path.basename(OP_RECORD_FILE)} could not be read at boot, so this note comes back after the next manager restart` };
   }
   const unreadable = unreadableOpRecords.get(botId);
+  const owed = owedWorks.get(botId);
+  if ('op' in cut && cut.work) owedWorks.set(botId, cut);
   cutOps.delete(botId);
   unreadableOpRecords.delete(botId);
   try {
     writeOpRecords();
   } catch (err) {
     cutOps.set(botId, cut);
+    if (owed) owedWorks.set(botId, owed);
+    else owedWorks.delete(botId);
     if (unreadable !== undefined) unreadableOpRecords.set(botId, unreadable);
     return { success: false, error: `The note was not cleared: its record could not be removed (${err instanceof Error ? err.message : String(err)})` };
   }
@@ -3339,16 +3370,19 @@ export function dismissCutOp(botId: string): { success: true; dismissed: boolean
 
 // ─── Works ───
 
-/** A start, stop, restart, build, update or Back up now that somebody asked for, while it runs. `name`: the bot's at the begin. */
+/**
+ * A start, stop, restart, build, update or Back up now that somebody asked for, while it runs. `name`: the bot's at the begin.
+ * `before`: the cut work without a stored outcome whose mark stands beside this one's.
+ */
 export interface RunningWork {
   id: string; botId: string; name: string; kind: string; by: WorkBy; startedAt: string;
-  after?: string; lane?: string;
+  after?: string; before?: string; lane?: string;
   hidden: workEnds.HiddenValues;
 }
 
 const runningWorks = new Map<string, RunningWork>();
-/** The outcomes whose save was refused, by bot: dropped by the next one of the bot that is saved. `failed`: its save sets failedWork too. */
-const heldWorks = new Map<string, { work: LastWork; failed: boolean }>();
+/** The outcomes whose save was refused, by bot: dropped by the next one of the bot that is saved. `failed`: the failedWork that its save sets too. */
+const heldWorks = new Map<string, { work: LastWork; failed?: FailedWork }>();
 const heldGoneWorks = new Map<string, GoneWork>();
 const GONE_WORKS_KEPT = 20;
 
@@ -3421,9 +3455,11 @@ logCollectors.cleaner = {
 function beginWork(botId: string, kind: string, by: WorkBy = 'person', lane?: string): RunningWork | null {
   const inst = getBot(botId);
   if (!inst) return null;
+  const backup = inst.backupRunning?.id;
+  const before = kind === 'backup' ? noteToSettle(botId)?.work : backup && !runningWorks.has(backup) ? backup : undefined;
   const work: RunningWork = {
     id: uuidv4(), botId, name: inst.displayName || botId, kind, by, startedAt: new Date().toISOString(),
-    ...(inst.lastWork ? { after: inst.lastWork.id } : {}), ...(lane ? { lane } : {}), hidden: readHidden(botId, new workEnds.HiddenValues()),
+    ...(inst.lastWork ? { after: inst.lastWork.id } : {}), ...(before ? { before } : {}), ...(lane ? { lane } : {}), hidden: readHidden(botId, new workEnds.HiddenValues()),
   };
   runningWorks.set(work.id, work);
   return work;
@@ -3433,15 +3469,16 @@ function beginWork(botId: string, kind: string, by: WorkBy = 'person', lane?: st
 function setBackupRunning(inst: InstanceConfig): void {
   const backup = runningBackup(inst.id);
   if (!backup) delete inst.backupRunning;
-  else inst.backupRunning = { id: backup.id, startedAt: backup.startedAt, ...(backup.after ? { after: backup.after } : {}) } satisfies BackupRunning;
+  else inst.backupRunning = { id: backup.id, startedAt: backup.startedAt, ...(backup.after ? { after: backup.after } : {}), ...(backup.before ? { before: backup.before } : {}) } satisfies BackupRunning;
 }
 
-function removeUnnamedWorkLogs(inst: InstanceConfig): void {
-  workEnds.removeOtherWorkLogs(inst.id, [inst.lastWork?.id, inst.failedWork?.id]);
+/** `owed`: works whose outcome is not stored yet, and may stand in their file. */
+function removeUnnamedWorkLogs(inst: InstanceConfig, owed: Array<string | undefined> = []): void {
+  workEnds.removeOtherWorkLogs(inst.id, [inst.lastWork?.id, inst.failedWork?.id, ...owed]);
 }
 
 /** Throws when the registry cannot be written; the outcome that stood before then still stands, with its files. */
-function saveLastWork(botId: string, work: LastWork, failed: boolean): void {
+function saveLastWork(botId: string, work: LastWork, failed?: FailedWork): void {
   const registry = loadRegistry();
   const inst = recordToUpdate(registry, botId, true);
   if (!inst) return;
@@ -3449,12 +3486,15 @@ function saveLastWork(botId: string, work: LastWork, failed: boolean): void {
   const beside = worksOf(botId).map(w => w.id);
   if (beside.length > 0) inst.ranBeside = beside;
   else delete inst.ranBeside;
-  if (failed) inst.failedWork = { id: work.id, kind: work.kind, endedAt: work.endedAt } satisfies FailedWork;
+  if (failed) inst.failedWork = failed;
   setBackupRunning(inst);
   saveRegistry(registry);
   heldWorks.delete(botId);
+  owedWorks.delete(botId);
   removeUnnamedWorkLogs(inst);
 }
+
+const failedWorkOf = ({ id, kind, endedAt }: LastWork): FailedWork => ({ id, kind, endedAt });
 
 /** Keeps the newest of `list`. Throws when the registry cannot be written; every entry then still stands, with its files. */
 function saveGoneWork(list: GoneWork[]): void {
@@ -3496,7 +3536,7 @@ function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector): 
     outcome.log = false;
     console.error(`[Error] ${botId}: the lines of its ${kind} could not be kept: ${errorText(err)}`);
   }
-  const failed = outcome.outcome === 'bad' && entries.length > 0;
+  const failed = outcome.outcome === 'bad' && entries.length > 0 ? failedWorkOf(outcome) : undefined;
   try {
     if (gone) saveGoneWork(goneList);
     else saveLastWork(botId, outcome, failed);
@@ -3519,6 +3559,7 @@ async function runWork<T extends LaneResult>(work: RunningWork, log: LogCollecto
     result = await fn();
   } catch (err) {
     log.endSteps('failed');
+    recordOpWork(work);
     endWork(work, workEnds.endOfWork(work.kind, work.name, { success: false, error: cleanForWork(work, String(err)) }), log);
     throw err;
   }
@@ -3528,6 +3569,7 @@ async function runWork<T extends LaneResult>(work: RunningWork, log: LogCollecto
     return result;
   }
   log.endSteps(result.success ? 'done' : 'failed');
+  recordOpWork(work);
   const { error, warning } = result;
   endWork(work, workEnds.endOfWork(work.kind, work.name, {
     ...result, ...(error ? { error: cleanForWork(work, error) } : {}), ...(warning ? { warning: cleanForWork(work, warning) } : {}),
@@ -3553,6 +3595,100 @@ export function beginBackupWork(botId: string): RunningWork | null {
 /** `result`: null when the database does not run. */
 export function endBackupWork(work: RunningWork | null, result: { file: string } | { error: string } | null): void {
   if (work) endWork(work, workEnds.endOfBackup(work.name, result && 'error' in result ? { error: cleanForWork(work, result.error) } : result));
+}
+
+/** What a work that the manager's stop cut left on the disk: its note, or backupRunning. */
+interface CutMark { id: string; kind: string; by: WorkBy; startedAt: string; after?: string; before?: string; lane?: string }
+/** `cut`: it ran until the manager stopped. `failed`: it ended bad and its file has lines. */
+interface CutEnd { work: LastWork; cut: boolean; failed?: FailedWork; before?: string }
+
+/** How the work of a mark ended; null when the registry has its end, or that of a work which ended after it. */
+function cutEndOf(inst: InstanceConfig, mark: CutMark): CutEnd | null {
+  const { lastWork, lastUpdate } = inst;
+  // Holds for the mark's own end too: `after` and ranBeside name other works alone.
+  if (lastWork && mark.after !== lastWork.id && !inst.ranBeside?.includes(mark.id)) return null;
+  const stored = (text: string) => workEnds.cutText(cleanNow(inst.id, text));
+  const ended = (end: workEnds.WorkEnd, log = false, endedAt = new Date().toISOString()): LastWork => ({
+    id: mark.id, kind: mark.kind, by: mark.by, outcome: end.outcome, text: stored(end.text), startedAt: mark.startedAt, endedAt, seen: false, steps: [], log,
+  });
+  const name = inst.displayName || inst.id;
+  const read = workEnds.readWorkLog(inst.id, mark.id);
+  if ('fault' in read) return { work: ended(workEnds.unreadEnd(mark.kind, name), true), cut: false };
+  if ('lines' in read) {
+    const work = { ...read.work, text: stored(read.work.text) };
+    // The last line of a work that did not end good is its own text.
+    return { work, cut: false, ...(work.outcome === 'bad' && read.lines.length > 1 ? { failed: failedWorkOf(work) } : {}) };
+  }
+  if (mark.kind === 'update' && lastUpdate?.id === (mark.lane ?? mark.id)) {
+    const outcome = lastUpdate.result !== 'updated' ? 'bad' : lastUpdate.unsure ? 'unsure' : 'good';
+    return { work: ended({ outcome, text: lastUpdate.text }, false, lastUpdate.finishedAt), cut: false };
+  }
+  return { work: ended(workEnds.cutOff(mark.kind, name)), cut: true };
+}
+
+/** The note on this bot that names a cut work without a stored outcome. */
+function noteToSettle(botId: string): OpRecord | undefined {
+  const cut = cutOps.get(botId);
+  return cut && 'op' in cut && cut.work ? cut : owedWorks.get(botId);
+}
+
+/** Whether `b` ended after `a`; of two that one stop of the manager cut the first one stands. */
+function endedLater(a: CutEnd, b: CutEnd): boolean {
+  // The work that names the other one began after the stop that cut it.
+  if (b.before === a.work.id) return true;
+  if (a.before === b.work.id) return false;
+  return a.cut !== b.cut ? b.cut : !a.cut && Date.parse(b.work.endedAt) > Date.parse(a.work.endedAt);
+}
+
+/**
+ * Stores one outcome per bot for the works that the manager's stop cut and that are not run again. Runs once at the
+ * manager's start, after resumeLanes and before any request. What cannot be saved keeps its marks for the next start.
+ */
+export function settleCutWork(): void {
+  const registry = loadRegistry();
+  if (brokenRegistryLoads.has(registry)) return;
+  const { instances } = registry;
+  let notesChanged = false;
+  for (const botId of new Set([...cutOps.keys(), ...owedWorks.keys(), ...Object.keys(instances)])) {
+    const inst = instances[botId];
+    const note = noteToSettle(botId);
+    const backup = inst?.backupRunning;
+    if (inst && (note || backup)) {
+      // In the order in which they stand when one stop cut both.
+      const marks: CutMark[] = [
+        ...(note ? [{ ...note, id: note.work!, kind: note.op, by: note.by ?? 'person' }] : []),
+        ...(backup ? [{ ...backup, kind: 'backup', by: 'person' as const }] : []),
+      ];
+      let last: CutEnd | undefined;
+      try {
+        const ends = marks.flatMap((mark): CutEnd[] => {
+          const end = cutEndOf(inst, mark);
+          return end ? [{ ...end, before: mark.before }] : [];
+        });
+        last = ends.length === 2 && endedLater(ends[0], ends[1]) ? ends[1] : ends[0];
+        for (const end of ends) if (end !== last) console.warn(`[Init] ${botId}: one outcome is kept for each bot, so this one is told here alone: ${end.work.text}`);
+        const failed = ends.find(end => end.failed)?.failed;
+        if (last) {
+          heldWorks.set(botId, { work: last.work, failed });
+          saveLastWork(botId, last.work, failed);
+        }
+      } catch (err) {
+        console.error(`[Error] ${botId}: how its last work ended could not be saved, so the next start of the manager tries again: ${errorText(err)}`);
+        continue;
+      }
+    }
+    if (note) {
+      if (cutOps.get(botId) === note) cutOps.set(botId, { op: note.op, startedAt: note.startedAt });
+      owedWorks.delete(botId);
+      notesChanged = true;
+    }
+  }
+  if (!notesChanged) return;
+  try {
+    writeOpRecords();
+  } catch (err) {
+    console.error(`[Error] The notes of the works that a restart cut could not be updated, so the next start of the manager looks at them again: ${errorText(err)}`);
+  }
 }
 
 const notSaved = (work: LastWork): LastWork => ({ ...work, text: `${work.text}${workEnds.NOT_SAVED}` });
@@ -3584,9 +3720,10 @@ export function markWorkSeen(botId: string, workId: string): boolean | null {
       const inst = recordToUpdate(registry, botId, true);
       if (!inst) return null;
       inst.lastWork = { ...last, seen: true };
-      setBackupRunning(inst);
+      // One that does not run here was cut and has no outcome yet, which the next start of the manager stores.
+      if (runningBackup(botId)) setBackupRunning(inst);
       saveRegistry(registry);
-      removeUnnamedWorkLogs(inst);
+      removeUnnamedWorkLogs(inst, [inst.backupRunning?.id, noteToSettle(botId)?.work]);
     }
     return true;
   }
@@ -4411,6 +4548,7 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
     throw new Error(`${removed}, but its record could not be cleared: ${msg} Delete it again once the registry can be written.`);
   }
   heldWorks.delete(botId);
+  owedWorks.delete(botId);
   logCollectors.remove(botId);
   botReport.forgetReport(botId);
   // Imported here: dbLogin reaches this module through fleetReplication.
@@ -6474,14 +6612,14 @@ async function getContainerIdsForBot(botId: string, appName: string): Promise<st
 
 /** Stop under the 'stop' op; a bot whose status is not running is stopped when docker runs its container. */
 export async function stopBot(botId: string, opts: StepOption = {}): Promise<LaneResult> {
-  const stop = async (emit?: EmitFn): Promise<LaneResult> => {
+  const stop = async (emit?: EmitFn, onFound?: () => void): Promise<LaneResult> => {
     try {
       clearLaneStop(botId);
     } catch (err) {
       return { success: false, error: `The stop could not be recorded, so nothing was stopped: ${err instanceof Error ? err.message : String(err)}` };
     }
     const lane = getBot(botId)?.lane;
-    const result = await stopBotImpl(botId, emit);
+    const result = await stopBotImpl(botId, emit, { onFound });
     if (result.success) return withWarning(result, clearFinishedLane(botId, lane));
     if (result.error !== NOT_RUNNING) return result;
     const uncleared = clearFinishedLane(botId, lane);
@@ -6491,7 +6629,7 @@ export async function stopBot(botId: string, opts: StepOption = {}): Promise<Lan
     if (!work) return stop();
     // Its lines are for its file alone: the build log of the bot stays that of the operation before.
     const log = new LogCollector(botId);
-    return runWork(work, log, () => stop((msg, type, key) => log.addLog(msg, type, key)));
+    return runWork(work, log, () => stop((msg, type, key) => log.addLog(msg, type, key), () => recordOpWork(work)));
   }, (error): LaneResult => ({ success: false, error: opts.step ? noBotText() : error }), !opts.step);
   return withoutInnerFields(result);
 }
@@ -6513,7 +6651,8 @@ export async function stopBotInOp(botId: string, op: string): Promise<LaneResult
 export const STOP_UNSEEN = 'Docker did not say whether the bot runs, so nothing was stopped';
 const NOT_RUNNING = 'Bot is not running';
 
-async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?: boolean } = {}): Promise<LaneResult> {
+/** `onFound`: called when there is something to stop, before anything is. */
+async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?: boolean; onFound?: () => void } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: noBotText() };
   let listed: string[] | null = null;
@@ -6526,6 +6665,7 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
     emit?.(line, 'info');
   }
 
+  opts.onFound?.();
   try {
     updateBotStatus(botId, 'stopping');
 

@@ -8,7 +8,7 @@
 import { execSync } from 'child_process';
 import { startServer } from './webui/server';
 import { checkDockerAtStart } from './docker/startCheck';
-import { syncContainerStates, resetTransientStatuses, resumeLanes, beginShutdown, loadOpRecords } from './docker/containerManager';
+import { syncContainerStates, resetTransientStatuses, resumeLanes, settleCutWork, beginShutdown, loadOpRecords } from './docker/containerManager';
 import { removeLeftGitLocks, seedDefaultSources } from './source/sourceManager';
 import { startSourceUpdater, stopSourceUpdater } from './source/sourceUpdater';
 import { startInstanceUpdater, stopInstanceUpdater } from './instance/instanceUpdater';
@@ -112,6 +112,7 @@ async function main(): Promise<void> {
 
   // In the turn that opened the hook port, so each cut bot is busy before a request or the reconciler can reach it.
   resumeLanes();
+  settleCutWork();
 
   // Resumes the state orders a restart cut, then keeps the database logins in line with each bot's state.
   startMaintenanceReconciler();

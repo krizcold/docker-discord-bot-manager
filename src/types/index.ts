@@ -704,7 +704,7 @@ export interface UpdateOutcome {
 export type WorkStepState = 'waiting' | 'working' | 'done' | 'failed' | 'not-reached' | 'not-needed';
 export interface WorkStep { id: string; label: string; state: WorkStepState; startedAt?: number; endedAt?: number }
 
-/** unsure: docker gave no answer that confirms how the work ended. */
+/** unsure: docker gave no answer that confirms how the work ended, a restart of the manager cut it, or the file with its result does not read. */
 export type WorkOutcome = 'good' | 'bad' | 'unsure';
 /** schedule: the automatic update; bot: the bot asked for it over its hook. */
 export type WorkBy = 'person' | 'schedule' | 'bot';
@@ -721,7 +721,7 @@ export interface LastWork {
   endedAt: string;
   /** A person saw it in a program that told the manager so. */
   seen: boolean;
-  /** Empty for a stop and a backup. */
+  /** Empty for a stop, a backup, and a work whose end the manager settled at its start without its log file. */
   steps: WorkStep[];
   /** Its log file was written. */
   log: boolean;
@@ -729,8 +729,11 @@ export interface LastWork {
 
 export interface FailedWork { id: string; kind: string; endedAt: string }
 
-/** `after`: the id of the lastWork that stood in the registry when this backup began. */
-export interface BackupRunning { id: string; startedAt: string; after?: string }
+/**
+ * `after`: the id of the lastWork that stood in the registry when this backup began. `before`: that of the cut work
+ * without a stored outcome that the notes named then.
+ */
+export interface BackupRunning { id: string; startedAt: string; after?: string; before?: string }
 
 /** The outcome of a work that ended after its bot was deleted. */
 export interface GoneWork { botId: string; name: string; work: LastWork }

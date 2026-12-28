@@ -12,7 +12,7 @@ import { fake } from './nm72-fake';
 
 export function cutBench(h: { dir: string }) {
   const CUT_DIR = `${h.dir}-cut`;
-  const ON_DISK = ['instances.json', 'active-ops.json', 'bots', 'DATA', 'sources', 'sources.json'];
+  const ON_DISK = ['instances.json', 'active-ops.json', 'work-logs', 'bots', 'DATA', 'sources', 'sources.json'];
   let cut: { containers: typeof fake.containers; images: typeof fake.images } | null = null;
 
   /** Only the first cut of an operation counts. */
@@ -47,6 +47,7 @@ export function cutBench(h: { dir: string }) {
     await containerManager.syncContainerStates();
     sourceManager.removeLeftGitLocks();
     containerManager.resumeLanes();
+    containerManager.settleCutWork();
   }
 
   const idle = (bot = 'b1') => vi.waitFor(() => expect(containerManager.isBotBusy(bot)).toBeNull(), { timeout: 30_000, interval: 5 });

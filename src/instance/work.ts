@@ -65,6 +65,12 @@ export function endOfBackup(name: string, result: { file: string } | { error: st
   return { outcome: 'bad', text: `The backup of ${name} failed: ${reasonOf('backup', result.error)}` };
 }
 
+/** The end of a work that ran until the manager stopped. */
+export const cutOff = (kind: string, name: string): WorkEnd => ({ outcome: 'unsure', text: `The ${kind} of ${name} was cut off: can't confirm how it ended.` });
+
+/** The end of a work that ended before the manager stopped, and whose log file does not read. */
+export const unreadEnd = (kind: string, name: string): WorkEnd => ({ outcome: 'unsure', text: `Can't confirm how the ${kind} of ${name} ended: the file with its result could not be read.` });
+
 // ─── The cleaning ───
 
 /** The secrets known while a work runs. A value stays known after it was replaced. */
@@ -117,7 +123,14 @@ export function writeWorkLog(botId: string, work: LastWork, text: string, entrie
   writeFileAtomic(fileOf(botId, work.id), JSON.stringify({ work, lines: lines.slice(-MAX_LINES) }), PRIVATE_FILE_MODE);
 }
 
+const OUTCOMES: WorkOutcome[] = ['good', 'bad', 'unsure'];
+/** Whether the file holds what a stored outcome is made of. */
+const isWork = (work: any): work is LastWork =>
+  OUTCOMES.includes(work.outcome) && ['kind', 'by', 'text', 'startedAt', 'endedAt'].every(field => typeof work[field] === 'string') && Array.isArray(work.steps);
+
 export function readWorkLog(botId: string, workId: string): WorkLogRead {
+  // The id comes from a file on the disk, and one with a path in it would leave the bot's folder.
+  if (!/^[\w-]+$/.test(workId)) return { missing: true };
   let text: string;
   try {
     text = fs.readFileSync(fileOf(botId, workId), 'utf-8');
@@ -126,7 +139,7 @@ export function readWorkLog(botId: string, workId: string): WorkLogRead {
   }
   try {
     const parsed = JSON.parse(text);
-    if (parsed?.work?.id === workId && Array.isArray(parsed.lines)) return { work: parsed.work, lines: parsed.lines };
+    if (parsed?.work?.id === workId && isWork(parsed.work) && Array.isArray(parsed.lines)) return { work: parsed.work, lines: parsed.lines };
   } catch { /* answered as damaged below */ }
   return { fault: 'its file is damaged' };
 }

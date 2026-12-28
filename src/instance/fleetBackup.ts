@@ -527,14 +527,18 @@ export function clearClaimFloor(botId: string): void {
   }
 }
 
+/** Takes the secrets out of what docker or Postgres printed, before it is cut to a line or a length. */
+type CleanText = (text: string) => string;
+const asItCame: CleanText = text => text;
+
 /** running true or false as docker says it; null with docker's error when docker could not be asked. */
 type ContainerState = { running: boolean; error?: undefined } | { running: null; error: string };
-function containerState(containerName: string): Promise<ContainerState> {
+function containerState(containerName: string, clean: CleanText = asItCame): Promise<ContainerState> {
   return new Promise(resolve => {
     execFileGuarded('docker', ['inspect', '-f', '{{.State.Running}}', containerName], { timeout: READ_TIMEOUT_MS }, (err, stdout, stderr) => {
       if (!err) return resolve({ running: String(stdout).trim() === 'true' });
       const text = String(stderr || err || '');
-      resolve(/no such object|no such container/i.test(text) ? { running: false } : { running: null, error: probeErrorTail(text) });
+      resolve(/no such object|no such container/i.test(text) ? { running: false } : { running: null, error: probeErrorTail(clean(text)) });
     });
   });
 }
@@ -1602,8 +1606,8 @@ function diskRefusal(botId: string, family: BackupFamily, dir: string): string |
  * Dumps one database with its counts. A live copy whose replay cancels the dump is tried again at once, up to three
  * attempts in all, and no new attempt starts once the run has taken 10 minutes.
  */
-async function dumpDatabase(instance: InstanceConfig, target: DumpTarget, fileName: string, family: BackupFamily, kind: DumpKind, at: number): Promise<DumpResult> {
-  const dbState = await containerState(target.containerName);
+async function dumpDatabase(instance: InstanceConfig, target: DumpTarget, fileName: string, family: BackupFamily, kind: DumpKind, at: number, clean?: CleanText): Promise<DumpResult> {
+  const dbState = await containerState(target.containerName, clean);
   if (dbState.running !== true) {
     return { success: false, error: dbDownText(dbState, 'Database container is not running') };
   }
@@ -1616,7 +1620,7 @@ async function dumpDatabase(instance: InstanceConfig, target: DumpTarget, fileNa
   const unfinishedPush = main?.containerName === target.containerName && !!(main.receive || main.pushBroken);
   const runStart = Date.now();
   for (let attempt = 1; ; attempt++) {
-    const last = await dumpOnce(target, dir, fileName, { family, kind, at, label, unfinishedPush });
+    const last = await dumpOnce(target, dir, fileName, { family, kind, at, label, unfinishedPush }, clean);
     if (!last.success) dbLogin.noteLoginFault(target.containerName);
     if (last.success || !last.conflict) return last;
     if (attempt >= CONFLICT_ATTEMPTS) {
@@ -1634,7 +1638,7 @@ async function dumpDatabase(instance: InstanceConfig, target: DumpTarget, fileNa
  * counts it sees; pg_dump then dumps that same snapshot, so the counts describe the dump. The dump and its counts
  * file go through synced temp files and renames, the counts file first; the holder commits once the dump is written.
  */
-function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { family: BackupFamily; kind: DumpKind; at: number; label: string; unfinishedPush: boolean }): Promise<DumpResult> {
+function dumpOnce(target: DumpTarget, dir: string, fileName: string, about: { family: BackupFamily; kind: DumpKind; at: number; label: string; unfinishedPush: boolean }, clean: CleanText = asItCame): Promise<DumpResult> {
   const finalPath = path.join(dir, fileName);
   const tmpPath = `${finalPath}.tmp`;
   const metaPath = `${finalPath}.json`;
@@ -1743,7 +1747,7 @@ ${dumpErr.stderr}`);
       dump.on('close', code => {
         if (settled) return;
         if (killed) return fail(`Dump timed out after ${DUMP_TIMEOUT_MS / 60000} minutes`);
-        if (code !== 0) return fail(`pg_dump exited with code ${code}: ${exitText(dumpErr.stderr)}`);
+        if (code !== 0) return fail(`pg_dump exited with code ${code}: ${exitText(clean(dumpErr.stderr))}`);
         // Node calls back here before it emits a failed last write; the callback's own argument can be set on a good dump too.
         out!.end(() => {
           if (out!.errored) return fail(`Failed to write dump file: ${out!.errored.message}`);
@@ -1772,7 +1776,7 @@ ${dumpErr.stderr}`);
     holder.on('close', () => {
       holderClosed = true;
       onHolderClose?.();
-      if (snapshot === null && !settled) snapFailed(errorLine(holderErr.stderr) || 'the session ended before its counts');
+      if (snapshot === null && !settled) snapFailed(errorLine(clean(holderErr.stderr)) || 'the session ended before its counts');
     });
     holder.stdin?.write(holderStdin(DUMP_TIMEOUT_MS / 1000 + 120));
   });
@@ -1849,11 +1853,16 @@ export async function backupNow(botId: string): Promise<BackupNow> {
     return no(err instanceof Error ? err.message : String(err));
   }
   const attempted = attemptedSlots.get(key);
+  const work = containerManager.beginBackupWork(botId);
   busy.add(botId);
   slotOfHourly.add(botId);
   let result: DumpResult | null;
   try {
-    result = await runFamilyDump(instance, family, plan.target, kind, now);
+    result = await runFamilyDump(instance, family, plan.target, kind, now, work ? text => containerManager.cleanForWork(work, text) : undefined);
+    containerManager.endBackupWork(work, result && (result.success && result.file ? { file: result.file } : { error: result.error || 'unknown error' }));
+  } catch (err) {
+    containerManager.endBackupWork(work, { error: err instanceof Error ? err.message : String(err) });
+    throw err;
   } finally {
     slotOfHourly.delete(botId);
     busy.delete(botId);
@@ -1986,10 +1995,10 @@ async function scheduledDump(instance: InstanceConfig, family: BackupFamily): Pr
 }
 
 /** The dump of one family with its log line, last error and trim; null when its database is stopped. */
-async function runFamilyDump(instance: InstanceConfig, family: BackupFamily, target: DumpTarget, due: ScheduledKind, now: number): Promise<DumpResult | null> {
+async function runFamilyDump(instance: InstanceConfig, family: BackupFamily, target: DumpTarget, due: ScheduledKind, now: number, clean?: CleanText): Promise<DumpResult | null> {
   const key = familyKey(instance.id, family);
   const label = backupCheck.familyText(instance, family);
-  const state = await containerState(target.containerName);
+  const state = await containerState(target.containerName, clean);
   if (state.running === false) {
     pausedAt.set(key, now);
     pausedNow.add(key);
@@ -2000,7 +2009,7 @@ async function runFamilyDump(instance: InstanceConfig, family: BackupFamily, tar
   let written: string | null = null;
   const result: DumpResult = state.running === null
     ? { success: false, error: dbDownText(state, '') }
-    : await dumpDatabase(instance, target, dumpFileName(family, due, now), family, due, now);
+    : await dumpDatabase(instance, target, dumpFileName(family, due, now), family, due, now, clean);
   if (result.success && result.file) {
     written = result.file;
     lastErrors.delete(key);

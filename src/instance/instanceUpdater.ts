@@ -123,7 +123,7 @@ async function runInstanceUpdateTick(): Promise<void> {
         broadcastFn('bot:pulling', { id: bot.id });
       }
 
-      const result = await containerManager.pullAndRebuild(bot.id);
+      const result = await containerManager.pullAndRebuild(bot.id, { by: 'schedule' });
       rebuildingInstances.delete(bot.id);
 
       if (result.success) {

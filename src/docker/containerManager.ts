@@ -21,7 +21,7 @@ import {
   DetectionResult, FleetDbHandover, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry, UpdateOutcome,
-  WorkStepState,
+  WorkStepState, BackupRunning, FailedWork, GoneWork, LastWork, WorkBy,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
@@ -29,6 +29,7 @@ import { stampOf } from '../instance/backupFiles';
 import * as botReport from '../instance/botReport';
 import { AppAnswer, BackLane, InPlace, StartedAgain, clearUpdatePhase, endUpdate, confirmedToRun, isRestarting, newOneEnded, runText, setUpdatePhase, silentReason, tellOwner, UPDATE_TEXT } from '../instance/updateOutcome';
 import type { AppMemory } from '../instance/memoryRoom';
+import * as workEnds from '../instance/work';
 import * as dockerClient from './dockerClient';
 import { DockerLogFn } from './outputStream';
 import { execFileGuarded } from './processStart';
@@ -371,7 +372,7 @@ export function recordSecrets(inst: InstanceConfig): string[] {
  */
 function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
   const has = typeof inst.fleetDbReplicaSeed?.lastError === 'string' && inst.fleetDbReplicaSeed.lastError !== '';
-  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.fleetJoin?.pending?.error && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text && !inst.firstRepos?.some(r => r.error)) return inst;
+  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.fleetJoin?.pending?.error && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text && !inst.lastWork?.text && !inst.firstRepos?.some(r => r.error)) return inst;
   const secrets = recordSecrets(inst);
   const scrub = <T extends { lastError?: string }>(r: T | undefined): T | undefined =>
     r && typeof r.lastError === 'string' ? { ...r, lastError: redactSecrets(r.lastError, secrets) } : r;
@@ -408,6 +409,7 @@ function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
   if (out.migrateLast?.text) out.migrateLast = { ...out.migrateLast, text: redactSecrets(out.migrateLast.text, secrets) };
   if (out.keptOp) out.keptOp = scrub(out.keptOp);
   if (out.keptLast?.text) out.keptLast = { ...out.keptLast, text: redactSecrets(out.keptLast.text, secrets) };
+  if (out.lastWork?.text) out.lastWork = { ...out.lastWork, text: redactSecrets(out.lastWork.text, secrets) };
   if (out.firstRepos) out.firstRepos = out.firstRepos.map(r => (r.error ? { ...r, error: redactSecrets(r.error, secrets) } : r));
   return out;
 }
@@ -475,6 +477,11 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): (InstanceConf
   out.migrateLast = inst.migrateLast ?? null;
   out.keptOp = inst.keptOp ?? null;
   out.keptLast = inst.keptLast ?? null;
+  out.lastWork = servedWork(inst);
+  out.failedWork = inst.failedWork ?? null;
+  const backup = runningBackup(inst.id);
+  out.backupRunning = backup ? { id: backup.id, startedAt: backup.startedAt } : null;
+  delete out.ranBeside;
   out.devSiteChoice = inst.devSiteChoice ?? null;
   if (out.fleetDb?.replication) {
     out.fleetDb = { ...out.fleetDb, replication: { ...out.fleetDb.replication, password: '' } };
@@ -629,8 +636,18 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
   return true; // never (re)started under readiness tracking: do not gate
 }
 
-/** fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran. */
-export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null };
+/**
+ * fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran.
+ * `applied`, `unsure` and `text` tell the outcome of a work and never leave this file (withoutInnerFields): a start
+ * applied a waiting change, docker gave no answer that confirms the end, and the text an Update made of its end.
+ */
+export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string };
+
+function withoutInnerFields<T extends LaneResult>(result: T): T {
+  if (!('applied' in result || 'unsure' in result || 'text' in result)) return result;
+  const { applied, unsure, text, ...answer } = result;
+  return answer as T;
+}
 /** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed after a docker build had run or files of the bot may have been written. */
 export type BuildResult = LaneResult & { commit?: string; unfetched?: true; composeChanged?: true; pulled?: true; buildRan?: true };
 /**
@@ -1707,9 +1724,9 @@ export function migrateEnvUnchanged(botId: string, vars: Record<string, unknown>
 }
 
 /** A record text as the registry stores it and the `bot:migrate` broadcast sends it: the record's secrets replaced by ***. */
-export function scrubbedRecordText(botId: string, text: string, more: string[] = []): string {
+export function scrubbedRecordText(botId: string, text: string): string {
   const inst = getBot(botId);
-  return redactSecrets(text, [...(inst ? recordSecrets(inst) : []), ...more]);
+  return redactSecrets(text, inst ? recordSecrets(inst) : []);
 }
 
 /** The credentials a build's args carry: sensitive values, passwords inside URLs and the platform's default password. */
@@ -2123,7 +2140,7 @@ export function deployedCompanions(botId: string): Array<dbPin.Companion & { vol
 
 /** withLoggedBotOp for a lane another module owns: the op lock and the bot's log session. */
 export function withLoggedExternalBotOp<T extends LaneResult>(botId: string, op: string, fn: () => Promise<T>): Promise<T> {
-  return withLoggedBotOp(botId, op, fn) as Promise<T>;
+  return withLoggedBotOp(botId, op, fn, { external: true }) as Promise<T>;
 }
 
 /** True when the instance has a deployed compose to attach services to. */
@@ -2590,9 +2607,10 @@ function removeFleetDbServices(content: string): string {
   return removeFleetPostgresReplicaService(removeFleetPostgresService(content));
 }
 
-function errorText(err: unknown): string {
+/** `clean`: takes the secrets out before the text is cut to its last line. */
+function errorText(err: unknown, clean: (text: string) => string = text => text): string {
   const e = err as { stderr?: unknown; message?: unknown } | null;
-  const text = String(e?.stderr || e?.message || err).trim();
+  const text = clean(String(e?.stderr || e?.message || err)).trim();
   return text.split('\n').pop() || text;
 }
 
@@ -3198,11 +3216,12 @@ function broadcastOpReleased(botId: string): void {
 // starts on that bot or the operator dismisses it.
 const OP_RECORD_FILE = path.join(DATA_DIR, 'active-ops.json');
 
-interface OpRecord { op: string; startedAt: string }
+/** Of a work also its id, who began it, the id of the lastWork that stood then, and the lane it runs again after a cut. */
+interface OpRecord { op: string; startedAt: string; work?: string; by?: WorkBy; after?: string; lane?: string }
 export type CutOp = { op: string; startedAt: string } | { unknown: true };
 
 const runningOpRecords = new Map<string, OpRecord>();
-const cutOps = new Map<string, CutOp>();
+const cutOps = new Map<string, OpRecord | { unknown: true }>();
 // Entries that could not be read are written back as they were, so their note outlives the next restart too.
 const unreadableOpRecords = new Map<string, unknown>();
 // Set when the file at boot could not be read: it is never written over, and
@@ -3241,7 +3260,8 @@ export function loadOpRecords(): void {
   }
   for (const [botId, rec] of Object.entries(parsed)) {
     if (isOpRecord(rec)) {
-      cutOps.set(botId, { op: rec.op, startedAt: rec.startedAt });
+      const { op, startedAt, work, by, after, lane } = rec;
+      cutOps.set(botId, { op, startedAt, ...(work ? { work } : {}), ...(by ? { by } : {}), ...(after ? { after } : {}), ...(lane ? { lane } : {}) });
       console.warn(`[Init] ${botId}: its ${rec.op} (started ${rec.startedAt}) was running when the manager stopped; its outcome can't be confirmed`);
     } else {
       cutOps.set(botId, { unknown: true });
@@ -3255,7 +3275,7 @@ export function loadOpRecords(): void {
 export function cutOpOf(botId: string): CutOp | null {
   ensureOpRecordsLoaded();
   const cut = cutOps.get(botId);
-  if (cut) return cut;
+  if (cut) return 'op' in cut ? { op: cut.op, startedAt: cut.startedAt } : cut;
   if (opRecordFault && !faultClearedBots.has(botId)) return { unknown: true };
   return null;
 }
@@ -3271,12 +3291,15 @@ function writeOpRecords(): void {
   writeFileAtomic(OP_RECORD_FILE, JSON.stringify(out, null, 2));
 }
 
-function recordOpBegin(botId: string, op: string): void {
+function recordOpBegin(botId: string, op: string, work: RunningWork | null = null): void {
   ensureOpRecordsLoaded();
   cutOps.delete(botId);
   unreadableOpRecords.delete(botId);
   if (opRecordFault) faultClearedBots.add(botId);
-  runningOpRecords.set(botId, { op, startedAt: new Date().toISOString() });
+  runningOpRecords.set(botId, {
+    op, startedAt: work?.startedAt ?? new Date().toISOString(),
+    ...(work ? { work: work.id, by: work.by, ...(work.after ? { after: work.after } : {}), ...(work.lane ? { lane: work.lane } : {}) } : {}),
+  });
   try {
     writeOpRecords();
   } catch (err) {
@@ -3295,9 +3318,9 @@ function recordOpEnd(botId: string, op: string): void {
 
 /** Clears the cut-op note on a bot; fails, keeping the note, when its removal cannot be written. */
 export function dismissCutOp(botId: string): { success: true; dismissed: boolean; warning?: string } | { success: false; error: string } {
-  const cut = cutOpOf(botId);
-  if (!cut) return { success: true, dismissed: false };
-  if (!cutOps.has(botId)) {
+  if (!cutOpOf(botId)) return { success: true, dismissed: false };
+  const cut = cutOps.get(botId);
+  if (!cut) {
     faultClearedBots.add(botId);
     return { success: true, dismissed: true, warning: `${path.basename(OP_RECORD_FILE)} could not be read at boot, so this note comes back after the next manager restart` };
   }
@@ -3314,8 +3337,293 @@ export function dismissCutOp(botId: string): { success: true; dismissed: boolean
   return { success: true, dismissed: true };
 }
 
-/** Refuses an operation that begins while instances.json cannot be read: `refused` words the answer, else it throws. */
-async function withBotOp<T>(botId: string, op: string, fn: () => Promise<T>, refused?: (error: string) => T): Promise<T> {
+// ─── Works ───
+
+/** A start, stop, restart, build, update or Back up now that somebody asked for, while it runs. `name`: the bot's at the begin. */
+export interface RunningWork {
+  id: string; botId: string; name: string; kind: string; by: WorkBy; startedAt: string;
+  after?: string; lane?: string;
+  hidden: workEnds.HiddenValues;
+}
+
+const runningWorks = new Map<string, RunningWork>();
+/** The outcomes whose save was refused, by bot: dropped by the next one of the bot that is saved. `failed`: its save sets failedWork too. */
+const heldWorks = new Map<string, { work: LastWork; failed: boolean }>();
+const heldGoneWorks = new Map<string, GoneWork>();
+const GONE_WORKS_KEPT = 20;
+
+const worksOf = (botId: string): RunningWork[] => [...runningWorks.values()].filter(w => w.botId === botId);
+const runningBackup = (botId: string): RunningWork | undefined => worksOf(botId).find(w => w.kind === 'backup');
+
+/** What is secret in the lines of the operation that holds the bot's lock. */
+const opHidden = new Map<string, workEnds.HiddenValues>();
+
+/** The user and password of a source's address, as typed, as its URL holds them, and both decoded. A percent sign that begins no valid escape stays, as git leaves it. */
+function urlLogin(address: string | null | undefined): string[] {
+  const decoded = (part: string) => part.replace(/(?:%[0-9a-f]{2})+/gi, run => {
+    try { return decodeURIComponent(run); } catch { return run; }
+  });
+  const [, user = '', pass = ''] = /:\/\/([^:/?#]*):?([^/?#]*)@/.exec(address ?? '') ?? [];
+  const parts = [user, pass];
+  try {
+    const { username, password } = new URL(address ?? '');
+    parts.push(username, password);
+  } catch {
+    // An address that is no URL has the typed parts alone.
+  }
+  return [...parts, ...parts.map(decoded)];
+}
+
+/** Adds what is secret on this bot now to what was before. */
+function readHidden(botId: string, hidden: workEnds.HiddenValues): workEnds.HiddenValues {
+  hidden.add([process.env.APP_DEFAULT_PASSWORD]);
+  const inst = getBot(botId);
+  if (!inst) return hidden;
+  hidden.add([...recordSecrets(inst), ...urlLogin(inst.sourceUrl)]);
+  try {
+    if (inst.sourceId) hidden.add(urlLogin(sourceManager.getSource(inst.sourceId)?.url));
+  } catch {
+    // An unreadable source list leaves the login of its address unknown here.
+  }
+  return hidden;
+}
+
+function hiddenNow(botId: string): workEnds.HiddenValues {
+  const known = opHidden.get(botId);
+  if (known) return known;
+  const hidden = readHidden(botId, new workEnds.HiddenValues());
+  if (activeOps.has(botId)) opHidden.set(botId, hidden);
+  return hidden;
+}
+
+/** An error goes through this before it is reworded or cut: a secret that lost one character of its own matches nothing after that. */
+function cleanNow(botId: string, text: string): string {
+  return readHidden(botId, hiddenNow(botId)).clean(text);
+}
+
+/** The errorText of an error that its caller is answered with as it came; cleaned when its last line holds a part of a secret. */
+function answeredErrorText(botId: string, err: unknown): string {
+  const clean = (text: string) => cleanNow(botId, text);
+  const text = errorText(err);
+  const cleaned = errorText(err, clean);
+  return clean(text) === cleaned ? text : cleaned;
+}
+
+logCollectors.cleaner = {
+  clean: (botId, text) => hiddenNow(botId).clean(text),
+  step: (botId) => {
+    const hidden = opHidden.get(botId);
+    if (hidden) readHidden(botId, hidden);
+  },
+};
+
+/** Null for a bot that is not in the registry: there is nothing to work on, and no record to store an outcome in. */
+function beginWork(botId: string, kind: string, by: WorkBy = 'person', lane?: string): RunningWork | null {
+  const inst = getBot(botId);
+  if (!inst) return null;
+  const work: RunningWork = {
+    id: uuidv4(), botId, name: inst.displayName || botId, kind, by, startedAt: new Date().toISOString(),
+    ...(inst.lastWork ? { after: inst.lastWork.id } : {}), ...(lane ? { lane } : {}), hidden: readHidden(botId, new workEnds.HiddenValues()),
+  };
+  runningWorks.set(work.id, work);
+  return work;
+}
+
+/** The backup that runs in this process stands on the record, and one that ended does not. */
+function setBackupRunning(inst: InstanceConfig): void {
+  const backup = runningBackup(inst.id);
+  if (!backup) delete inst.backupRunning;
+  else inst.backupRunning = { id: backup.id, startedAt: backup.startedAt, ...(backup.after ? { after: backup.after } : {}) } satisfies BackupRunning;
+}
+
+function removeUnnamedWorkLogs(inst: InstanceConfig): void {
+  workEnds.removeOtherWorkLogs(inst.id, [inst.lastWork?.id, inst.failedWork?.id]);
+}
+
+/** Throws when the registry cannot be written; the outcome that stood before then still stands, with its files. */
+function saveLastWork(botId: string, work: LastWork, failed: boolean): void {
+  const registry = loadRegistry();
+  const inst = recordToUpdate(registry, botId, true);
+  if (!inst) return;
+  inst.lastWork = work;
+  const beside = worksOf(botId).map(w => w.id);
+  if (beside.length > 0) inst.ranBeside = beside;
+  else delete inst.ranBeside;
+  if (failed) inst.failedWork = { id: work.id, kind: work.kind, endedAt: work.endedAt } satisfies FailedWork;
+  setBackupRunning(inst);
+  saveRegistry(registry);
+  heldWorks.delete(botId);
+  removeUnnamedWorkLogs(inst);
+}
+
+/** Keeps the newest of `list`. Throws when the registry cannot be written; every entry then still stands, with its files. */
+function saveGoneWork(list: GoneWork[]): void {
+  const kept = list.slice(0, GONE_WORKS_KEPT);
+  const registry = loadRegistry();
+  registry.goneWork = kept;
+  saveRegistry(registry);
+  heldGoneWorks.delete(kept[0].botId);
+  workEnds.removeOtherWorkLogs(kept[0].botId, [kept[0].work.id]);
+  for (const old of list.slice(GONE_WORKS_KEPT)) {
+    try {
+      workEnds.removeWorkLogs(old.botId);
+    } catch (err) {
+      console.error(`[Error] ${old.botId}: the log file of the last work of this deleted bot could not be removed: ${errorText(err)}`);
+    }
+  }
+}
+
+/**
+ * Stores how a work ended: its log file, then the outcome in one save. Nothing refused here changes what the work
+ * answers; an outcome that cannot be saved is held in memory.
+ */
+function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector): void {
+  runningWorks.delete(work.id);
+  const { id, botId, kind, by, startedAt } = work;
+  readHidden(botId, work.hidden);
+  const entries = log?.getLogs() ?? [];
+  const text = work.hidden.clean(end.text);
+  const outcome: LastWork = {
+    id, kind, by, outcome: end.outcome, text: workEnds.cutText(text), startedAt, endedAt: new Date().toISOString(),
+    seen: false, steps: log?.getSteps() ?? [], log: true,
+  };
+  const registry = loadRegistry();
+  const gone = !brokenRegistryLoads.has(registry) && !registry.instances[botId];
+  const goneList: GoneWork[] = gone ? [{ botId, name: work.name, work: outcome }, ...(registry.goneWork ?? []).filter(g => g.botId !== botId)] : [];
+  try {
+    workEnds.writeWorkLog(botId, outcome, text, entries, work.hidden);
+  } catch (err) {
+    outcome.log = false;
+    console.error(`[Error] ${botId}: the lines of its ${kind} could not be kept: ${errorText(err)}`);
+  }
+  const failed = outcome.outcome === 'bad' && entries.length > 0;
+  try {
+    if (gone) saveGoneWork(goneList);
+    else saveLastWork(botId, outcome, failed);
+  } catch (err) {
+    if (gone) heldGoneWorks.set(botId, goneList[0]);
+    else heldWorks.set(botId, { work: outcome, failed });
+    console.error(`[Error] ${botId}: how its ${kind} ended could not be saved, so a restart of the manager drops it: ${errorText(err)}`);
+  }
+}
+
+/** cleanNow for a work, which can outlive its bot. */
+export function cleanForWork(work: RunningWork, text: string): string {
+  return readHidden(work.botId, work.hidden).clean(text);
+}
+
+/** Runs a work that holds the bot's lock and stores its end. The error of one that throws still reaches the caller. */
+async function runWork<T extends LaneResult>(work: RunningWork, log: LogCollector, fn: () => Promise<T>): Promise<T> {
+  let result: T;
+  try {
+    result = await fn();
+  } catch (err) {
+    log.endSteps('failed');
+    endWork(work, workEnds.endOfWork(work.kind, work.name, { success: false, error: cleanForWork(work, String(err)) }), log);
+    throw err;
+  }
+  if (work.kind === 'stop' && result.error === NOT_RUNNING) {
+    // Nothing was there to stop, so the outcome of the work before it stands.
+    runningWorks.delete(work.id);
+    return result;
+  }
+  log.endSteps(result.success ? 'done' : 'failed');
+  const { error, warning } = result;
+  endWork(work, workEnds.endOfWork(work.kind, work.name, {
+    ...result, ...(error ? { error: cleanForWork(work, error) } : {}), ...(warning ? { warning: cleanForWork(work, warning) } : {}),
+  }), log);
+  return result;
+}
+
+/** The begin of a Back up now, which holds the backup slot in place of the bot's lock. */
+export function beginBackupWork(botId: string): RunningWork | null {
+  const work = beginWork(botId, 'backup');
+  if (!work) return null;
+  try {
+    const registry = loadRegistry();
+    const inst = recordToUpdate(registry, botId, true);
+    if (inst) setBackupRunning(inst);
+    saveRegistry(registry);
+  } catch (err) {
+    console.error(`[Error] ${botId}: the backup was not recorded, so a manager restart during it will not be reported: ${errorText(err)}`);
+  }
+  return work;
+}
+
+/** `result`: null when the database does not run. */
+export function endBackupWork(work: RunningWork | null, result: { file: string } | { error: string } | null): void {
+  if (work) endWork(work, workEnds.endOfBackup(work.name, result && 'error' in result ? { error: cleanForWork(work, result.error) } : result));
+}
+
+const notSaved = (work: LastWork): LastWork => ({ ...work, text: `${work.text}${workEnds.NOT_SAVED}` });
+
+function servedWork(inst: InstanceConfig): LastWork | null {
+  const held = heldWorks.get(inst.id);
+  return held ? notSaved(held.work) : inst.lastWork ?? null;
+}
+
+/** The outcomes of works that ended after their bot was deleted, the newest first. */
+export function goneWorks(): GoneWork[] {
+  const held = [...heldGoneWorks.values()].reverse().map(g => ({ ...g, work: notSaved(g.work) }));
+  return [...held, ...(loadRegistry().goneWork ?? []).filter(g => !heldGoneWorks.has(g.botId))].slice(0, GONE_WORKS_KEPT);
+}
+
+/**
+ * Marks the outcome a person saw: false when another work ended since, null when there is neither such a bot nor an
+ * outcome of one that is gone. The outcome of a bot that is gone goes with its lines. Throws when it cannot be saved.
+ */
+export function markWorkSeen(botId: string, workId: string): boolean | null {
+  const bot = getBot(botId);
+  if (bot) {
+    const held = heldWorks.get(botId);
+    const last = held?.work ?? bot.lastWork;
+    if (last?.id !== workId) return false;
+    if (held) saveLastWork(botId, { ...held.work, seen: true }, held.failed);
+    else if (!last.seen) {
+      const registry = loadRegistry();
+      const inst = recordToUpdate(registry, botId, true);
+      if (!inst) return null;
+      inst.lastWork = { ...last, seen: true };
+      setBackupRunning(inst);
+      saveRegistry(registry);
+      removeUnnamedWorkLogs(inst);
+    }
+    return true;
+  }
+  const gone = goneWorks().find(g => g.botId === botId);
+  if (!gone) return null;
+  if (gone.work.id !== workId) return false;
+  workEnds.removeWorkLogs(botId);
+  const registry = loadRegistry();
+  if (registry.goneWork?.some(g => g.botId === botId)) {
+    registry.goneWork = registry.goneWork.filter(g => g.botId !== botId);
+    if (registry.goneWork.length === 0) delete registry.goneWork;
+    saveRegistry(registry);
+  }
+  heldGoneWorks.delete(botId);
+  return true;
+}
+
+const LINES_NOT_KEPT = 'The lines of this work were not kept.';
+
+export interface WorkLogAnswer { work: LastWork | FailedWork | null; lines: workEnds.WorkLine[] | null; why?: string }
+
+/** The last work of a bot, or its last one that failed, with its lines; null when there is neither such a bot nor an outcome of one that is gone. */
+export function workLogOf(botId: string, which: 'last' | 'failed'): WorkLogAnswer | null {
+  const bot = getBot(botId);
+  const gone = bot ? undefined : goneWorks().find(g => g.botId === botId);
+  if (!bot && !gone) return null;
+  const last = bot ? servedWork(bot) : gone!.work;
+  const work = which === 'last' ? last : bot?.failedWork ?? null;
+  if (!work) return { work: null, lines: [] };
+  if ('log' in work && !work.log) return { work, lines: null, why: LINES_NOT_KEPT };
+  const read = workEnds.readWorkLog(bot?.id ?? gone!.botId, work.id);
+  if ('lines' in read) return read;
+  return { work, lines: null, why: 'missing' in read ? LINES_NOT_KEPT : `The lines of this work could not be read (${read.fault}).` };
+}
+
+/** Refuses an operation that begins while instances.json cannot be read: `refused` words the answer, else it throws. `asWork`: `fn` runs it as a work. */
+async function withBotOp<T>(botId: string, op: string, fn: (work: RunningWork | null) => Promise<T>, refused?: (error: string) => T, asWork = false): Promise<T> {
   const current = activeOps.get(botId);
   if (current) {
     throw new Error(`Operation '${current}' is already in progress for this bot`);
@@ -3325,12 +3633,14 @@ async function withBotOp<T>(botId: string, op: string, fn: () => Promise<T>, ref
     if (refused) return refused(fault);
     throw new Error(fault);
   }
+  const work = asWork ? beginWork(botId, op) : null;
   activeOps.set(botId, op);
-  recordOpBegin(botId, op);
+  recordOpBegin(botId, op, work);
   try {
-    return await fn();
+    return await fn(work);
   } finally {
     activeOps.delete(botId);
+    opHidden.delete(botId);
     recordOpEnd(botId, op);
     broadcastOpReleased(botId);
   }
@@ -3348,8 +3658,8 @@ function writeLane(botId: string, lane: InstanceLane | undefined): void {
   saveRegistry(registry);
 }
 
-function newLane(op: InstanceLane['op'], wasRunning: boolean, keepData?: boolean): InstanceLane {
-  return { op, id: uuidv4(), wasRunning, ...(keepData === undefined ? {} : { keepData }), startedAt: new Date().toISOString() };
+function newLane(op: InstanceLane['op'], wasRunning: boolean, work: RunningWork | null, keepData?: boolean): InstanceLane {
+  return { op, id: work?.id ?? uuidv4(), ...(work ? { by: work.by } : {}), wasRunning, ...(keepData === undefined ? {} : { keepData }), startedAt: new Date().toISOString() };
 }
 
 /**
@@ -3456,12 +3766,13 @@ type EmitFn = (msg: string, type?: BuildLogEntry['type'], key?: string) => void;
 // Logged variant for session ops (start/build/update/restart): the lock and the
 // collector's beginOp both run synchronously before any await, so a client that
 // connects after the trigger POST resolves always sees the running session.
+// `external`: another module's operation, which is no work; neither is a `step`. A `resume` runs for whoever began the
+// lane that a restart of the manager cut.
 async function withLoggedBotOp(
   botId: string,
   op: string,
-  fn: () => Promise<LaneResult>,
-  opId?: string,
-  step = false
+  fn: (work: RunningWork | null) => Promise<LaneResult>,
+  { opId, step = false, by, resume, external }: OpIdOption & StepOption & ByOption & ResumeOption & { external?: true } = {}
 ): Promise<LaneResult> {
   const current = activeOps.get(botId);
   if (current) {
@@ -3469,21 +3780,27 @@ async function withLoggedBotOp(
   }
   const fault = operationFault(step);
   if (fault) return { success: false, error: fault };
+  const lane = resume ? getBot(botId)?.lane : null;
+  const work = step || external ? null : beginWork(botId, op, lane?.by ?? by, lane?.id);
+  const hidden = work?.hidden ?? readHidden(botId, new workEnds.HiddenValues());
   activeOps.set(botId, op);
-  recordOpBegin(botId, op);
+  opHidden.set(botId, hidden);
+  recordOpBegin(botId, op, work);
   const log = logCollectors.get(botId);
   log.beginOp(op, opId);
   const endStatus = () => { try { return getBot(botId)?.status; } catch { return undefined; } };
   try {
-    const result = await fn();
-    if (result.success) log.endOp('done', undefined, endStatus(), result.warning);
-    else log.endOp('failed', result.error || 'unknown error', endStatus());
-    return result;
+    const result = work ? await runWork(work, log, () => fn(work)) : await fn(null);
+    if (!work) readHidden(botId, hidden);
+    if (result.success) log.endOp('done', undefined, endStatus(), result.warning && hidden.clean(result.warning));
+    else log.endOp('failed', hidden.clean(result.error || 'unknown error'), endStatus());
+    return external ? result : withoutInnerFields(result);
   } catch (err) {
-    log.endOp('failed', String(err), endStatus());
+    log.endOp('failed', hidden.clean(String(err)), endStatus());
     throw err;
   } finally {
     activeOps.delete(botId);
+    opHidden.delete(botId);
     recordOpEnd(botId, op);
     broadcastOpReleased(botId);
   }
@@ -3906,7 +4223,7 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
   }
 
   try {
-    writeLane(botId, newLane('delete', instance.status === 'running', keepData));
+    writeLane(botId, newLane('delete', instance.status === 'running', null, keepData));
   } catch (err) {
     throw new Error(laneRecordRefusal('delete', err).error);
   }
@@ -4070,6 +4387,17 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
     console.warn(`[ContainerManager] Uninstall steps reported errors but nothing remains for ${appName}; treating as complete: ${failures.join('; ')}`);
   }
 
+  const removed = keepData
+    ? `The containers, image and compose file${keepEnv ? '' : ' and env copies'} were removed (the data and volumes were kept${keepEnv ? ', env values kept' : ''})`
+    : 'The containers, image, volumes, bot directory and data were removed';
+  try {
+    workEnds.removeWorkLogs(botId);
+  } catch (err) {
+    stampErrorBestEffort(botId);
+    console.error(`[ContainerManager] Instance ${botId} uninstalled but its work logs could not be removed: ${errorText(err)}`);
+    throw new Error(`${removed}, but the log files of its last works could not be removed: ${errorText(err)}. Delete it again.`);
+  }
+
   // Cleanup succeeded: remove the registry entry LAST. Fresh load - the
   // snapshot from function entry is stale after the status updates above.
   try {
@@ -4080,11 +4408,9 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
     stampErrorBestEffort(botId);
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[ContainerManager] Instance ${botId} uninstalled but its record could not be cleared: ${msg}`);
-    const removed = keepData
-      ? `The containers, image and compose file${keepEnv ? '' : ' and env copies'} were removed (the data and volumes were kept${keepEnv ? ', env values kept' : ''})`
-      : 'The containers, image, volumes, bot directory and data were removed';
     throw new Error(`${removed}, but its record could not be cleared: ${msg} Delete it again once the registry can be written.`);
   }
+  heldWorks.delete(botId);
   logCollectors.remove(botId);
   botReport.forgetReport(botId);
   // Imported here: dbLogin reaches this module through fleetReplication.
@@ -5379,9 +5705,11 @@ function restoreWebUiReadiness(botId: string, snapshot: { webUiReady?: boolean; 
 export interface OpIdOption { opId?: string }
 /** `step`: another bot's operation runs this one, and puts its error into an answer of its own. */
 export interface StepOption { step?: boolean }
+/** Who asked for the work; a person when nothing is given. */
+export interface ByOption { by?: WorkBy }
 
 export async function startBot(botId: string, opts: OpIdOption & StepOption = {}): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'start', () => startBotImpl(botId), opts.opId, opts.step);
+  return withLoggedBotOp(botId, 'start', () => startBotImpl(botId), opts);
 }
 
 /** The synchronous refusal a start or restart answers before touching anything; null when it may proceed. */
@@ -5447,6 +5775,7 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
   listSteps(botId, ['start']);
   const sourceType = instance.sourceType || 'git';
   const result = sourceType === 'docker-image' ? await startDockerImageBot(instance, statusBefore) : await startGitBot(instance, statusBefore, opts.commit);
+  if (applyInPlace) result.applied = true;
   // Any successful start deploys the current compose and image, whichever way
   // the project was reached (Restart, Stop then Start, Update).
   if (result.success) {
@@ -6145,25 +6474,32 @@ async function getContainerIdsForBot(botId: string, appName: string): Promise<st
 
 /** Stop under the 'stop' op; a bot whose status is not running is stopped when docker runs its container. */
 export async function stopBot(botId: string, opts: StepOption = {}): Promise<LaneResult> {
-  return withBotOp(botId, 'stop', async () => {
+  const stop = async (emit?: EmitFn): Promise<LaneResult> => {
     try {
       clearLaneStop(botId);
     } catch (err) {
       return { success: false, error: `The stop could not be recorded, so nothing was stopped: ${err instanceof Error ? err.message : String(err)}` };
     }
     const lane = getBot(botId)?.lane;
-    const result = await stopBotImpl(botId);
+    const result = await stopBotImpl(botId, emit);
     if (result.success) return withWarning(result, clearFinishedLane(botId, lane));
     if (result.error !== NOT_RUNNING) return result;
     const uncleared = clearFinishedLane(botId, lane);
     return uncleared ? { ...result, warning: uncleared.text } : result;
-  }, error => ({ success: false, error: opts.step ? noBotText() : error }));
+  };
+  const result = await withBotOp(botId, 'stop', work => {
+    if (!work) return stop();
+    // Its lines are for its file alone: the build log of the bot stays that of the operation before.
+    const log = new LogCollector(botId);
+    return runWork(work, log, () => stop((msg, type, key) => log.addLog(msg, type, key)));
+  }, (error): LaneResult => ({ success: false, error: opts.step ? noBotText() : error }), !opts.step);
+  return withoutInnerFields(result);
 }
 
 /** Start for a caller that already holds this instance's op lock under op (withExternalBotOp); refuses when it does not. */
 export async function startBotInOp(botId: string, op: string): Promise<LaneResult> {
   if (activeOps.get(botId) !== op) return { success: false, error: `the start must run under the '${op}' operation, which is not held` };
-  return startBotImpl(botId, { migrateLane: op === 'migrate' });
+  return withoutInnerFields(await startBotImpl(botId, { migrateLane: op === 'migrate' }));
 }
 
 /** Stop for a caller that already holds this instance's op lock under op (withExternalBotOp); refuses when it does not. */
@@ -6171,7 +6507,7 @@ export async function stopBotInOp(botId: string, op: string): Promise<LaneResult
   if (activeOps.get(botId) !== op) return { success: false, error: `the stop must run under the '${op}' operation, which is not held` };
   const lane = getBot(botId)?.lane;
   const result = await stopBotImpl(botId);
-  return result.success ? withWarning(result, clearFinishedLane(botId, lane)) : result;
+  return withoutInnerFields(result.success ? withWarning(result, clearFinishedLane(botId, lane)) : result);
 }
 
 export const STOP_UNSEEN = 'Docker did not say whether the bot runs, so nothing was stopped';
@@ -6288,7 +6624,7 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
       const unrecorded = recordStatusAfterDockerStep(botId, 'running');
       const error = `The stop failed (${downError}) and docker could not confirm whether the containers still run${unrecorded ? `; the status could not be recorded: ${unrecorded}` : ''}`;
       emit?.(`[Stop] ${error}`, 'error');
-      return { success: false, error };
+      return { success: false, error, unsure: true };
     }
     if (survivors && survivors.length > 0) {
       const unrecorded = recordStatusAfterDockerStep(botId, 'running', (await getContainerIdsForBot(botId, appName)) ?? undefined);
@@ -6300,7 +6636,7 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
     if (survivors === undefined) {
       const warning = `The stop finished, but docker could not confirm that no container still runs${unrecorded ? `; the status could not be recorded: ${unrecorded}` : ''}`;
       emit?.(`[Stop] Warning: ${warning}`, 'warning');
-      return { success: true, warning };
+      return { success: true, warning, unsure: true };
     }
     emit?.('[Stop] Containers stopped', 'info');
     if (unrecorded) {
@@ -6322,7 +6658,7 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
 export interface ResumeOption { resume?: boolean }
 
 export async function restartBot(botId: string, opts: ResumeOption & OpIdOption = {}): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'restart', async () => {
+  return withLoggedBotOp(botId, 'restart', async work => {
     const preflight = startPreflightRefusal(botId);
     if (!preflight) listSteps(botId, ['stop', 'start']);
     if (opts.resume) {
@@ -6331,7 +6667,7 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
     } else {
       if (preflight) return preflight;
       try {
-        writeLane(botId, newLane('restart', true));
+        writeLane(botId, newLane('restart', true, work));
       } catch (err) {
         return laneRecordRefusal('restart', err);
       }
@@ -6348,7 +6684,7 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
       log.closeStep(stopResult.success ? 'done' : 'not-needed', 'stop');
       return startBotImpl(botId, { cleared });
     });
-  }, opts.opId);
+  }, opts);
 }
 
 // ─── Pull & Rebuild (Instance Update) ───
@@ -6356,16 +6692,16 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
 /** How long an Update waits for the report of a version it started, and how long a waiting report may stand after the start. */
 export const UPDATE_CHECK = { boundMs: 10 * 60_000, waitingMs: 60_000 };
 
-export interface UpdateOptions extends ResumeOption, OpIdOption {
+export interface UpdateOptions extends ResumeOption, OpIdOption, ByOption {
   /** Called once the Update is admitted and its lane is written, with the lane's id; a refusal is the result alone. */
   onAdmitted?: (id: string) => void;
 }
 
 export async function pullAndRebuild(botId: string, opts: UpdateOptions = {}): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'update', () => pullAndRebuildImpl(botId, opts).finally(() => clearUpdatePhase(botId)), opts.opId);
+  return withLoggedBotOp(botId, 'update', work => pullAndRebuildImpl(botId, opts, work).finally(() => clearUpdatePhase(botId)), opts);
 }
 
-async function pullAndRebuildImpl(botId: string, opts: UpdateOptions): Promise<LaneResult> {
+async function pullAndRebuildImpl(botId: string, opts: UpdateOptions, work: RunningWork | null): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: noBotText() };
   if (opts.resume) return resumeUpdate(botId, instance);
@@ -6381,7 +6717,7 @@ async function pullAndRebuildImpl(botId: string, opts: UpdateOptions): Promise<L
   if (startRefused) return startRefused;
 
   const from = typeof appId === 'string' ? await runningCommit(instance, appId) : undefined;
-  const lane: InstanceLane = { ...newLane('update', wasRunning), ...(from ? { from } : {}), ...(appId ? { container: appId } : {}), step: 'build' };
+  const lane: InstanceLane = { ...newLane('update', wasRunning, work), ...(from ? { from } : {}), ...(appId ? { container: appId } : {}), step: 'build' };
   try {
     writeLane(botId, lane);
   } catch (err) {
@@ -6441,12 +6777,16 @@ function updateEmit(botId: string): EmitFn {
   };
 }
 
-const failedBy = (err: unknown): BuildResult => ({ success: false, error: errorText(err) });
-
-/** The start an Update makes; it never throws. `commit`: the version it goes back to. */
-function updateStart(botId: string, commit?: string): Promise<LaneResult> {
-  return startBotImpl(botId, { updateLane: true, commit }).catch(failedBy);
+/** The end of a build or start an Update makes: it never throws, and its error is cleaned before UPDATE_TEXT rewords it. */
+async function updatePart(botId: string, part: Promise<BuildResult>): Promise<BuildResult> {
+  const clean = (text: string) => cleanNow(botId, text);
+  const result = await part.catch((err): BuildResult => ({ success: false, error: errorText(err, clean) }));
+  return result.error ? { ...result, error: clean(result.error) } : result;
 }
+
+/** `commit`: the version it goes back to. */
+const updateStart = (botId: string, commit?: string): Promise<LaneResult> => updatePart(botId, startBotImpl(botId, { updateLane: true, commit }));
+const updateBuild = (botId: string, opts: BuildOptions): Promise<BuildResult> => updatePart(botId, buildBotImpl(botId, opts));
 
 /**
  * An Update from its written lane to its recorded end: build, start, check. `cut`: it runs again after a restart of the
@@ -6462,7 +6802,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   if (owed) emit('[Update] An earlier operation left this bot without the start it was owed; it is started again after this build', 'warning');
 
   const refusal = cut ? updatePreflightRefusal(botId) ?? sourceRefusal(instance) : null;
-  const build: BuildResult = refusal ?? await buildBotImpl(botId, { requireFetch: !cut }).catch(failedBy);
+  const build: BuildResult = refusal ?? await updateBuild(botId, { requireFetch: !cut });
   const to = build.commit;
 
   if (!build.success) {
@@ -6507,7 +6847,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
     writeLane(botId, starting);
   } catch (err) {
     const answer = await appAfterUpdate(botId, appName, 'unswapped');
-    return finishUpdate(botId, { ...lane, to }, 'failed', UPDATE_TEXT.builtNotStarted(to, errorText(err), runText(answer, true)), answer, emit);
+    return finishUpdate(botId, { ...lane, to }, 'failed', UPDATE_TEXT.builtNotStarted(to, errorText(err, text => cleanNow(botId, text)), runText(answer, true)), answer, emit);
   }
   return startAndCheck(botId, appName, starting, build.warning);
 }
@@ -6534,20 +6874,21 @@ async function startBuilt(botId: string, appName: string, compared: Compared, em
 /**
  * The report that ends the check of the version whose start just returned; null when none came within the bound. Both
  * bounds count once more from the end of the first schema backup the bot asked for after the start; `clockMoved`: one
- * did so before in this Update, and no second one does.
+ * did so before in this Update, and no second one does. The detail of the report is cleaned.
  */
 async function checkStarted(botId: string, version: string, emit: EmitFn, clockMoved = false): Promise<{ report: botReport.BotReport | null; clockMoved: boolean }> {
   const since = Date.now();
   const minutes = Math.round(UPDATE_CHECK.boundMs / 60_000);
+  const cleaned = (told: botReport.BotReport | null) => (told?.detail ? { ...told, detail: cleanNow(botId, told.detail) } : told);
   emit(`[Update] ${version} was started; the update waits until the bot reports that it is online, ${minutes} minutes at most`, 'info');
-  const report = await botReport.waitForReport(botId, since, UPDATE_CHECK.boundMs, UPDATE_CHECK.waitingMs);
+  const report = cleaned(await botReport.waitForReport(botId, since, UPDATE_CHECK.boundMs, UPDATE_CHECK.waitingMs));
   if (clockMoved || (report && report.state !== 'waiting')) return { report, clockMoved };
   const backupEnd = await (await import('../instance/schemaBackup')).firstEndAfter(botId, since);
   if (backupEnd === null) return { report, clockMoved };
   emit(`[Update] The bot asked for a backup of its database first; the ${minutes} minutes count from the end of that backup`, 'info');
   // A clock set back since then must not make this wait longer than the bound.
   const left = Math.min(UPDATE_CHECK.boundMs, Math.max(0, backupEnd + UPDATE_CHECK.boundMs - Date.now()));
-  return { report: await botReport.waitForReport(botId, backupEnd, left, UPDATE_CHECK.waitingMs), clockMoved: true };
+  return { report: cleaned(await botReport.waitForReport(botId, backupEnd, left, UPDATE_CHECK.waitingMs)), clockMoved: true };
 }
 
 /** The Update from its step start on: the start, the check of the new version, going back when it is not online, and the recorded end. */
@@ -6605,7 +6946,7 @@ async function goBack(botId: string, appName: string, lane: BackLane, clockMoved
   emit(`[Update] The new version did not come online; the version from before, ${lane.from.slice(0, 7)}, is built again`, 'warning');
   const instance = getBot(botId);
   const refusal = updatePreflightRefusal(botId) ?? (instance && sourceRefusal(instance));
-  const build: BuildResult = refusal ?? await buildBotImpl(botId, { commit: lane.from }).catch(failedBy);
+  const build: BuildResult = refusal ?? await updateBuild(botId, { commit: lane.from });
   if (!build.success) {
     const place = await versionInPlace(botId, appName);
     const fromInPlace = 'commit' in place && place.commit === lane.from;
@@ -6663,9 +7004,11 @@ async function appAfterUpdate(botId: string, appName: string, compared: Compared
  * confirmed online or its new container already ended once, and answers the Update. `online`: the started version reported that it is.
  */
 function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['result'], text: string, answer: AppAnswer, emit: EmitFn, good: LaneResult = { success: true }, online = false): LaneResult {
-  const shown = scrubbedRecordText(botId, text);
+  const shown = readHidden(botId, hiddenNow(botId)).clean(text);
   let unsaved: Unsaved | null = null;
   const owed = lane.wasRunning && !confirmedToRun(answer, online);
+  const unsure = result === 'updated' && !online && (owed || newOneEnded(answer));
+  const told = { text: shown, ...(unsure ? { unsure } : {}) } as { text: string; unsure?: true };
   try {
     const registry = loadRegistry();
     const inst = recordToUpdate(registry, botId, false);
@@ -6673,8 +7016,8 @@ function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['
       const finishedAt = new Date().toISOString();
       endUpdate(inst, {
         id: lane.id, result, ...(lane.from ? { from: lane.from } : {}), ...(lane.to ? { to: lane.to } : {}),
-        startedAt: lane.startedAt, finishedAt, text: shown,
-      }, owed, result === 'not-online' || result === 'went-back' || (!online && (owed || (result === 'updated' && newOneEnded(answer)))));
+        startedAt: lane.startedAt, finishedAt, ...told,
+      }, owed, result === 'not-online' || result === 'went-back' || unsure || (!online && owed));
       inst.updatedAt = finishedAt;
       saveRegistry(registry);
       void tellOwner(botId);
@@ -6685,12 +7028,12 @@ function finishUpdate(botId: string, lane: InstanceLane, result: UpdateOutcome['
   }
   if (result === 'updated') {
     emit(`[Update] ${shown}`, 'success');
-    return withWarning(good, unsaved);
+    return { ...withWarning(good, unsaved), ...told };
   }
   emit(`[Error] ${shown}`, 'error');
-  if (!unsaved) return { success: false, error: shown };
+  if (!unsaved) return { success: false, error: shown, ...told };
   const added = untold(shown, unsaved);
-  return { success: false, error: `${shown}${/[.!?]$/.test(shown) ? '' : '.'} ${added}${added === unsaved.text ? '' : '.'}` };
+  return { success: false, error: `${shown}${/[.!?]$/.test(shown) ? '' : '.'} ${added}${added === unsaved.text ? '' : '.'}`, ...told };
 }
 
 /** An Update or Build of a bot whose database list is owed would author a deployment it must not start on. */
@@ -6831,7 +7174,7 @@ export function buildPreflightRefusal(botId: string, laneOver = false): { succes
 }
 
 export async function buildBot(botId: string, opts: BuildOptions & ResumeOption & OpIdOption = {}): Promise<BuildResult> {
-  return withLoggedBotOp(botId, 'build', async () => {
+  return withLoggedBotOp(botId, 'build', async work => {
     const refusal = buildPreflightRefusal(botId);
     if (!refusal) listSteps(botId, ['fetch', 'build']);
     if (opts.resume) {
@@ -6842,12 +7185,12 @@ export async function buildBot(botId: string, opts: BuildOptions & ResumeOption 
     const instance = getBot(botId);
     if (!instance) return { success: false, error: noBotText() };
     try {
-      writeLane(botId, { ...newLane('build', owesStart(instance)), step: 'build' });
+      writeLane(botId, { ...newLane('build', owesStart(instance), work), step: 'build' });
     } catch (err) {
       return laneRecordRefusal('build', err);
     }
     return endingLane(botId, () => buildBotImpl(botId, opts));
-  }, opts.opId);
+  }, opts);
 }
 
 /**
@@ -7335,7 +7678,7 @@ function buildGitInstance(instance: InstanceConfig, emit: EmitFn, isCasaOS: bool
     } finally {
       if (run.at) {
         await sourceManager.resetSourceToOrigin(sourceId).catch(err =>
-          emit(`[Fetch] Warning: the source could not be put back on its newest commit (${errorText(err)}); its next fetch tries again`, 'warning'));
+          emit(`[Fetch] Warning: the source could not be put back on its newest commit (${errorText(err, text => cleanNow(instance.id, text))}); its next fetch tries again`, 'warning'));
       }
     }
   });
@@ -7363,7 +7706,7 @@ async function buildGitInstanceHeld(
       try {
         await sourceManager.resetSourceTo(instance.sourceId, run.at);
       } catch (err) {
-        const error = `the source could not be set to that commit: ${errorText(err).trim()}`;
+        const error = `the source could not be set to that commit: ${answeredErrorText(botId, err).trim()}`;
         emit(`[Error] Build failed: ${error}`, 'error');
         await stampFailureFromDocker(botId, instance.status);
         return { success: false, error };
@@ -7380,7 +7723,7 @@ async function buildGitInstanceHeld(
     } catch (err: any) {
       if (run.requireFetch) {
         run.unfetched = true;
-        const error = `the source could not be fetched (${sourceManager.withoutCredential(String(err?.message || err), sourceManager.getSource(instance.sourceId)?.url ?? '')})`;
+        const error = `the source could not be fetched (${sourceManager.withoutCredential(cleanNow(botId, String(err?.message || err)), sourceManager.getSource(instance.sourceId)?.url ?? '')})`;
         emit(`[Error] Build failed: ${error}`, 'error');
         await stampFailureFromDocker(botId, instance.status);
         return { success: false, error };
@@ -7389,7 +7732,7 @@ async function buildGitInstanceHeld(
       try {
         await sourceManager.restoreCheckout(instance.sourceId);
       } catch (resetErr) {
-        const error = `the source could not be fetched, and its files here could not be put on the newest commit fetched before (${errorText(resetErr)})`;
+        const error = `the source could not be fetched, and its files here could not be put on the newest commit fetched before (${answeredErrorText(botId, resetErr)})`;
         emit(`[Error] Build failed: ${error}`, 'error');
         await stampFailureFromDocker(botId, instance.status);
         return { success: false, error };
@@ -7414,11 +7757,20 @@ async function buildGitInstanceHeld(
   const dataPath = getDataPath(botId);
   const imageStamp = stampOf(Date.now());
   const imageName = builtImageName(instance, imageStamp);
-  const imageOpts = (args: Record<string, string>) => ({
-    // An unread commit is written as empty, so a label of the base image never stands in for it.
-    labels: { [IMAGE_BOT_LABEL]: botId, [IMAGE_COMMIT_LABEL]: pinnedCommit ?? '' },
-    scrub: (text: string) => scrubbedRecordText(botId, text, buildArgSecrets(args)),
-  });
+  const imageOpts = (args: Record<string, string>) => {
+    const hidden = hiddenNow(botId);
+    const secrets = buildArgSecrets(args);
+    hidden.add(secrets);
+    // The platform's password can be an ordinary word, so the answer hides it only when the build or the bot was given it.
+    const platform = process.env.APP_DEFAULT_PASSWORD;
+    const shown = platform && [...secrets, ...recordSecrets(instance)].includes(platform) ? undefined : platform;
+    return {
+      // An unread commit is written as empty, so a label of the base image never stands in for it.
+      labels: { [IMAGE_BOT_LABEL]: botId, [IMAGE_COMMIT_LABEL]: pinnedCommit ?? '' },
+      scrub: (text: string) => readHidden(botId, hidden).clean(text, shown),
+      scrubCut: (text: string) => hidden.clean(text),
+    };
+  };
   fs.mkdirSync(dataPath, { recursive: true });
 
   // Tear down any ghost compose project from a previous bot manager install

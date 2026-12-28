@@ -306,6 +306,8 @@ const UNCALLED: Record<string, string> = {
   'GET /api/health': 'the readiness read of the live tools (nx2 manager.sh)',
   'GET /api/manager/lanes': 'the lane probe of setup.sh, update.sh and update.ps1, through dbm api',
   'PUT /api/bots/:id/dev-site-choice': 'set from the dev site part of the one screen, which is not in the program yet',
+  'PUT /api/bots/:id/last-work/seen': 'the mark of the new screens (M10-13)',
+  'GET /api/bots/:id/work-log': 'the log of the new screens (M10-13)',
 };
 
 describe('M8 lane 2: who calls the socket', () => {

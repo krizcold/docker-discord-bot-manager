@@ -2180,7 +2180,7 @@ describe('NM133 instances.json cannot be saved or read while a Build runs', () =
     }
     expect(r).toEqual({ success: true, commit: h.head });
     expect(builds(from)).toHaveLength(1);
-    expect(fs.readFileSync(registryFile, 'utf-8')).toBe(none);
+    expect(JSON.parse(fs.readFileSync(registryFile, 'utf-8'))).toEqual({ instances: {}, goneWork: [{ botId: 'b1', name: 'B1', work: expect.objectContaining({ kind: 'build', outcome: 'good' }) }] });
   }, 40_000);
 
   it('the file does not read right after the lane is written, and the end cannot be saved: the answer calls it the end of the operation', async () => {

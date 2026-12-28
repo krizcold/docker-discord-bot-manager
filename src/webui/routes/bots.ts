@@ -291,7 +291,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const bind = botPortBind();
       // The zone of the manager's clock, which the backup hour and the auto-update hour are read in.
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-      res.json({ success: true, bots: botsWithSource, deploymentMode: mode, portBind: { bind, loopback: isLoopbackBind(bind) }, timeZone, ...(deploymentModeError ? { deploymentModeError } : {}) });
+      res.json({ success: true, bots: botsWithSource, goneWork: containerManager.goneWorks(), deploymentMode: mode, portBind: { bind, loopback: isLoopbackBind(bind) }, timeZone, ...(deploymentModeError ? { deploymentModeError } : {}) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
@@ -982,6 +982,46 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const result = containerManager.dismissCutOp(req.params.id);
       if (result.success && result.dismissed) broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
       res.status(result.success ? 200 : 500).json(result);
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /**
+   * PUT /api/bots/:id/last-work/seen - Marks the outcome named by `id` as seen, for every window. `seen` is false when
+   * another work ended since. The outcome of a bot that is gone goes with its lines.
+   */
+  router.put('/:id/last-work/seen', (req: Request, res: Response) => {
+    const id: unknown = req.body?.id;
+    if (typeof id !== 'string' || id === '') {
+      res.status(400).json({ success: false, error: 'id is required' });
+      return;
+    }
+    try {
+      const seen = containerManager.markWorkSeen(req.params.id, id);
+      if (seen === null) {
+        res.status(404).json({ success: false, error: 'Bot not found' });
+        return;
+      }
+      const bot = seen ? containerManager.getBot(req.params.id) : null;
+      if (bot) broadcastToClients(wss, 'bot:updated', publicBot(bot));
+      res.json({ success: true, seen });
+    } catch (error) {
+      res.status(500).json({ success: false, error: `The mark could not be saved: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  });
+
+  /** GET /api/bots/:id/work-log?which=last|failed - The bot's last work, or its last one that failed, with its lines. */
+  router.get('/:id/work-log', (req: Request, res: Response) => {
+    const which = req.query.which ?? 'last';
+    if (which !== 'last' && which !== 'failed') {
+      res.status(400).json({ success: false, error: 'which must be last or failed' });
+      return;
+    }
+    try {
+      const answer = containerManager.workLogOf(req.params.id, which);
+      if (!answer) res.status(404).json({ success: false, error: 'Bot not found' });
+      else res.json({ success: true, ...answer });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

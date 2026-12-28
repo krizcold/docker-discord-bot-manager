@@ -481,6 +481,10 @@ export interface InstanceConfig {
   pendingApply?: boolean;              // a build finished while the project ran; Start (in place) or Restart applies it
   lane?: InstanceLane | null;          // a lane in flight, cut short, or ended with a start owed; null in a browser copy once cleared
   lastUpdate?: UpdateOutcome;          // how the last Update ended
+  lastWork?: LastWork | null;          // how the last work ended, whatever its kind; null in a browser copy
+  ranBeside?: string[];                // the ids of this bot's works that still ran when lastWork was saved; absent when none did
+  failedWork?: FailedWork | null;      // the last work that ended bad and had lines; null in a browser copy
+  backupRunning?: BackupRunning | null; // a Back up now that runs; null in a browser copy
   skipCommit?: string;                 // the last commit whose Update did not end updated; the auto-update skips it
   ownerMessage?: OwnerMessage;         // the last message an Update's end owed the owner
   maintenance?: MaintenanceRecord | null; // the operator's state order; absent = Running, settled; null in a browser copy
@@ -657,6 +661,8 @@ export interface KeptLast { op: KeptOpKind | 'abandoned'; set: string; outcome: 
 export interface InstanceLane {
   op: 'update' | 'restart' | 'build' | 'delete';
   id: string;
+  /** Who began the work that wrote it; a delete has none. */
+  by?: WorkBy;
   /** The bot ran, or was owed a start, when the lane began. */
   wasRunning: boolean;
   keepData?: boolean;
@@ -690,11 +696,44 @@ export interface UpdateOutcome {
   startedAt: string;
   finishedAt: string;
   text: string;
+  /** Of `updated`: neither the bot nor docker confirmed that the new version stays up. */
+  unsure?: true;
 }
 
 /** A step of a running operation. One that an earlier run of the manager passed has no times. */
 export type WorkStepState = 'waiting' | 'working' | 'done' | 'failed' | 'not-reached' | 'not-needed';
 export interface WorkStep { id: string; label: string; state: WorkStepState; startedAt?: number; endedAt?: number }
+
+/** unsure: docker gave no answer that confirms how the work ended. */
+export type WorkOutcome = 'good' | 'bad' | 'unsure';
+/** schedule: the automatic update; bot: the bot asked for it over its hook. */
+export type WorkBy = 'person' | 'schedule' | 'bot';
+
+/** How the last start, stop, restart, build, update or Back up now of a bot ended. */
+export interface LastWork {
+  /** The id of this run; also the name of its log file, and the id of the lane it writes. */
+  id: string;
+  kind: string;
+  by: WorkBy;
+  outcome: WorkOutcome;
+  text: string;
+  startedAt: string;
+  endedAt: string;
+  /** A person saw it in a program that told the manager so. */
+  seen: boolean;
+  /** Empty for a stop and a backup. */
+  steps: WorkStep[];
+  /** Its log file was written. */
+  log: boolean;
+}
+
+export interface FailedWork { id: string; kind: string; endedAt: string }
+
+/** `after`: the id of the lastWork that stood in the registry when this backup began. */
+export interface BackupRunning { id: string; startedAt: string; after?: string }
+
+/** The outcome of a work that ended after its bot was deleted. */
+export interface GoneWork { botId: string; name: string; work: LastWork }
 
 /** `sent`: the bot's notify-owner hook took it. */
 export interface OwnerMessage { key: string; text: string; sent: boolean }
@@ -702,6 +741,8 @@ export interface OwnerMessage { key: string; text: string; sent: boolean }
 export interface InstanceRegistry {
   instances: Record<string, InstanceConfig>;
   deploymentMode?: DeploymentMode;
+  /** The newest first, one per bot, 20 at most; an entry stays until it is marked seen. */
+  goneWork?: GoneWork[];
 }
 
 // ─── Backward Compat Aliases ───

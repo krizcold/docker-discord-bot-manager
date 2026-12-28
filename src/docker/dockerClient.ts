@@ -658,22 +658,35 @@ export async function containerRestarts(container: string): Promise<{ ok: true; 
 const BUILD_ERROR_CHARS = 400;
 const BUILD_COMMAND_CHARS = 60;
 
+/** What a build's error is cleaned with: `scrub` before it is cut, `scrubCut` where a cut would split a value that `scrub` leaves shown. */
+interface BuildScrub { scrub?: (text: string) => string; scrubCut?: (text: string) => string }
+
+/** The text, cleaned when a cut at `at` would split a value: a later cleaning finds only whole ones. */
+function safeToCut(text: string, at: number, clean: (text: string) => string): string {
+  const cleaned = clean(text);
+  return clean(text.slice(0, at)) + clean(text.slice(at)) === cleaned ? text : cleaned;
+}
+
 /** A line that quotes a RUN command, with the command cut short: the builder prints it whole, however long it is. */
-function withShortCommand(line: string): string {
-  const cut = (_: string, before: string, command: string, after: string) => `${before}${command.length > BUILD_COMMAND_CHARS ? `${command.slice(0, BUILD_COMMAND_CHARS)}...` : command}${after}`;
+function withShortCommand(line: string, scrubCut: (text: string) => string): string {
+  const cut = (_: string, before: string, whole: string, after: string) => {
+    const command = whole.length > BUILD_COMMAND_CHARS ? safeToCut(whole, BUILD_COMMAND_CHARS, scrubCut) : whole;
+    return `${before}${command.length > BUILD_COMMAND_CHARS ? `${command.slice(0, BUILD_COMMAND_CHARS)}...` : command}${after}`;
+  };
   return line
     .replace(/(process "|The command ')(.*)(" did not complete successfully|' returned a non-zero code)/, cut)
     .replace(/^((?:#\d+ |> )\[[^\]]+\] |Step \d+\/\d+ : )(.*)()$/, cut);
 }
 
 /** The last lines a failed build printed, 400 characters at most, without the Dockerfile excerpt BuildKit ends with. */
-function lastErrorLines(lines: string[], scrub: (text: string) => string): string {
+function lastErrorLines(lines: string[], { scrub = text => text, scrubCut = text => text }: BuildScrub): string {
   const said = lines.filter(line => !/^-{5,}$|^\S*Dockerfile\S*:\d+$|^\d+ \|/i.test(line));
-  const text = scrub(said.join('\n')).split('\n').map(withShortCommand).join('\n');
+  const text = scrub(said.join('\n')).split('\n').map(line => withShortCommand(line, scrubCut)).join('\n');
   if (text.length <= BUILD_ERROR_CHARS) return text;
   const tail = text.slice(-BUILD_ERROR_CHARS);
   const whole = tail.indexOf('\n');
-  return text[text.length - BUILD_ERROR_CHARS - 1] === '\n' || whole < 0 ? tail : tail.slice(whole + 1);
+  if (text[text.length - BUILD_ERROR_CHARS - 1] !== '\n' && whole >= 0) return tail.slice(whole + 1);
+  return safeToCut(text, text.length - BUILD_ERROR_CHARS, scrubCut).slice(-BUILD_ERROR_CHARS);
 }
 
 /**
@@ -685,7 +698,7 @@ export async function buildImage(
   onProgress?: DockerLogFn,
   buildArgs?: Record<string, string>,
   dockerfilePath?: string,
-  opts: { labels?: Record<string, string>; scrub?: (text: string) => string } = {}
+  opts: { labels?: Record<string, string> } & BuildScrub = {}
 ): Promise<void> {
   const args = ['build', '-t', imageName];
   if (dockerfilePath) {
@@ -741,7 +754,7 @@ export async function buildImage(
         console.log(`[Docker] Build completed: ${imageName}`);
         resolve();
       } else {
-        const said = lastErrorLines(lastLines, opts.scrub ?? (text => text));
+        const said = lastErrorLines(lastLines, opts);
         reject(new Error(`Docker build failed with exit code ${code}${said ? `: ${said}` : ''}`));
       }
     });

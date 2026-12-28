@@ -2,6 +2,7 @@ import { Client, CliResponse } from '../client';
 import { KeptVolume, readKeptVolume } from '../keptvolume';
 import type { ModuleRepoEntry } from '../../config/moduleRepos';
 import type { DevSiteView } from '../../instance/devSite';
+import type { FailedWork, LastWork } from '../../types';
 import { waitForEvent, WaitTimeoutError } from '../waiter';
 
 export interface Bot {
@@ -54,7 +55,13 @@ export interface Bot {
   /** Served by the list for a bot that has reported: what it last said about itself; state null when that is too old to confirm. */
   report?: BotReportView;
   /** How the bot's last Update ended (src/types/index.ts UpdateOutcome); absent before the first one. */
-  lastUpdate?: { finishedAt?: string; text?: string };
+  lastUpdate?: { finishedAt?: string; text?: string; unsure?: true };
+  /** How the bot's last start, stop, restart, build, update or Back up now ended; null before the first one. */
+  lastWork?: LastWork | null;
+  /** The last of them that failed and had lines. */
+  failedWork?: FailedWork | null;
+  /** A Back up now that runs; it does not show in activeOp. */
+  backupRunning?: { id: string; startedAt: string } | null;
   pendingApply?: boolean;
   lane?: LaneView | null;
   cutOp?: CutOpView | null;

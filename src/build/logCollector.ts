@@ -24,6 +24,12 @@ export interface BuildLogEntry {
 
 export type OpState = 'idle' | 'running' | 'done' | 'failed';
 
+/** Takes the secrets out of a line before it is kept or sent. `step`: a step begins, after which other values may be in use. */
+export interface LineCleaner {
+  clean(botId: string, text: string): string;
+  step(botId: string): void;
+}
+
 const STEP_LABELS: Record<string, string> = {
   fetch: 'Getting the code',
   build: 'Building',
@@ -50,7 +56,7 @@ export class LogCollector extends EventEmitter {
   public opEndStatus: string | null = null;
   public lastActivityAt = 0;
 
-  constructor(botId: string) {
+  constructor(botId: string, private cleaner: () => LineCleaner | null = () => null) {
     super();
     this.botId = botId;
     this.setMaxListeners(50);
@@ -72,11 +78,16 @@ export class LogCollector extends EventEmitter {
     this.emit('op');
   }
 
-  endOp(outcome: 'done' | 'failed', error?: string, endStatus?: string, warning?: string): void {
+  /** Gives every step its last state; endOp does it too, for a caller that does not need the steps before the end frame. */
+  endSteps(outcome: 'done' | 'failed'): void {
     const closed = this.endWorking(outcome);
     const waiting = this.workSteps.filter(s => s.state === 'waiting');
     for (const s of waiting) s.state = outcome === 'done' ? 'not-needed' : 'not-reached';
     if (closed || waiting.length > 0) this.emitSteps();
+  }
+
+  endOp(outcome: 'done' | 'failed', error?: string, endStatus?: string, warning?: string): void {
+    this.endSteps(outcome);
     this.opState = outcome;
     this.opEndStatus = endStatus || null;
     this.opEndedAt = Date.now();
@@ -96,6 +107,7 @@ export class LogCollector extends EventEmitter {
 
   /** Begins a step and ends the one that works. A step that already began is left alone. */
   step(id: string, label?: string): void {
+    this.cleaner()?.step(this.botId);
     if (!this.stepsOpen()) return;
     let next = this.workSteps.find(s => s.id === id);
     if (next && next.state !== 'waiting') return;
@@ -145,7 +157,11 @@ export class LogCollector extends EventEmitter {
     }
   }
 
-  addLog(message: string, type: BuildLogEntry['type'] = 'info', key?: string): void {
+  addLog(line: string, type: BuildLogEntry['type'] = 'info', lineKey?: string): void {
+    const clean = (text: string) => this.cleaner()?.clean(this.botId, text) ?? text;
+    const message = clean(line);
+    // A progress key repeats a part of its line, and the stream sends it too.
+    const key = lineKey && clean(lineKey);
     const timestamp = Date.now();
     this.lastActivityAt = timestamp;
 
@@ -200,6 +216,8 @@ export class LogCollector extends EventEmitter {
  */
 class LogCollectorRegistry {
   private collectors = new Map<string, LogCollector>();
+  /** Set by containerManager, which knows the secrets of a bot. */
+  cleaner: LineCleaner | null = null;
 
   /**
    * Get or create a log collector for a bot.
@@ -207,7 +225,7 @@ class LogCollectorRegistry {
   get(botId: string): LogCollector {
     let collector = this.collectors.get(botId);
     if (!collector) {
-      collector = new LogCollector(botId);
+      collector = new LogCollector(botId, () => this.cleaner);
       this.collectors.set(botId, collector);
     }
     return collector;

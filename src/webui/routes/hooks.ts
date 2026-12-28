@@ -211,6 +211,7 @@ export function createHookApp(wss: WebSocketServer): Express {
       }
       const botId = bot.id;
       const result = await containerManager.pullAndRebuild(botId, {
+        by: 'bot',
         onAdmitted: (updateId) => {
           console.log(`[API] Bot ${botId} requested self-update`);
           res.json({ success: true, message: 'Update started', updateId });

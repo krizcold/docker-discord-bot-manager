@@ -5408,8 +5408,9 @@ function startRefusal(botId: string, migrateLane: boolean): { success: false; er
 /**
  * `updateLane`: the start of an Update, which applies the deployed compose even when no build is marked pending and leaves the lane to the Update.
  * `cleared`: the start of a lane that ends itself; called when the start has cleared its record, and a refusal is left to that lane to tell.
+ * `commit`: what the start builds when the image is gone, in place of the source's newest commit.
  */
-async function startBotImpl(botId: string, opts: { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void } = {}): Promise<LaneResult> {
+async function startBotImpl(botId: string, opts: { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void; commit?: string } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: noBotText() };
   const preflight = startRefusal(botId, opts.migrateLane === true);
@@ -5444,7 +5445,7 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
 
   listSteps(botId, ['start']);
   const sourceType = instance.sourceType || 'git';
-  const result = sourceType === 'docker-image' ? await startDockerImageBot(instance, statusBefore) : await startGitBot(instance, statusBefore);
+  const result = sourceType === 'docker-image' ? await startDockerImageBot(instance, statusBefore) : await startGitBot(instance, statusBefore, opts.commit);
   // Any successful start deploys the current compose and image, whichever way
   // the project was reached (Restart, Stop then Start, Update).
   if (result.success) {
@@ -5760,7 +5761,7 @@ function recordCompanionBestEffort(botId: string, c: dbPin.Companion, patch: Com
   }
 }
 
-async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): Promise<LaneResult> {
+async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, commit?: string): Promise<LaneResult> {
   const botId = instance.id;
   const log = logCollectors.get(botId);
 
@@ -5792,7 +5793,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
         return { success: false, error: MIGRATE_GATE.needsBuild };
       }
       emit(`[Build] ${noCompose ?? 'The bot image is missing'}, running build first...`, 'info');
-      const buildResult = await buildBotImpl(botId);
+      const buildResult = await buildBotImpl(botId, { commit });
       if (!buildResult.success) {
         throw new Error(`Build failed: ${buildResult.error || 'unknown error'}`);
       }
@@ -6441,9 +6442,9 @@ function updateEmit(botId: string): EmitFn {
 
 const failedBy = (err: unknown): BuildResult => ({ success: false, error: errorText(err) });
 
-/** The start an Update makes; it never throws. */
-function updateStart(botId: string): Promise<LaneResult> {
-  return startBotImpl(botId, { updateLane: true }).catch(failedBy);
+/** The start an Update makes; it never throws. `commit`: the version it goes back to. */
+function updateStart(botId: string, commit?: string): Promise<LaneResult> {
+  return startBotImpl(botId, { updateLane: true, commit }).catch(failedBy);
 }
 
 /**
@@ -6510,9 +6511,9 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   return startAndCheck(botId, appName, starting, build.warning);
 }
 
-/** The start of the version just built. When it fails, docker is read once, and what Apply needs is recorded from that answer. */
-async function startBuilt(botId: string, appName: string, compared: Compared, emit: EmitFn): Promise<{ started: LaneResult; failed?: AppAnswer }> {
-  const started = await updateStart(botId);
+/** The start of the version just built. When it fails, docker is read once, and what Apply needs is recorded from that answer. `commit`: the version the Update goes back to. */
+async function startBuilt(botId: string, appName: string, compared: Compared, emit: EmitFn, commit?: string): Promise<{ started: LaneResult; failed?: AppAnswer }> {
+  const started = await updateStart(botId, commit);
   if (started.success) return { started };
   const answer = await appAfterUpdate(botId, appName, compared);
   if (answer.app === 'before' || answer.app === 'other') {
@@ -6612,13 +6613,13 @@ async function goBack(botId: string, appName: string, lane: BackLane, clockMoved
     let again: StartedAgain | undefined;
     if (lane.wasRunning && fromInPlace && answer.app === 'down') {
       emit('[Update] The build failed and the bot does not run; starting the version from before, which is in place', 'warning');
-      const started = await updateStart(botId);
+      const started = await updateStart(botId, lane.from);
       again = started.success ? {} : { error: started.error };
       answer = await appAfterUpdate(botId, appName, compared);
     }
     return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backNotBuilt(lane, build.error || 'no reason given', place, answer, again), answer, emit);
   }
-  const { started, failed } = await startBuilt(botId, appName, 'swapped', emit);
+  const { started, failed } = await startBuilt(botId, appName, 'swapped', emit, lane.from);
   if (failed) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backNotStarted(lane, started.error || 'no reason given', runText(failed, true)), failed, emit);
   const { report } = await checkStarted(botId, 'The version from before', emit, clockMoved);
   const answer = await appAfterUpdate(botId, appName, 'swapped');

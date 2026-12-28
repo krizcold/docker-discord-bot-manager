@@ -52,7 +52,7 @@ import * as sourceManager from '../../src/source/sourceManager';
 import { updateCheck } from '../../src/webui/routes/hooks';
 import { fake } from './nm72-fake';
 import { D_REF, DB } from './nm72-bot';
-import { git, goingBackBench, schedulerTick } from './nm92-bot';
+import { git, goingBackBench, Says, schedulerTick } from './nm92-bot';
 
 const bench = goingBackBench(h);
 const { stored, services, botCompose, commits, makeOrigin, moveOrigin, onlineBot, cloneHead, cloneBranch, app, runs, upsOfApp, builtCommits, builtImages, patchRecord, reachOrigin, botSays, quiet, checking } = bench;
@@ -505,6 +505,53 @@ describe('NM92 4. the old version was built again', () => {
     expect(outcome.text).toContain(`${before()} was built again, but its start failed: `);
     expect(outcome.text.endsWith('. The bot does not run.'), outcome.text).toBe(true);
     expect(stored().lane).toMatchObject({ op: 'update', wasRunning: true, ended: true });
+    await expectOwnerTold(outcome.text);
+  }, 60_000);
+
+  /** Removes the bot's images once, when the old version is built and not started yet, and runs `then`. */
+  function dropBuiltImage(then: () => void): void {
+    let dropped = false;
+    containerManager.getBotLogCollector('b1').on('log', (entry: { message: string }) => {
+      if (dropped || !goesBack() || !entry.message.startsWith('[Success] Build completed')) return;
+      dropped = true;
+      for (const name of builtImages()) delete fake.images[name];
+      then();
+    });
+  }
+
+  it('NM203 its image is gone before its start: the same commit is built once more, never the newest, and that one runs', async () => {
+    await onlineBot();
+    const says: { from: Says; to: Says } = { from: ['online'], to: ['held', CRASHED] };
+    botSays(says);
+    dropBuiltImage(() => { says.to = ['online']; });
+    const clones: string[] = [];
+    fake.onBuild = () => { clones.push(cloneHead()); };
+    const from = fake.calls.length;
+    const r = await press();
+    expect({ runs: runs(), text: stored().lastUpdate.text }).toEqual({ runs: commits.from, text: wentBack() });
+    expect(builtCommits(from)).toEqual([commits.to, commits.from, commits.from]);
+    expect(clones).toEqual([commits.to, commits.from, commits.from]);
+    expect(upsOfApp(from)).toHaveLength(2);
+    expect(services().app.command).toBe('run-from');
+    expect(stored()).toMatchObject({ status: 'running', lastBuiltCommit: commits.from });
+    expect(stored().lastUpdate).toMatchObject({ result: 'went-back', from: commits.from, to: commits.to, text: wentBack() });
+    expect(r).toMatchObject({ success: false, error: wentBack() });
+    expect(cloneHead()).toBe(commits.to);
+  }, 60_000);
+
+  it('NM203 its image is gone before its start and the same commit cannot be built once more: nothing else is built or started', async () => {
+    await onlineBot();
+    botSays({ from: ['online'], to: ['held', CRASHED] });
+    dropBuiltImage(failOldBuild);
+    const from = fake.calls.length;
+    await press();
+    expect(builtCommits(from)).toEqual([commits.to, commits.from, commits.from]);
+    expect(upsOfApp(from)).toHaveLength(1);
+    const outcome = stored().lastUpdate;
+    expect(outcome).toMatchObject({ result: 'not-online', from: commits.from, to: commits.to });
+    expect(outcome.text.startsWith(`${notOnline()} ${before()} was built again, but its start failed: Build failed: `), outcome.text).toBe(true);
+    expect(outcome.text).toContain(LINE.replace(/\.$/, ''));
+    expect(outcome.text.endsWith(`. ${RUNS}`), outcome.text).toBe(true);
     await expectOwnerTold(outcome.text);
   }, 60_000);
 

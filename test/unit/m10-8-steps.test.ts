@@ -570,7 +570,7 @@ describe('M10-8 a build whose source cannot be reached', () => {
     ]);
   }, 40_000);
 
-  it('a start inside going back that builds once more, without the source, does not end going back', async () => {
+  it('a start inside going back that builds once more fetches nothing and does not end going back', async () => {
     await onlineBot();
     botSays({ from: ['online'], to: ['held', 'it crashed 3 times in 5 minutes'] });
     const log = logCollectors.get('b1');
@@ -584,7 +584,8 @@ describe('M10-8 a build whose source cannot be reached', () => {
     fake.onBuild = fake.onUp = () => { if (stored().lane?.step === 'back') during.push(short(steps())); };
     await containerManager.pullAndRebuild('b1');
     expect(builds).toBe(2);
-    expect(log.getLogs().some(e => e.message.includes('could not fetch from origin'))).toBe(true);
+    expect(log.getLogs().filter(e => e.message.includes('could not fetch from origin'))).toEqual([]);
+    expect(stored().lastUpdate.result).toBe('went-back');
     const working = 'fetch:done build:done start:done online:failed back:working';
     expect(during).toEqual([working, working, working]);
   }, 60_000);

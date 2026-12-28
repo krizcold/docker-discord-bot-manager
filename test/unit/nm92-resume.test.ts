@@ -301,6 +301,26 @@ describe('NM92 3. the build of the old commit fails when it is run again', () =>
     expect(containerManager.getBotLogCollector('b1').getLogs().map(e => e.message)).toContain('[Update] The build failed and the bot does not run; starting the version from before, which is in place');
   }, 90_000);
 
+  it('NM203 the same, and its image is gone before that start: the start builds the same commit, never the newest', async () => {
+    await cutInsideUp();
+    const log = containerManager.getBotLogCollector('b1');
+    log.on('log', function drop(entry: { message: string }) {
+      if (!entry.message.includes('starting the version from before, which is in place')) return;
+      log.off('log', drop);
+      delete fake.images[services().app.image];
+      fake.buildFail = null;
+    });
+    const from = fake.calls.length;
+    await boot();
+    await idle();
+    expect(builtCommits(from)).toEqual([commits.from, commits.from]);
+    expect(upsOfApp(from)).toHaveLength(1);
+    expect(runs()).toBe(commits.from);
+    const { result, text } = stored().lastUpdate;
+    expect(result).toBe('not-online');
+    expect(text.endsWith('); the version from before is in place. The bot had stopped, so it was started again. Push a fix, then press Update.'), text).toBe(true);
+  }, 90_000);
+
   it('the same, and that start fails: the text has its error, and the lane stays', async () => {
     await cutInsideUp();
     fake.upFail = /./;

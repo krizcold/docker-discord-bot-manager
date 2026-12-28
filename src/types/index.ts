@@ -485,6 +485,7 @@ export interface InstanceConfig {
   ranBeside?: string[];                // the ids of this bot's works that still ran when lastWork was saved; absent when none did
   failedWork?: FailedWork | null;      // the last work that ended bad and had lines; null in a browser copy
   backupRunning?: BackupRunning | null; // a Back up now that runs; null in a browser copy
+  chain?: ChainRecord | null;          // an open work of several steps (instance/chain.ts); absent = none; null in a browser copy
   skipCommit?: string;                 // the last commit whose Update did not end updated; the auto-update skips it
   ownerMessage?: OwnerMessage;         // the last message an Update's end owed the owner
   maintenance?: MaintenanceRecord | null; // the operator's state order; absent = Running, settled; null in a browser copy
@@ -734,6 +735,20 @@ export interface FailedWork { id: string; kind: string; endedAt: string }
  * without a stored outcome that the notes named then.
  */
 export interface BackupRunning { id: string; startedAt: string; after?: string; before?: string }
+
+/** A work of several steps, from its opening to its end; the save that stores its outcome removes it. */
+export interface ChainRecord {
+  /** The id of its work. */
+  id: string;
+  kind: string;
+  /** The step under way, written before that step begins. */
+  step: string;
+  startedAt: string;
+  before: { state: BotRunState; ran: boolean };
+  commit?: string;
+  /** A start of the manager handed it to its rule, which it does once. */
+  resumed?: true;
+}
 
 /** The outcome of a work that ended after its bot was deleted. */
 export interface GoneWork { botId: string; name: string; work: LastWork }

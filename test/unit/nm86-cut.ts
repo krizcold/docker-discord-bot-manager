@@ -6,6 +6,7 @@ import { expect, vi } from 'vitest';
 import * as atomicFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import { forgetReport } from '../../src/instance/botReport';
+import { resumeChains } from '../../src/instance/chain';
 import { resetMaintenanceState } from '../../src/instance/maintenance';
 import * as sourceManager from '../../src/source/sourceManager';
 import { fake } from './nm72-fake';
@@ -47,6 +48,7 @@ export function cutBench(h: { dir: string }) {
     await containerManager.syncContainerStates();
     sourceManager.removeLeftGitLocks();
     containerManager.resumeLanes();
+    resumeChains();
     containerManager.settleCutWork();
   }
 

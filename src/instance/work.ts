@@ -10,6 +10,7 @@ import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
 import { redactSecrets } from '../config/secretText';
 import { writeFileAtomic } from '../config/storeFile';
 import type { LastWork, WorkOutcome } from '../types';
+import type { ChainRule } from './chain';
 
 // ─── The texts ───
 
@@ -47,10 +48,15 @@ function asSentence(warning: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
 
-export function endOfWork(kind: string, name: string, result: WorkResult): WorkEnd {
+/** `chainText`: the sentence of a chain's outcome, from the rule of its kind. */
+export function endOfWork(kind: string, name: string, result: WorkResult, chainText?: ChainRule['text']): WorkEnd {
   const outcome: WorkOutcome = result.unsure ? 'unsure' : result.success ? 'good' : 'bad';
-  if (outcome === 'unsure' && UNSURE[kind]) return { outcome, text: UNSURE[kind](name) };
   const warned = (text: string) => (result.warning ? `${text} ${asSentence(result.warning)}` : text);
+  if (chainText) {
+    const text = chainText(outcome, name, outcome === 'bad' || result.error ? reasonOf(kind, result.error) : undefined);
+    return { outcome, text: outcome === 'bad' ? text : warned(text) };
+  }
+  if (outcome === 'unsure' && UNSURE[kind]) return { outcome, text: UNSURE[kind](name) };
   if (kind === 'update' && result.text) return { outcome, text: outcome === 'bad' ? result.text : warned(result.text) };
   const change = kind === 'start' && result.applied;
   if (outcome !== 'bad') return { outcome, text: warned(change ? `The waiting change was applied to ${name}.` : GOOD[kind](name)) };
@@ -109,18 +115,18 @@ export function cutText(text: string): string {
 
 const MAX_LINES = 2000;
 export interface WorkLine { message: string; type: string; timestamp: number }
-export type WorkLogRead = { work: LastWork; lines: WorkLine[] } | { missing: true } | { fault: string };
+export type WorkLogRead = { work: LastWork; before?: string; lines: WorkLine[] } | { missing: true } | { fault: string };
 
 const workLogRoot = path.join(process.env.DATA_DIR || '/data/data', 'work-logs');
 const folderOf = (botId: string): string => path.join(workLogRoot, botId);
 const fileOf = (botId: string, workId: string): string => path.join(folderOf(botId), `${workId}.json`);
 
-/** `text`: how the work ended, cleaned and not cut. Throws when the file cannot be written. */
-export function writeWorkLog(botId: string, work: LastWork, text: string, entries: BuildLogEntry[], hidden: HiddenValues): void {
+/** `text`: how the work ended, cleaned and not cut. `before`: the cut work whose mark stood when this one began. Throws when the file cannot be written. */
+export function writeWorkLog(botId: string, work: LastWork, text: string, entries: BuildLogEntry[], hidden: HiddenValues, before?: string): void {
   const lines: WorkLine[] = entries.flatMap(e => hidden.clean(e.message).split(/\r?\n/).map(message => ({ message: cutText(message), type: e.type, timestamp: e.timestamp })));
   if (work.outcome !== 'good') lines.push({ message: text, type: work.outcome === 'bad' ? 'error' : 'warning', timestamp: Date.parse(work.endedAt) });
   ensurePrivateDir(folderOf(botId));
-  writeFileAtomic(fileOf(botId, work.id), JSON.stringify({ work, lines: lines.slice(-MAX_LINES) }), PRIVATE_FILE_MODE);
+  writeFileAtomic(fileOf(botId, work.id), JSON.stringify({ work, before, lines: lines.slice(-MAX_LINES) }), PRIVATE_FILE_MODE);
 }
 
 const OUTCOMES: WorkOutcome[] = ['good', 'bad', 'unsure'];
@@ -139,7 +145,7 @@ export function readWorkLog(botId: string, workId: string): WorkLogRead {
   }
   try {
     const parsed = JSON.parse(text);
-    if (parsed?.work?.id === workId && isWork(parsed.work) && Array.isArray(parsed.lines)) return { work: parsed.work, lines: parsed.lines };
+    if (parsed?.work?.id === workId && isWork(parsed.work) && Array.isArray(parsed.lines)) return { work: parsed.work, before: parsed.before, lines: parsed.lines };
   } catch { /* answered as damaged below */ }
   return { fault: 'its file is damaged' };
 }

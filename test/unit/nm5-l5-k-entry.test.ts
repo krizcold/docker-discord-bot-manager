@@ -22,6 +22,7 @@ vi.mock('../../src/instance/fleetSwitch', () => ({ startFleetSwitchTick: mark('s
 vi.mock('../../src/instance/fleetMove', () => ({}));
 vi.mock('../../src/instance/migrate', () => ({ resumeMigrations: () => {} }));
 vi.mock('../../src/instance/maintenance', () => ({ startMaintenanceReconciler: () => {}, stopMaintenanceReconciler: () => {} }));
+vi.mock('../../src/instance/chain', () => ({ resumeChains: () => {} }));
 vi.mock('../../src/docker/stateReconciler', () => ({ startStateReconciler: mark('state-reconciler-start'), stopStateReconciler: () => {} }));
 vi.mock('../../src/casaos/detector', () => ({ getDeploymentMode: async () => 'casaos' }));
 vi.mock('../../src/config/fileModes', () => ({ warnOnOpenDataRoot: async () => {} }));

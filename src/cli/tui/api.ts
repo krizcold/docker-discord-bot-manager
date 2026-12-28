@@ -2,7 +2,7 @@ import { Client, CliResponse } from '../client';
 import { KeptVolume, readKeptVolume } from '../keptvolume';
 import type { ModuleRepoEntry } from '../../config/moduleRepos';
 import type { DevSiteView } from '../../instance/devSite';
-import type { FailedWork, LastWork } from '../../types';
+import type { ChainRecord, FailedWork, LastWork } from '../../types';
 import { waitForEvent, WaitTimeoutError } from '../waiter';
 
 export interface Bot {
@@ -85,6 +85,8 @@ export interface Bot {
   failedWork?: FailedWork | null;
   /** A Back up now that runs; it does not show in activeOp. */
   backupRunning?: { id: string; startedAt: string } | null;
+  /** An open work of several steps; null when there is none. */
+  chain?: ChainRecord | null;
   /** The commit whose Update did not end updated: the auto-update skips it. */
   skipCommit?: string;
   /** The last message that an Update's end owed the owner. */

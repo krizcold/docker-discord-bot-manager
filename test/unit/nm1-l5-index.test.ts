@@ -26,6 +26,7 @@ vi.mock('../../src/instance/firstRepos', () => ({ startFirstRepos: () => {}, sto
 vi.mock('../../src/instance/fleetSwitch', () => ({ startFleetSwitchTick: () => {}, stopFleetSwitchTick: () => {} }));
 vi.mock('../../src/instance/fleetMove', () => ({}));
 vi.mock('../../src/instance/migrate', () => ({ resumeMigrations: () => {} }));
+vi.mock('../../src/instance/chain', () => ({ resumeChains: () => { h.boot.push('chains'); } }));
 vi.mock('../../src/instance/maintenance', () => ({
   startMaintenanceReconciler: () => { h.started++; h.boot.push('reconciler'); },
   stopMaintenanceReconciler: () => { h.stopped++; },
@@ -45,7 +46,7 @@ describe('the manager entry point', () => {
       await import('../../src/index');
       await vi.waitFor(() => expect(h.started).toBe(1), TEST_WAIT_MS);
       // NM86: a cut lane is run again before the reconciler or a request can reach its bot, on clones no lock blocks.
-      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'settle', 'reconciler']);
+      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'chains', 'settle', 'reconciler']);
       expect(h.stopped).toBe(0);
       handlers.SIGTERM();
       expect(h.stopped).toBe(1);
@@ -105,7 +106,7 @@ describe('the manager entry point', () => {
       await import('../../src/index');
       await vi.waitFor(() => expect(h.boot).toContain('reconciler'), TEST_WAIT_MS);
       expect(warn.mock.calls).toEqual([['[Init] Git lock removal did not complete: sources.json holds an empty entry']]);
-      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'settle', 'reconciler']);
+      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'chains', 'settle', 'reconciler']);
     } finally {
       h.locksError = '';
       on.mockRestore();

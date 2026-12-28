@@ -14,6 +14,7 @@ import { getDataPath } from '../git/repoManager';
 import { findAppCapabilities } from '../config/appCapabilities';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import { flushPath } from '../config/storeFile';
+import { chainRefusal } from './chain';
 import * as maintenance from './maintenance';
 import * as fleetBackup from './fleetBackup';
 import * as fleetReplica from './fleetReplica';
@@ -639,11 +640,13 @@ function urlRefusal(db: NonNullable<InstanceConfig['fleetDb']>, url: string): st
 
 const withoutEnding = (text: string) => (text.endsWith(NOTHING) ? text.slice(0, -NOTHING.length) : text);
 
-/** A9: a delete lane, a cut lane, a migration, a seed or a migration's hold on this bot; null when none. */
+/** A9: a delete lane, a cut lane, an open chain, a migration, a seed or a migration's hold on this bot; null when none. */
 function laneRefusal(botId: string, inst: InstanceConfig, opName: string): string | null {
   const deleting = containerManager.deleteLaneRefusal(botId, opName);
   if (deleting) return deleting.error;
   if (inst.lane) return KEPT_TEXT.aLane(inst.lane.op);
+  const chain = chainRefusal(inst);
+  if (chain) return chain;
   if (inst.migrate) return containerManager.MIGRATE_GATE.db(containerManager.migrateTo(inst.migrate));
   if (inst.fleetDbReplicaSeed) return KEPT_TEXT.aSeed;
   return containerManager.migrationHoldRefusal(botId)?.error ?? null;

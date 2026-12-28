@@ -20,13 +20,13 @@ export function databaseDown(botId: string): DatabaseDown | null {
   return down.get(botId) ?? null;
 }
 
-/** Whether the bot's records say it should run on its managed database now, with no lane, move or order that holds it; null when the list of bots, which names what other bots hold, cannot be read. */
+/** Whether the bot's records say it should run on its managed database now, with no lane, chain, move or order that holds it; null when the list of bots, which names what other bots hold, cannot be read. */
 function shouldRun(inst: InstanceConfig, scoped: boolean): boolean | null {
   const db = inst.fleetDb;
   const state = maintenance.maintenanceOf(inst);
   if (!db || !scoped || state.state !== 'running' || !state.settled) return false;
   if (db.retiringAt || db.handover || db.receive || db.replacedBy || db.mainConflict || db.pushBroken) return false;
-  if (inst.lane || inst.laneStoppedAt !== undefined || inst.migrate || inst.keptOp || inst.fleetRestoreError || containerManager.isShuttingDown()) return false;
+  if (inst.lane || inst.chain || inst.laneStoppedAt !== undefined || inst.migrate || inst.keptOp || inst.fleetRestoreError || containerManager.isShuttingDown()) return false;
   const bots = containerManager.listedBots();
   if (!bots) return null;
   return !containerManager.databaseHoldRefusal(inst.id, 'a start of its database') && containerManager.migrationHolds(inst.id, bots)?.length === 0

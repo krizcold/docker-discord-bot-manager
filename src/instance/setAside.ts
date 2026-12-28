@@ -9,6 +9,7 @@ import * as dockerClient from '../docker/dockerClient';
 import { execFileGuarded } from '../docker/processStart';
 import { BotRunState, FleetDbRecord, FleetRestoreNotice, InstanceConfig } from '../types';
 import { isBackendUrlList } from '../config/joinCode';
+import { chainRefusal } from './chain';
 import { containerServiceKey, keptRecord } from './dbImagePin';
 import * as dbLogin from './dbLogin';
 import * as fleetBackup from './fleetBackup';
@@ -200,6 +201,8 @@ async function asideRefusal(inst: InstanceConfig): Promise<string | null> {
   const db = inst.fleetDb!;
   if (inst.keptOp) return containerManager.keptOpOpenText(inst.keptOp);
   if (inst.lane) return `Its ${inst.lane.op} did not finish; finish it first${NOTHING}`;
+  const chain = chainRefusal(inst);
+  if (chain) return chain;
   if (db.retiringAt) return `${containerManager.unfinishedRetireRefusal(db.retiringAt)}${NOTHING}`;
   const other = recordRefusal(inst);
   if (other) return other;

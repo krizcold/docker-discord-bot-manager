@@ -1312,7 +1312,7 @@ async function reconcileBot(listed: InstanceConfig): Promise<void> {
   const inst = containerManager.getBot(listed.id);
   if (!inst) return;
   if (containerManager.isBotBusy(inst.id) || containerManager.databaseHoldRefusal(inst.id, 'the maintenance check')) return;
-  if (inst.migrate || containerManager.keptOpOpen(inst)) return;
+  if (inst.migrate || inst.chain || containerManager.keptOpOpen(inst)) return;
   if (inst.laneStoppedAt !== undefined && maintenanceOf(inst).settled && await containerManager.appContainerRunning(inst.id) === true) {
     await containerManager.withExternalBotOp(inst.id, OP, async () => {
       const now = containerManager.getBot(inst.id);

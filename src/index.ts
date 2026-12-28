@@ -22,6 +22,7 @@ import { startFleetSwitchTick, stopFleetSwitchTick } from './instance/fleetSwitc
 import './instance/fleetMove';
 import { startMaintenanceReconciler, stopMaintenanceReconciler } from './instance/maintenance';
 import { resumeMigrations } from './instance/migrate';
+import { resumeChains } from './instance/chain';
 import { startStateReconciler, stopStateReconciler } from './docker/stateReconciler';
 import { getDeploymentMode } from './casaos/detector';
 import { warnOnOpenDataRoot } from './config/fileModes';
@@ -112,6 +113,7 @@ async function main(): Promise<void> {
 
   // In the turn that opened the hook port, so each cut bot is busy before a request or the reconciler can reach it.
   resumeLanes();
+  resumeChains();
   settleCutWork();
 
   // Resumes the state orders a restart cut, then keeps the database logins in line with each bot's state.

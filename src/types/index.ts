@@ -692,6 +692,10 @@ export interface UpdateOutcome {
   text: string;
 }
 
+/** A step of a running operation. One that an earlier run of the manager passed has no times. */
+export type WorkStepState = 'waiting' | 'working' | 'done' | 'failed' | 'not-reached' | 'not-needed';
+export interface WorkStep { id: string; label: string; state: WorkStepState; startedAt?: number; endedAt?: number }
+
 /** `sent`: the bot's notify-owner hook took it. */
 export interface OwnerMessage { key: string; text: string; sent: boolean }
 

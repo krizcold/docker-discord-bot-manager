@@ -11,6 +11,7 @@
 
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
+import type { WorkStep, WorkStepState } from '../types';
 
 export const LOG_BOOT_ID = randomUUID();
 
@@ -23,10 +24,20 @@ export interface BuildLogEntry {
 
 export type OpState = 'idle' | 'running' | 'done' | 'failed';
 
+const STEP_LABELS: Record<string, string> = {
+  fetch: 'Getting the code',
+  build: 'Building',
+  stop: 'Stopping',
+  start: 'Starting',
+  online: 'Waiting until it is online',
+  back: 'Going back to the version before',
+};
+
 export class LogCollector extends EventEmitter {
   private logs: BuildLogEntry[] = [];
   private maxLogs = 2000;
   private progressIndex = new Map<string, BuildLogEntry>();
+  private workSteps: WorkStep[] = [];
   public botId: string;
 
   public opState: OpState = 'idle';
@@ -47,6 +58,7 @@ export class LogCollector extends EventEmitter {
 
   beginOp(op: string, opId?: string): void {
     this.logs = [];
+    this.workSteps = [];
     this.progressIndex.clear();
     this.opState = 'running';
     this.opName = op;
@@ -61,12 +73,76 @@ export class LogCollector extends EventEmitter {
   }
 
   endOp(outcome: 'done' | 'failed', error?: string, endStatus?: string, warning?: string): void {
+    const closed = this.endWorking(outcome);
+    const waiting = this.workSteps.filter(s => s.state === 'waiting');
+    for (const s of waiting) s.state = outcome === 'done' ? 'not-needed' : 'not-reached';
+    if (closed || waiting.length > 0) this.emitSteps();
     this.opState = outcome;
     this.opEndStatus = endStatus || null;
     this.opEndedAt = Date.now();
     this.opError = error || null;
     this.opWarning = warning || null;
     this.emit('op');
+  }
+
+  /** Lists the steps that are not listed yet: ahead, or in the state in which an earlier run of the manager passed them. */
+  steps(ids: string[], state: WorkStepState = 'waiting', labels: Record<string, string> = {}): void {
+    if (!this.stepsOpen()) return;
+    const added = ids.filter(id => !this.workSteps.some(s => s.id === id));
+    if (added.length === 0) return;
+    for (const id of added) this.workSteps.push({ id, label: labels[id] ?? STEP_LABELS[id] ?? id, state });
+    this.emitSteps();
+  }
+
+  /** Begins a step and ends the one that works. A step that already began is left alone. */
+  step(id: string, label?: string): void {
+    if (!this.stepsOpen()) return;
+    let next = this.workSteps.find(s => s.id === id);
+    if (next && next.state !== 'waiting') return;
+    if (!next) {
+      const working = this.workSteps.findIndex(s => s.state === 'working');
+      const waiting = this.workSteps.findIndex(s => s.state === 'waiting');
+      next = { id, label: STEP_LABELS[id] ?? id, state: 'waiting' };
+      this.workSteps.splice(working >= 0 ? working + 1 : waiting >= 0 ? waiting : this.workSteps.length, 0, next);
+    }
+    this.endWorking('done');
+    for (const s of this.workSteps.slice(0, this.workSteps.indexOf(next))) if (s.state === 'waiting') s.state = 'not-needed';
+    if (label) next.label = label;
+    next.state = 'working';
+    next.startedAt = Date.now();
+    this.emitSteps();
+  }
+
+  /** Ends the step that works, or only the one named: a build can run inside another step. After the end of an operation none works. */
+  closeStep(state: 'done' | 'failed' | 'not-needed', id?: string): void {
+    if (id && !this.workSteps.some(s => s.id === id && s.state === 'working')) return;
+    if (this.endWorking(state)) this.emitSteps();
+  }
+
+  getSteps(): WorkStep[] {
+    return this.workSteps.map(s => ({ ...s }));
+  }
+
+  /** The build and the start inside "Going back" are parts of it, so nothing is listed or begun while it works. */
+  private stepsOpen(): boolean {
+    return this.opState === 'running' && !this.workSteps.some(s => s.id === 'back' && s.state === 'working');
+  }
+
+  private endWorking(state: 'done' | 'failed' | 'not-needed'): boolean {
+    const working = this.workSteps.find(s => s.state === 'working');
+    if (!working) return false;
+    working.state = state;
+    working.endedAt = Date.now();
+    return true;
+  }
+
+  /** A stream that cannot take the list must not change how the operation ends. */
+  private emitSteps(): void {
+    try {
+      this.emit('steps');
+    } catch (err) {
+      console.error(`[Error] ${this.botId}: the steps of its ${this.opName} could not be sent: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   addLog(message: string, type: BuildLogEntry['type'] = 'info', key?: string): void {

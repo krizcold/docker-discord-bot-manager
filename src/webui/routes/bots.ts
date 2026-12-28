@@ -868,7 +868,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
    * GET /api/bots/:id/build-logs - Stream operation logs via SSE (protocol v2).
    * Replays the collector's session history, then: while an op runs, live-tails
    * with a 15s liveness status heartbeat and closes after the terminal frame;
-   * otherwise sends the terminal/idle frame and closes immediately. Streams
+   * otherwise sends the terminal/idle frame and closes immediately. The steps
+   * of the operation follow the history as one frame, the whole list each time,
+   * then one per change, the last before the terminal frame. Streams
    * never idle open - the frontend relies on this to avoid reset frames.
    */
   router.get('/:id/build-logs', (req: Request, res: Response) => {
@@ -908,6 +910,11 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
     for (const log of collector.getLogs()) writeFrame(log);
 
+    const writeSteps = () => writeFrame({
+      type: 'steps', op: collector.opName, ...(collector.opId ? { opId: collector.opId } : {}), steps: collector.getSteps(), timestamp: Date.now()
+    });
+    if (collector.getSteps().length > 0) writeSteps();
+
     const writeTerminalFrame = () => {
       const endedAt = collector.opEndedAt || Date.now();
       const ending = {
@@ -941,6 +948,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     const cleanup = () => {
       clearInterval(heartbeat);
       collector.removeListener('log', onLog);
+      collector.removeListener('steps', writeSteps);
       collector.removeListener('op', onOp);
     };
     const onOp = () => {
@@ -951,6 +959,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     };
 
     collector.on('log', onLog);
+    collector.on('steps', writeSteps);
     collector.on('op', onOp);
 
     req.on('close', () => {

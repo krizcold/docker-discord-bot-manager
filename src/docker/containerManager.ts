@@ -21,6 +21,7 @@ import {
   DetectionResult, FleetDbHandover, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry, UpdateOutcome,
+  WorkStepState,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
@@ -3480,6 +3481,13 @@ async function withLoggedBotOp(
   }
 }
 
+const IMAGE_FETCH = 'Getting the image';
+
+/** Lists steps of the operation that runs on this bot, the fetch of a bot from an image under its own name. */
+function listSteps(botId: string, ids: string[], state?: WorkStepState): void {
+  logCollectors.get(botId).steps(ids, state, getBot(botId)?.sourceType === 'docker-image' ? { fetch: IMAGE_FETCH } : undefined);
+}
+
 // ─── Delete ───
 
 /** A path is absent only when stat says ENOENT or ENOTDIR; any other stat
@@ -5427,6 +5435,7 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
     }
   }
 
+  listSteps(botId, ['start']);
   const sourceType = instance.sourceType || 'git';
   const result = sourceType === 'docker-image' ? await startDockerImageBot(instance, statusBefore) : await startGitBot(instance, statusBefore);
   // Any successful start deploys the current compose and image, whichever way
@@ -5780,6 +5789,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       if (!buildResult.success) {
         throw new Error(`Build failed: ${buildResult.error || 'unknown error'}`);
       }
+      log.closeStep('done', 'build');
     }
 
     if (deploymentMode === 'casaos') {
@@ -5799,6 +5809,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       // the build, so this only rewrites the bind-mounted host files.
       await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied);
 
+      log.step('start');
       emit(`[Start] Starting containers (${appName})...`, 'info');
       startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
@@ -5845,6 +5856,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus): P
       // PUID:GID before the container starts; mirrors casaos fixPostDeployOwnership.
       fixDockerBotOwnership(botDir, (msg) => emit(msg, 'info'));
 
+      log.step('start');
       emit(`[Start] Starting containers (${appName})...`, 'info');
       startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
@@ -6028,6 +6040,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       if (!buildResult.success) {
         return { success: false, error: `Build failed: ${buildResult.error || 'unknown error'}` };
       }
+      log.closeStep('done', 'build');
     }
 
     if (deploymentMode === 'casaos') {
@@ -6043,6 +6056,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
         notApplied.push(`the .env file (${err instanceof Error ? err.message : String(err)})`);
       }
 
+      log.step('start');
       emit(`[Start] Starting containers (${appName})...`, 'info');
       startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
@@ -6071,6 +6085,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       // Re-assert ownership of manager-delivered files (written root) to the bot's
       // PUID:GID before the container starts; mirrors casaos fixPostDeployOwnership.
       fixDockerBotOwnership(botDir, (msg) => emit(msg, 'info'));
+      log.step('start');
       emit(`[Start] Starting containers (${appName})...`, 'info');
       startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
       await upProjectKeepingDatabase(botId, composePath, appName, false, emit, syncedPorts);
@@ -6300,6 +6315,7 @@ export interface ResumeOption { resume?: boolean }
 export async function restartBot(botId: string, opts: ResumeOption & OpIdOption = {}): Promise<LaneResult> {
   return withLoggedBotOp(botId, 'restart', async () => {
     const preflight = startPreflightRefusal(botId);
+    if (!preflight) listSteps(botId, ['stop', 'start']);
     if (opts.resume) {
       noteResumed(botId, 'restart');
       if (preflight) return endingLane(botId, async () => preflight);
@@ -6317,8 +6333,10 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
       log.addLog(msg, type, key);
     };
     return endingLane(botId, async cleared => {
+      log.step('stop');
       const stopResult = await stopBotImpl(botId, emit, { keepCompanion: true });
       if (!stopResult.success && stopResult.error !== NOT_RUNNING) return stopResult;
+      log.closeStep(stopResult.success ? 'done' : 'not-needed', 'stop');
       return startBotImpl(botId, { cleared });
     });
   }, opts.opId);
@@ -6370,8 +6388,16 @@ async function resumeUpdate(botId: string, instance: InstanceConfig): Promise<La
   if (instance.lane?.op !== 'update') return { success: false, error: 'No cut update stands on this instance' };
   const lane: InstanceLane = { ...instance.lane, wasRunning: instance.lane.wasRunning && instance.maintenance?.state !== 'off' };
   noteResumed(botId, 'update');
-  if (lane.step === 'start') return startAndCheck(botId, instance.sanitizedName, lane);
-  if (isGoingBack(lane)) return goBack(botId, instance.sanitizedName, lane);
+  if (lane.step === 'start') {
+    listSteps(botId, ['fetch', 'build'], 'done');
+    listSteps(botId, ['start', ...(lane.expect ? ['online'] : [])]);
+    return startAndCheck(botId, instance.sanitizedName, lane);
+  }
+  if (isGoingBack(lane)) {
+    listSteps(botId, ['fetch', 'build', 'start'], 'done');
+    listSteps(botId, ['online'], 'failed');
+    return goBack(botId, instance.sanitizedName, lane);
+  }
   setUpdatePhase(botId, lane, 'building');
   return runUpdate(botId, instance, lane, { cut: true });
 }
@@ -6421,6 +6447,8 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   const emit = updateEmit(botId);
   const { wasRunning } = lane;
   const appName = instance.sanitizedName;
+  const log = logCollectors.get(botId);
+  listSteps(botId, ['fetch', 'build', ...(wasRunning ? ['start'] : [])]);
   emit(`[Update] Updating ${instance.displayName}...`, 'system');
   if (owed) emit('[Update] An earlier operation left this bot without the start it was owed; it is started again after this build', 'warning');
 
@@ -6429,6 +6457,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   const to = build.commit;
 
   if (!build.success) {
+    log.closeStep('failed');
     let place = cut ? await versionInPlace(botId, appName) : undefined;
     const compared: Compared = !place ? 'unswapped' : 'commit' in place ? { commit: place.commit } : 'unread';
     let answer = await appAfterUpdate(botId, appName, compared);
@@ -6436,6 +6465,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
     if (wasRunning && answer.app === 'down') {
       emit(`[Update] The build failed and the bot does not run; starting the version in place`, 'warning');
       const started = await updateStart(botId);
+      if (started.success) log.closeStep('done');
       place ??= await versionInPlace(botId, appName);
       again = { place, ...(started.success ? {} : { error: started.error }) };
       answer = await appAfterUpdate(botId, appName, compared);
@@ -6451,6 +6481,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
         : UPDATE_TEXT.notStarted(error) + changed;
     return finishUpdate(botId, { ...lane, to }, 'failed', text, answer, emit);
   }
+  log.closeStep('done', 'build');
 
   if (!wasRunning) {
     const answer = await appAfterUpdate(botId, appName, 'unswapped');
@@ -6462,6 +6493,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   const expect = !!lane.from && report?.state === 'online';
   const container = await runningAppContainerId(botId, appName);
   const starting: InstanceLane = { ...lane, step: 'start', ...(to ? { to } : {}), expect, ...(container ? { container } : {}) };
+  if (expect) listSteps(botId, ['online']);
   try {
     writeLane(botId, starting);
   } catch (err) {
@@ -6512,7 +6544,9 @@ async function checkStarted(botId: string, version: string, emit: EmitFn, clockM
 /** The Update from its step start on: the start, the check of the new version, going back when it is not online, and the recorded end. */
 async function startAndCheck(botId: string, appName: string, lane: InstanceLane, buildWarning?: string): Promise<LaneResult> {
   const emit = updateEmit(botId);
+  const log = logCollectors.get(botId);
   setUpdatePhase(botId, lane, 'starting');
+  log.step('start');
   const { started, failed } = await startBuilt(botId, appName, { container: lane.container }, emit);
   if (failed) return finishUpdate(botId, lane, failed.app === 'before' ? 'failed' : 'not-online', UPDATE_TEXT.startFailed(lane.to, started.error || 'no reason given', failed), failed, emit);
   let why: string | null = null;
@@ -6521,6 +6555,7 @@ async function startAndCheck(botId: string, appName: string, lane: InstanceLane,
   let clockMoved = false;
   if (lane.expect) {
     setUpdatePhase(botId, lane, 'checking');
+    log.step('online');
     const checked = await checkStarted(botId, 'The new version', emit);
     clockMoved = checked.clockMoved;
     const { report } = checked;
@@ -6530,6 +6565,7 @@ async function startAndCheck(botId: string, appName: string, lane: InstanceLane,
     else why = report.detail || silentReason(report.state);
   }
   if (why !== null && lane.from && lane.to && lane.from !== lane.to) {
+    log.closeStep('failed');
     const back: BackLane = { ...lane, from: lane.from, step: 'back', reason: scrubbedRecordText(botId, why) };
     let unsaved: string | null = null;
     try {
@@ -6554,7 +6590,9 @@ const isGoingBack = (lane: InstanceLane): lane is BackLane => lane.step === 'bac
 /** The Update from its step back on: the commit that ran before is built again, started and checked, and the end is recorded. */
 async function goBack(botId: string, appName: string, lane: BackLane, clockMoved = false): Promise<LaneResult> {
   const emit = updateEmit(botId);
+  const log = logCollectors.get(botId);
   setUpdatePhase(botId, lane, 'going-back');
+  log.step('back');
   emit(`[Update] The new version did not come online; the version from before, ${lane.from.slice(0, 7)}, is built again`, 'warning');
   const instance = getBot(botId);
   const refusal = updatePreflightRefusal(botId) ?? (instance && sourceRefusal(instance));
@@ -6581,6 +6619,7 @@ async function goBack(botId: string, appName: string, lane: BackLane, clockMoved
   if ((online || !report) && (answer.app === 'down' || isRestarting(answer))) return finishUpdate(botId, lane, 'not-online', UPDATE_TEXT.backWentDown(lane, runText(answer, true)), answer, emit);
   const text = [online ? UPDATE_TEXT.wentBack(lane, report.detail) : UPDATE_TEXT.backNotOnline(lane, report)];
   if (!confirmedToRun(answer, online) || (!online && newOneEnded(answer))) text.push(runText(answer, true));
+  if (online) log.closeStep('done');
   return finishUpdate(botId, lane, online ? 'went-back' : 'not-online', text.join(' '), answer, emit, undefined, online);
 }
 
@@ -6785,6 +6824,7 @@ export function buildPreflightRefusal(botId: string, laneOver = false): { succes
 export async function buildBot(botId: string, opts: BuildOptions & ResumeOption & OpIdOption = {}): Promise<BuildResult> {
   return withLoggedBotOp(botId, 'build', async () => {
     const refusal = buildPreflightRefusal(botId);
+    if (!refusal) listSteps(botId, ['fetch', 'build']);
     if (opts.resume) {
       noteResumed(botId, 'build');
       return endingLane(botId, async () => refusal ?? buildBotImpl(botId, opts));
@@ -6975,9 +7015,12 @@ async function buildDockerImageInstance(
     return { success: false, error: 'imageRef is required' };
   }
 
+  const log = logCollectors.get(botId);
+  log.step('fetch', IMAGE_FETCH);
   emit(`[Pull] Pulling image ${instance.imageRef}...`, 'info');
   await dockerClient.pullImage(instance.imageRef, (msg, key) => emit(`[Docker] ${msg}`, 'info', key));
   run.pulled = true;
+  log.step('build');
 
   emit('[Info] Generating compose file...', 'info');
   const botDir = getBotDir(botId);
@@ -7299,11 +7342,13 @@ async function buildGitInstanceHeld(
   const unrecorded: Unsaved[] = [];
   let envFileNotWritten: string | null = null;
   let pinnedCommit: string | null = null;
+  const log = logCollectors.get(botId);
 
   // Resolve source repo path: fetch from origin first so build uses latest commits
   let repoPath: string;
   if (instance.sourceId) {
     repoPath = sourceManager.getSourceRepoPath(instance.sourceId);
+    log.step('fetch');
     if (run.at) {
       emit(`[Fetch] Building commit ${run.at.slice(0, 7)} of the source; nothing is fetched`, 'info');
       try {
@@ -7340,7 +7385,9 @@ async function buildGitInstanceHeld(
         await stampFailureFromDocker(botId, instance.status);
         return { success: false, error };
       }
+      log.closeStep('failed', 'fetch');
     }
+    log.step('build');
     pinnedCommit = await sourceManager.readSourceHead(instance.sourceId);
     run.commit = pinnedCommit;
     if (!fs.existsSync(repoPath)) {

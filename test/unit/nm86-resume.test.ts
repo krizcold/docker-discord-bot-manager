@@ -70,12 +70,14 @@ import * as composeFile from '../../src/templates/compose';
 import * as pcs from '../../src/templates/pcsProcessing';
 import * as sourceManager from '../../src/source/sourceManager';
 import { forgetReport, recordReport } from '../../src/instance/botReport';
-import { MAINTENANCE_TIMING, reconcileMaintenance, resetMaintenanceState } from '../../src/instance/maintenance';
+import { MAINTENANCE_TIMING, reconcileMaintenance } from '../../src/instance/maintenance';
 import { updateStatus } from '../../src/instance/updateOutcome';
 import { composeCalls, fake } from './nm72-fake';
 import { buildBench } from './nm86-bot';
+import { cutBench } from './nm86-cut';
 
 const { stored, services, repoFile, reset, writeBot, runningBot, touched } = buildBench(h);
+const { takeCut, putBack, forgetCut, removeCut, boot, idle, beforeRecord } = cutBench(h);
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -94,41 +96,6 @@ const patchRecord = (patch: Record<string, unknown>, bot = 'b1') => {
 
 // ─── The cut and the start after it ───
 
-const CUT_DIR = `${h.dir}-cut`;
-const ON_DISK = ['instances.json', 'active-ops.json', 'bots', 'DATA'];
-let cut: { containers: typeof fake.containers; images: typeof fake.images } | null = null;
-
-function takeCut(): void {
-  if (cut) return;
-  fs.rmSync(CUT_DIR, { recursive: true, force: true });
-  fs.mkdirSync(CUT_DIR);
-  for (const name of ON_DISK) if (fs.existsSync(path.join(h.dir, name))) fs.cpSync(path.join(h.dir, name), path.join(CUT_DIR, name), { recursive: true });
-  cut = { containers: structuredClone(fake.containers), images: structuredClone(fake.images) };
-}
-
-/** Puts the disk and docker back to the cut. */
-function putBack(): void {
-  expect(cut, 'the operation never reached the cut').not.toBeNull();
-  for (const name of ON_DISK) {
-    fs.rmSync(path.join(h.dir, name), { recursive: true, force: true });
-    if (fs.existsSync(path.join(CUT_DIR, name))) fs.cpSync(path.join(CUT_DIR, name), path.join(h.dir, name), { recursive: true });
-  }
-  Object.assign(fake, { containers: cut!.containers, images: cut!.images, onBuild: null, onUp: null });
-  h.onFetch = null;
-  cut = null;
-}
-
-/** The manager's start: what index.ts runs, in its order. */
-async function boot(): Promise<void> {
-  for (const id of ['b1', 'b2']) forgetReport(id);
-  resetMaintenanceState();
-  containerManager.loadOpRecords();
-  containerManager.resetTransientStatuses();
-  await containerManager.syncContainerStates();
-  containerManager.resumeLanes();
-}
-
-const idle = (bot = 'b1') => vi.waitFor(() => expect(containerManager.isBotBusy(bot)).toBeNull(), { timeout: 15_000, interval: 5 });
 async function waitsForReport(bot: string): Promise<void> {
   await vi.waitFor(() => {
     expect(containerManager.getBotLogCollector(bot).getLogs().some(e => e.message.includes('until the bot reports'))).toBe(true);
@@ -136,15 +103,6 @@ async function waitsForReport(bot: string): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 5));
 }
 
-/** Cuts before the first registry write whose b1 record matches. */
-function beforeRecord(match: (record: any) => boolean): () => void {
-  const write = atomicFile.writeFileAtomic;
-  const spy = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
-    if (String(file).endsWith('instances.json') && match(JSON.parse(String(data)).instances.b1)) takeCut();
-    return write(file, data, ...rest);
-  });
-  return () => spy.mockRestore();
-}
 function beforeCall(mod: any, name: string): () => void {
   const real = mod[name];
   const spy = vi.spyOn(mod, name).mockImplementation((...args: any[]) => { takeCut(); return real(...args); });
@@ -162,7 +120,7 @@ function beforeOwnPut(): () => void {
 }
 
 const CUTS: Record<string, () => (() => void)> = {
-  'before the fetch': () => { h.onFetch = takeCut; return () => {}; },
+  'before the fetch': () => { h.onFetch = takeCut; return () => { h.onFetch = null; }; },
   'while the image is built': () => { fake.onBuild = takeCut; return () => {}; },
   'between the image and the compose': () => (h.mode === 'casaos' ? beforeCall(pcs, 'saveToCasaOSMetadata') : beforeCall(composeFile, 'writeComposeFile')),
   "between the CasaOS compose and the bot's own": beforeOwnPut,
@@ -187,14 +145,14 @@ beforeEach(() => {
   reset();
   fs.rmSync(path.join(h.dir, 'active-ops.json'), { force: true });
   h.onFetch = null;
-  cut = null;
+  forgetCut();
   for (const id of ['b1', 'b2']) forgetReport(id);
   Object.assign(CHECK, { boundMs: 60_000, waitingMs: 60_000 });
 });
 afterEach(() => vi.restoreAllMocks());
 afterAll(() => {
   fs.rmSync(h.dir, { recursive: true, force: true });
-  fs.rmSync(CUT_DIR, { recursive: true, force: true });
+  removeCut();
 });
 
 describe.each(['docker', 'casaos'] as const)('NM86 7. a cut Update is run again (%s mode)', (mode) => {

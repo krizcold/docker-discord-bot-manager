@@ -83,7 +83,7 @@ function generateNodejsDockerfile(detection: DetectionResult): string {
     copyLock = 'COPY package.json pnpm-lock.yaml ./';
   }
 
-  const base = needsNative ? 'node:20-slim' : 'node:20-alpine';
+  const base = needsNative ? 'node:24-slim' : 'node:24-alpine';
   const cmd = detection.entryPoint ? `CMD ["node", "${detection.entryPoint}"]` : 'CMD ["npm", "start"]';
 
   return `FROM ${base}
@@ -107,7 +107,7 @@ function generateNodejsTsDockerfile(
   needsNative: boolean,
   aptPkgs: string[]
 ): string {
-  const base = needsNative ? 'node:20-slim' : 'node:20-alpine';
+  const base = needsNative ? 'node:24-slim' : 'node:24-alpine';
 
   let copyLock = 'COPY package*.json ./';
   let installAll = 'npm ci';
@@ -274,7 +274,7 @@ ${runCmd}
 
 function generateGoDockerfile(detection: DetectionResult): string {
   const entry = detection.entryPoint || '.';
-  return `FROM golang:1.22-alpine AS builder
+  return `FROM golang:1-alpine AS builder
 
 WORKDIR /app
 
@@ -374,7 +374,8 @@ function SELECT_JAR_BLOCK(dir: string): string {
 
 function generateRustDockerfile(detection: DetectionResult): string {
   const name = detection.packageName || 'bot';
-  return `FROM rust:1.77-slim AS builder
+  // Both stages stay on one Debian release: a binary linked on a newer glibc does not start on an older one.
+  return `FROM rust:1-slim-trixie AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \\
     && rm -rf /var/lib/apt/lists/*
@@ -387,7 +388,7 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && r
 COPY . .
 RUN touch src/main.rs && cargo build --release
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \\
     && rm -rf /var/lib/apt/lists/*
@@ -409,7 +410,7 @@ function generateCsharpDockerfile(detection: DetectionResult): string {
   const runCmd = assembly
     ? `CMD ["dotnet", "${assembly}.dll"]`
     : `CMD ["sh", "-c", "dotnet $(ls *.dll | head -n1)"]`;
-  return `FROM mcr.microsoft.com/dotnet/sdk:8.0 AS builder
+  return `FROM mcr.microsoft.com/dotnet/sdk:10.0 AS builder
 
 WORKDIR /app
 
@@ -417,7 +418,9 @@ COPY . .
 RUN dotnet restore
 RUN dotnet publish -c Release -o /out
 
-FROM mcr.microsoft.com/dotnet/runtime:8.0
+FROM mcr.microsoft.com/dotnet/runtime:10.0
+
+ENV DOTNET_ROLL_FORWARD=Major
 
 WORKDIR /app
 

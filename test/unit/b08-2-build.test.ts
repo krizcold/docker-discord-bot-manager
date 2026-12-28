@@ -13,6 +13,7 @@ const h = vi.hoisted(() => {
     repo: nodePath.join(dir, 'repo'),
     head: 'a'.repeat(40) as string | null,
     events: [] as string[],
+    buildArgs: null as null | Record<string, string>,
     duringUp: null as null | (() => void),
     upGate: null as null | Promise<void>,
   };
@@ -48,7 +49,8 @@ vi.mock('../../src/casaos/detector', async (importOriginal) => ({
 vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
   pullImage: async () => {},
-  buildImage: async () => {
+  buildImage: async (_context: string, _tag: string, _log: unknown, args: Record<string, string>) => {
+    h.buildArgs = args;
     h.events.push('build-start');
     h.duringUp?.();
     if (h.upGate) await h.upGate;
@@ -104,6 +106,7 @@ const stored = (): any => JSON.parse(fs.readFileSync(path.join(h.dir, 'instances
 beforeEach(() => {
   h.head = 'a'.repeat(40);
   h.events.length = 0;
+  h.buildArgs = null;
   h.duringUp = null;
   h.upGate = null;
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
@@ -155,6 +158,13 @@ describe('a git build on a source checkout', () => {
     expect(res).toMatchObject({ success: true, commit: 'a'.repeat(40) });
     expect(res.warning).toContain('the built commit: the source moved from aaaaaaa to an unreadable commit during the build; build again');
     expect(stored().lastBuiltCommit).toBe('f'.repeat(40));
+  });
+
+  it('gives Node 24 to a Dockerfile that declares NODE_VERSION without a value', async () => {
+    fs.writeFileSync(path.join(h.repo, 'Dockerfile'), 'ARG NODE_VERSION\nFROM node:${NODE_VERSION}-alpine\n');
+    const res = await containerManager.buildBot('b1');
+    expect(res.success).toBe(true);
+    expect(h.buildArgs).toMatchObject({ NODE_VERSION: '24' });
   });
 
   it('holds a fetch of the same source until the build ends', async () => {

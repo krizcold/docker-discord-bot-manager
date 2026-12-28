@@ -7109,7 +7109,7 @@ const KNOWN_BUILD_ARG_DEFAULTS: Record<string, string> = {
   GID: '1000',
   PUID: '1000',
   PGID: '1000',
-  NODE_VERSION: '20',
+  NODE_VERSION: '24',
 };
 
 // When a repo ships its own Dockerfile, detection.type stays 'dockerfile'; the

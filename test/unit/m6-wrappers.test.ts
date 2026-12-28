@@ -171,7 +171,7 @@ describe('m6 wrappers: the terminal branch read byte for byte', () => {
   const ENDS: Array<[argv: string[], end: string]> = [
     [['--new', '--timeout', '5'], AFTER_VERB],
     [[], RESET], [['--new'], RESET], [['--new', '--json'], RESET], [['--help'], AFTER_VERB], [['-h'], AFTER_VERB], [['--new', '--help'], AFTER_VERB],
-    [['bots'], AFTER_VERB], [['--json', 'bots', 'list'], AFTER_VERB], [['bots', 'list', '--json'], AFTER_VERB],
+    [['new', 'on'], AFTER_VERB], [['new', 'off'], AFTER_VERB], [['bots'], AFTER_VERB], [['--json', 'bots', 'list'], AFTER_VERB], [['bots', 'list', '--json'], AFTER_VERB],
   ];
 
   it.skipIf(!fnImported)('dbm.sh turns the mouse off after every run and leaves the alternate screen after the program only', () => {

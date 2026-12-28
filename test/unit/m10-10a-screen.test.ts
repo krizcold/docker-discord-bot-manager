@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import os from 'os';
 import path from 'path';
-import { PassThrough } from 'stream';
 import * as ink from 'ink';
 import { parseArgs } from '../../src/cli/args';
 import type { Client } from '../../src/cli/client';
@@ -11,14 +10,14 @@ import { PASTE_OFF } from '../../src/cli/tui/codes';
 import { EditResult } from '../../src/cli/tui/editbody';
 import { field } from '../../src/cli/tui/fields';
 import { ANSWER_MS, ASK_SIZE, MOUSE_OFF, MOUSE_ON, QUIET_MS } from '../../src/cli/tui/mouse';
-import { runTui, screenModes } from '../../src/cli/tui/run';
-import { Session } from '../../src/cli/tui/session';
+import { screenModes } from '../../src/cli/tui/run';
 import { CLICK_HOLD_MS, Ui } from '../../src/cli/tui/ui';
 import { TERMINAL_OPTIONS } from '../../src/manager/terminalOptions';
 import { fakeClient, listBody, ok, refused, script } from './m1-fake';
 import { botList, fake } from './m2-fake';
 import { backupsBody, connectionsBody, mainBot, maintenanceBody, memoryBody, orphansBody, replicaBody, replicationOn, switchBody } from './m4-fake';
 import { JOIN_CODE, joinCodeBody } from './m5-fake';
+import { endPrograms, type Size, startProgram, takeTerminal, Terminal, tick } from './one-terminal';
 import { CHILD_TEST_MS, pollUntil } from './wait';
 
 vi.setConfig({ testTimeout: CHILD_TEST_MS });
@@ -27,87 +26,6 @@ const SHOW_CURSOR = '\x1b[?25h';
 const modes = screenModes();
 const LEAVE = SHOW_CURSOR + modes.leave;
 const EDITOR = path.join(__dirname, 'm3-editor.cjs');
-const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
-
-type Size = [columns: number, rows: number];
-interface Cell { ch: string; bold: boolean; inverse: boolean; colour: string }
-const EMPTY: Cell = { ch: ' ', bold: false, inverse: false, colour: '' };
-
-/** A terminal that plays the bytes back into its window of the size `real`, and tells the program that it has the size `given`. */
-class Terminal extends EventEmitter {
-  isTTY = true;
-  destroyed = false;
-  writable = true;
-  writableEnded = false;
-  writableLength = 0;
-  columns: number;
-  rows: number;
-  answers = true;
-  /** Every write, and the changes of raw mode, in order. */
-  log: string[] = [];
-  cells: Cell[][] = [];
-  mouse = false;
-  cursor = true;
-  scrolled = 0;
-  readonly input = new PassThrough();
-  private at = { x: 0, y: 0 };
-  private style = EMPTY;
-
-  constructor(readonly real: Size, given: Size = real) {
-    super();
-    [this.columns, this.rows] = given;
-    this.clear();
-    Object.assign(this.input, {
-      isTTY: true, ref: () => this.input, unref: () => this.input,
-      setRawMode: (on: boolean) => { this.log.push(`raw ${on ? 'on' : 'off'}`); return this.input; },
-    });
-  }
-
-  write = (text: string | Uint8Array, done?: () => void): boolean => {
-    if (text) this.log.push(String(text));
-    for (const m of String(text).matchAll(/\x1b\[([?]?)([\d;]*)([A-Za-z])|[^]/g)) this.play(m[0], m[1] + (m[3] ?? ''), m[2] ?? '');
-    if (done) setImmediate(done);
-    return true;
-  };
-
-  text(): string {
-    return this.lines().join('\n');
-  }
-
-  lines(): string[] {
-    return this.cells.map((row) => row.map((c) => c.ch).join('').trimEnd());
-  }
-
-  private clear(): void {
-    this.cells = Array.from({ length: this.real[1] }, () => Array(this.real[0]).fill(EMPTY));
-  }
-
-  private play(part: string, code: string, numbers: string): void {
-    const { at, real: [columns, rows] } = this;
-    if (part === '\n') {
-      at.x = 0;
-      if (++at.y >= rows) { at.y = rows - 1; this.scrolled++; }
-    } else if (part.length === 1) {
-      if (at.x < columns) this.cells[at.y][at.x++] = { ...this.style, ch: part };
-    } else if (code === 'H') {
-      const [row, column] = numbers.split(';').map((n) => Number(n) || 1);
-      this.at = { x: Math.min(column ?? 1, columns) - 1, y: Math.min(row, rows) - 1 };
-    } else if (code === 'K') this.cells[at.y].fill(EMPTY, at.x);
-    else if (code === 'J') this.clear();
-    else if (code === 'n' && this.answers) this.input.write(`\x1b[${at.y + 1};${at.x + 1}R`);
-    else if (code === 'm') for (const n of (numbers || '0').split(';').map(Number)) this.dress(n);
-    else if (numbers === '1000') this.mouse = code === '?h';
-    else if (numbers === '25') this.cursor = code === '?h';
-    else if (numbers === '1049') this.clear();
-  }
-
-  private dress(n: number): void {
-    if (n === 0) this.style = EMPTY;
-    else if (n === 1 || n === 22) this.style = { ...this.style, bold: n === 1 };
-    else if (n === 7 || n === 27) this.style = { ...this.style, inverse: n === 7 };
-    else if (n >= 30) this.style = { ...this.style, colour: n === 39 || n === 49 ? '' : `${this.style.colour} ${n}`.trim() };
-  }
-}
 
 /** The manager's side of the options: it keeps what is saved, as the real one does. */
 class Manager {
@@ -138,40 +56,25 @@ class Manager {
   }
 }
 
-const own = { stdin: Object.getOwnPropertyDescriptor(process, 'stdin')!, stdout: Object.getOwnPropertyDescriptor(process, 'stdout')! };
-const running: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
-  for (const end of running.splice(0)) await end();
-  Object.defineProperty(process, 'stdin', own.stdin);
-  Object.defineProperty(process, 'stdout', own.stdout);
+  await endPrograms();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
 
 interface ProgramOptions { real?: Size; given?: Size; answers?: boolean; manager?: Manager; newScreen?: boolean; ink?: InkApi; until?: string }
 
-/** The program as dbm.ts starts it: runTui with the real Ink on the stand-in terminal, and bytes written into it. */
+/** The program on a stand-in terminal and the manager above, with bytes written into it. */
 async function program(o: ProgramOptions = {}) {
   const terminal = new Terminal(o.real ?? [120, 50], o.given);
   terminal.answers = o.answers ?? true;
   const manager = o.manager ?? new Manager();
-  Object.defineProperty(process, 'stdin', { value: terminal.input, configurable: true });
-  Object.defineProperty(process, 'stdout', { value: terminal, configurable: true });
-  const started = vi.spyOn(Session.prototype, 'start');
-  const state: { ended?: 'quit' | Error } = {};
-  const done = runTui(manager.client(), { ink: o.ink ?? ink as unknown as InkApi, newScreen: o.newScreen ?? true })
-    .then(() => { state.ended = 'quit'; }, (err: Error) => { state.ended = err; });
-  const session = started.mock.contexts.at(-1) as Session;
-  started.mockRestore();
+  const { state, done, session, until, quit } = await startProgram(manager.client(), { terminal, ink: o.ink, newScreen: o.newScreen ?? true });
   const send = async (...chunks: string[]) => {
     for (const c of chunks) {
       terminal.input.write(c);
       await tick(80);
     }
-  };
-  const until = async (text: string | (() => boolean)) => {
-    const holds = () => (typeof text === 'string' ? terminal.text().includes(text) : text());
-    await pollUntil(holds, 10).catch(() => { throw new Error(`the terminal never showed ${String(text)}:\n${terminal.text()}`); });
   };
   /** Clicks where a text stands in the window, once clicks act. */
   const click = async (text: string, dx = 1) => {
@@ -181,14 +84,6 @@ async function program(o: ProgramOptions = {}) {
     const x = terminal.lines()[y].indexOf(text);
     await send(`\x1b[<0;${x + 1 + dx};${y + 1}M\x1b[<0;${x + 1 + dx};${y + 1}m`);
   };
-  const quit = async () => {
-    for (let i = 0; i < 4 && !state.ended; i++) {
-      terminal.input.write('\x03');
-      await Promise.race([done, tick(QUIET_MS + 100)]);
-    }
-    await done;
-  };
-  running.push(quit);
   const p = { terminal, manager, state, done, session, send, until, click, quit, ui: () => session.one!.ui, count: (text: string) => terminal.log.filter((w) => w === text).length };
   if (o.newScreen ?? true) await until(o.until ?? 'Help (F1)');
   await until(() => !(o.newScreen ?? true) || !!o.until || manager.reads > 0);
@@ -235,7 +130,8 @@ describe('m10-10a without the flag', () => {
     await p.done;
     expect(p.state.ended).toBe('quit');
     expect(p.terminal.log).toEqual([modes.enter, 'raw on', 'raw off', PASTE_OFF, LEAVE]);
-    expect(p.manager.reads).toBe(0);
+    // The one read before the first frame, for the option newScreen.
+    expect(p.manager.reads).toBe(1);
     await tick();
     const view = { body: ['No bots on this manager.', '', 'The manager could not list database dumps of removed instances: Not found'], keys: 'I Install  V Vault  M Manager  N Sources  Q Quit' };
     expect(first).toBe(frameLines(os.hostname() || 'this machine', view, 100, 24).join('\n'));
@@ -250,8 +146,7 @@ describe('m10-10a the flag', () => {
     vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     const terminal = new Terminal([80, 24]);
-    Object.defineProperty(process, 'stdin', { value: terminal.input, configurable: true });
-    Object.defineProperty(process, 'stdout', { value: terminal, configurable: true });
+    takeTerminal(terminal);
     const argv = process.argv;
     try {
       for (const [i, flags] of [['--new'], []].entries()) {
@@ -462,7 +357,7 @@ describe('m10-10a the options', () => {
     await p.until('- Options -');
     const rows = p.terminal.lines().flatMap((l) => (/([A-Z][a-z ]+?) +(< .+ >)/.exec(l)?.slice(1).join(': ') ?? []));
     expect(rows).toEqual([
-      'Colours: < on >', 'Borders: < plain characters >', 'Spacing: < roomy >', 'Pasting in a field: < the mouse stays on >', 'Start on the new screen: < no >',
+      'Colours: < on >', 'Borders: < plain characters >', 'Spacing: < roomy >', 'Pasting in a field: < the mouse stays on >', 'From the next start: < the present screen >',
     ]);
     expect(p.ui().problems).toEqual([]);
   });
@@ -480,7 +375,7 @@ describe('m10-10a the options', () => {
     await p.click('< roomy >');
     await p.until('< compact >');
     await p.click('the mouse stays on');
-    await p.click('Start on the new screen');
+    await p.click('From the next start');
     expect(manager.puts).toEqual([{ colours: 'off' }, { borders: 'ascii' }, { spacing: 'compact' }, { pasting: 'pause' }, { newScreen: 'on' }]);
     expect(p.ui().mousePauses).toBe(true);
     await p.send('\x1b');

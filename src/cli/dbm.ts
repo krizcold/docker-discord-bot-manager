@@ -30,6 +30,7 @@ Settings: settings repos <id> | repo-add <id> <name> <url> [--branch B] [--token
 Vault:    vault list | values | set <key> <value> | update <key> <value> | rm <key>
 Manager:  manager version | manager update [--wait] | deployment | health
           manager db-images | manager db-images-set --on|--off [--hour H] (the daily database image update, H 0-23 of the manager's clock)
+Terminal: new on | new off (which screen the terminal program opens on from its next start: the new one or the present one)
 Raw:      api <METHOD> <path> [--body JSON]
           events [--filter PREFIX] [--timeout S]
           wait --get <path> --until <expr> [--interval MS] [--timeout S]

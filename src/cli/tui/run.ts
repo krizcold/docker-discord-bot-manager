@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import { createElement } from 'react';
+import { readTerminalOptions } from './api';
 import { createApp, FrameState, InkApi } from './app';
 import { PASTE_OFF } from './codes';
 import { importEsm } from './esm';
@@ -130,7 +131,17 @@ class OneProgram {
   }
 }
 
+/** How long the start waits for the manager to say on which screen the program opens. */
+const OPENS_ON_MS = 1_000;
+
+/** The stored option newScreen; without an answer the program opens on the present screen. */
+async function opensNew(client: Client): Promise<boolean> {
+  const r = await readTerminalOptions(client, OPENS_ON_MS);
+  return r.ok === true && r.value.values.newScreen === 'on';
+}
+
 export async function runTui(client: Client, deps: { ink?: InkApi; newScreen?: boolean } = {}): Promise<void> {
+  const newScreen = deps.newScreen || (await opensNew(client));
   const ink = deps.ink ?? (await importEsm<InkApi>('ink'));
   const App = createApp(ink);
   const machine = os.hostname() || 'this machine';
@@ -153,7 +164,7 @@ export async function runTui(client: Client, deps: { ink?: InkApi; newScreen?: b
 
   let state: FrameState = { screen: 'list', index: 0 };
   try {
-    if (deps.newScreen) {
+    if (newScreen) {
       program = new OneProgram();
       session.one = new OneScreen(client, program, () => session.changed());
       state = { screen: 'one', index: 0 };

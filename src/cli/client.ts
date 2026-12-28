@@ -19,7 +19,7 @@ export interface CliResponse {
 
 export class UsageError extends Error {}
 
-/** A connect to the socket that failed, with the line dbm prints for it. */
+/** A connection to the socket that failed or broke, with the line dbm prints for it. */
 export class SocketError extends Error {}
 
 /** The manager's local socket: MANAGER_SOCKET, else the default path. --port and --url are refused. */
@@ -77,6 +77,7 @@ export class Client {
             const status = res.statusCode || 0;
             resolve({ status, ok: status >= 200 && status < 300, body });
           });
+          res.on('close', () => { if (!res.complete) reject(new SocketError("The connection to the manager closed before its whole answer came, so what it did can't be confirmed.")); });
         },
       );
       req.on('error', (err) => reject(this.unanswered(err)));

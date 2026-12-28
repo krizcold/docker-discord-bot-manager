@@ -431,6 +431,8 @@ const HANDLERS: Record<string, Handler> = {
     }
     return simple(c, 'PUT', '/api/manager/db-images', { enabled: c.flags.on === true, ...(hour !== undefined ? { hour } : {}) });
   },
+  'new on': (c) => opensOn(c, 'on'),
+  'new off': (c) => opensOn(c, 'off'),
   deployment: (c) => simple(c, 'GET', '/api/system/deployment'),
   health: (c) => simple(c, 'GET', '/api/health'),
 
@@ -465,6 +467,22 @@ const HANDLERS: Record<string, Handler> = {
     process.exit(EXIT_OK);
   },
 };
+
+const OPENS_ON_TEXT = {
+  on: 'Saved. At its next start the terminal program opens on the new screen. To go back: dbm new off, or press Q on the new screen for one visit.',
+  off: 'Saved. At its next start the terminal program opens on the present screen. To go back: dbm new on, or dbm --new for one visit.',
+};
+
+/** Saves the option newScreen, which the terminal program reads at its start. */
+async function opensOn(ctx: Ctx, newScreen: 'on' | 'off'): Promise<void> {
+  const res = await ctx.client.request('PUT', '/api/manager/terminal-options', { body: { newScreen } });
+  const b = res.body as { success?: boolean; values?: { newScreen?: string } } | null;
+  const saved = res.ok && b?.success === true && b.values?.newScreen === newScreen;
+  if (res.ok && !saved && b?.success !== false) {
+    fail("can't confirm that the option was saved: the manager's answer could not be read (dbm api GET /api/manager/terminal-options shows it)", EXIT_ERR);
+  }
+  emit(res, ctx.flags, (body) => (saved ? process.stdout.write(`${OPENS_ON_TEXT[newScreen]}\n`) : printJson(body)));
+}
 
 function settingsPath(ctx: Ctx): string {
   return `/api/bots/${encodeURIComponent(need(ctx, 0, 'bot'))}/settings`;

@@ -16,7 +16,6 @@ interface Words {
   values: Record<string, [label: string, hint: string] | undefined>;
 }
 
-const LATER = 'It is kept for a later version. In this one, dbm --new opens the new screen.';
 /** An option or a value that has no words here is shown by its name. */
 const WORDS: Record<string, Words | undefined> = {
   colours: { label: 'Colours', values: {
@@ -35,7 +34,10 @@ const WORDS: Record<string, Words | undefined> = {
     mouse: ['the mouse stays on', 'To paste, hold Shift and right-click.'],
     pause: ['the mouse pauses', 'To paste, right-click. Clicks work again when you leave the field with Tab.'],
   } },
-  newScreen: { label: 'Start on the new screen', values: { off: ['no', LATER], on: ['yes', LATER] } },
+  newScreen: { label: 'From the next start', values: {
+    off: ['the present screen', 'The program opens on the present screen the next time it starts.'],
+    on: ['the new screen', 'The program opens on this screen the next time it starts.'],
+  } },
 };
 
 const idOf = (name: string) => `option ${name}`;

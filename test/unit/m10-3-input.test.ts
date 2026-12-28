@@ -124,6 +124,9 @@ describe('m10-3 the keys', () => {
     expect(events([0, '\x1b[1'], [10, '\r'])).toEqual(['enter']);
     expect(events([0, '\x1b['], [10, '\x1b[A'])).toEqual(['up']);
     expect(events([0, '\x1b['], [10, '\u00e9'])).toEqual(['\u00e9']);
+    for (const start of ['\x1b[1', '\x1b[1;5', '\x1b[[', '\x1bO']) {
+      for (const key of ['\u00e9', '\u20ac', '\u{1f600}']) expect(events([0, start], [10, key]), JSON.stringify(start + key)).toEqual([key]);
+    }
   });
 });
 
@@ -203,6 +206,22 @@ describe('m10-3 the pastes', () => {
     expect(events([0, 'made'], [40, '-'], [80, '\r'], [120, 'up\r'])).toEqual(['paste:made-up']);
     expect(events([0, 'ab'], [150, 'c'])).toEqual(['paste:ab', 'c']);
     expect(events([0, 'ab'], [40, '\x1b[15~\x03c'])).toEqual(['paste:abc']);
+  });
+
+  it('names the one key of a read that it takes into a paste, and no other', () => {
+    const r = new InputReader();
+    const swallowed = (data: string, now: number) => {
+      r.read(data, now);
+      return r.swallowed;
+    };
+    expect(swallowed('y', 0)).toBeNull();
+    expect(swallowed('made-up', 100)).toBeNull();
+    expect(swallowed('y', 200)).toBe('y');
+    expect(swallowed('yy', 300)).toBe('y');
+    expect(swallowed('\x1b[B', 400)).toBe('down');
+    expect(swallowed('y\r', 500)).toBeNull();
+    expect(swallowed('y', 900)).toBeNull();
+    expect(swallowed('', 901)).toBeNull();
   });
 
   it('gives the paste before the next key, also when the caller was late to flush', () => {

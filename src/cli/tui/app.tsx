@@ -32,7 +32,7 @@ import { VaultExit, VaultOptions, VaultScreen } from './vaultscreen';
 
 export type InkApi = typeof Ink;
 
-export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager' | 'sources' | 'sourceupdates' | 'settings';
+export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager' | 'sources' | 'sourceupdates' | 'settings' | 'one';
 
 export interface FrameState {
   screen: Screen;
@@ -67,6 +67,8 @@ export interface AppProps {
   settingsOptions?: SettingsOptions;
   /** Writes a terminal mode sequence (bracketed paste on and off); Ink's stdout by default. */
   writeMode?: (sequence: string) => void;
+  /** Called just before the frame ends by itself, while the terminal is still its own; with the error that ends it, if one does. */
+  onExit?: (err?: Error) => void;
 }
 
 export interface View {
@@ -290,9 +292,13 @@ export function createApp(ink: InkApi) {
 
   return function App({
     machine, session, initial, onHandOff, canHandOff = false, now = Date.now, wizardOptions, envOptions, configOptions, vaultOptions, databaseOptions, stateOptions, onEdit,
-    sourcesOptions, writeMode, onShell, shellOptions, filesOptions, settingsOptions,
+    sourcesOptions, writeMode, onShell, shellOptions, filesOptions, settingsOptions, onExit,
   }: AppProps) {
-    const { exit } = useApp();
+    const { exit: endInk } = useApp();
+    const exit = (err?: Error) => {
+      onExit?.(err);
+      endInk(err);
+    };
     const { stdout } = useStdout();
     const { internal_eventEmitter: inputEvents } = useStdin();
     const raw = useRef<string | undefined>(undefined);
@@ -321,6 +327,7 @@ export function createApp(ink: InkApi) {
     // Registered before useInput's listener, so the raw sequence of each key is known when useInput runs.
     useEffect(() => {
       const onRaw = (data: string) => {
+        if (session.one?.took) return;
         raw.current = data;
         const r = paste.current.read(data);
         rawKey.current = r.key;
@@ -1056,10 +1063,20 @@ export function createApp(ink: InkApi) {
     const onInputRef = useRef(onInput);
     onInputRef.current = onInput;
     useInput(useCallback((input: string, key: Ink.Key) => {
+      if (session.one?.took) return;
       // Nobody can read what a key would do or type there.
       if (screenHidden.current && !(key.ctrl && input.toLowerCase() === 'c')) return;
       onInputRef.current(input, key);
     }, []));
+
+    const one = state.screen === 'one' ? session.one : null;
+    // After useInput, whose effect begins raw mode: only then can the terminal be asked for its size.
+    useEffect(() => one?.attach({
+      back: () => setState({ screen: 'list', index: 0 }),
+      quit: () => exit(),
+      fail: exit,
+    }), [one]);
+    useLayoutEffect(() => one?.handed());
 
     const listKeys = (rows: boolean) =>
       [...(rows ? ['Enter Open'] : []), ...(canInstall ? ['I Install', 'V Vault', 'M Manager', 'N Sources'] : []), ...(canHandOff ? [HANDOFF_KEY] : []), 'Q Quit'].join('  ');
@@ -1272,6 +1289,14 @@ export function createApp(ink: InkApi) {
       shown.onWhole = undefined;
       done();
     });
+    if (one) {
+      screenHidden.current = false;
+      return (
+        <Box flexDirection="column">
+          {one.rows().map((row, i) => <Text key={i} wrap="truncate">{row}</Text>)}
+        </Box>
+      );
+    }
     if (state.screen === 'code') {
       const gone = [...wrap('The code is no longer shown.', innerWidth(size.columns)), '', 'Esc Close'];
       const fits = size.columns >= MIN_COLUMNS && gone.length <= size.rows - 1;

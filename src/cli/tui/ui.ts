@@ -217,11 +217,23 @@ export class Ui {
     this.draw(now);
   }
 
-  handle(event: UiEvent, now: number): void {
+  /** Whether the control in focus is a field that is typed in. */
+  get typing(): boolean {
+    return this.inFocus()?.onPaste !== undefined;
+  }
+
+  /** Tells of a key that was taken into a paste: it does nothing, but when it is the key held down, it is held still. */
+  keepKey(name: string, now: number): void {
+    if (this.repeats(name, now)) this.lastKey = { id: keyId(name), at: now, repeat: true };
+  }
+
+  /** Acts on one event and draws. With `act`, for a key of the whole program, that is done and no control gets the event. */
+  handle(event: UiEvent, now: number, act?: () => void): void {
     this.followKey(event, now);
     if (event.type === 'click' && now < this.clicksFrom) return;
     if (event.type !== 'wheel' && this.message?.until !== undefined && now >= this.message.until) this.message = null;
-    if (event.type === 'key') this.pressKey(event.name);
+    if (act) act();
+    else if (event.type === 'key') this.pressKey(event.name);
     else if (event.type === 'paste') this.paste(event.text);
     else if (event.type === 'wheel') this.wheel(event.x, event.y, event.dir);
     else this.click(event.x, event.y);
@@ -293,10 +305,13 @@ export class Ui {
 
   private followKey(event: UiEvent, now: number): void {
     if (event.type !== 'key') { this.repeated = false; return; }
+    this.repeated = this.repeats(event.name, now);
+    this.lastKey = { id: keyId(event.name), at: now, repeat: this.repeated };
+  }
+
+  private repeats(name: string, now: number): boolean {
     const last = this.lastKey;
-    const id = keyId(event.name);
-    this.repeated = last !== null && last.id === id && now - last.at < (last.repeat ? KEY_REPEAT_MS : KEY_START_MS);
-    this.lastKey = { id, at: now, repeat: this.repeated };
+    return last !== null && last.id === keyId(name) && now - last.at < (last.repeat ? KEY_REPEAT_MS : KEY_START_MS);
   }
 
   private pressKey(name: string): void {

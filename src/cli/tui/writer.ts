@@ -37,6 +37,8 @@ const systemClock: WriterClock = {
  * as the one that shows the cursor when Ink unmounts, go to the terminal as they come.
  */
 export class FrameWriter extends EventEmitter {
+  /** The size the terminal itself gave, until its next resize. */
+  private size: { columns: number; rows: number } | undefined;
   private frame: string[] | undefined;
   private shown: string[] = [];
   private anew = true;
@@ -56,11 +58,11 @@ export class FrameWriter extends EventEmitter {
   }
 
   get columns(): number {
-    return this.target.columns;
+    return this.size?.columns ?? this.target.columns;
   }
 
   get rows(): number {
-    return this.target.rows;
+    return this.size?.rows ?? this.target.rows;
   }
 
   get destroyed(): boolean {
@@ -89,6 +91,20 @@ export class FrameWriter extends EventEmitter {
     return true;
   }
 
+  /** Draws for the size the terminal itself gave, when it is not the one this process was given. */
+  setSize(columns: number, rows: number): void {
+    if (columns === this.columns && rows === this.rows) return;
+    this.size = { columns, rows };
+    this.redraw();
+  }
+
+  /** Writes the frame that still waits, if one does. */
+  flush(): void {
+    if (!this.cancel) return;
+    this.cancel();
+    this.draw();
+  }
+
   /** true stops the drawing, so that a person can select text; false draws what changed meanwhile. */
   setHold(on: boolean): void {
     this.held = on;
@@ -110,10 +126,15 @@ export class FrameWriter extends EventEmitter {
   }
 
   private readonly resized = (): void => {
+    this.size = undefined;
+    this.redraw();
+  };
+
+  private redraw(): void {
     this.anew = true;
     this.emit('resize');
     this.plan();
-  };
+  }
 
   private plan(): void {
     if (this.held || this.away || this.ended) {
@@ -128,7 +149,7 @@ export class FrameWriter extends EventEmitter {
 
   private readonly draw = (): void => {
     this.cancel = undefined;
-    const next = (this.frame ?? []).slice(0, this.target.rows || undefined);
+    const next = (this.frame ?? []).slice(0, this.rows || undefined);
     const before = this.anew ? [] : this.shown;
     let out = this.anew ? PLAIN + HOME + CLEAR_BELOW : '';
     for (let i = 0; i < Math.max(next.length, before.length); i++) {
@@ -141,5 +162,6 @@ export class FrameWriter extends EventEmitter {
     if (!out) return;
     this.writtenAt = this.clock.now();
     this.target.write(HIDE_CURSOR + WRAP_OFF + out + PLAIN + WRAP_ON + HOME);
+    this.emit('drawn');
   };
 }

@@ -215,6 +215,18 @@ describe.each([[120, 50], [80, 24]])('m10-7 boxes at %i by %i', (columns, rows) 
       }
     });
 
+    it('takes a Y as held on when repeats of it went into a paste, and a pasted y does not make a new Y a held one', () => {
+      const a = pair();
+      a.h.hold('y', 800).paste('made-up').wait(400);
+      a.h.ui.keepKey('y', a.h.now);
+      a.h.wait(400).key('y');
+      expect([a.calls, a.h.has(LET_GO)]).toEqual([['first'], true]);
+      const b = pair();
+      b.h.ui.keepKey('y', b.h.now);
+      b.h.wait(100).key('y');
+      expect(b.calls).toEqual(['first']);
+    });
+
     it('takes a new Y half a second after the last repeat, also with a click, a wheel step or a paste in between', () => {
       for (const act of [(h: Headless) => h.click(0, 0), (h: Headless) => h.wheel('down', 0, 0), (h: Headless) => h.paste('y')]) {
         const { h, calls } = pair();

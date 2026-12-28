@@ -803,6 +803,31 @@ export async function saveDbImages(client: Client, change: { enabled?: boolean; 
   return { kind: 'unsure', text: error || `HTTP ${status}` };
 }
 
+/** GET /api/manager/terminal-options: the values, the manager's table of what each can be, and what is wrong with its file. */
+export interface TerminalOptions {
+  values: Record<string, string>;
+  options: Array<{ name: string; values: string[]; default: string }>;
+  problems: string[];
+}
+
+export async function readTerminalOptions(client: Client, limitMs: number): Read<TerminalOptions> {
+  const r = await read<Partial<TerminalOptions>>(client, '/api/manager/terminal-options', limitMs);
+  if (r.ok !== true) return r;
+  const { values, options, problems } = r.value;
+  if (!values || typeof values !== 'object' || !Array.isArray(options)) return { ok: null, text: 'the answer held no options' };
+  return { ok: true, value: { values, options, problems: Array.isArray(problems) ? problems : [] } };
+}
+
+/** PUT /api/manager/terminal-options: the stored values, a refusal with the route's error, or unsure. */
+export async function saveTerminalOptions(client: Client, change: Record<string, string>, limitMs: number): Promise<Outcome<Record<string, string>>> {
+  const { status, outcome } = await send(client, 'PUT', '/api/manager/terminal-options', change, limitMs);
+  if (outcome.ok !== true) return { ok: null, text: outcome.text };
+  const b = outcome.value;
+  if (b.success === true && b.values && typeof b.values === 'object') return { ok: true, value: b.values as Record<string, string> };
+  if (status !== null && status >= 400 && typeof b.error === 'string' && b.error) return { ok: false, text: b.error };
+  return { ok: null, text: `HTTP ${status}` };
+}
+
 /** POST /api/manager/update: `{success, opId, message}`, or a refusal, `inProgress` on a running update. No time limit. */
 export function postManagerUpdate(client: Client): Promise<Outcome<Body>> {
   return call(client, 'POST', '/api/manager/update');

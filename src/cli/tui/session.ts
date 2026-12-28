@@ -10,6 +10,7 @@ import type { ManagerFollow, ManagerReads, ManagerScreen } from './manager';
 import type { Screen } from './app';
 import type { BotSettingsScreen } from './botsettings';
 import type { EditRequest } from './editbody';
+import type { OneScreen } from './one/screen';
 import type { SourcesScreen, SourceUpdatesScreen } from './sources';
 import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
@@ -63,6 +64,8 @@ export class Session {
   notice: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
   held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen; settings?: BotSettingsScreen } = {};
+  /** The new screen with its Ui, when the program was started on it. */
+  one: OneScreen | null = null;
   /** The version and deployment reads the Manager screen shows (manager.ts). */
   manager: ManagerReads = {
     version: { reading: false, value: null, error: null },
@@ -155,6 +158,7 @@ export class Session {
     this.held.webAuth?.close();
     this.held.manager?.close();
     this.held.settings?.close();
+    this.one?.stop();
     this.managerFollow?.stop();
     this.codeFocus = null;
     this.moveCodes.clear();

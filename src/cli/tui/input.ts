@@ -34,7 +34,7 @@ const TOKENS = new RegExp([
   '\\x1b\\[\\[?(?<params>[0-?]*)[ -/]*(?<final>[@-~])',
   '\\x1b[\\]PX^_][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)',
   '\\x1bO\\d*(?<ss3>[@-~])',
-  '\\x1b(?:\\[\\[?[0-?]*[ -/]*|O\\d*)(?=[\\x00-\\x1f\\x7f]|$)',
+  '\\x1b(?:\\[\\[?[0-?]*[ -/]*|O\\d*)(?=[\\x00-\\x1f\\x7f-\\u{10ffff}]|$)',
   '(?<esc>\\x1b)(?=[\\x1b\\x03]|$)',
   '\\x1b[^]',
   '(?<text>[^\\x1b]+)',
@@ -77,6 +77,8 @@ export class InputReader {
   private paste: string | null = null;
   /** Whether that paste has a start mark and its end mark has not come. */
   private open = false;
+  /** The one key that the last read held when it was taken into a paste: a key held down goes on being held then. */
+  swallowed: string | null = null;
   /** The start of an escape sequence at the end of the last read. */
   private part = '';
   private at = -Infinity;
@@ -85,6 +87,7 @@ export class InputReader {
   read(data: string, now: number): InputEvent[] {
     const due = this.wait();
     const out = due !== null && now - this.at >= due ? this.flush(now) : [];
+    this.swallowed = null;
     if (!data) return out;
     this.at = now;
     const all = this.part + data;
@@ -125,6 +128,8 @@ export class InputReader {
   }
 
   private hold(data: string, now: number): void {
+    const names = new Set(tokensOf(data).flatMap(keysOf).map((e) => (e.type === 'key' ? e.name : '')));
+    this.swallowed = names.size === 1 ? [...names][0] : null;
     const before = this.paste ?? '';
     // A mark may be cut between two reads.
     const marks = before.slice(1 - PASTE_START.length) + data;

@@ -305,8 +305,6 @@ function called(route: Route, callers: string[][], text: string): boolean {
 const UNCALLED: Record<string, string> = {
   'GET /api/health': 'the readiness read of the live tools (nx2 manager.sh)',
   'GET /api/manager/lanes': 'the lane probe of setup.sh, update.sh and update.ps1, through dbm api',
-  'GET /api/manager/terminal-options': 'read by the Options of the one screen, which is not in the program yet',
-  'PUT /api/manager/terminal-options': 'written by the Options of the one screen, which is not in the program yet',
   'PUT /api/bots/:id/dev-site-choice': 'set from the dev site part of the one screen, which is not in the program yet',
 };
 

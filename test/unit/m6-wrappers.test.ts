@@ -19,7 +19,8 @@ vi.setConfig({ testTimeout: 30_000 });
 const repo = path.resolve(__dirname, '..', '..');
 const DBM_SH = path.join(repo, 'dbm.sh').replace(/\\/g, '/');
 const DBM_PS1 = path.join(repo, 'dbm.ps1');
-const RESET = '\x1b[?2004l\x1b[?25h\x1b[?1049l';
+const AFTER_VERB = '\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?25h';
+const RESET = `${AFTER_VERB}\x1b[?1049l`;
 const win = process.platform === 'win32';
 
 function gitRoot(): string | null {
@@ -150,10 +151,10 @@ function ttyEnv(): NodeJS.ProcessEnv {
 const fnImported = !!bash && spawnSync(bash, ['-c', '[ -t 0 ]'], { env: ttyEnv(), stdio: ['pipe', 'pipe', 'pipe'] }).status === 0;
 
 describe('m6 wrappers: the terminal branch read byte for byte', () => {
-  it.skipIf(!fnImported)('dbm.sh with a verb turns paste mode off and shows the cursor, and leaves no alternate screen', () => {
+  it.skipIf(!fnImported)('dbm.sh with a verb turns the mouse and paste mode off and shows the cursor, and leaves no alternate screen', () => {
     const r = spawnSync(bash!, [DBM_SH, 'bots', 'list'], { env: ttyEnv(), encoding: 'utf8', timeout: 20_000 });
     expect(args(r.stdout)).toEqual(TTY_ARGS);
-    expect(r.stdout.endsWith('arg:list\n\x1b[?2004l\x1b[?25h')).toBe(true);
+    expect(r.stdout.endsWith(`arg:list\n${AFTER_VERB}`)).toBe(true);
     expect(r.stdout).not.toContain('\x1b[?1049l');
     expect(r.status).toBe(4);
   });
@@ -164,6 +165,40 @@ describe('m6 wrappers: the terminal branch read byte for byte', () => {
     expect(r.stdout.endsWith(`/app/dist/cli/dbm.js\n${RESET}`)).toBe(true);
     expect(r.status).toBe(4);
   });
+
+  // The program opens with no argument or with flags alone, and only it uses the alternate screen. It also opens with a flag
+  // and its value, which the wrapper cannot tell from a verb, so the mouse goes off after every run.
+  const ENDS: Array<[argv: string[], end: string]> = [
+    [['--new', '--timeout', '5'], AFTER_VERB],
+    [[], RESET], [['--new'], RESET], [['--new', '--json'], RESET], [['--help'], AFTER_VERB], [['-h'], AFTER_VERB], [['--new', '--help'], AFTER_VERB],
+    [['bots'], AFTER_VERB], [['--json', 'bots', 'list'], AFTER_VERB], [['bots', 'list', '--json'], AFTER_VERB],
+  ];
+
+  it.skipIf(!fnImported)('dbm.sh turns the mouse off after every run and leaves the alternate screen after the program only', () => {
+    for (const [argv, end] of ENDS) {
+      const r = spawnSync(bash!, [DBM_SH, ...argv], { env: ttyEnv(), encoding: 'utf8', timeout: 20_000 });
+      expect(args(r.stdout), argv.join(' ')).toEqual([...TTY_ARGS.slice(0, 5), ...argv]);
+      expect(r.stdout.slice(r.stdout.indexOf('\x1b')), argv.join(' ')).toBe(end);
+      expect(r.status).toBe(4);
+    }
+  });
+
+  it.skipIf(!powershell)('dbm.ps1 turns the mouse off after every run and leaves the alternate screen after the program only', () => {
+    // A copy whose two questions about the console are answered yes, so that it takes its terminal branch with its output in a pipe.
+    let text = fs.readFileSync(DBM_PS1, 'utf8');
+    for (const question of ['-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected', '$Host.UI.SupportsVirtualTerminal']) {
+      expect(text.split(question)).toHaveLength(2);
+      text = text.replace(question, () => '$true');
+    }
+    const copy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'm6-ps1-')), 'dbm.ps1');
+    fs.writeFileSync(copy, text);
+    for (const [argv, end] of ENDS) {
+      const r = spawnSync(powershell!, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copy, ...argv], { env: stubEnv(), encoding: 'utf8', timeout: 20_000 });
+      expect(args(r.stdout), argv.join(' ')).toEqual([...TTY_ARGS.slice(0, 5), ...argv]);
+      expect(r.stdout.slice(r.stdout.indexOf('\x1b')), argv.join(' ')).toBe(end);
+      expect(r.status).toBe(4);
+    }
+  }, 120_000);
 });
 
 describe('m6 wrappers: as a terminal', () => {
@@ -179,7 +214,7 @@ describe('m6 wrappers: as a terminal', () => {
     expect(r.code).toBe(4);
     if (win) expect(r.out).toContain('\x1b[?2004l');
     else {
-      // After a verb only paste mode and the cursor are reset; the alternate screen belongs to the run with no verb.
+      // After a verb the mouse, paste mode and the cursor are reset; the alternate screen belongs to the run with no verb.
       expect(r.out.slice(r.out.lastIndexOf('arg:list'))).toContain('\x1b[?2004l\x1b[?25h');
       expect(r.out).not.toContain('\x1b[?1049l');
     }
@@ -191,7 +226,7 @@ describe('m6 wrappers: as a terminal', () => {
     expect(r.code).toBe(4);
     if (win) expect(r.out).toContain('\x1b[?2004l');
     else {
-      // After a verb only paste mode and the cursor are reset; the alternate screen belongs to the run with no verb.
+      // After a verb the mouse, paste mode and the cursor are reset; the alternate screen belongs to the run with no verb.
       expect(r.out.slice(r.out.lastIndexOf('arg:list'))).toContain('\x1b[?2004l\x1b[?25h');
       expect(r.out).not.toContain('\x1b[?1049l');
     }

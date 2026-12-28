@@ -7,6 +7,9 @@ import { PASTE_OFF } from './codes';
 import { importEsm } from './esm';
 import { Client } from '../client';
 import { Session } from './session';
+import { MOUSE_OFF, MouseReader } from './mouse';
+import { OneScreen } from './one/screen';
+import { FrameWriter } from './writer';
 import { startRead } from './manager';
 import { editBody, editorCommand, EditRequest, EditResult } from './editbody';
 import { runShell, shellBanner, ShellDeps } from './shell';
@@ -84,12 +87,59 @@ export async function editHandOff(request: EditRequest, modes: ScreenModes, env:
   request.done(result);
 }
 
-export async function runTui(client: Client, deps: { ink?: InkApi } = {}): Promise<void> {
+const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+/** The terminal of the new screen: the mouse reader before Ink and the frame writer behind it. */
+class OneProgram {
+  readonly input = new MouseReader(process.stdin, (sequence) => void process.stdout.write(sequence));
+  readonly output = new FrameWriter(process.stdout);
+  readonly inkOptions = { stdin: this.input as unknown as NodeJS.ReadStream, stdout: this.output as unknown as NodeJS.WriteStream, debug: true };
+  /** The signal that ended the frame. */
+  signal: NodeJS.Signals | null = null;
+
+  /** Before the frame ends: the mouse goes off first, and nothing more is drawn, for good or until the terminal is back. */
+  release(comesBack: boolean, lastFrame = false): void {
+    this.input.setMouse(false);
+    if (comesBack) {
+      this.output.setAway(true);
+      return;
+    }
+    // The terminal can keep the last picture, and a frame that still waits may be the one that takes a secret code off it.
+    if (lastFrame) this.output.flush();
+    this.output.end();
+  }
+
+  /** While the frame shows, a signal ends it in the same order as Q; the returned function stops hearing them. */
+  hearSignals(unmount: () => void): () => void {
+    const onSignal = (signal: NodeJS.Signals) => {
+      if (this.signal) return;
+      this.signal = signal;
+      this.release(false);
+      unmount();
+    };
+    for (const s of SIGNALS) process.on(s, onSignal);
+    return () => {
+      for (const s of SIGNALS) process.off(s, onSignal);
+    };
+  }
+
+  /** Ends the process as the signal would have; Windows knows no SIGHUP to send. */
+  passSignalOn(): void {
+    if (this.signal) process.kill(process.pid, process.platform === 'win32' && this.signal === 'SIGHUP' ? 'SIGINT' : this.signal);
+  }
+}
+
+export async function runTui(client: Client, deps: { ink?: InkApi; newScreen?: boolean } = {}): Promise<void> {
   const ink = deps.ink ?? (await importEsm<InkApi>('ink'));
   const App = createApp(ink);
   const machine = os.hostname() || 'this machine';
   const modes = screenModes();
+  let program: OneProgram | null = null;
   const restore = () => {
+    if (program) {
+      program.output.end();
+      process.stdout.write(MOUSE_OFF);
+    }
     process.stdout.write(PASTE_OFF);
     process.stdout.write(SHOW_CURSOR + modes.leave);
   };
@@ -102,7 +152,13 @@ export async function runTui(client: Client, deps: { ink?: InkApi } = {}): Promi
 
   let state: FrameState = { screen: 'list', index: 0 };
   try {
+    if (deps.newScreen) {
+      program = new OneProgram();
+      session.one = new OneScreen(client, program, () => session.changed());
+      state = { screen: 'one', index: 0 };
+    }
     for (;;) {
+      program?.output.setAway(false);
       const outcome: { next?: FrameState; edit?: EditRequest; shell?: string } = {};
       let instance: ReturnType<InkApi['render']> | null = null;
       instance = ink.render(
@@ -117,21 +173,28 @@ export async function runTui(client: Client, deps: { ink?: InkApi } = {}): Promi
           onEdit: (s, request) => {
             outcome.next = s;
             outcome.edit = request;
+            program?.release(true);
             instance?.unmount();
           },
           onShell: (s, container) => {
             outcome.next = s;
             outcome.shell = container;
+            program?.release(true);
             instance?.unmount();
           },
+          ...(program ? { onExit: (err?: Error) => program?.release(outcome.next !== undefined, !err) } : {}),
         }),
-        { exitOnCtrlC: false, patchConsole: false },
+        { exitOnCtrlC: false, patchConsole: false, ...program?.inkOptions },
       );
+      const deaf = program?.hearSignals(instance.unmount);
       try {
         await instance.waitUntilExit();
       } finally {
         instance.cleanup();
+        await program?.input.settled();
+        deaf?.();
       }
+      if (program?.signal) break;
       if (outcome.edit && outcome.next) {
         state = outcome.next;
         process.stdin.pause();
@@ -157,4 +220,5 @@ export async function runTui(client: Client, deps: { ink?: InkApi } = {}): Promi
     process.off('exit', restore);
     restore();
   }
+  program?.passSignalOn();
 }

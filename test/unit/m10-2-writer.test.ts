@@ -370,6 +370,45 @@ describe('m10-2 when it writes', () => {
   });
 });
 
+describe('m10-10a the size and the waiting frame', () => {
+  it('draws for a size that is set, tells of it as of a resize, and goes back to the terminal\'s own at its next resize', () => {
+    const terminal = new Terminal(40, 8);
+    const given: Record<string | symbol, unknown> = { columns: 20, rows: 4 };
+    const target = new Proxy(terminal, { get: (t, name) => given[name] ?? (typeof Reflect.get(t, name) === 'function' ? Reflect.get(t, name).bind(t) : Reflect.get(t, name)) });
+    const clock = new Clock();
+    const writer = new FrameWriter(target as never, clock);
+    const sizes: number[][] = [];
+    writer.on('resize', () => sizes.push([writer.columns, writer.rows]));
+    const rows = ['1', '2', '3', '4', '5', '6', '7', '8'];
+    writer.write(rows.join('\n'));
+    clock.pass(FRAME_MS);
+    expect(terminal.cells.map((row) => row[0]).join('')).toBe('1234    ');
+    writer.setSize(40, 8);
+    writer.setSize(40, 8);
+    expect(sizes).toEqual([[40, 8]]);
+    clock.pass(FRAME_MS);
+    expect(terminal.cells).toEqual(picture(rows.join('\n'), 40, 8));
+    Object.assign(given, { columns: 30, rows: 6 });
+    terminal.emit('resize');
+    expect(sizes).toEqual([[40, 8], [30, 6]]);
+  });
+
+  it('writes a waiting frame at once when it is asked to, and says when a frame was written', () => {
+    const { terminal, writer, show, expectPicture } = setup();
+    let drawn = 0;
+    writer.on('drawn', () => drawn++);
+    show('Bots', 'one');
+    expect(drawn).toBe(1);
+    writer.write('Bots\ntwo');
+    writer.flush();
+    expect(drawn).toBe(2);
+    expectPicture('Bots', 'two');
+    const writes = terminal.writes.length;
+    writer.flush();
+    expect(terminal.writes).toHaveLength(writes);
+  });
+});
+
 describe('m10-2 with the real Ink', () => {
   it('a screen ends on the picture of its last frame, also after a change and two resizes, and unmounts', async () => {
     const { terminal, clock, writer } = setup(40, 8);

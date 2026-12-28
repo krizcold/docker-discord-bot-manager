@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import { createElement, useState } from 'react';
 import * as ink from 'ink';
-import { HOLD_MS, LATE_MS, MOUSE_OFF, MOUSE_ON, MouseReader, MouseReport, QUIET_MS } from '../../src/cli/tui/mouse';
+import { ANSWER_MS, ASK_SIZE, HOLD_MS, LATE_MS, MOUSE_OFF, MOUSE_ON, MouseReader, MouseReport, QUIET_MS } from '../../src/cli/tui/mouse';
 import { pollUntil, TIMER_EARLY_MS } from './wait';
 
 const ESC = '\x1b';
@@ -148,6 +148,69 @@ describe('m10-1 what Ink gets', () => {
   it('a key that replaces the screen loses nothing that came behind it, a held Esc included', async () => {
     const r = await received(['x' + press(3) + 'y' + ESC, HOLD_MS + 60, 'z'], { swapOn: 'x' });
     expect(r.got).toEqual(['["x"]', { action: 'left', column: 10, row: 3 }, '["y"]', ESC_KEY, '["z"]']);
+  });
+});
+
+describe('m10-10a the whole reads and the size', () => {
+  /** The whole reads beside what Ink gets, in the order in which both come. */
+  async function wholes(...chunks: Array<string | number>) {
+    const s = await screen();
+    s.reader.on('read', (text: string) => s.got.push(`read ${JSON.stringify(text)}`));
+    await s.send(...chunks, HOLD_MS + 60);
+    await s.close();
+    return s.got.map((g) => (typeof g === 'string' ? g : g.action));
+  }
+  const reads = (got: string[]) => got.filter((g) => g.startsWith('read ')).map((g) => JSON.parse(g.slice(5)) as string);
+
+  it('hands each read on whole, without its reports, just before its first piece, and Ink gets what it got', async () => {
+    expect(await wholes('a' + press(3) + DOWN + '\r', 'b')).toEqual([
+      `read ${JSON.stringify(`a${DOWN}\r`)}`, '["a"]', 'left', '["","downArrow"]', '["\\r","return"]', 'read "b"', '["b"]',
+    ]);
+    expect(await wholes(press(3) + 'a')).toEqual(['left', 'read "a"', '["a"]']);
+    expect(await wholes(click(3))).toEqual(['left']);
+  });
+
+  it('joins a sequence that was cut after its ESC, and keeps the Esc key apart from what is typed after it', async () => {
+    expect(reads(await wholes(ESC, '[200~ab'))).toEqual(['\x1b[200~ab']);
+    expect(reads(await wholes('\x1b[', 'B'))).toEqual([DOWN]);
+    expect(reads(await wholes('ab' + ESC, '[31mcd'))).toEqual(['ab', '\x1b[31mcd']);
+    expect(reads(await wholes(ESC, 'x'))).toEqual([ESC, 'x']);
+    expect(reads(await wholes(ESC, ESC, HOLD_MS + 60, '\x03'))).toEqual([ESC, ESC, '\x03']);
+  });
+
+  it('takes the answer to its question for the size out of the keys, whole or cut anywhere, once for each question', async () => {
+    const answer = '\x1b[50;120R';
+    const sent: Array<Array<string | number>> = [[answer], ['a' + answer + 'b'], [press(3) + answer], [ESC, HOLD_MS + 60, answer.slice(1)], [ESC, ANSWER_MS + 60, answer.slice(1)]];
+    for (let at = 1; at < answer.length; at++) sent.push([answer.slice(0, at), answer.slice(at)]);
+    for (let at = 3; at < answer.length; at++) sent.push([answer.slice(0, at), HOLD_MS + 60, answer.slice(at)]);
+    for (const chunks of sent) {
+      const s = await screen();
+      const sizes: unknown[] = [];
+      s.reader.on('size', (size) => sizes.push(size));
+      s.reader.askSize();
+      expect(s.log.at(-1)).toBe(ASK_SIZE);
+      await s.send(...chunks, HOLD_MS + 60);
+      expect(sizes, JSON.stringify(chunks)).toEqual([{ columns: 120, rows: 50 }]);
+      // An ESC waits for its rest as long as the terminal has to answer, and is the Esc key after that.
+      const esc = chunks.includes(ANSWER_MS + 60) ? ESC_KEY : '';
+      expect(s.got.filter((g) => typeof g === 'string' && g !== esc && !/^\["[ab]"\]$/.test(g)), JSON.stringify(chunks)).toEqual([]);
+      const before = s.got.length;
+      await s.send(answer, HOLD_MS + 60);
+      expect(sizes).toHaveLength(1);
+      expect(s.got.length).toBeGreaterThan(before);
+      await s.close();
+    }
+  }, 60_000);
+
+  it('leaves F3 with Shift or Ctrl a key while a question is open, and takes a window of one row as an answer', async () => {
+    const s = await screen();
+    const got: string[] = [];
+    s.reader.on('read', (text: string) => got.push(text));
+    s.reader.on('size', (size: { columns: number; rows: number }) => got.push(`${size.columns} by ${size.rows}`));
+    s.reader.askSize();
+    await s.send('\x1b[1;2R', '\x1b[R', '\x1b[1', '5~', '\x1b[1;80R');
+    expect(got).toEqual(['\x1b[1;2R', '\x1b[R', '\x1b[15~', '80 by 1']);
+    await s.close();
   });
 });
 

@@ -36,6 +36,7 @@ Raw:      api <METHOD> <path> [--body JSON]
 
 Global flags:
   MANAGER_SOCKET  environment: path of the manager's local socket (default /run/dbm/manager.sock)
+  --new          open the terminal program on its new screen, which shows no bots yet
   --json         force JSON output (also implied when stdout is not a TTY)
   --wait          block on the terminal WebSocket event for async lifecycle verbs
   --timeout S     seconds before --wait / wait / SSE gives up
@@ -61,7 +62,7 @@ async function main(): Promise<void> {
 
   if (tui) {
     const { runTui } = await import('./tui/run');
-    await runTui(client);
+    await runTui(client, { newScreen: flags.new === true });
     // An action still waiting on the manager holds its event channel open; quitting does not wait for it.
     process.exit(0);
   }

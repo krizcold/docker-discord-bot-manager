@@ -79,7 +79,7 @@ import { fake } from './nm72-fake';
 import { goingBackBench } from './nm92-bot';
 
 const bench = goingBackBench(h);
-const { stored, writeBot, runningBot, onlineBot, makeOrigin, moveOrigin, commits, botSays, quiet, patchRecord } = bench;
+const { stored, writeBot, runningBot, online, onlineBot, makeOrigin, moveOrigin, commits, botSays, quiet, patchRecord } = bench;
 
 const registryFile = path.join(h.dir, 'instances.json');
 const noteFile = path.join(h.dir, 'active-ops.json');
@@ -88,6 +88,8 @@ const LONG = 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
 const NOT_SAVED = ' (this result is not saved, and a restart of the manager drops it)';
+/** Behind the text of a work that started the bot, until the bot says that it is online; this file waits a minute at most. */
+const WAITS = ' The manager waits until it says that it is online, 1 minutes at most.';
 const HELD = ['held', 'it crashed 3 times in 5 minutes'] as ['held', string];
 
 const registryText = () => fs.readFileSync(registryFile, 'utf-8');
@@ -98,14 +100,15 @@ const messages = (id: string): string[] => logOf(id).lines.map((l: any) => l.mes
 const short = (steps: WorkStep[] | undefined) => steps?.map(s => `${s.id}:${s.state}`).join(' ');
 const plain = (error: string | undefined) => String(error).replace(/^Error: /, '');
 
-/** Compares a whole outcome; `steps` as "id:state" words. */
-function expectWork(work: any, want: { kind: string; outcome: string; text: string; by?: string; steps?: string; seen?: boolean; log?: boolean }): void {
+/** Compares a whole outcome; `steps` as "id:state" words. `waits`: the work went well and its bot is waited for, of which text and steps are given without the wait. */
+function expectWork(work: any, want: { kind: string; outcome: string; text: string; by?: string; steps?: string; seen?: boolean; log?: boolean; waits?: boolean }): void {
   expect(work).toEqual({
-    id: expect.stringMatching(UUID), kind: want.kind, by: want.by ?? 'person', outcome: want.outcome, text: want.text,
+    id: expect.stringMatching(UUID), kind: want.kind, by: want.by ?? 'person', outcome: want.waits ? 'unsure' : want.outcome, text: `${want.text}${want.waits ? WAITS : ''}`,
     startedAt: expect.stringMatching(ISO), endedAt: expect.stringMatching(ISO), seen: want.seen ?? false, steps: expect.any(Array), log: want.log ?? true,
+    ...(want.waits ? { waits: true } : {}),
   });
   expect(Date.parse(work.startedAt)).toBeLessThanOrEqual(Date.parse(work.endedAt));
-  if (want.steps !== undefined) expect(short(work.steps)).toBe(want.steps);
+  if (want.steps !== undefined) expect(short(work.steps)).toBe(`${want.steps}${want.waits ? ' online:working' : ''}`);
 }
 
 /** What a caller must never see of a result. */
@@ -280,7 +283,7 @@ describe('M10-8 10. a work that goes well', () => {
     expect(answer).not.toHaveProperty('warning');
     expectNoInnerFields(answer);
     const { lastWork } = stored();
-    expectWork(lastWork, { kind, outcome: 'good', text: text(answer), steps });
+    expectWork(lastWork, { kind, outcome: 'good', text: text(answer), steps, waits: ['start', 'restart', 'update'].includes(kind) });
     expect(stored().failedWork).toBeUndefined();
     expect(logFiles()).toEqual([`${lastWork.id}.json`]);
     expect(logOf(lastWork.id).work).toEqual(lastWork);
@@ -388,7 +391,7 @@ describe('M10-8 13. a start on a running bot with a waiting change', () => {
     const answer = await start();
     expect(answer).toMatchObject({ success: true });
     expectNoInnerFields(answer);
-    expectWork(stored().lastWork, { kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1.' });
+    expectWork(stored().lastWork, { kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1.', waits: true });
   }, LONG);
 
   it('bad', async () => {
@@ -439,24 +442,24 @@ describe('M10-8 14. docker gives no answer', () => {
     expect(unseen).toBe(true);
     expect(answer).toMatchObject({ success: true });
     expectNoInnerFields(answer);
-    expectWork(stored().lastWork, { kind: 'restart', outcome: 'good', text: 'B1 was restarted.' });
+    expectWork(stored().lastWork, { kind: 'restart', outcome: 'good', text: 'B1 was restarted.', waits: true });
   }, LONG);
 });
 
 describe('M10-8 15. how an update ends', () => {
   const online = async () => { await onlineBot(); botSays({ from: ['online'], to: ['online'] }); };
-  it.each<[string, () => Promise<unknown>, string, string]>([
-    ['updated', () => runningBot(false), 'good', 'updated'],
-    ['updated, and docker does not answer', async () => { await runningBot(false); silentOnceStarted(); }, 'unsure', 'updated'],
-    ['updated, and docker does not say whether it restarts the container', async () => { await runningBot(false); restarts(null); }, 'unsure', 'updated'],
-    ['updated, and docker had restarted the container 3 times', async () => { await runningBot(false); restarts('false true 3'); }, 'unsure', 'updated'],
+  it.each<[string, () => Promise<unknown>, string, string, true?]>([
+    ['updated', () => runningBot(false), 'good', 'updated', true],
+    ['updated, and docker does not answer', async () => { await runningBot(false); silentOnceStarted(); }, 'unsure', 'updated', true],
+    ['updated, and docker does not say whether it restarts the container', async () => { await runningBot(false); restarts(null); }, 'unsure', 'updated', true],
+    ['updated, and docker had restarted the container 3 times', async () => { await runningBot(false); restarts('false true 3'); }, 'unsure', 'updated', true],
     ["the same with the bot's online", async () => { await online(); restarts('false true 3'); }, 'good', 'updated'],
     ["updated, no answer of docker and the bot's online", async () => { await online(); silentOnceStarted(); }, 'good', 'updated'],
     ['built only, the bot is stopped', stoppedBot, 'good', 'updated'],
     ['failed', async () => { await runningBot(false); fake.buildFail = () => 'error TS2322'; }, 'bad', 'failed'],
     ['not online', async () => { await onlineBot(); botSays({ from: HELD, to: HELD }); }, 'bad', 'not-online'],
     ['went back', async () => { await onlineBot(); botSays({ from: ['online'], to: HELD }); }, 'bad', 'went-back'],
-  ])('%s', async (_name, before, outcome, result) => {
+  ])('%s', async (_name, before, outcome, result, waits) => {
     await before();
     const lanes: any[] = [];
     fake.onBuild = () => { lanes.push(stored().lane); };
@@ -465,7 +468,7 @@ describe('M10-8 15. how an update ends', () => {
     expectNoInnerFields(answer);
     const { lastWork, lastUpdate } = stored();
     expect(lastUpdate.result).toBe(result);
-    expectWork(lastWork, { kind: 'update', outcome, text: lastUpdate.text });
+    expectWork(lastWork, { kind: 'update', outcome, text: lastUpdate.text, waits });
     expect(lastUpdate.unsure).toBe(outcome === 'unsure' ? true : undefined);
     expect(lastUpdate.id).toBe(lastWork.id);
     expect(lanes[0].id).toBe(lastWork.id);
@@ -508,9 +511,10 @@ describe('M10-8 16. an update after one that went well a month ago', () => {
     expect(refused.hits).toBe(1);
     expect(stored().lastUpdate).toEqual(EARLIER);
     const { lastWork } = stored();
-    expect(lastWork?.text).toMatch(text);
-    expect(lastWork.text).toContain(`Updated to ${commits.to.slice(0, 7)} on `);
-    expectWork(lastWork, { kind: 'update', outcome, text: lastWork.text });
+    const own = lastWork.text.replace(WAITS, '');
+    expect(own).toMatch(text);
+    expect(own).toContain(`Updated to ${commits.to.slice(0, 7)} on `);
+    expectWork(lastWork, { kind: 'update', outcome, text: own, waits: true });
   }, LONG);
 });
 
@@ -629,7 +633,7 @@ describe('M10-8 the last failure', () => {
     expect(failedWork).toMatchObject({ kind: 'update' });
     fake.buildFail = null;
     expect(await start()).toMatchObject({ success: true });
-    expectWork(stored().lastWork, { kind: 'start', outcome: 'good', text: 'B1 was started.' });
+    expectWork(stored().lastWork, { kind: 'start', outcome: 'good', text: 'B1 was started.', waits: true });
     expect(stored().failedWork).toEqual(failedWork);
     const read = await call('get', '/:id/work-log', { query: { which: 'failed' } });
     expect(read).toMatchObject({ status: 200, body: { success: true, work: { id: failedWork.id, kind: 'update', outcome: 'bad' } } });
@@ -664,6 +668,7 @@ describe('M10-8 23. a backup beside a start', () => {
     const { backupRunning } = stored();
     expect(backupRunning).toEqual({ id: expect.stringMatching(UUID), startedAt: expect.stringMatching(ISO), after: earlier.id });
     expect(await start()).toMatchObject({ success: true });
+    await online();
     expect(stored().lastWork).toMatchObject({ kind: 'start', outcome: 'good' });
     expect(stored().backupRunning).toEqual(backupRunning);
     expect(stored().ranBeside).toEqual([backupRunning.id]);
@@ -692,7 +697,7 @@ describe('M10-8 23. a backup beside a start', () => {
       expect(stored().ranBeside).toEqual([note.work]);
       release();
       expect(await starting).toMatchObject({ success: true });
-      expect(stored().lastWork).toMatchObject({ kind: 'start', outcome: 'good', id: note.work });
+      expect(stored().lastWork).toMatchObject({ kind: 'start', outcome: 'unsure', waits: true, id: note.work });
       expect(stored()).not.toHaveProperty('ranBeside');
     } finally {
       endDump!();
@@ -719,7 +724,7 @@ describe('M10-8 24. who began an update', () => {
     } finally {
       instanceUpdater.stopInstanceUpdater();
     }
-    expectWork(stored().lastWork, { kind: 'update', outcome: 'good', text: stored().lastUpdate.text, by });
+    expectWork(stored().lastWork, { kind: 'update', outcome: 'good', text: stored().lastUpdate.text, by, waits: true });
     expect(lane).toMatchObject({ op: 'update', by });
   }, LONG);
 });
@@ -895,7 +900,7 @@ describe('M10-8 34. an outcome held in memory, before a start of the manager', (
     await heldBackup();
     expect(await start()).toMatchObject({ success: true });
     const { lastWork } = stored();
-    expectWork(lastWork, { kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1.' });
+    expectWork(lastWork, { kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1.', waits: true });
     expect(stored()).not.toHaveProperty('backupRunning');
     expect((await list()).bots[0].lastWork).toEqual(lastWork);
   }, LONG);
@@ -941,7 +946,7 @@ describe('M10-8 refused files, notes and marks', () => {
     ]);
     expect(logCollectors.get('b1')).toMatchObject({ opName: 'start', opState: 'done' });
     const { lastWork } = stored();
-    expectWork(lastWork, { kind: 'start', outcome: 'good', text: 'B1 was started.' });
+    expectWork(lastWork, { kind: 'start', outcome: 'good', text: 'B1 was started.', waits: true });
     expect(refused.outcomes.filter(id => id !== before)).toEqual([lastWork.id]);
     expect(logFiles()).toEqual([`${lastWork.id}.json`]);
     if (refusals === 1) expect(notes().b1.work).toBe(lastWork.id);

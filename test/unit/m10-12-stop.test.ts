@@ -97,6 +97,7 @@ import { databaseDown, watchDatabase } from '../../src/instance/dbWatch';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 import { isFleetBackupBusy } from '../../src/instance/fleetBackupGuards';
 import { removeFleetReplica } from '../../src/instance/fleetReplica';
+import { forgetReport, recordReport } from '../../src/instance/botReport';
 import { provisionManagedRoles } from '../../src/instance/fleetReplication';
 import { SWITCH_TIMING } from '../../src/instance/fleetSwitch';
 import { reconcileMaintenance, resetMaintenanceState, runMaintenanceOrder } from '../../src/instance/maintenance';
@@ -144,6 +145,9 @@ function writeBot(over: Record<string, unknown> = {}, env: Record<string, string
 async function startedBot(): Promise<void> {
   expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
   expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+  // The bot says that it is online, which ends the wait after its start.
+  await vi.waitFor(() => { recordReport('b1', 'online'); expect(stored()).not.toHaveProperty('onlineWait'); }, { timeout: 15_000, interval: 1 });
+  forgetReport('b1');
   expect(apps().length).toBeGreaterThan(0);
 }
 /** b1 with its app and its database running. */

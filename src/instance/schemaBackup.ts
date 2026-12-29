@@ -93,12 +93,27 @@ export function waitEnd(botId: string): Promise<void> {
 
 /**
  * The end of the first schema backup of the bot that ended after `since`; null when there is none. Waited for when one
- * runs, and when the bot asks for one while an hourly or daily dump holds the slot.
+ * runs, and when the bot asks for one while an hourly or daily dump holds the slot. An abort of `signal` ends it with null.
  */
-export async function firstEndAfter(botId: string, since: number): Promise<number | null> {
+export async function firstEndAfter(botId: string, since: number, signal?: AbortSignal): Promise<number | null> {
+  let stop = (): void => {};
+  const aborted = new Promise<void>(resolve => { stop = resolve; });
+  signal?.addEventListener('abort', stop, { once: true });
+  try {
+    return await firstEnd(botId, since, aborted, () => signal?.aborted === true);
+  } finally {
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
+async function firstEnd(botId: string, since: number, aborted: Promise<void>, over: () => boolean): Promise<number | null> {
   const first = (): number | null => ends.get(botId)?.find(at => at > since) ?? null;
   const until = performance.now() + SLOT_WAIT_MS;
-  while (first() === null && !running.has(botId) && slotAsks.has(botId) && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 1000));
-  if (first() === null) await waitEnd(botId);
-  return first();
+  while (!over() && first() === null && !running.has(botId) && slotAsks.has(botId) && performance.now() < until) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([aborted, new Promise(resolve => { timer = setTimeout(resolve, 1000); })]);
+    clearTimeout(timer);
+  }
+  if (!over() && first() === null) await Promise.race([aborted, waitEnd(botId)]);
+  return over() ? null : first();
 }

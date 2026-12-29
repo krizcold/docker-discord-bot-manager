@@ -55,7 +55,9 @@ import * as path from 'path';
 import { logCollectors } from '../../src/build/logCollector';
 import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
+import { forgetReport, recordReport } from '../../src/instance/botReport';
 import { MAINTENANCE_TIMING, reconcileMaintenance, runMaintenanceOrder } from '../../src/instance/maintenance';
+import { createBotRoutes } from '../../src/webui/routes/bots';
 import { FLEET_DB, m, resetMigrate } from './migrate-fake';
 import { fake } from './nm72-fake';
 import { cutBench } from './nm86-cut';
@@ -72,6 +74,8 @@ const LONG = 90_000;
 const registryFile = path.join(h.dir, 'instances.json');
 const running = () => Object.keys(fake.containers).filter(n => fake.containers[n].state === 'running').sort();
 const cutText = (kind: string) => `The ${kind} of B1 was cut off: can't confirm how it ended.`;
+const waitsText = (base: string) => `${base} The manager waits until it says that it is online, 10 minutes at most.`;
+const steps = (work: any): string[] => work.steps.map((s: any) => `${s.id}:${s.state}`);
 
 type Moment = 'before' | 'after';
 /** The login that the database has at the cut: it is no part of the disk. */
@@ -96,12 +100,30 @@ const beforeIntent = (b1: any, moment: Moment) => moment === 'before' && ordered
 const afterIntent = (b1: any, moment: Moment) => moment === 'after' && ordered(b1);
 const afterLane = (b1: any, moment: Moment) => moment === 'after' && !!b1.lane;
 
+const router: any = createBotRoutes({ clients: new Set() } as any);
+/** What the list says of a wait for "online": the work waited for, or null. */
+async function waitsNow(): Promise<any> {
+  const res: any = { status() { return this; }, json(b: unknown) { this.body = b; return this; } };
+  await router.stack.find((l: any) => l.route?.path === '/' && l.route.methods.get).route.stack.at(-1).handle({ params: {}, query: {}, body: {} }, res);
+  return res.body.bots[0]?.onlineWait ?? null;
+}
+/** The bot repeats that it is online until nothing waits for it any more. */
+async function saysOnline(): Promise<void> {
+  await vi.waitFor(async () => {
+    if (await waitsNow()) recordReport('b1', 'online');
+    expect(await waitsNow()).toBeNull();
+  }, { timeout: 15_000, interval: 5 });
+  forgetReport('b1');
+}
+
 /** Runs a work, cuts it at the point, and leaves disk, docker and login as they were there. */
 async function cutAt(at: NonNullable<typeof point>, run: () => Promise<unknown>): Promise<void> {
   loginAtCut = null;
   point = at;
   await run();
   point = null;
+  // The memory of a manager that ends drops its wait.
+  await saysOnline();
   disk.putBack();
   m.login = loginAtCut!;
   h.hooks = [];
@@ -142,6 +164,7 @@ beforeEach(() => {
 afterEach(async () => {
   point = null;
   await idle();
+  await saysOnline();
   vi.restoreAllMocks();
   logCollectors.remove('b1');
 });
@@ -183,10 +206,81 @@ describe('M10-12 60. a Start cut after the intent of its order', () => {
 
     expect(await start()).toMatchObject({ success: true });
     expect(h.hooks).toEqual([]);
-    expect(stored().lastWork.text).toBe('B1 was started.');
+    expect(stored().lastWork.text).toBe(waitsText('B1 was started.'));
     await pass();
     expect(h.hooks).toEqual(['running']);
     expect(stored().maintenance).toMatchObject({ settled: true, hook: 'confirmed' });
+  }, LONG);
+});
+
+describe('M10-12 60. a cut Start and the wait for "online"', () => {
+  it('from Off: the order of the state check starts the bot, and that is no work and has no wait', async () => {
+    await down('off');
+    await cutAt(afterIntent, start);
+    await boot();
+    await pass();
+    expect(running()).toEqual([APP, DB].sort());
+    expect(await waitsNow()).toBeNull();
+    recordReport('b1', 'online');
+    await pass();
+    wasCut('start');
+    expect(stored()).not.toHaveProperty('onlineWait');
+  }, LONG);
+
+  it('from Maintenance with the app down: the next Start waits, the hook that the check sends does not end that, and the report does', async () => {
+    await down('maintenance');
+    await cutAt(afterIntent, start);
+    await boot();
+    await pass();
+    expect(await waitsNow()).toBeNull();
+
+    expect(await start()).toMatchObject({ success: true });
+    const { lastWork } = stored();
+    expect(lastWork).toMatchObject({ kind: 'start', outcome: 'unsure', text: waitsText('B1 was started.'), waits: true });
+    expect(await waitsNow()).toMatchObject({ id: lastWork.id });
+    await pass();
+    expect(h.hooks).toEqual(['running']);
+    expect(await waitsNow()).toMatchObject({ id: lastWork.id });
+    expect(stored().lastWork).toEqual(lastWork);
+    await saysOnline();
+    expect(stored().lastWork).toMatchObject({ id: lastWork.id, outcome: 'good', text: 'B1 was started. It is online.' });
+    expect(stored()).not.toHaveProperty('onlineWait');
+  }, LONG);
+});
+
+describe('M10-12 61. a Restart that runs again after a cut and the wait for "online"', () => {
+  it.each([['settled', false], ['did not settle', true]])('its order %s before the cut: it gets a wait of its own, which the state check does not end', async (_name, hookFails) => {
+    await down('off', true);
+    h.hookFails = hookFails;
+    await cutAt(afterLane, restart);
+    const { id: first } = stored().lane;
+    h.hookFails = false;
+    await boot();
+    expect(containerManager.isBotBusy('b1')).toBe('restart');
+    expect(await waitsNow()).toBeNull();
+    await idle();
+
+    const { lastWork, onlineWait } = stored();
+    const { id, kind, by, startedAt } = lastWork;
+    expect(id).not.toBe(first);
+    expect(lastWork).toMatchObject({ kind: 'restart', by: 'person', outcome: 'unsure', text: waitsText('B1 was restarted.'), waits: true });
+    expect(steps(lastWork)).toEqual(['stop:done', 'start:done', 'online:working']);
+    expect(onlineWait).toEqual({ id, kind, by, startedAt });
+    expect(await waitsNow()).toMatchObject({ id });
+    expect(stored()).not.toHaveProperty('lane');
+
+    await pass();
+    expect(h.hooks).toEqual(hookFails ? ['running'] : []);
+    expect(stored().maintenance).toMatchObject({ state: 'running', settled: true, hook: 'confirmed', login: 'open' });
+    expect(m.login.canLogin).toBe(true);
+    expect(await waitsNow()).toMatchObject({ id });
+    expect(stored().onlineWait).toEqual(onlineWait);
+
+    await saysOnline();
+    expect(stored().lastWork).toMatchObject({ id, outcome: 'good', text: 'B1 was restarted. It is online.' });
+    expect(steps(stored().lastWork)).toEqual(['stop:done', 'start:done', 'online:done']);
+    expect(stored().lastWork).not.toHaveProperty('waits');
+    expect(stored()).not.toHaveProperty('onlineWait');
   }, LONG);
 });
 
@@ -225,8 +319,8 @@ describe('M10-12 61. a Restart from Off that was cut', () => {
     expect(containerManager.isBotBusy('b1')).toBe('restart');
     await idle();
     expect(fake.containers[APP].created).toBeGreaterThan(app);
-    expect(stored().lastWork).toMatchObject({ kind: 'restart', outcome: 'good', text: 'B1 was restarted.' });
-    expect(stored().lastWork.steps.map((s: any) => s.id)).toEqual(['stop', 'start']);
+    expect(stored().lastWork).toMatchObject({ kind: 'restart', outcome: 'unsure', text: waitsText('B1 was restarted.') });
+    expect(stored().lastWork.steps.map((s: any) => s.id)).toEqual(['stop', 'start', 'online']);
     expect(stored()).not.toHaveProperty('lane');
     expect(h.hooks).toEqual([]);
 

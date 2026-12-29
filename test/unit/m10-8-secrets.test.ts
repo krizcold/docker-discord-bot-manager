@@ -85,7 +85,7 @@ import { FLEET_DB, resetMigrate } from './migrate-fake';
 import { answer, fake } from './nm72-fake';
 import { buildBench } from './nm86-bot';
 
-const { stored, reset, writeBot, runningBot, repoFile } = buildBench(h);
+const { stored, reset, writeBot, runningBot, online, repoFile } = buildBench(h);
 
 // ─── The secrets ───
 
@@ -374,6 +374,7 @@ describe('M10-8 29. a secret that is replaced while the update runs', () => {
     expect(messages(shown.memory).filter(m => /still uses|copy was refused/.test(m))).toEqual([expect.stringMatching(/^\[Fetch\] Warning: the copy was refused with \*\*\* and /), '[Docker] #9 0.1 still uses ***']);
     expectShownClean(shown, text => (text.includes(TOKEN) ? ['the token from before'] : []));
 
+    await online();
     const work = lastWork('update', 'good');
     expect([TOKEN, TOKEN_AFTER].filter(t => logBytes().includes(t) || registryText().includes(t))).toEqual([]);
     expect(messages(logFile(work).lines).filter(m => /uses|copy was refused/.test(m))).toEqual([
@@ -401,6 +402,7 @@ describe('M10-8 29. a secret that is replaced while the update runs', () => {
     } finally {
       fake.onUp = null;
     }
+    await online();
     expect(messages(logFile(lastWork('update', 'good')).lines)).toContain('from *** over *** to ***');
     expect([TOKEN, TOKEN_AFTER, TOKEN_LAST].filter(t => logBytes().includes(t))).toEqual([]);
   }, 40_000);

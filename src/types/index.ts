@@ -487,6 +487,7 @@ export interface InstanceConfig {
   ranBeside?: string[];                // the ids of this bot's works that still ran when lastWork was saved; absent when none did
   failedWork?: FailedWork | null;      // the last work that ended bad and had lines; null in a browser copy
   backupRunning?: BackupRunning | null; // a Back up now that runs; null in a browser copy
+  onlineWait?: OnlineWait;             // the ended work whose bot has not said yet that it is online; a browser copy has the wait of this process instead
   chain?: ChainRecord | null;          // an open work of several steps (instance/chain.ts); absent = none; null in a browser copy
   skipCommit?: string;                 // the last commit whose Update did not end updated; the auto-update skips it
   ownerMessage?: OwnerMessage;         // the last message an Update's end owed the owner
@@ -728,7 +729,12 @@ export interface LastWork {
   steps: WorkStep[];
   /** Its log file was written. */
   log: boolean;
+  /** The manager still waits for the bot to say that it is online; never on a good one. */
+  waits?: true;
 }
+
+/** The work whose bot is waited for. It stands beside lastWork, which a backup that ends meanwhile replaces. */
+export interface OnlineWait { id: string; kind: string; by: WorkBy; startedAt: string }
 
 export interface FailedWork { id: string; kind: string; endedAt: string }
 

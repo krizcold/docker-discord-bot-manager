@@ -6,6 +6,8 @@
 import * as containerManager from '../docker/containerManager';
 import { InstanceConfig, InstanceLane, UpdateOutcome } from '../types';
 import { utcText } from './backupFiles';
+import { silentReason } from './botReport';
+import { RUNS_UNKNOWN } from './work';
 
 /**
  * What docker said of the bot's app container at the end of an Update, read once: it is down, docker gave no answer, or
@@ -55,7 +57,7 @@ export interface StartedAgain { place?: InPlace; error?: string }
  * a restart, so only one that docker never restarted "runs"; of the others the text says what docker showed.
  */
 export function runText(answer: AppAnswer, wasRunning: boolean, again?: StartedAgain): string {
-  if (answer.app === 'unknown') return "Can't confirm whether the bot runs: docker did not answer.";
+  if (answer.app === 'unknown') return RUNS_UNKNOWN;
   if (answer.app === 'down') {
     if (!wasRunning) return 'The bot is stopped, as it was before.';
     return again?.error ? `The bot does not run: its start failed (${reason(again.error)}).` : 'The bot does not run.';
@@ -131,11 +133,6 @@ export const UPDATE_TEXT = {
   wentBack: (lane: BackLane, detail?: string): string => `${wentWrong(lane)} was built again and is online.${detailText(detail)}`,
   silent: (boundMs: number): string => `it did not report that it is online within ${Math.round(boundMs / 60_000)} minutes`,
 };
-
-/** What is said of a version that reported `held` or `waiting` without a detail. */
-export function silentReason(state: string): string {
-  return state === 'held' ? 'it stopped trying and gave no reason' : 'it waits for something and did not say what';
-}
 
 /**
  * The outcome and the end of the lane, for one save: a lane that stays is the reminder of the start it owes. With

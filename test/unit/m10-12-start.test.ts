@@ -112,7 +112,14 @@ const patchDb = (patch: Record<string, unknown>) => patchRecord({ fleetDb: { ...
 const running = () => Object.keys(fake.containers).filter(n => fake.containers[n].state === 'running');
 const upsFrom = (from: number) => composeCalls(from, 'up');
 const touched = (from: number) => ['up', 'rm', 'stop', 'down'].flatMap(sub => composeCalls(from, sub));
-const told = () => { const { outcome, text } = stored().lastWork; return { outcome, text }; };
+const WAITS = ' The manager waits until it says that it is online, 10 minutes at most.';
+/** The outcome; 'waits' stands for that of a work that went well and whose bot is waited for, with the text it has without the wait. */
+const told = () => {
+  const { outcome, text, waits } = stored().lastWork;
+  if (!waits) return { outcome, text };
+  expect({ outcome, tail: text.slice(-WAITS.length) }).toEqual({ outcome: 'unsure', tail: WAITS });
+  return { outcome: 'waits', text: text.slice(0, -WAITS.length) };
+};
 const steps = () => stored().lastWork.steps.map((s: any) => `${s.id}:${s.state}`);
 const state = () => { const { state, settled, login } = stored().maintenance; return { state, settled, login }; };
 const RUNNING = { state: 'running', settled: true, login: 'open' };
@@ -235,7 +242,7 @@ describe('M10-12 16: a read-only database', () => {
     expect(recreates(from)).toHaveLength(1);
     expect(running().sort()).toEqual([APP, DB].sort());
     expect(stored().fleetDb.restartOwed).toBeUndefined();
-    expect(told()).toEqual({ outcome: 'good', text });
+    expect(told()).toEqual({ outcome: 'waits', text });
   }, LONG);
 
   it.each([
@@ -258,7 +265,7 @@ describe('M10-12 16: a read-only database', () => {
     readOnly();
     h.fenceWarning = 'the pg_hba lines still stand';
     expect(await start()).toEqual({ success: true, warning: 'the pg_hba lines still stand' });
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 left maintenance. The pg_hba lines still stand.' });
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 left maintenance. The pg_hba lines still stand.' });
   }, LONG);
 
   it.each([['Start', () => start()], ['Restart', restart]])('%s from Off: a database that is read-only again refuses the order', async (_name, act) => {
@@ -316,7 +323,7 @@ describe('M10-12 16: a read-only database', () => {
     expect(await start()).toEqual({ success: true });
     dbMadeAgain(before);
     expect(state()).toEqual(RUNNING);
-    expect(steps()).toEqual(['ready:done', 'fetch:done', 'build:done', 'start:done']);
+    expect(steps()).toEqual(['ready:done', 'fetch:done', 'build:done', 'start:done', 'online:working']);
   }, LONG);
 
   it('a build that fails there refuses the order, and no text says that the database was restarted', async () => {
@@ -384,7 +391,7 @@ describe('M10-12 18: Start of a stopped bot whose state is Running', () => {
     expect(running()).toContain(APP);
     expect(stored().maintenance).toBeUndefined();
     expect(m.events).toEqual([]);
-    expect(steps()).toEqual(['start:done']);
+    expect(steps()).toEqual(['start:done', 'online:working']);
   }, LONG);
 
   it('one that was stopped too is made again before the app', async () => {
@@ -425,8 +432,8 @@ describe('M10-12 19 to 22: Start from Off', () => {
     expect(stored().maintenance.message).toBe('Back soon');
     expect(m.login.canLogin).toBe(true);
     expect(h.hooks).toEqual(['running']);
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 was started.' });
-    expect(steps()).toEqual(['ready:done', 'start:done']);
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 was started.' });
+    expect(steps()).toEqual(['ready:done', 'start:done', 'online:working']);
     expect(stored().lastWork.steps[0].label).toBe('Getting ready to run');
   }, LONG);
 
@@ -438,10 +445,10 @@ describe('M10-12 19 to 22: Start from Off', () => {
     await botIn('off', kind);
     lose();
     expect(await start()).toEqual({ success: true });
-    expect(steps()).toEqual(['ready:done', 'fetch:done', 'build:done', 'start:done']);
+    expect(steps()).toEqual(['ready:done', 'fetch:done', 'build:done', 'start:done', 'online:working']);
     expect(running()).toContain(APP);
     expect(state()).toEqual({ ...RUNNING, login: kind === 'files' ? 'not-managed' : 'open' });
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 was started.' });
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 was started.' });
   }, LONG);
 
   it.each([
@@ -452,12 +459,12 @@ describe('M10-12 19 to 22: Start from Off', () => {
     await make();
     projectGone();
     expect(await act()).toEqual({ success: true });
-    expect(steps()).toEqual(['ready:done', 'fetch:done', 'build:done', 'start:done']);
+    expect(steps()).toEqual(['ready:done', 'fetch:done', 'build:done', 'start:done', 'online:working']);
     expect(running().sort()).toEqual([APP, DB].sort());
     expect(fake.containers[DB].created).toBeLessThan(fake.containers[APP].created);
     expect(state()).toEqual(RUNNING);
     expect(h.hooks).toEqual(['running']);
-    expect(told()).toEqual({ outcome: 'good', text: `B1 was ${verb}.` });
+    expect(told()).toEqual({ outcome: 'waits', text: `B1 was ${verb}.` });
   }, LONG);
 
   it('20. a build that fails there: bad with its reason, and nothing runs', async () => {
@@ -504,7 +511,7 @@ describe('M10-12 19 to 22: Start from Off', () => {
       await noAdmin();
       expect(await start()).toEqual({ success: true });
       reached();
-      expect(told()).toEqual({ outcome: 'good', text: 'B1 was started.' });
+      expect(told()).toEqual({ outcome: 'waits', text: 'B1 was started.' });
     }, LONG);
     it('Running from the State screen does the same, and its text says nothing of the login', async () => {
       await noAdmin();
@@ -535,8 +542,8 @@ describe('M10-12 23 to 25: Start of a bot in Maintenance', () => {
     expect(fake.containers[APP]).toEqual(app);
     expect(touched(from)).toEqual([]);
     expect(state()).toEqual(RUNNING);
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 left maintenance.' });
-    expect(steps()).toEqual(['ready:done']);
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 left maintenance.' });
+    expect(steps()).toEqual(['ready:done', 'online:working']);
     expect(await start()).toEqual({ success: false, error: 'Bot is already running' });
   }, LONG);
 
@@ -557,8 +564,8 @@ describe('M10-12 23 to 25: Start of a bot in Maintenance', () => {
     expect(h.hooks).toEqual(['running']);
     expect(h.file).toBe('running');
     expect(state()).toEqual(RUNNING);
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 was started.' });
-    expect(steps()).toEqual(['ready:done', 'start:done']);
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 was started.' });
+    expect(steps()).toEqual(['ready:done', 'start:done', 'online:working']);
   }, LONG);
 
   it.each([
@@ -570,7 +577,7 @@ describe('M10-12 23 to 25: Start of a bot in Maintenance', () => {
     const r = await start();
     expect(r.success).toBe(true);
     expect(r.warning).toBe(told2.charAt(0).toLowerCase() + told2.slice(1));
-    expect(told()).toEqual({ outcome: 'unsure', text: `B1 took the order to leave maintenance. ${told2}` });
+    expect(told()).toEqual({ outcome: 'waits', text: `B1 took the order to leave maintenance. ${told2}` });
   }, LONG);
 
   describe('an app that ran as the order began and is gone when it ends', () => {
@@ -615,7 +622,7 @@ describe('M10-12 23 to 25: Start of a bot in Maintenance', () => {
       expect(state()).toEqual(RUNNING);
       expect(stored().pendingApply).toBe(true);
       expect(fake.containers[APP]).toEqual(app);
-      expect(told()).toEqual({ outcome: 'good', text: 'B1 left maintenance. A change still waits to be applied.' });
+      expect(told()).toEqual({ outcome: 'waits', text: 'B1 left maintenance. A change still waits to be applied.' });
     }, LONG);
     it('{ apply: true } applies it, and the state stays Maintenance', async () => {
       await waiting();
@@ -626,7 +633,7 @@ describe('M10-12 23 to 25: Start of a bot in Maintenance', () => {
       expect(stored().pendingApply).not.toBe(true);
       expect(h.hooks).toEqual([]);
       expect(m.login.canLogin).toBe(false);
-      expect(told()).toEqual({ outcome: 'good', text: 'The waiting change was applied to B1.' });
+      expect(told()).toEqual({ outcome: 'waits', text: 'The waiting change was applied to B1.' });
     }, LONG);
     it('{ apply: true } on one whose app went down meanwhile starts it in maintenance', async () => {
       await waiting();
@@ -662,7 +669,7 @@ describe('M10-12 26: a record that says Running and is not settled', () => {
     const before = stored().maintenance;
     expect(await start()).toEqual({ success: true });
     expect(stored().maintenance).toEqual(before);
-    expect(steps()).toEqual(['start:done']);
+    expect(steps()).toEqual(['start:done', 'online:working']);
     await reconcileMaintenance();
     await vi.waitFor(() => expect(containerManager.isBotBusy('b1')).toBeNull(), { timeout: 15_000, interval: 5 });
     expect(stored().maintenance).toMatchObject({ state: 'running', settled: true, hook: 'confirmed', login: canLogin === null ? 'not-managed' : 'open' });
@@ -799,8 +806,8 @@ describe('M10-12 30 and 31: Restart', () => {
     expect(composeCalls(from, 'rm')).toEqual([]);
     expect(state()).toEqual(RUNNING);
     expect(h.hooks).toEqual(['running']);
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 was restarted.' });
-    expect(steps()).toEqual(['ready:done', 'start:done']);
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 was restarted.' });
+    expect(steps()).toEqual(['ready:done', 'start:done', 'online:working']);
   }, LONG);
 
   it('30. from Off with the app running: the order, then the lane, the stop and the start', async () => {
@@ -819,8 +826,8 @@ describe('M10-12 30 and 31: Restart', () => {
     expect(h.hooks).toEqual(['running']);
     expect(fake.containers[APP].created).toBeGreaterThan(app);
     expect(stored().lane).toBeUndefined();
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 was restarted.' });
-    expect(steps()).toEqual(['ready:done', 'stop:done', 'start:done']);
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 was restarted.' });
+    expect(steps()).toEqual(['ready:done', 'stop:done', 'start:done', 'online:working']);
   }, LONG);
 
   it('30. the same with a hook that gives no answer: the bot still gets a new container', async () => {
@@ -830,8 +837,8 @@ describe('M10-12 30 and 31: Restart', () => {
     expect(await restart()).toEqual({ success: true });
     expect(fake.containers[APP].created).toBeGreaterThan(app);
     expect(state()).toMatchObject({ state: 'running', settled: false });
-    expect(told()).toEqual({ outcome: 'good', text: 'B1 was restarted.' });
-    expect(steps()).toEqual(['ready:failed', 'stop:done', 'start:done']);
+    expect(told()).toEqual({ outcome: 'waits', text: 'B1 was restarted.' });
+    expect(steps()).toEqual(['ready:failed', 'stop:done', 'start:done', 'online:working']);
   }, LONG);
 
   it('30. from Maintenance: no order, and Maintenance stays', async () => {
@@ -843,7 +850,7 @@ describe('M10-12 30 and 31: Restart', () => {
     expect(h.hooks).toEqual([]);
     expect(m.login.canLogin).toBe(false);
     expect(fake.containers[APP].created).toBeGreaterThan(app);
-    expect(steps()).toEqual(['stop:done', 'start:done']);
+    expect(steps()).toEqual(['stop:done', 'start:done', 'online:working']);
   }, LONG);
 
   it('30. a restart that is run again asks for Off before its stop and gives no order', async () => {

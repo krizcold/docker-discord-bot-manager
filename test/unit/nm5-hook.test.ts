@@ -30,6 +30,7 @@ vi.mock('../../src/docker/containerManager', () => ({
   deleteLaneRefusal: () => null,
   appContainerRunning: async () => h.app,
   withExternalBotOp: async (_id: string, op: string, fn: () => Promise<unknown>) => { h.lock = op; try { return await fn(); } finally { h.lock = null; } },
+  endOnlineWait: () => {},
   updateInstanceMaintenance: (_id: string, rec: any) => { h.writes.push(JSON.parse(JSON.stringify(rec))); h.inst.maintenance = rec; },
   stopBotInOp: async () => { if (h.stop.success) h.app = false; return h.stop; },
   startBotInOp: async () => { h.app = true; return { success: true }; },

@@ -836,6 +836,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     } catch (err) {
       return refuse(500, databaseRestarted ? R13_RESTARTED(`runs, but the state change was not recorded (${errText(err)})`) : R12(errText(err)));
     }
+    if (!inOp) containerManager.endOnlineWait(botId, 'change of its state');
   } else {
     rec = { ...current, settled: false, ...(current.fleet ? { fleet: { ...current.fleet } } : {}) };
     if (kind === 'database' && mode === 'resumed') rec.login = 'unconfirmed';

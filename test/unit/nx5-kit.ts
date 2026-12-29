@@ -302,6 +302,7 @@ export function containerManagerMock(): Record<string, unknown> {
     keptOpRefusal: () => null, keptSharerRefusal: () => null, keptOpOpen: () => null,
     databaseHoldRefusal: () => null,
     deleteLaneRefusal: () => null,
+    endOnlineWait: () => {},
     updateInstanceMaintenance: (_id: string, rec: any) => {
       const fail = h.writeFail?.(rec) ?? null;
       if (fail) throw new Error(fail);

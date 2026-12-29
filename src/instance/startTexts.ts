@@ -1,6 +1,7 @@
 /** What a Start or a Restart says of its end when it ordered Running first, or when docker shows that nothing was replaced. */
 
-export interface StartEnd { success: boolean; error?: string; warning?: string; unsure?: true; text?: string }
+/** `stays`: `warning` holds the bot's reason why it stays in maintenance; `besides` is the warning without it. */
+export interface StartEnd { success: boolean; error?: string; warning?: string; unsure?: true; text?: string; stays?: { besides?: string } }
 
 const joined = (warnings: Array<string | undefined>): { warning?: string } => {
   const warning = warnings.filter(Boolean).join('; ');
@@ -13,11 +14,13 @@ const joined = (warnings: Array<string | undefined>): { warning?: string } => {
  * the same. `waits`: a change waits to be applied.
  */
 export function orderSettledEnd(name: string, { ran, runs, took, stays, waits, warning }: { ran: boolean; runs: boolean | null; took: boolean; stays?: string; waits: boolean; warning?: string }): StartEnd {
-  if (!ran) return { success: true, ...joined([warning, stays]) };
+  const staying = (besides: Array<string | undefined>): Pick<StartEnd, 'stays'> => (stays ? { stays: { besides: joined(besides).warning } } : {});
+  if (!ran) return { success: true, ...joined([warning, stays]), ...staying([warning]) };
   if (runs === false) return { success: false, error: 'the bot ran when the start began, and it does not run now; start it again', text: `${name} ran when the start began, and it does not run now. Start it again.`, ...joined([warning]) };
   if (runs === null) return { success: false, unsure: true, error: "docker did not answer, so the manager can't confirm that the bot runs", text: `Can't confirm whether ${name} runs: docker did not answer.`, ...joined([warning]) };
-  const warnings = joined([warning, stays, waits ? 'a change still waits to be applied' : undefined]);
-  if (stays) return { success: true, unsure: true, text: `${name} took the order to leave maintenance.`, ...warnings };
+  const change = waits ? 'a change still waits to be applied' : undefined;
+  const warnings = joined([warning, stays, change]);
+  if (stays) return { success: true, unsure: true, text: `${name} took the order to leave maintenance.`, ...warnings, ...staying([warning, change]) };
   return { success: true, text: took ? `${name} left maintenance.` : `${name} runs normally.`, ...warnings };
 }
 

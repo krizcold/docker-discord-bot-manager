@@ -39,6 +39,7 @@ const STEP_LABELS: Record<string, string> = {
   online: 'Waiting until it is online',
   back: 'Going back to the version before',
 };
+export const stepLabel = (id: string): string => STEP_LABELS[id] ?? id;
 
 export class LogCollector extends EventEmitter {
   private logs: BuildLogEntry[] = [];
@@ -102,7 +103,7 @@ export class LogCollector extends EventEmitter {
     if (!this.stepsOpen()) return;
     const added = ids.filter(id => !this.workSteps.some(s => s.id === id));
     if (added.length === 0) return;
-    for (const id of added) this.workSteps.push({ id, label: labels[id] ?? STEP_LABELS[id] ?? id, state });
+    for (const id of added) this.workSteps.push({ id, label: labels[id] ?? stepLabel(id), state });
     this.emitSteps();
   }
 
@@ -115,7 +116,7 @@ export class LogCollector extends EventEmitter {
     if (!next) {
       const working = this.workSteps.findIndex(s => s.state === 'working');
       const waiting = this.workSteps.findIndex(s => s.state === 'waiting');
-      next = { id, label: STEP_LABELS[id] ?? id, state: 'waiting' };
+      next = { id, label: stepLabel(id), state: 'waiting' };
       this.workSteps.splice(working >= 0 ? working + 1 : waiting >= 0 ? waiting : this.workSteps.length, 0, next);
     }
     this.endWorking('done');

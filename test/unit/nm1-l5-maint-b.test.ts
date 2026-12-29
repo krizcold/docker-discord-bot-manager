@@ -70,6 +70,7 @@ vi.mock('../../src/docker/containerManager', () => ({
   keptOpRefusal: () => null, keptSharerRefusal: () => null, keptOpOpen: () => null,
   databaseHoldRefusal: (_id: string, action: string) => { h.holdActions.push(action); return h.hold ? { success: false, error: 'held' } : null; },
   deleteLaneRefusal: () => null,
+  endOnlineWait: () => {},
   updateInstanceMaintenance: (_id: string, rec: any) => {
     const err = h.failWrite(h.writes.length + 1, rec);
     if (err) throw new Error(err);

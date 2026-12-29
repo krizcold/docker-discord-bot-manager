@@ -9,12 +9,14 @@ import type { BuildLogEntry } from '../build/logCollector';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
 import { redactSecrets } from '../config/secretText';
 import { writeFileAtomic } from '../config/storeFile';
-import type { LastWork, WorkOutcome } from '../types';
+import type { LastWork, WorkOutcome, WorkStep, WorkStepState } from '../types';
+import { BotReport, saysMaintenance, silentReason } from './botReport';
 import type { ChainRule } from './chain';
 
 // ─── The texts ───
 
-export interface WorkEnd { outcome: WorkOutcome; text: string }
+/** `onlineText`: the text without what an "online" of the bot disproves, when it holds such a part. */
+export interface WorkEnd { outcome: WorkOutcome; text: string; onlineText?: string }
 
 /** What the end of a start, stop, restart, build or update is told from. */
 export interface WorkResult { success: boolean; error?: string; warning?: string; applied?: true; unsure?: true; text?: string }
@@ -77,6 +79,56 @@ export const cutOff = (kind: string, name: string): WorkEnd => ({ outcome: 'unsu
 /** The end of a work that ended before the manager stopped, and whose log file does not read. */
 export const unreadEnd = (kind: string, name: string): WorkEnd => ({ outcome: 'unsure', text: `Can't confirm how the ${kind} of ${name} ended: the file with its result could not be read.` });
 
+// ─── The wait for "online" ───
+
+/** How a wait ended: `tail` stands behind the sentence of its work, `step` is the end of the step "online". */
+export interface WaitEnd { outcome: WorkOutcome; tail: string; step: WorkStepState }
+
+/** In the sentence of an update whose end docker did not answer for. */
+export const RUNS_UNKNOWN = "Can't confirm whether the bot runs: docker did not answer.";
+
+const minutes = (ms: number): string => `${Math.round(ms / 60_000)} minutes`;
+export const waitsTail = (boundMs: number): string => `The manager waits until it says that it is online, ${minutes(boundMs)} at most.`;
+/** The sentence of a work, out of the text it has while its bot is waited for. */
+export const baseOfWaiting = (text: string): string => text.replace(/ ?The manager waits until it says that it is online, \d+ minutes at most\.$/, '');
+
+const unconfirmed = (why: string): WaitEnd => ({ outcome: 'unsure', tail: `Can't confirm that it is online: ${why}`, step: 'not-reached' });
+/** `word`: the operation that began. */
+export const waitCutBy = (word: string): WaitEnd => unconfirmed(`its ${word} began before it said so.`);
+export const waitCutOff = (): WaitEnd => unconfirmed('the manager restarted while it waited for that.');
+export const waitFailed = (why: string): WaitEnd => unconfirmed(`the wait for that failed (${why}).`);
+export const APP_GONE: WaitEnd = { outcome: 'bad', tail: 'It does not run now: docker shows no running container of it.', step: 'failed' };
+
+/** What the end of a wait is told from. `unsure`: docker did not confirm the work itself. `state`: of the bot before the work, and now. `clean`: takes the secrets out of the detail. */
+export interface WaitContext { kind: string; boundMs: number; unsure: boolean; state: { before: string; now: string }; loginBlocked: boolean; clean: (text: string) => string }
+
+/** `report`: the one that ended the wait, null when none came in time. */
+export function endOfWait(report: BotReport | null, { kind, boundMs, unsure, state, loginBlocked, clean }: WaitContext): WaitEnd {
+  if (!report || report.state === 'starting') return unconfirmed(`it has not said so within ${minutes(boundMs)}.`);
+  const detail = report.detail && clean(report.detail).trim().replace(/\s*\n\s*/g, ' ');
+  if (report.state === 'online') return { outcome: 'good', tail: detail ? `It is online. ${asSentence(detail)}` : 'It is online.', step: 'done' };
+  const says = detail ? `It says: ${/[.!?]$/.test(detail) ? detail : `${detail}.`}` : asSentence(silentReason(report.state));
+  if (report.state === 'held' || state.now !== 'maintenance') return { outcome: 'bad', tail: `It is not online. ${says}`, step: 'failed' };
+  // The text of an update names the maintenance already.
+  if (state.before === 'maintenance' && saysMaintenance(report, loginBlocked)) return { outcome: unsure ? 'unsure' : 'good', tail: kind === 'update' ? '' : 'It is in maintenance, as before.', step: 'not-needed' };
+  return { outcome: 'unsure', tail: `It is set to maintenance, so it does not go online. ${says}`, step: 'not-reached' };
+}
+
+const times = (count: number): string => (count === 1 ? 'once' : `${count} times`);
+/** The end of a work whose bot never reports. `restarts`: how often docker restarted its container since the work, null when docker did not say; `total` is then the count of the container's whole life, when docker gave that. */
+export function endUnseen(base: string, restarts: number | null, total = 0): WorkEnd {
+  if (restarts === 0) return { outcome: 'good', text: `${base} The manager can't see whether it answers in Discord.` };
+  if (restarts === null && total > 0) return { outcome: 'unsure', text: `${base} Docker has restarted its container ${times(total)}. Can't confirm whether that was since: docker did not give the count from before.` };
+  if (restarts === null) return { outcome: 'unsure', text: `${base} Can't confirm that it still runs: docker did not answer.` };
+  return { outcome: 'unsure', text: `${base} Docker has restarted it ${times(restarts)} since.` };
+}
+
+export const joined = (base: string, tail: string): string => [base, tail].filter(Boolean).join(' ');
+
+/** The steps with the end of the step "online". */
+export const endOnlineStep = (steps: WorkStep[], state: WorkStepState, endedAt: string): WorkStep[] =>
+  steps.map(s => (s.id === 'online' && s.state === 'working' ? { ...s, state, endedAt: Date.parse(endedAt) } : s));
+
 // ─── The cleaning ───
 
 /** The secrets known while a work runs. A value stays known after it was replaced. */
@@ -111,6 +163,12 @@ export function cutText(text: string): string {
   return text.length > MAX_CHARS ? `${text.slice(0, MAX_CHARS)}...` : text;
 }
 
+/** joined() for an outcome, both parts cleaned: a sentence too long for both is cut and the tail stays whole. */
+export function cutJoined(base: string, tail: string): string {
+  const room = MAX_CHARS - tail.length - 1;
+  return joined(tail && base.length > room ? `${base.slice(0, room)}...` : cutText(base), tail);
+}
+
 // ─── The log file ───
 
 const MAX_LINES = 2000;
@@ -121,10 +179,10 @@ const workLogRoot = path.join(process.env.DATA_DIR || '/data/data', 'work-logs')
 const folderOf = (botId: string): string => path.join(workLogRoot, botId);
 const fileOf = (botId: string, workId: string): string => path.join(folderOf(botId), `${workId}.json`);
 
-/** `text`: how the work ended, cleaned and not cut. `before`: the cut work whose mark stood when this one began. Throws when the file cannot be written. */
+/** `text`: how the work ended, cleaned and not cut; one that still waits is not told in the lines. `before`: the cut work whose mark stood when this one began. Throws when the file cannot be written. */
 export function writeWorkLog(botId: string, work: LastWork, text: string, entries: BuildLogEntry[], hidden: HiddenValues, before?: string): void {
   const lines: WorkLine[] = entries.flatMap(e => hidden.clean(e.message).split(/\r?\n/).map(message => ({ message: cutText(message), type: e.type, timestamp: e.timestamp })));
-  if (work.outcome !== 'good') lines.push({ message: text, type: work.outcome === 'bad' ? 'error' : 'warning', timestamp: Date.parse(work.endedAt) });
+  if (work.outcome !== 'good' && !work.waits) lines.push({ message: text, type: work.outcome === 'bad' ? 'error' : 'warning', timestamp: Date.parse(work.endedAt) });
   ensurePrivateDir(folderOf(botId));
   writeFileAtomic(fileOf(botId, work.id), JSON.stringify({ work, before, lines: lines.slice(-MAX_LINES) }), PRIVATE_FILE_MODE);
 }

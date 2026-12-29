@@ -7,6 +7,7 @@ import { expect, vi } from 'vitest';
 import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
+import { forgetReport, recordReport } from '../../src/instance/botReport';
 import { composeCalls, fake, resetFake } from './nm72-fake';
 import { DB, D_REF } from './nm72-bot';
 import { COMPANION_URL, FLEET_DB, SMDB } from './migrate-fake';
@@ -49,7 +50,22 @@ export function buildBench(h: Host) {
     else fs.writeFileSync(path.join(h.repo, name), body);
   };
 
+  /** The bot says that it is online, which ends the wait after its start; no report of it stays on record. */
+  async function online(): Promise<void> {
+    const waits = () => !!containerManager.withoutRecordSecrets(containerManager.getBot('b1'))?.onlineWait;
+    if (!waits()) return;
+    // Repeated, since a report of the millisecond in which the wait began does not count.
+    for (const until = performance.now() + 10_000; waits() && performance.now() < until;) {
+      recordReport('b1', 'online');
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    expect(waits()).toBe(false);
+    forgetReport('b1');
+  }
+
   function reset(): void {
+    // A wait that the case before left must not end in this one.
+    containerManager.endOnlineWait('b1', 'next case');
     resetFake();
     fake.imageStore = true;
     Object.assign(h, { mode: 'docker', head: 'a'.repeat(40), fetchError: null });
@@ -76,11 +92,12 @@ export function buildBench(h: Host) {
     envManager.setEnvVars('b1', database ? { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: COMPANION_URL } : { DATA_BACKEND: 'file' });
   }
 
-  /** b1 built from the first commit and started, then the source moved to the second. */
+  /** b1 built from the first commit, started and online, with no report on record; then the source moved to the second. */
   async function runningBot(database = true): Promise<void> {
     if (!fs.existsSync(registryPath())) writeBot(database);
     expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
     expect(await containerManager.startBot('b1')).toMatchObject({ success: true });
+    await online();
     if (database) expect(fake.containers[DB]).toMatchObject({ state: 'running' });
     h.head = 'b'.repeat(40);
   }
@@ -96,5 +113,5 @@ export function buildBench(h: Host) {
 
   const builtImages = () => Object.keys(fake.images).filter(n => n.startsWith('b1-b1'));
 
-  return { stored, services, botCompose, deployedCompose, mountsFile, configHostFile, repoFile, reset, writeBot, runningBot, state, touched, builtImages };
+  return { stored, services, botCompose, deployedCompose, mountsFile, configHostFile, repoFile, reset, writeBot, runningBot, online, state, touched, builtImages };
 }

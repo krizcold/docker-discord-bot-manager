@@ -219,7 +219,8 @@ describe('B08-5w the start answers name what could not be recorded', () => {
 describe('B07-2s a failed start keeps the status the reconcile recorded', () => {
   it('running corrected to stopped stays stopped when docker then stops answering', async () => {
     seed('running');
-    h.ps = ['', null];
+    // The work of a bot that never reports looks at the container first, then the start does.
+    h.ps = ['', '', null];
     h.upFails = true;
     const res = await containerManager.startBot('b1');
     expect(res.success).toBe(false);

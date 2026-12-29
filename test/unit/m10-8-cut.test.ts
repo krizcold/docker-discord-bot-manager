@@ -69,7 +69,7 @@ import { cutBench } from './nm86-cut';
 import { goingBackBench } from './nm92-bot';
 
 const bench = goingBackBench(h);
-const { stored, runningBot, makeOrigin, moveOrigin, commits, quiet, patchRecord } = bench;
+const { stored, runningBot, online, makeOrigin, moveOrigin, commits, quiet, patchRecord } = bench;
 const disk = cutBench(h);
 const { idle } = disk;
 
@@ -385,11 +385,13 @@ describe('M10-8 39. a cut work with a lane', () => {
     await idle();
 
     const { lastWork } = stored();
-    expect(lastWork).toMatchObject({ id: second.work, kind, by: 'bot', outcome: 'good', text: text(), startedAt: second.startedAt, seen: false, log: true });
+    const waits = kind === 'build' ? {} : { waits: true, outcome: 'unsure', text: `${text()} The manager waits until it says that it is online, 1 minutes at most.` };
+    expect(lastWork).toMatchObject({ id: second.work, kind, by: 'bot', outcome: 'good', text: text(), ...waits, startedAt: second.startedAt, seen: false, log: true });
     expect([...new Set(written.slice(from).filter(w => w.file === 'instances.json').map(w => w.work))]).toEqual([earlier.id, second.work]);
     expect(logFiles()).toEqual([`${second.work}.json`]);
     expect(stored().lane).toBeUndefined();
     expect(notes()).toEqual({});
+    await online();
     await expectSettled();
   }, LONG);
 });
@@ -458,9 +460,10 @@ describe('M10-8 41. a cut update by the updater whose second run cannot be recor
     const second = notes().b1;
     expect(second).toMatchObject({ op: 'update', by: 'schedule', after: note.work, lane: stored().lane.id });
     await idle();
+    await online();
     const { lastWork, lastUpdate } = stored();
     expect(second.work).not.toBe(note.work);
-    expect(lastWork).toMatchObject({ id: second.work, kind: 'update', by: 'schedule', outcome: 'good', text: lastUpdate.text, seen: false });
+    expect(lastWork).toMatchObject({ id: second.work, kind: 'update', by: 'schedule', outcome: 'good', text: `${lastUpdate.text} It is online.`, seen: false });
     expect(lastUpdate).toMatchObject({ id: note.work, result: 'updated', to: commits.to });
     await expectSettled();
   }, LONG);
@@ -489,7 +492,9 @@ describe('M10-8 42. an update whose end could not be saved, run again and cut in
     const earlier = stored().lastWork.id;
     const refused = refuseRegistry(b1 => !!b1.lastUpdate || b1.lastWork?.id !== earlier);
     expect(await update()).toMatchObject({ success: true });
-    expect(refused.hits).toBe(2);
+    await online();
+    // The end of the update, its waiting outcome, and the end of the wait.
+    expect(refused.hits).toBe(3);
     onWrite = null;
     const firstId = stored().lane.id;
     expect(stored().lane).not.toHaveProperty('ended');
@@ -510,6 +515,7 @@ describe('M10-8 42. an update whose end could not be saved, run again and cut in
     await behindBot();
     const refused = refuseRegistry(b1 => !!b1.lastUpdate);
     expect(await update()).toMatchObject({ success: true });
+    await online();
     expect(refused.hits).toBe(1);
     onWrite = null;
     const firstId = stored().lane.id;
@@ -547,7 +553,7 @@ describe('M10-8 43. a cut between the log file and the registry', () => {
   const mark = () => (notes().b1 ? { ...notes().b1, id: notes().b1.work } : stored().backupRunning);
 
   it.each<[string, string, () => Promise<unknown>, () => Promise<unknown>, string, RegExp]>([
-    ['a good start', 'start', stoppedBot, start, 'good', /^B1 was started\.$/],
+    ['a good stop', 'stop', () => runningBot(false), stop, 'good', /^B1 was stopped\.$/],
     ['a failed build', 'build', badBuild, build, 'bad', /^B1 could not be built: .*error TS2322/s],
     ['a good backup', 'backup', () => runningBot(true), backup, 'good', /^The backup of B1 is made: \S+\.dump$/],
     ['a failed backup', 'backup', badBackup, backup, 'bad', /^The backup of B1 failed: pg_dump exited with code 1: pg_dump: error: connection lost$/],
@@ -646,8 +652,8 @@ describe("M10-8 44. a cut between the save of an update's end and its log file",
 
 describe('M10-8 45. a cut between the registry and the note, the outcome marked seen before the start', () => {
   it.each<[string, () => Promise<unknown>, () => Promise<unknown>]>([
-    ['start', stoppedBot, start],
-    ['update', behindBot, update],
+    ['stop', () => runningBot(false), stop],
+    ['build', behindBot, build],
   ])('%s: still seen, still the real outcome', async (kind, before, run) => {
     await before();
     await cutAt(beforeNoteGoes, run);

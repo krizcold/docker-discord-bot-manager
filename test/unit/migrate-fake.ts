@@ -349,6 +349,7 @@ export function cmMock(): Record<string, unknown> {
     deleteLaneRefusal: (_id: string, action: string) => (m.deleteLane ? { success: false, error: `A Delete of this instance did not finish; ${action} is refused until Delete is run again` } : null),
     unfinishedRetireRefusal: (at: string) => `The fleet database of this instance was being removed (since ${at})`,
     withExternalBotOp: withLock,
+    endOnlineWait: () => {},
     updateInstanceMaintenance: (id: string, rec: any) => {
       m.events.push('maintenance-write');
       if (rec) m.bots[id].maintenance = clone(rec);

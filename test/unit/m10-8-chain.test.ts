@@ -58,7 +58,7 @@ import { goingBackBench } from './nm92-bot';
 const kindsOfTheProgram = [...chainRules.keys()];
 
 const bench = goingBackBench(h);
-const { stored, runningBot, makeOrigin, moveOrigin, commits, quiet, patchRecord } = bench;
+const { stored, runningBot, online, makeOrigin, moveOrigin, commits, quiet, patchRecord } = bench;
 const disk = cutBench(h);
 const { idle } = disk;
 
@@ -534,8 +534,9 @@ describe('M10-8 65. a chain of a bot whose cut update is taken up at the same st
     expect(stored().lastWork).toEqual(earlier);
     await idle();
     await ownerTold();
+    await online();
     const update = stored().lastWork;
-    expect(update).toMatchObject({ kind: 'update', by: 'schedule', outcome: 'good', text: stored().lastUpdate.text });
+    expect(update).toMatchObject({ kind: 'update', by: 'schedule', outcome: 'good', text: `${stored().lastUpdate.text} It is online.` });
     expect(stored().lane).toBeUndefined();
     expect(stored().chain).toEqual(rec);
     expect(calls).toEqual([]);

@@ -28,6 +28,8 @@ export function cutBench(h: { dir: string }) {
   /** Puts the disk and docker back to the cut. */
   function putBack(): void {
     expect(cut, 'the operation never reached the cut').not.toBeNull();
+    // The memory of a manager that ends drops its waits; what this writes is replaced by the disk of the cut.
+    for (const id of ['b1', 'b2']) containerManager.endOnlineWait(id, 'cut');
     for (const name of ON_DISK) {
       fs.rmSync(path.join(h.dir, name), { recursive: true, force: true });
       if (fs.existsSync(path.join(CUT_DIR, name))) fs.cpSync(path.join(CUT_DIR, name), path.join(h.dir, name), { recursive: true });

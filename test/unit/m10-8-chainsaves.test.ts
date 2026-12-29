@@ -302,7 +302,8 @@ describe("M10-8 67. the end of a chain's work is in its log file and not in the 
 describe("M10-8 68. the save of a chain's end refused, then another work or another chain", () => {
   const start = async ({ cm }: Manager) => {
     expect(await cm.startBot('a')).toMatchObject({ success: true });
-    return { kind: 'start', outcome: 'good', text: 'Bot a was started.', seen: false };
+    // The bot never reports, and the docker of this file does not answer whether its app runs.
+    return { kind: 'start', outcome: 'unsure', text: "Bot a was started. Can't confirm that it still runs: docker did not answer.", seen: false };
   };
   const seen = async ({ cm }: Manager, rec: ChainRecord) => {
     expect(cm.markWorkSeen('a', rec.id)).toBe(true);
@@ -672,7 +673,7 @@ describe("M10-8 68. the save of a chain's end refused, then another work or anot
     const rec = record();
     expect(m.cm.openChainIf('a', rec)).toBeNull();
     expect(await m.cm.startBot('a')).toMatchObject({ success: true });
-    expect(stored().lastWork).toMatchObject({ kind: 'start', outcome: 'good' });
+    expect(stored().lastWork).toMatchObject({ kind: 'start', outcome: 'unsure' });
     expect(m.cm.markWorkSeen('a', stored().lastWork.id)).toBe(true);
     expect(stored().chain).toEqual(rec);
     expect(await m.list()).toMatchObject({ chain: { id: rec.id } });
@@ -928,7 +929,7 @@ describe('M10-8 73. a start of the manager that has nothing to store, or cannot'
     const { cm } = await manager();
     expect(await cm.startBot('a')).toMatchObject({ success: true });
     const before = disk();
-    expect(JSON.parse(before.registry).instances.a.lastWork).toMatchObject({ kind: 'start', outcome: 'good' });
+    expect(JSON.parse(before.registry).instances.a.lastWork).toMatchObject({ kind: 'start', outcome: 'unsure' });
     for (let i = 0; i < 2; i++) {
       watchWrites();
       await boot();

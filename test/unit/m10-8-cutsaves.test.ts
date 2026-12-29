@@ -68,7 +68,7 @@ import { fake } from './nm72-fake';
 import { goingBackBench } from './nm92-bot';
 
 const bench = goingBackBench(h);
-const { stored, writeBot, runningBot, makeOrigin, quiet } = bench;
+const { stored, writeBot, runningBot, online, makeOrigin, quiet } = bench;
 
 const registryFile = path.join(h.dir, 'instances.json');
 const noteFile = path.join(h.dir, 'active-ops.json');
@@ -136,6 +136,8 @@ function copyNow(): () => void {
   for (const name of ON_DISK) if (fs.existsSync(path.join(h.dir, name))) fs.cpSync(path.join(h.dir, name), path.join(dir, name), { recursive: true });
   const docker = structuredClone({ containers: fake.containers, images: fake.images });
   return () => {
+    // The memory of a manager that ends drops its wait; what this writes is replaced by the copy.
+    containerManager.endOnlineWait('b1', 'cut');
     for (const name of ON_DISK) {
       fs.rmSync(path.join(h.dir, name), { recursive: true, force: true });
       if (fs.existsSync(path.join(dir, name))) fs.cpSync(path.join(dir, name), path.join(h.dir, name), { recursive: true });
@@ -302,8 +304,9 @@ describe('M10-8 34. an outcome held in memory, after a start of the manager', ()
     await pendingBot(true);
     await heldBackup();
     expect(await start()).toMatchObject({ success: true });
+    await online();
     const before = told();
-    expect(before.lastWork).toMatchObject({ kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1.' });
+    expect(before.lastWork).toMatchObject({ kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1. It is online.' });
     for (let i = 0; i < 2; i++) {
       await boot();
       expect(told()).toEqual(before);
@@ -358,6 +361,7 @@ describe('M10-8 36. the note of a work that ended, after a start of the manager'
     const refused = refuseWrites((file, data) => noteWrite(file) && match(data));
     expect(await start()).toMatchObject({ success: true });
     refused.lift();
+    await online();
     const { lastWork } = stored();
     expect(lastWork).toMatchObject({ kind: 'start', outcome: 'good' });
     expect(notes().b1?.work).toBe(refused.hits === 1 ? lastWork.id : undefined);
@@ -558,11 +562,12 @@ describe('M10-8 47. the save of a cut work is refused at the start of the manage
     const starting = runningStart();
     const back = copyNow();
     expect(await starting.end()).toMatchObject({ success: true });
+    await online();
     refused.lift();
     if (end === 'cut') back();
     expect(notes().b1.work).toBe(starting.mark.id);
     await forgetHeld();
-    await expectLaterTold('start', starting.mark, end, 'The waiting change was applied to B1.');
+    await expectLaterTold('start', starting.mark, end, 'The waiting change was applied to B1. It is online.');
   }, LONG);
 
   it('a cut start, then a start and a backup that one stop cut: the later start stands', async () => {
@@ -669,8 +674,9 @@ describe('M10-8 47. an operation without an outcome between a cut and the start 
     fs.writeFileSync(registryFile, good);
     await stateOrder();
     expect(await start()).toMatchObject({ success: true });
+    await online();
     const before = told();
-    expect(before.lastWork).toMatchObject({ kind: 'start', outcome: 'good', text: 'B1 was started.' });
+    expect(before.lastWork).toMatchObject({ kind: 'start', outcome: 'good', text: 'B1 was started. It is online.' });
     expect(notes()).toEqual({});
     await boot();
     expect(told()).toEqual(before);
@@ -896,6 +902,7 @@ describe('M10-8 51. a start and a backup of one bot', () => {
     await pendingBot(true);
     const dump = await runningBackup();
     expect(await start()).toMatchObject({ success: true });
+    await online();
     expect(stored()).toMatchObject({ lastWork: { kind: 'start', outcome: 'good' }, ranBeside: [dump.mark.id] });
     const back = copyNow();
     await dump.end();
@@ -916,15 +923,18 @@ describe('M10-8 51. a start and a backup of one bot', () => {
     let answer: any;
     if (order === 'start first') {
       expect(await starting.end()).toMatchObject({ success: true });
+      await online();
       await later();
       answer = await dump.end();
     } else {
       answer = await dump.end();
       await later();
       expect(await starting.end()).toMatchObject({ success: true });
+      await online();
     }
     refused.lift();
-    expect(refused.hits).toBe(3);
+    // The outcome of the start as it waits and as it ends, that of the backup, and the note.
+    expect(refused.hits).toBe(4);
     await forgetHeld();
     expect(notes().b1.work).toBe(starting.mark.id);
     expect(stored().backupRunning.id).toBe(dump.mark.id);
@@ -942,7 +952,7 @@ describe('M10-8 51. a start and a backup of one bot', () => {
   it("both had ended and neither was saved, the start last: the start's outcome", async () => {
     const works = await endedUnsaved('backup first');
     await boot();
-    expect(stored().lastWork).toMatchObject({ id: works.start.id, kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1.', log: true });
+    expect(stored().lastWork).toMatchObject({ id: works.start.id, kind: 'start', outcome: 'good', text: 'The waiting change was applied to B1. It is online.', log: true });
     await expectSettled(works.start, [`${works.start.id}.json`]);
   }, LONG);
 

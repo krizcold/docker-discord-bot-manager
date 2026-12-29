@@ -36,6 +36,7 @@ vi.mock('../../src/docker/containerManager', () => ({
   keptOpRefusal: () => null, keptSharerRefusal: () => null, keptOpOpen: () => null,
   databaseHoldRefusal: () => (h.hold ? { success: false, error: 'held' } : null),
   deleteLaneRefusal: () => null,
+  endOnlineWait: () => {},
   updateInstanceMaintenance: (_id: string, rec: any) => { if (h.writeFail) throw new Error(h.writeFail); h.events.push('write'); if (rec) h.inst.maintenance = JSON.parse(JSON.stringify(rec)); else delete h.inst.maintenance; },
   withExternalBotOp: async (_id: string, op: string, fn: () => Promise<unknown>) => {
     if (h.lock) throw new Error(`Operation '${h.lock}' is already in progress for this bot`);

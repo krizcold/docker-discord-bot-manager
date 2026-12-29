@@ -642,17 +642,29 @@ export function imageLabel(image: string, label: string): Promise<{ ok: true; va
   return labelOf('image', image, label);
 }
 
-/** Whether docker is restarting this container now, and how often its restart policy has; `gone` when it has ended or was removed. */
-export async function containerRestarts(container: string): Promise<{ ok: true; restarting: boolean; count: number } | DockerReadFailure> {
+async function readRestarts(container: string): Promise<{ ok: true; restarting: boolean; running: boolean; count: number } | DockerReadFailure> {
   try {
     const out = await execDockerAsync(['container', 'inspect', '-f', '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}', container]);
     const [, restarting, running, count] = /^(true|false) (true|false) (\d+)$/.exec(out) ?? [];
     if (count === undefined) return { error: `docker's answer could not be read: ${out}` };
-    if (restarting === 'false' && running === 'false') return { gone: true };
-    return { ok: true, restarting: restarting === 'true', count: Number(count) };
+    return { ok: true, restarting: restarting === 'true', running: running === 'true', count: Number(count) };
   } catch (err) {
     return dockerReadFailure(err);
   }
+}
+
+/** Whether docker is restarting this container now, and how often its restart policy has; `gone` when it has ended or was removed. */
+export async function containerRestarts(container: string): Promise<{ ok: true; restarting: boolean; count: number } | DockerReadFailure> {
+  const read = await readRestarts(container);
+  if (!('ok' in read)) return read;
+  const { restarting, running, count } = read;
+  return restarting || running ? { ok: true, restarting, count } : { gone: true };
+}
+
+/** How often docker's restart policy has restarted this container, also one that has ended; null when docker did not say. */
+export async function containerRestartCount(container: string): Promise<number | null> {
+  const read = await readRestarts(container);
+  return 'ok' in read ? read.count : null;
 }
 
 const BUILD_ERROR_CHARS = 400;

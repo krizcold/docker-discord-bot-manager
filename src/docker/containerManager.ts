@@ -21,13 +21,14 @@ import {
   DetectionResult, FleetDbHandover, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry, UpdateOutcome,
-  WorkStepState, BackupRunning, ChainRecord, DatabaseUp, FailedWork, GoneWork, LastWork, WorkBy,
+  WorkStepState, BackupRunning, ChainRecord, DatabaseUp, FailedWork, GoneWork, LastWork, OnlineWait, WorkBy,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
 import { stampOf } from '../instance/backupFiles';
 import * as botReport from '../instance/botReport';
-import { AppAnswer, BackLane, InPlace, StartedAgain, clearUpdatePhase, endUpdate, confirmedToRun, isRestarting, newOneEnded, runText, setUpdatePhase, silentReason, tellOwner, UPDATE_TEXT } from '../instance/updateOutcome';
+import { AppAnswer, BackLane, InPlace, StartedAgain, clearUpdatePhase, endUpdate, confirmedToRun, isRestarting, newOneEnded, runText, setUpdatePhase, tellOwner, UPDATE_TEXT } from '../instance/updateOutcome';
+import { LEFT_MAINTENANCE_MS, UPDATE_CHECK, waitOnline } from '../instance/onlineWait';
 import type { AppMemory } from '../instance/memoryRoom';
 import * as workEnds from '../instance/work';
 import { notReplacedEnd, orderSettledEnd, orderUnsettledEnd } from '../instance/startTexts';
@@ -117,7 +118,7 @@ import { writePrivateFile } from '../config/fileModes';
 import { redactSecrets, urlPassword } from '../config/secretText';
 import { getDeploymentMode, isModeExplicit } from '../casaos/detector';
 import * as casaosApi from '../casaos/api';
-import { logCollectors, LogCollector, BuildLogEntry } from '../build/logCollector';
+import { logCollectors, LogCollector, BuildLogEntry, stepLabel } from '../build/logCollector';
 import * as sourceManager from '../source/sourceManager';
 import { sanitizeName, titleizeName, resolveNames, makeUniqueName, validateName, sameSource, describeSource } from '../naming';
 import { substituteComposeNames } from '../compose/nameSubstitution';
@@ -462,13 +463,16 @@ function withRecordSecretsEncrypted(inst: InstanceConfig): InstanceConfig {
   return out;
 }
 
+/** A record as it is sent. `onlineWait`: the wait of this process, with the times it began and ends at the latest. */
+type ServedRecord = Omit<InstanceConfig, 'onlineWait'> & { cutOp: CutOp | null; onlineWait: { id: string; since: string; until: string } | null };
+
 /**
  * Response-boundary copy of a record with the registry-held secrets
  * removed: the browser has no use for them.
  */
-export function withoutRecordSecrets(inst: InstanceConfig | null): (InstanceConfig & { cutOp: CutOp | null }) | null {
+export function withoutRecordSecrets(inst: InstanceConfig | null): ServedRecord | null {
   if (!inst) return inst;
-  const out: InstanceConfig & { cutOp: CutOp | null } = { ...inst, cutOp: cutOpOf(inst.id) };
+  const out: ServedRecord = { ...inst, cutOp: cutOpOf(inst.id), onlineWait: servedWait(inst.id) };
   delete out.updateToken;
   delete out.fleetServerCert;
   // Explicit either way: the browser merges pushed records over what it holds,
@@ -642,15 +646,16 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 
 /**
  * fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran.
- * `applied`, `unsure`, `text` and `refused` tell the outcome of a work and never leave this file (withoutInnerFields): a
- * start applied a waiting change, docker gave no answer that confirms the end, the text the work made of its end, and why
- * a stop had nothing to do, so that the outcome before it stands.
+ * `applied`, `unsure`, `text`, `refused`, `online` and `stays` tell the outcome of a work and never leave this file
+ * (withoutInnerFields): a start applied a waiting change, docker gave no answer that confirms the end, the text the work made
+ * of its end, why a stop had nothing to do, so that the outcome before it stands, that an update or a chain started the
+ * bot and its report is to be waited for, and the warning without the bot's reason why it stays in maintenance.
  */
-export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running' };
+export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running'; online?: true; stays?: { besides?: string } };
 
 function withoutInnerFields<T extends LaneResult>(result: T): T {
-  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result)) return result;
-  const { applied, unsure, text, refused, ...answer } = result;
+  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result || 'online' in result || 'stays' in result)) return result;
+  const { applied, unsure, text, refused, online, stays, ...answer } = result;
   return answer as T;
 }
 /** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed after a docker build had run or files of the bot may have been written. */
@@ -1152,12 +1157,32 @@ export function updateInstanceMaintenance(botId: string, record: MaintenanceReco
   refuseBrokenRegistry(registry);
   const instance = registry.instances[botId];
   if (!instance) throw new Error('the bot is no longer in the registry');
+  const openBefore = runningIsOpen(instance.maintenance);
   if (record) instance.maintenance = record;
   else delete instance.maintenance;
   if (record?.settled && (record.login === 'blocked' || record.login === 'open')) delete instance.fleetDb?.noStart;
   if (botRuns || record?.state === 'off') delete instance.laneStoppedAt;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
+  if (openBefore && !runningIsOpen(record)) runningSettled(botId, record);
+}
+
+/** Whether an order Running still has something to do that the state check finishes: until then the bot can wait in maintenance. */
+const runningIsOpen = (record: MaintenanceRecord | null | undefined): boolean =>
+  record?.state === 'running' && (!record.settled || record.hook === 'unconfirmed');
+
+/** Tells the wait for "online", or the work that ordered Running, from when a waiting report of the bot stands. */
+function runningSettled(botId: string, record: MaintenanceRecord | null): void {
+  const work = worksOf(botId).find(w => w.kind !== 'backup');
+  const waited = onlineWaits.get(botId);
+  // An order out of a state that never settled does not name it as its prior.
+  const leaves = [record?.prior?.state, work?.stateBefore, waited?.before.state].some(state => state && state !== 'running');
+  const from = Date.now() + (leaves ? LEFT_MAINTENANCE_MS : UPDATE_CHECK.waitingMs);
+  if (work) work.waitingFrom = from;
+  const rule = waited?.rule;
+  if (!rule) return;
+  rule.from = from;
+  rule.moved?.();
 }
 
 /** Throws when the registry cannot be written; null closes the record, and `last` (when given) lands in the same save. */
@@ -3280,7 +3305,7 @@ function broadcastOpReleased(botId: string): void {
 // starts on that bot or the operator dismisses it.
 const OP_RECORD_FILE = path.join(DATA_DIR, 'active-ops.json');
 
-/** Of a work also its id, who began it, the id of the lastWork that stood then, that of the cut backup without an outcome that stood then, and the lane it runs again after a cut. */
+/** Of a work also its id, who began it, the id of the lastWork that stood then, that of the cut backup or wait without a stored outcome that stood then, and the lane it runs again after a cut. */
 interface OpRecord { op: string; startedAt: string; work?: string; by?: WorkBy; after?: string; before?: string; lane?: string }
 export type CutOp = { op: string; startedAt: string } | { unknown: true };
 
@@ -3442,10 +3467,24 @@ export function dismissCutOp(botId: string): { success: true; dismissed: boolean
 export interface RunningWork {
   id: string; botId: string; name: string; kind: string; by: WorkBy; startedAt: string;
   after?: string; before?: string; lane?: string; chainText?: ChainRule['text'];
+  /** From when a waiting report may end the wait after it (ms), once it settled an order Running. */
+  waitingFrom?: number;
+  /** The bot's state when the work began. */
+  stateBefore?: MaintenanceRecord['state'];
   hidden: workEnds.HiddenValues;
 }
 
 const runningWorks = new Map<string, RunningWork>();
+
+/** What a work reads before it begins. `appName`: the name of the project, which is not read again while the registry may have stopped reading. `reports`: its bot reports by itself. `container`: the app's, null for none, absent when it was not read. */
+interface BeforeWork { appName: string; state: MaintenanceRecord['state']; reports: boolean; container?: { id: string; restarts: number | null } | null }
+/** An ended work whose bot is waited for. `told`: its outcome as it waits; `base`: its own sentence, cleaned and not cut; `onlineBase`: the same for an end with "online"; `unsure`: it ended so before the wait; `stop` ends the wait. */
+interface WaitedWork {
+  work: RunningWork; told: LastWork; base: string; onlineBase: string; unsure: boolean; entries: BuildLogEntry[]; before: BeforeWork; record?: MaintenanceRecord | null;
+  since: number; until: number; rule: botReport.WaitingRule; stop: AbortController;
+}
+/** The waits for "online" of this process, by bot. They hold no lock. */
+const onlineWaits = new Map<string, WaitedWork>();
 /** The outcomes whose save was refused, by bot: dropped by the next one of the bot that is saved. `failed`: the failedWork that its save sets too. */
 const heldWorks = new Map<string, { work: LastWork; failed?: FailedWork }>();
 /** The ids of the chains whose work ended and whose record still stands on the disk, by bot. Each has its end, or that of a later work, in heldWorks. */
@@ -3529,7 +3568,9 @@ function beginWork(botId: string, kind: string, by: WorkBy = 'person', lane?: st
   const inst = getBot(botId);
   if (!inst) return null;
   const backup = inst.backupRunning?.id;
-  const before = kind === 'backup' ? noteToSettle(botId)?.work : backup && !runningWorks.has(backup) ? backup : undefined;
+  // A wait that nothing here waits for was cut by an earlier stop of the manager.
+  const cutWait = onlineWaits.has(botId) ? undefined : inst.onlineWait?.id;
+  const before = kind === 'backup' ? noteToSettle(botId)?.work ?? cutWait : backup && !runningWorks.has(backup) ? backup : cutWait;
   const work: RunningWork = {
     id: uuidv4(), botId, name: inst.displayName || botId, kind, by, startedAt: new Date().toISOString(), ...chain,
     ...(inst.lastWork ? { after: inst.lastWork.id } : {}), ...(before ? { before } : {}), ...(lane ? { lane } : {}), hidden: readHidden(botId, new workEnds.HiddenValues()),
@@ -3545,9 +3586,16 @@ function setBackupRunning(inst: InstanceConfig): void {
   else inst.backupRunning = { id: backup.id, startedAt: backup.startedAt, ...(backup.after ? { after: backup.after } : {}), ...(backup.before ? { before: backup.before } : {}) } satisfies BackupRunning;
 }
 
+/** The work whose bot is waited for stands on the record, and one whose wait ended does not. */
+function setOnlineWait(inst: InstanceConfig): void {
+  const waited = onlineWaits.get(inst.id)?.work;
+  if (!waited) delete inst.onlineWait;
+  else inst.onlineWait = { id: waited.id, kind: waited.kind, by: waited.by, startedAt: waited.startedAt } satisfies OnlineWait;
+}
+
 /** `owed`: works whose outcome is not stored yet, and may stand in their file. */
 function removeUnnamedWorkLogs(inst: InstanceConfig, owed: Array<string | undefined> = []): void {
-  workEnds.removeOtherWorkLogs(inst.id, [inst.lastWork?.id, inst.failedWork?.id, ...owed]);
+  workEnds.removeOtherWorkLogs(inst.id, [inst.lastWork?.id, inst.failedWork?.id, inst.onlineWait?.id, ...owed]);
 }
 
 const tellAlone = (botId: string, text: string): void => console.warn(`[Init] ${botId}: one outcome is kept for each bot, so this one is told here alone: ${text}`);
@@ -3567,11 +3615,12 @@ function saveLastWork(botId: string, work: LastWork, failed?: FailedWork, next?:
   const inst = recordToUpdate(registry, botId, true);
   if (!inst) return;
   inst.lastWork = work;
-  const beside = worksOf(botId).map(w => w.id);
+  const beside = [...worksOf(botId).map(w => w.id), onlineWaits.get(botId)?.work.id].filter((id): id is string => !!id && id !== work.id);
   if (beside.length > 0) inst.ranBeside = beside;
   else delete inst.ranBeside;
   if (failed) inst.failedWork = failed;
   setBackupRunning(inst);
+  setOnlineWait(inst);
   // A chain that neither runs here nor waits for its rule was cut or ended in an earlier process, so this work ended after it.
   const removed = inst.chain && (!chainOpen(inst) || (!runningWorks.has(inst.chain.id) && !chainWaits(botId, inst.chain))) ? inst.chain : undefined;
   if (removed) delete inst.chain;
@@ -3605,20 +3654,22 @@ function saveGoneWork(list: GoneWork[]): void {
 
 /**
  * Stores how a work ended: its log file, then the outcome in one save. Nothing refused here changes what the work
- * answers; an outcome that cannot be saved is held in memory.
+ * answers; an outcome that cannot be saved is held in memory. With `before` its bot is waited for from now on.
  */
-function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector): void {
+function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector, before?: BeforeWork): void {
   runningWorks.delete(work.id);
   const { id, botId, kind, by, startedAt } = work;
   readHidden(botId, work.hidden);
   const entries = log?.getLogs() ?? [];
   const text = work.hidden.clean(end.text);
+  const now = Date.now();
   const outcome: LastWork = {
-    id, kind, by, outcome: end.outcome, text: workEnds.cutText(text), startedAt, endedAt: new Date().toISOString(),
+    id, kind, by, outcome: end.outcome, text: workEnds.cutText(text), startedAt, endedAt: new Date(now).toISOString(),
     seen: false, steps: log?.getSteps() ?? [], log: true,
   };
   const registry = loadRegistry();
   const gone = !brokenRegistryLoads.has(registry) && !registry.instances[botId];
+  const waited = before && !gone ? beginWait(work, outcome, text, work.hidden.clean(end.onlineText ?? end.text), entries, before, now) : null;
   const goneList: GoneWork[] = gone ? [{ botId, name: work.name, work: outcome }, ...(registry.goneWork ?? []).filter(g => g.botId !== botId)] : [];
   try {
     workEnds.writeWorkLog(botId, outcome, text, entries, work.hidden, work.before);
@@ -3636,6 +3687,126 @@ function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector): 
     else heldWorks.set(botId, { work: outcome, failed });
     console.error(`[Error] ${botId}: how its ${kind} ended could not be saved, so a restart of the manager drops it: ${errorText(err)}`);
   }
+  if (waited) void listenForOnline(waited);
+}
+
+/** Makes `told` the outcome of a work whose bot is waited for, and keeps the wait, which its save then records. */
+function beginWait(work: RunningWork, told: LastWork, base: string, onlineBase: string, entries: BuildLogEntry[], before: BeforeWork, since: number): WaitedWork {
+  const { boundMs } = UPDATE_CHECK;
+  const unsure = told.outcome === 'unsure';
+  told.outcome = 'unsure';
+  told.text = workEnds.cutJoined(base, workEnds.waitsTail(boundMs));
+  told.steps = [...told.steps, { id: 'online', label: stepLabel('online'), state: 'working', startedAt: since }];
+  told.waits = true;
+  const record = getBot(work.botId)?.maintenance;
+  const waited: WaitedWork = {
+    work, told, base, onlineBase, unsure, entries, before, record, since, until: since + boundMs,
+    rule: { from: runningIsOpen(record) ? null : work.waitingFrom ?? 0 }, stop: new AbortController(),
+  };
+  onlineWaits.set(work.botId, waited);
+  return waited;
+}
+
+function servedWait(botId: string): ServedRecord['onlineWait'] {
+  const waited = onlineWaits.get(botId);
+  return waited ? { id: waited.work.id, since: new Date(waited.since).toISOString(), until: new Date(waited.until).toISOString() } : null;
+}
+
+/** Runs beside every operation, without a lock, until a report, docker or the bound ends the wait, or endOnlineWait did. */
+async function listenForOnline(waited: WaitedWork): Promise<void> {
+  const { work, before, since, rule, stop } = waited;
+  const { botId, kind } = work;
+  const { boundMs } = UPDATE_CHECK;
+  let end: workEnds.WaitEnd;
+  try {
+    const { report, gone, runs } = await waitOnline(botId, since, stop.signal, {
+      rule,
+      appRuns: () => appContainerRunning(botId, before.appName),
+      onBackup: (backupEnd) => {
+        waited.until = backupEnd + boundMs;
+        if (getBot(botId)) broadcastBotUpdated(botId);
+      },
+    });
+    const bot = getBot(botId);
+    const record = bot ? bot.maintenance : waited.record;
+    const { base } = waited;
+    if (!gone && report?.state === 'online') waited.base = waited.onlineBase;
+    if (!gone && (runs || report?.state === 'online')) waited.base = waited.base.replace(` ${workEnds.RUNS_UNKNOWN}`, '');
+    const unsure = waited.unsure && waited.base === base;
+    end = gone ? workEnds.APP_GONE : workEnds.endOfWait(report, {
+      kind, boundMs, unsure, state: { before: before.state, now: record?.state ?? 'running' }, loginBlocked: record?.login === 'blocked', clean: text => cleanForWork(work, text),
+    });
+  } catch (err) {
+    end = workEnds.waitFailed(cleanForWork(work, errorText(err)));
+  }
+  endWait(waited, end);
+}
+
+/** Stores the end of a wait, once: the log file whole again, then the outcome in one save. A bot that is gone keeps none. */
+function endWait(waited: WaitedWork, end: workEnds.WaitEnd): void {
+  const { work, base, entries } = waited;
+  const { botId, kind } = work;
+  if (onlineWaits.get(botId) !== waited) return;
+  onlineWaits.delete(botId);
+  waited.stop.abort();
+  const registry = loadRegistry();
+  if (!brokenRegistryLoads.has(registry) && !registry.instances[botId]) return;
+  const { waits, ...told } = waited.told;
+  const tail = cleanForWork(work, end.tail);
+  const endedAt = new Date().toISOString();
+  const outcome: LastWork = { ...told, outcome: end.outcome, text: workEnds.cutJoined(base, tail), endedAt, steps: workEnds.endOnlineStep(told.steps, end.step, endedAt) };
+  let written = false;
+  if (outcome.log) {
+    try {
+      workEnds.writeWorkLog(botId, outcome, workEnds.joined(base, tail), entries, work.hidden, work.before);
+      written = true;
+    } catch (err) {
+      console.error(`[Error] ${botId}: the end of the wait after its ${kind} could not be written to the log file of the ${kind}: ${errorText(err)}`);
+    }
+  }
+  // A file that still says that the work waits does not tell the failure.
+  const failed = outcome.outcome === 'bad' && written && entries.length > 0 ? failedWorkOf(outcome) : undefined;
+  try {
+    saveLastWork(botId, outcome, failed);
+  } catch (err) {
+    heldWorks.set(botId, { work: outcome, failed });
+    console.error(`[Error] ${botId}: how the wait after its ${kind} ended could not be saved: ${errorText(err)}`);
+  }
+  if (getBot(botId)) broadcastBotUpdated(botId);
+}
+
+/** Ends the wait for this bot's "online", if one stands, because an operation begins on it. `word`: what the operation is called. */
+export function endOnlineWait(botId: string, word: string): void {
+  const waited = onlineWaits.get(botId);
+  if (waited) endWait(waited, workEnds.waitCutBy(word));
+}
+
+/** The app's container of a bot that never reports, also one that has ended, and docker's count of its restarts; undefined when docker did not answer. */
+async function appContainerBefore(botId: string, appName: string): Promise<BeforeWork['container']> {
+  const id = await runningAppContainerId(botId, appName, true);
+  return typeof id === 'string' ? { id, restarts: await dockerClient.containerRestartCount(id) } : id;
+}
+
+/** The end of a work whose bot never reports, from docker's one answer about its app. */
+async function endWithoutReports(work: RunningWork, end: workEnds.WorkEnd, { appName, container: before }: BeforeWork): Promise<workEnds.WorkEnd> {
+  const id = await runningAppContainerId(work.botId, appName);
+  const read = id ? await dockerClient.containerRestarts(id) : null;
+  if (id === null || (read && 'gone' in read)) return { outcome: workEnds.APP_GONE.outcome, text: workEnds.joined(end.text, workEnds.APP_GONE.tail) };
+  let since: number | null = null;
+  const total = read && 'ok' in read ? read.count : 0;
+  if (read && 'ok' in read) {
+    // The count belongs to the container's whole life, so of one that may be the one from before it says nothing alone.
+    const known = before === undefined ? null : before && before.id === id ? before.restarts : 0;
+    if (known !== null) since = read.count >= known ? read.count - known : read.count;
+    else if (read.count === 0) since = 0;
+    if (since === 0 && read.restarting) since = 1;
+  }
+  return workEnds.endUnseen(end.text, since, total);
+}
+
+/** Whether a work that ended this way started its bot, whose report is then to be waited for. */
+function asksForOnline(kind: string, result: LaneResult): boolean {
+  return result.success && (result.online === true || kind === 'start' || kind === 'restart');
 }
 
 /** cleanNow for a work, which can outlive its bot. */
@@ -3646,7 +3817,14 @@ export function cleanForWork(work: RunningWork, text: string): string {
 /** Runs a work that holds the bot's lock and stores its end. The error of one that throws still reaches the caller. */
 async function runWork<T extends LaneResult>(work: RunningWork, log: LogCollector, fn: () => Promise<T>): Promise<T> {
   let result: T;
+  const { botId, kind } = work;
+  const bot = getBot(botId);
+  // hasAppHooks of appHookClient, which imports this module.
+  const hooks = !!findAppCapabilities(bot?.sourceUrl)?.hooks;
+  const before: BeforeWork = { appName: bot?.sanitizedName ?? '', state: bot?.maintenance?.state ?? 'running', reports: !bot || hooks || botReport.current(botId) !== null };
+  work.stateBefore = before.state;
   try {
+    if (!before.reports && kind !== 'stop' && kind !== 'build') before.container = await appContainerBefore(botId, before.appName);
     result = await fn();
   } catch (err) {
     log.endSteps('failed');
@@ -3661,10 +3839,16 @@ async function runWork<T extends LaneResult>(work: RunningWork, log: LogCollecto
   }
   log.endSteps(result.success ? 'done' : 'failed');
   recordOpWork(work);
-  const { error, warning } = result;
-  endWork(work, workEnds.endOfWork(work.kind, work.name, {
-    ...result, ...(error ? { error: cleanForWork(work, error) } : {}), ...(warning ? { warning: cleanForWork(work, warning) } : {}),
-  }, work.chainText), log);
+  const { error, warning, stays } = result;
+  const endWith = (warned: string | undefined) => workEnds.endOfWork(work.kind, work.name, {
+    ...result, ...(error ? { error: cleanForWork(work, error) } : {}), warning: warned && cleanForWork(work, warned),
+  }, work.chainText);
+  let end = endWith(warning);
+  if (stays) end.onlineText = endWith(stays.besides).text;
+  const asks = asksForOnline(kind, result);
+  // The text of an update that docker did not confirm says so already.
+  if (asks && !before.reports && !result.unsure) end = await endWithoutReports(work, end, before);
+  endWork(work, end, log, asks && before.reports ? before : undefined);
   return result;
 }
 
@@ -3688,8 +3872,8 @@ export function endBackupWork(work: RunningWork | null, result: { file: string }
   if (work) endWork(work, workEnds.endOfBackup(work.name, result && 'error' in result ? { error: cleanForWork(work, result.error) } : result));
 }
 
-/** What a work that the manager's stop cut left on the disk: its note, its chain, or backupRunning. `before`: the works that an earlier stop had cut. */
-interface CutMark { id: string; kind: string; by: WorkBy; startedAt: string; after?: string; before: Array<string | undefined>; lane?: string; chain?: true }
+/** What a work that the manager's stop cut left on the disk: its note, its chain, onlineWait (`wait`) or backupRunning. `before`: the works that an earlier stop had cut. */
+interface CutMark { id: string; kind: string; by: WorkBy; startedAt: string; after?: string; before: Array<string | undefined>; lane?: string; chain?: true; wait?: true }
 /** `cut`: it ran until the manager stopped. `failed`: it ended bad and its file has lines. */
 interface CutEnd { work: LastWork; cut: boolean; failed?: FailedWork; before: CutMark['before'] }
 
@@ -3697,8 +3881,8 @@ interface CutEnd { work: LastWork; cut: boolean; failed?: FailedWork; before: Cu
 function cutEndOf(inst: InstanceConfig, mark: CutMark): Omit<CutEnd, 'before'> | null {
   const { lastWork, lastUpdate } = inst;
   // Holds for the mark's own end too: `after` and ranBeside name other works alone. The save of an end after a chain's own
-  // would have removed the chain.
-  if (!mark.chain && lastWork && mark.after !== lastWork.id && !inst.ranBeside?.includes(mark.id)) return null;
+  // would have removed the chain, and that of a wait its mark.
+  if (!mark.chain && !mark.wait && lastWork && mark.after !== lastWork.id && !inst.ranBeside?.includes(mark.id)) return null;
   const stored = (text: string) => workEnds.cutText(cleanNow(inst.id, text));
   const ended = (end: workEnds.WorkEnd, log = false, endedAt = new Date().toISOString()): LastWork => ({
     id: mark.id, kind: mark.kind, by: mark.by, outcome: end.outcome, text: stored(end.text), startedAt: mark.startedAt, endedAt, seen: false, steps: [], log,
@@ -3706,6 +3890,14 @@ function cutEndOf(inst: InstanceConfig, mark: CutMark): Omit<CutEnd, 'before'> |
   const name = inst.displayName || inst.id;
   const word = chainWord(mark.kind);
   const read = workEnds.readWorkLog(inst.id, mark.id);
+  const waiting = 'lines' in read && read.work.waits ? read.work : null;
+  if (waiting || (mark.wait && !('lines' in read))) {
+    const source = lastWork?.id === mark.id ? lastWork : waiting;
+    const base = source ? workEnds.baseOfWaiting(source.text) : startedText(mark.kind, name);
+    const end = workEnds.waitCutOff();
+    const work = ended({ outcome: end.outcome, text: '' }, !('missing' in read));
+    return { work: { ...work, text: workEnds.cutJoined(cleanNow(inst.id, base), end.tail), steps: workEnds.endOnlineStep(source?.steps ?? [], end.step, work.endedAt) }, cut: true };
+  }
   if ('fault' in read) return { work: ended(workEnds.unreadEnd(word, name), true), cut: false };
   if ('lines' in read) {
     const work = { ...read.work, text: stored(read.work.text) };
@@ -3717,6 +3909,13 @@ function cutEndOf(inst: InstanceConfig, mark: CutMark): Omit<CutEnd, 'before'> |
     return { work: ended({ outcome, text: lastUpdate.text }, false, lastUpdate.finishedAt), cut: false };
   }
   return { work: ended(workEnds.cutOff(word, name)), cut: true };
+}
+
+/** What a work of this kind says when it ended well, for one that left no text of its own. */
+function startedText(kind: string, name: string): string {
+  const rule = chainRules.get(kind);
+  if (rule) return rule.text('good', name);
+  return ['start', 'restart', 'update'].includes(kind) ? workEnds.endOfWork(kind, name, { success: true }).text : `The ${kind} of ${name} ended.`;
 }
 
 /** The note on this bot that names a cut work without a stored outcome. */
@@ -3763,14 +3962,20 @@ export function settleCutWork(): void {
     const waits = !!open && chainWaits(botId, open);
     const chain = waits ? null : open;
     const ofChain = !!open && note?.work === open.id;
-    if (inst && ((note && !ofChain) || chain || backup)) {
+    const waited = onlineWaits.has(botId) ? undefined : inst?.onlineWait;
+    // The note of a work that was waited for already names the same work.
+    const noted = note && !ofChain && note.work !== waited?.id;
+    if (inst && (noted || chain || waited || backup)) {
       // In the order in which they stand when one stop cut them all. The note of another work than the chain is the later one unless chainLater.
       const chainLog = chain && workEnds.readWorkLog(botId, chain.id);
       const chainEnd = chainLog && 'lines' in chainLog ? chainLog : null;
       const chainLater = !!chain && !!note && !ofChain && chainRanAfter(chain, chainEnd?.work.endedAt, note);
+      // `before` holds one id, so a work that began while the marks of a cut backup and a cut wait stood names the backup alone.
+      const waitBeside = (...before: Array<string | undefined>) => (backup && before.includes(backup.id) ? waited?.id : undefined);
       const marks: CutMark[] = [
-        ...(note && !ofChain ? [{ ...note, id: note.work!, kind: note.op, by: note.by ?? 'person', before: [note.before, chainLater ? undefined : chain?.id] }] : []),
-        ...(chain ? [{ id: chain.id, kind: chain.kind, by: cutWorkBy(botId, chain.id), startedAt: chain.startedAt, before: [ofChain ? note?.before : chainLater ? note?.work : undefined, chainEnd?.before], chain: true as const }] : []),
+        ...(noted ? [{ ...note, id: note.work!, kind: note.op, by: note.by ?? 'person', before: [note.before, waitBeside(note.before), chainLater ? undefined : chain?.id] }] : []),
+        ...(chain ? [{ id: chain.id, kind: chain.kind, by: cutWorkBy(botId, chain.id), startedAt: chain.startedAt, before: [ofChain ? note?.before : chainLater ? note?.work : undefined, chainEnd?.before, waitBeside(ofChain || chainLater ? note?.before : undefined, chainEnd?.before)], chain: true as const }] : []),
+        ...(waited ? [{ ...waited, before: [], wait: true as const }] : []),
         ...(backup ? [{ ...backup, kind: 'backup', by: 'person' as const, before: [backup.before] }] : []),
       ];
       let last: CutEnd | undefined;
@@ -3782,6 +3987,8 @@ export function settleCutWork(): void {
         for (const end of ends) if (!last || endedLater(last, end)) last = end;
         if (chain) endedChains.set(botId, chain.id);
         for (const end of ends) if (end !== last) tellAlone(botId, end.work.text);
+        // A backup that ended during the wait gives way to the end of the wait, and has no mark of its own.
+        if (last && waited && last.work.id === waited.id && inst.lastWork && inst.lastWork.id !== waited.id) tellAlone(botId, inst.lastWork.text);
         if (chain && last?.work.id !== chain.id) toldChains.add(chain.id);
         const failed = ends.find(end => end.failed)?.failed;
         if (last) {
@@ -3809,9 +4016,17 @@ export function settleCutWork(): void {
 
 const notSaved = (work: LastWork): LastWork => ({ ...work, text: `${work.text}${workEnds.NOT_SAVED}` });
 
+/** The stored outcome. One that waits while nothing here waits for it was cut, and instances.json did not read when the manager started. */
+function storedWork({ id, lastWork }: InstanceConfig): LastWork | null {
+  if (!lastWork?.waits || onlineWaits.get(id)?.work.id === lastWork.id) return lastWork ?? null;
+  const { waits, ...told } = lastWork;
+  const end = workEnds.waitCutOff();
+  return { ...told, text: workEnds.cutJoined(workEnds.baseOfWaiting(told.text), end.tail), steps: workEnds.endOnlineStep(told.steps, end.step, told.endedAt) };
+}
+
 function servedWork(inst: InstanceConfig): LastWork | null {
   const held = heldWorks.get(inst.id);
-  return held ? notSaved(held.work) : inst.lastWork ?? null;
+  return held ? notSaved(held.work) : storedWork(inst);
 }
 
 /** The outcomes of works that ended after their bot was deleted, the newest first. */
@@ -3821,20 +4036,21 @@ export function goneWorks(): GoneWork[] {
 }
 
 /**
- * Marks the outcome a person saw: false when another work ended since, null when there is neither such a bot nor an
+ * Marks the outcome a person saw: false when another work ended since or its bot is still waited for, null when there is neither such a bot nor an
  * outcome of one that is gone. The outcome of a bot that is gone goes with its lines. Throws when it cannot be saved.
  */
 export function markWorkSeen(botId: string, workId: string): boolean | null {
   const bot = getBot(botId);
   if (bot) {
     const held = heldWorks.get(botId);
-    const last = held?.work ?? bot.lastWork;
-    if (last?.id !== workId) return false;
+    const last = held?.work ?? storedWork(bot);
+    if (last?.id !== workId || last.waits) return false;
     if (held) saveLastWork(botId, { ...held.work, seen: true }, held.failed);
     else if (!last.seen) {
       const registry = loadRegistry();
       const inst = recordToUpdate(registry, botId, true);
       if (!inst) return null;
+      if (inst.lastWork?.waits) setOnlineWait(inst);
       inst.lastWork = { ...last, seen: true };
       // One that does not run here was cut and has no outcome yet, which the next start of the manager stores.
       if (runningBackup(botId)) setBackupRunning(inst);
@@ -3871,12 +4087,16 @@ export function workLogOf(botId: string, which: 'last' | 'failed'): WorkLogAnswe
   if (!work) return { work: null, lines: [] };
   if ('log' in work && !work.log) return { work, lines: null, why: LINES_NOT_KEPT };
   const read = workEnds.readWorkLog(bot?.id ?? gone!.botId, work.id);
-  if ('lines' in read) return { work: read.work, lines: read.lines };
+  // A file whose second write was refused still says that its work waits.
+  if ('lines' in read) return { work: last?.id === work.id ? last : read.work, lines: read.lines };
   return { work, lines: null, why: 'missing' in read ? LINES_NOT_KEPT : `The lines of this work could not be read (${read.fault}).` };
 }
 
-/** Refuses an operation that begins while instances.json cannot be read: `refused` words the answer, else it throws. `asWork`: `fn` runs it as a work. */
-async function withBotOp<T>(botId: string, op: string, fn: (work: RunningWork | null) => Promise<T>, refused?: (error: string) => T, asWork = false): Promise<T> {
+/**
+ * Refuses an operation that begins while instances.json cannot be read: `refused` words the answer, else it throws.
+ * `asWork`: `fn` runs it as a work. `endsWait`: what the operation is called in the end of a wait for "online", which it ends.
+ */
+async function withBotOp<T>(botId: string, op: string, fn: (work: RunningWork | null) => Promise<T>, { refused, asWork = false, endsWait }: { refused?: (error: string) => T; asWork?: boolean; endsWait?: string } = {}): Promise<T> {
   const current = activeOps.get(botId);
   if (current) {
     throw new Error(`Operation '${current}' is already in progress for this bot`);
@@ -3886,6 +4106,7 @@ async function withBotOp<T>(botId: string, op: string, fn: (work: RunningWork | 
     if (refused) return refused(fault);
     throw new Error(fault);
   }
+  if (endsWait) endOnlineWait(botId, endsWait);
   const work = asWork ? beginWork(botId, op) : null;
   activeOps.set(botId, op);
   recordOpBegin(botId, op, work);
@@ -4033,6 +4254,7 @@ async function withLoggedBotOp(
   }
   const fault = operationFault(step);
   if (fault) return { success: false, error: fault };
+  if (!external) endOnlineWait(botId, chainWord(op));
   const lane = resume ? getBot(botId)?.lane : null;
   const work = step || external ? null : beginWork(botId, op, lane?.by ?? by, lane?.id, chain);
   const hidden = work?.hidden ?? readHidden(botId, new workEnds.HiddenValues());
@@ -4228,7 +4450,7 @@ async function performDockerCleanup(appName: string, composePath: string): Promi
 }
 
 export async function deleteBot(botId: string, keepData: boolean = false, keepEnv: boolean = true, confirmFleetData = false, confirmPromoted = false, notes: string[] = []): Promise<boolean> {
-  return withBotOp(botId, 'delete', () => deleteBotImpl(botId, keepData, keepEnv, confirmFleetData, confirmPromoted, notes));
+  return withBotOp(botId, 'delete', () => deleteBotImpl(botId, keepData, keepEnv, confirmFleetData, confirmPromoted, notes), { endsWait: 'removal' });
 }
 
 /**
@@ -5802,10 +6024,10 @@ export function appServiceName(botId: string, appName: string): string | null {
 
 /**
  * The running app container's id: null when none runs, undefined when docker
- * could not answer, which is evidence of nothing.
+ * could not answer, which is evidence of nothing. `ended`: also one that has ended.
  */
-async function runningAppContainerId(botId: string, appName: string): Promise<string | null | undefined> {
-  let filters = `--filter "label=com.docker.compose.project=${appName}"`;
+async function runningAppContainerId(botId: string, appName: string, ended = false): Promise<string | null | undefined> {
+  let filters = `${ended ? '-a ' : ''}--filter "label=com.docker.compose.project=${appName}"`;
   const appService = appServiceName(botId, appName);
   if (appService) filters += ` --filter "label=com.docker.compose.service=${appService}"`;
   // Without a compose file that names the app, the recorded databases must not pass for it.
@@ -6843,7 +7065,7 @@ export async function stopBot(botId: string, opts: StepOption & { keepDatabase?:
     // Its lines are for its file alone: the build log of the bot stays that of the operation before.
     const log = new LogCollector(botId);
     return runWork(work, log, () => stop((msg, type, key) => log.addLog(msg, type, key), () => recordOpWork(work)));
-  }, (error): LaneResult => ({ success: false, error: opts.step ? noBotText() : error }), !opts.step);
+  }, { refused: (error): LaneResult => ({ success: false, error: opts.step ? noBotText() : error }), asWork: !opts.step, endsWait: 'stop' });
   return withoutInnerFields(result);
 }
 
@@ -6874,6 +7096,7 @@ export async function buildForStartInOp(botId: string, op: string): Promise<Lane
 /** Stop for a caller that already holds this instance's op lock under op (withExternalBotOp); refuses when it does not. */
 export async function stopBotInOp(botId: string, op: string): Promise<LaneResult> {
   if (activeOps.get(botId) !== op) return { success: false, error: `the stop must run under the '${op}' operation, which is not held` };
+  endOnlineWait(botId, 'stop');
   const lane = getBot(botId)?.lane;
   const result = await stopBotImpl(botId);
   return withoutInnerFields(result.success ? withWarning(result, clearFinishedLane(botId, lane)) : result);
@@ -7130,8 +7353,7 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
 
 // ─── Pull & Rebuild (Instance Update) ───
 
-/** How long an Update waits for the report of a version it started, and how long a waiting report may stand after the start. */
-export const UPDATE_CHECK = { boundMs: 10 * 60_000, waitingMs: 60_000 };
+export { UPDATE_CHECK };
 
 export interface UpdateOptions extends ResumeOption, OpIdOption, ByOption {
   /** Called once the Update is admitted and its lane is written, with the lane's id; a refusal is the result alone. */
@@ -7312,23 +7534,19 @@ async function startBuilt(botId: string, appName: string, compared: Compared, em
 }
 
 /**
- * The report that ends the check of the version whose start just returned; null when none came within the bound. Both
- * bounds count once more from the end of the first schema backup the bot asked for after the start; `clockMoved`: one
- * did so before in this Update, and no second one does. The detail of the report is cleaned.
+ * The report that ends the check of the version whose start just returned; null when none came within the bound.
+ * `clockMoved`: a schema backup moved the bounds before in this Update, and no second one does. The detail of the report is
+ * cleaned.
  */
 async function checkStarted(botId: string, version: string, emit: EmitFn, clockMoved = false): Promise<{ report: botReport.BotReport | null; clockMoved: boolean }> {
   const since = Date.now();
   const minutes = Math.round(UPDATE_CHECK.boundMs / 60_000);
-  const cleaned = (told: botReport.BotReport | null) => (told?.detail ? { ...told, detail: cleanNow(botId, told.detail) } : told);
   emit(`[Update] ${version} was started; the update waits until the bot reports that it is online, ${minutes} minutes at most`, 'info');
-  const report = cleaned(await botReport.waitForReport(botId, since, UPDATE_CHECK.boundMs, UPDATE_CHECK.waitingMs));
-  if (clockMoved || (report && report.state !== 'waiting')) return { report, clockMoved };
-  const backupEnd = await (await import('../instance/schemaBackup')).firstEndAfter(botId, since);
-  if (backupEnd === null) return { report, clockMoved };
-  emit(`[Update] The bot asked for a backup of its database first; the ${minutes} minutes count from the end of that backup`, 'info');
-  // A clock set back since then must not make this wait longer than the bound.
-  const left = Math.min(UPDATE_CHECK.boundMs, Math.max(0, backupEnd + UPDATE_CHECK.boundMs - Date.now()));
-  return { report: cleaned(await botReport.waitForReport(botId, backupEnd, left, UPDATE_CHECK.waitingMs)), clockMoved: true };
+  const { report, clockMoved: moved } = await waitOnline(botId, since, undefined, {
+    clockMoved,
+    onBackup: () => emit(`[Update] The bot asked for a backup of its database first; the ${minutes} minutes count from the end of that backup`, 'info'),
+  });
+  return { report: report?.detail ? { ...report, detail: cleanNow(botId, report.detail) } : report, clockMoved: moved };
 }
 
 /** The Update from its step start on: the start, the check of the new version, going back when it is not online, and the recorded end. */
@@ -7352,7 +7570,7 @@ async function startAndCheck(botId: string, appName: string, lane: InstanceLane,
     online = report?.state === 'online';
     if (report?.state === 'online') detail = report.detail;
     else if (!report) why = UPDATE_TEXT.silent(UPDATE_CHECK.boundMs);
-    else why = report.detail || silentReason(report.state);
+    else why = report.detail || botReport.silentReason(report.state);
   }
   if (why !== null && lane.from && lane.to && lane.from !== lane.to) {
     log.closeStep('failed');
@@ -7372,7 +7590,8 @@ async function startAndCheck(botId: string, appName: string, lane: InstanceLane,
   const text = [UPDATE_TEXT.updated(lane.to, Date.now(), detail)];
   if (!lane.expect && getBot(botId)?.maintenance?.state === 'maintenance') text.push(UPDATE_TEXT.inMaintenance);
   if (!confirmedToRun(answer, online) || (!online && newOneEnded(answer))) text.push(runText(answer, true));
-  return finishUpdate(botId, lane, 'updated', text.join(' '), answer, emit, withWarning(started, buildWarning ?? null), online);
+  const updated = finishUpdate(botId, lane, 'updated', text.join(' '), answer, emit, withWarning(started, buildWarning ?? null), online);
+  return lane.expect ? updated : { ...updated, online: true };
 }
 
 const isGoingBack = (lane: InstanceLane): lane is BackLane => lane.step === 'back' && !!lane.from && !!lane.reason;

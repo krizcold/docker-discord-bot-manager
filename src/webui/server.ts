@@ -21,6 +21,7 @@ import { setContainerBroadcast } from '../docker/containerManager';
 import { reconcileNow } from '../docker/stateReconciler';
 import { handleTerminalMessage, closeTerminal } from './terminal';
 import { jsonBodies } from './fsWriteBody';
+import { errorTrace, failureAnswer, RequestBodyError } from './requestErrors';
 import { keepLocalSocket, socketOwner, type KeepDeps } from './localSocket';
 import { managerSocketPath } from '../config/socketPath';
 
@@ -51,9 +52,14 @@ function createSocketApp(wss: WebSocketServer): Express {
     res.status(404).json({ success: false, error: 'Not found' });
   });
 
-  app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
-    console.error('[Server] Error:', err);
-    res.status(500).json({ success: false, error: err.message });
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof RequestBodyError) {
+      console.error(`[Server] ${req.method} ${req.path} refused: the request body could not be taken (${err.type}, status ${err.status})`);
+      res.status(err.status).json({ success: false, error: err.message });
+      return;
+    }
+    console.error(`[Server] ${req.method} ${req.path} failed (status 500): ${errorTrace(err)}`);
+    res.status(500).json({ success: false, error: failureAnswer(err) });
   });
 
   return app;

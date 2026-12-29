@@ -10,6 +10,7 @@ import * as sourceManager from '../../source/sourceManager';
 import { recordReport, REPORT_STATES, ReportState } from '../../instance/botReport';
 import { schemaBackup, SchemaBackupRequest } from '../../instance/schemaBackup';
 import { tellOwner, updateStatus } from '../../instance/updateOutcome';
+import { errorTrace, REQUEST_FAILED } from '../requestErrors';
 import { broadcastToClients } from '../server';
 import { InstanceConfig } from '../../types';
 
@@ -248,14 +249,14 @@ export function createHookApp(wss: WebSocketServer): Express {
     res.status(404).json(NOT_FOUND);
   });
 
-  app.use((err: { status?: number; statusCode?: number }, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: { status?: number; statusCode?: number }, req: Request, res: Response, _next: NextFunction) => {
     const status = err?.status ?? err?.statusCode ?? 500;
     if (status >= 400 && status < 500) {
       res.status(404).json(NOT_FOUND);
       return;
     }
-    console.error('[Hooks] Error:', err);
-    res.status(500).json({ success: false, error: 'The manager failed while answering this request' });
+    console.error(`[Hooks] ${req.method} ${req.path} failed (status 500): ${errorTrace(err)}`);
+    res.status(500).json({ success: false, error: REQUEST_FAILED });
   });
 
   return app;

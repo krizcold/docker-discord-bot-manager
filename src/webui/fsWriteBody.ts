@@ -6,6 +6,7 @@
  */
 
 import express, { NextFunction, Request, RequestHandler, Response } from 'express';
+import { JSON_BODY_LIMIT_KB, RequestBodyError } from './requestErrors';
 
 const FS_WRITE_ROUTE = /^\/api\/bots\/[^/]+\/fs\/write\/?$/;
 
@@ -15,10 +16,13 @@ const FS_WRITE_JSON_LIMIT = '2mb';
 
 const isFsWrite = (req: Request): boolean => req.method === 'PUT' && FS_WRITE_ROUTE.test(req.path);
 
-/** The default JSON parser for every route except the save. */
+/** The JSON parser for every route except the save. Its errors go on as a RequestBodyError. */
 export function jsonBodies(): RequestHandler {
-  const parse = express.json();
-  return (req: Request, res: Response, next: NextFunction) => (isFsWrite(req) ? next() : parse(req, res, next));
+  const parse = express.json({ limit: JSON_BODY_LIMIT_KB * 1024 });
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (isFsWrite(req)) { next(); return; }
+    parse(req, res, (err?: unknown) => (err ? next(new RequestBodyError(err)) : next()));
+  };
 }
 
 const parseFsWrite = express.json({ limit: FS_WRITE_JSON_LIMIT });

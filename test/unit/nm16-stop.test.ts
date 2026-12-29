@@ -470,7 +470,7 @@ describe('NM16: Stop reads docker when the status is not running', () => {
     fs.rmSync(deployedCompose('s1'));
     d.running.s1 = ['fleet-postgres', 'worker'];
     const from = d.seq.length;
-    expect((await containerManager.stopBot('s1')).success).toBe(true);
+    expect((await containerManager.stopBot('s1', { keepDatabase: true })).success).toBe(true);
     expect(after(from)).toContain('stop:s1-worker');
     expect(after(from)).not.toContain('down:s1');
     expect(d.running.s1).toEqual(['fleet-postgres']);
@@ -563,7 +563,7 @@ describe('NM16: Stop reads docker when the status is not running', () => {
     d.running.s1 = ['fleet-postgres', 'worker'];
     d.mode = 'casaos';
     const from = d.seq.length;
-    expect((await containerManager.stopBot('s1')).success).toBe(true);
+    expect((await containerManager.stopBot('s1', { keepDatabase: true })).success).toBe(true);
     expect(after(from)).toContain('stop:s1-worker');
     expect(d.casaosDowns).toEqual([]);
     expect(after(from)).not.toContain('down:s1');

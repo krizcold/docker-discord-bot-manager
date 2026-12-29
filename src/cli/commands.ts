@@ -272,7 +272,7 @@ const HANDLERS: Record<string, Handler> = {
     const id = need(c, 0, 'id');
     return lifecycle(c, id, `/api/bots/${id}/start`, ['bot:started'], ['bot:start-failed']);
   },
-  'bots stop': (c) => simple(c, 'POST', `/api/bots/${need(c, 0, 'id')}/stop`),
+  'bots stop': (c) => simple(c, 'POST', `/api/bots/${need(c, 0, 'id')}/stop`, c.flags['with-database'] ? { database: true } : undefined),
   'bots restart': (c) => {
     const id = need(c, 0, 'id');
     return lifecycle(c, id, `/api/bots/${id}/restart`, ['bot:restarted'], ['bot:restart-failed']);

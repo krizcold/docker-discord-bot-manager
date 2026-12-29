@@ -254,7 +254,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           autoUpdateInterval: bot.autoUpdateInterval || 86400000,
           autoUpdateHour: bot.autoUpdateHour ?? 4,
           hasDbBackups,
-          ...(containerManager.getReconcileRead(bot.id) ?? { statusCheckedAt: null, servicesUp: null, containersLive: null }),
+          ...(containerManager.getReconcileRead(bot.id) ?? { statusCheckedAt: null, servicesUp: null, containersLive: null, databaseUp: null }),
+          ...(bot.fleetDb || bot.fleetDbReplica ? {} : { databaseUp: null }),
           // Sidecar backup status (null without a managed fleet DB) and the
           // sampler's cached verdict; changes reach open tabs as bot:health.
           ...botHealth(bot),
@@ -707,9 +708,14 @@ export function createBotRoutes(wss: WebSocketServer): Router {
   });
 
   /**
-   * POST /api/bots/:id/stop - Stop a bot
+   * POST /api/bots/:id/stop - Stop a bot; its database keeps running unless the body says { "database": true }
    */
   router.post('/:id/stop', async (req: Request, res: Response) => {
+    const database: unknown = req.body?.database;
+    if (database !== undefined && typeof database !== 'boolean') {
+      res.status(400).json({ success: false, error: 'database must be true or false' });
+      return;
+    }
     try {
       const busyOp = containerManager.isBotBusy(req.params.id);
       if (busyOp) {
@@ -717,7 +723,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const result = await containerManager.stopBot(req.params.id);
+      const result = await containerManager.stopBot(req.params.id, database ? {} : { keepDatabase: true });
       if (!result.success) {
         res.status(400).json(result);
         return;

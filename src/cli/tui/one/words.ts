@@ -128,8 +128,8 @@ function runsText(bot: Bot, now: number): Said {
   if (stopsLiveContainers(bot)) return warn('Stopped, but a part of it still runs');
   if (bot.status === 'error') return bad('Not running: its last start or work failed');
   if (bot.status === 'stopped') {
-    const main = bot.fleetBackup?.main;
-    return warn(`Stopped${main?.paused ? ', nothing is backed up until you start it' : main?.enabled ? ', its backups go on' : ''}`);
+    const backups = bot.fleetBackup?.main ?? bot.fleetBackup?.copy;
+    return warn(`Stopped${bot.databaseUp === false ? ', nothing is backed up until you start it' : bot.databaseUp && backups?.enabled && !backups.skip ? ', its backups go on' : ''}`);
   }
   if (bot.status !== 'running') return warn(`${capital(bot.status!)} now`);
   if (paused(bot)) return warn('In maintenance');

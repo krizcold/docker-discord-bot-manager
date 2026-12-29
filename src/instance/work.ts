@@ -56,8 +56,8 @@ export function endOfWork(kind: string, name: string, result: WorkResult, chainT
     const text = chainText(outcome, name, outcome === 'bad' || result.error ? reasonOf(kind, result.error) : undefined);
     return { outcome, text: outcome === 'bad' ? text : warned(text) };
   }
+  if ((kind === 'update' || kind === 'stop') && result.text) return { outcome, text: outcome === 'bad' ? result.text : warned(result.text) };
   if (outcome === 'unsure' && UNSURE[kind]) return { outcome, text: UNSURE[kind](name) };
-  if (kind === 'update' && result.text) return { outcome, text: outcome === 'bad' ? result.text : warned(result.text) };
   const change = kind === 'start' && result.applied;
   if (outcome !== 'bad') return { outcome, text: warned(change ? `The waiting change was applied to ${name}.` : GOOD[kind](name)) };
   const failed = change ? `The waiting change could not be applied to ${name}` : `${name} could not be ${BAD[kind]}`;

@@ -342,7 +342,7 @@ describe('NM16 L5: the gate, the by-name pass and the reconcile read', () => {
     d.running.s1 = ['fleet-postgres', 'worker'];
     d.mode = 'casaos';
     const from = d.seq.length;
-    expect((await containerManager.stopBot('s1')).success).toBe(true);
+    expect((await containerManager.stopBot('s1', { keepDatabase: true })).success).toBe(true);
     expect(after(from)).toEqual(['stop:s1-worker']);
     expect(d.casaosDowns).toEqual([]);
   });

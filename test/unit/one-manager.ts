@@ -179,7 +179,7 @@ export const madeUp = (id: string, displayName: string, over: Partial<MadeUpBot>
   ...over,
   list: {
     lastBuiltCommit: '1a2b3c4d5e6f', hasBeenStarted: true, publicUrl: `https://${id}-bot.example.com`, webUiReady: true, botSettings: true, fleetDb: {}, maintenance: null, cutOp: null, lane: null, behindBy: 0,
-    migrate: null, keptOp: null, fenceStuck: null, maintenanceDrift: null,
+    migrate: null, keptOp: null, fenceStuck: null, maintenanceDrift: null, databaseUp: over.status !== 'stopped',
     fleetBackup: { enabled: true, hour: 4, scoped: true, restoreError: null, main: family(over.status === 'stopped' ? { paused: true } : {}), copy: null },
     devSite: { place: 'served', next: `https://${id}.dev.example.com`, returnAddress: `https://${id}.dev.example.com/auth/discord/callback`, missing: ['the Discord client secret'] },
     ...over.list,

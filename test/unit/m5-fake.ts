@@ -181,7 +181,7 @@ const TK_PUSHED = "When this copy last received a change, the main still held th
 const W_UNCHECKED_Q = " The manager could not check the old main (the warning above says why), so it cannot tell whether a push into it finished; you can take over anyway. Do so only if you know that no machine was pushing into the old main, or that the machine that pushed holds no newer database than this copy. If that is wrong, this copy becomes the main with a database a push may have emptied or only partly filled; the machine that pushed keeps its own database and the pre-push- dump it made, and the data is recovered from there by a restore. Take over anyway?";
 export const UNCHECKED_Q = `${TK_PUSHED} ${W_UNPLANNED}${W_UNCHECKED_Q}`;
 // :946, before admit.
-export const MAIN_UP = 'The main at db.example.net:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop it first; nothing was changed';
+export const MAIN_UP = 'The main at db.example.net:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first); nothing was changed';
 // finishTakeover (:1054 to :1085), the frame's success text with the bot not started.
 export const TAKEN_OVER = "This machine is the main now (generation 5, 2026-11-14 10:00 UTC). The old main's changes after 2026-11-14 09:58 UTC are not here. The bot was not started; choose Running on the State screen when ready.";
 // The shard cap refusal after admit: rowSecurityRefusal (NM20 fleetSwitch.ts:133 to :137) through :1032; this tree's

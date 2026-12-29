@@ -374,7 +374,7 @@ describe('NM151: a restore while another main is recorded as the one that replac
     peer = answer;
     for (const said of [undefined, asked]) {
       const r = await go(said);
-      expect(r).toMatchObject({ success: false, error: `${found}, so a restore here would make a second main; rejoin this machine as a copy instead. If the bot is to go on here all the same, stop the bot on new.example (S Stop on its bot screen there stops its database too), then restore again (nothing was changed)` });
+      expect(r).toMatchObject({ success: false, error: `${found}, so a restore here would make a second main; rejoin this machine as a copy instead. If the bot is to go on here all the same, stop the bot on new.example with "Also stop its database" ticked (if it is stopped already, start it there first), then restore again (nothing was changed)` });
       expect(r.confirm).toBeUndefined();
     }
     expect(pg.events).toEqual([]);
@@ -432,7 +432,7 @@ describe('NM151: a restore while another main is recorded as the one that replac
     let third: unknown = { ...accepts(14), gen: { generation: 14, machine: 'third.example', since: null } };
     vi.mocked(fleetJoin.peerProbe).mockImplementation((async (_i: unknown, code: { host: string }) => (code.host === 'third.example' ? third : SILENT)) as any);
     const r = await go();
-    expect(r.error).toBe("third.example (third.example:5436) accepts writes now with generation 14, not below the 9 of new.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with third.example's join code instead. If the bot is to go on here all the same, stop the bot on third.example (S Stop on its bot screen there stops its database too), then restore again (nothing was changed)");
+    expect(r.error).toBe("third.example (third.example:5436) accepts writes now with generation 14, not below the 9 of new.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with third.example's join code instead. If the bot is to go on here all the same, stop the bot on third.example with \"Also stop its database\" ticked (if it is stopped already, start it there first), then restore again (nothing was changed)");
     expect(r.confirm).toBeUndefined();
     expect(pg.events).toEqual([]);
     expect(recorded()).toBeDefined();

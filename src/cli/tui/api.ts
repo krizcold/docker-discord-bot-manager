@@ -14,9 +14,11 @@ export interface Bot {
   /** Served by the list (containerManager getReconcileRead): when the manager last read the bot's containers; null before the first check. */
   statusCheckedAt?: string | null;
   servicesUp?: string[] | null;
+  /** Served by the list: whether docker runs the container of the bot's database or live copy; null without one and before the first check. */
+  databaseUp?: boolean | null;
   fleetDb?: FleetDbView | null;
   fleetDbReplica?: {
-    copyCleared?: boolean; takeover?: unknown; slot?: string; primaryHost?: string; primaryPort?: number; autoRebuildHeldAt?: string; rebuildDumps?: number[]; restartOwed?: string;
+    containerName?: string; copyCleared?: boolean; takeover?: unknown; slot?: string; primaryHost?: string; primaryPort?: number; autoRebuildHeldAt?: string; rebuildDumps?: number[]; restartOwed?: string;
   } | null;
   /** Each volume that Remove replica left, and what it held then. */
   fleetDbReplicaKept?: Array<{ volume?: string; held?: string }>;
@@ -259,6 +261,7 @@ export interface FleetBackupStatus {
 
 /** The switch records of a bot's fleetDb as the list route sends them (src/types/index.ts FleetDbRecord). */
 export interface FleetDbView {
+  containerName?: string;
   /** slotWalKeepMb: written by a finished Enable; disablingSince: a Disable began and did not finish. */
   replication?: { publicHost?: string; hostPort?: number; slotWalKeepMb?: number; disablingSince?: string; keptPlain?: string[] } | null;
   keptPlain?: string[];
@@ -388,11 +391,12 @@ function unknownText(kind: ActionKind, name: string): string {
   }[kind];
 }
 
-export async function stopBot(client: Client, bot: Bot): Promise<ActionResult> {
+/** `withDatabase`: its database or live copy stops too. */
+export async function stopBot(client: Client, bot: Bot, withDatabase = false): Promise<ActionResult> {
   const name = botName(bot);
   let res: CliResponse;
   try {
-    res = await client.request('POST', `/api/bots/${bot.id}/stop`);
+    res = await client.request('POST', `/api/bots/${bot.id}/stop`, withDatabase ? { body: { database: true } } : undefined);
   } catch (err) {
     return { ok: null, text: `can't confirm ${unknownText('stop', name)}: the manager did not answer (${why(err)}).` };
   }
@@ -1980,7 +1984,7 @@ export async function saveBackupConfig(client: Client, botId: string, body: Reco
 export interface RestorePreview {
   success?: boolean;
   error?: string;
-  instances?: Array<{ id: string; displayName: string; running: boolean | null }>;
+  instances?: Array<{ id: string; displayName: string; running: boolean | null; copyRunning?: true }>;
 }
 
 /** GET /api/bots/:id/fleet-backups/restore-preview, previewFleetRestore. */

@@ -294,14 +294,15 @@ export class Session {
     return !!run && run.result === null;
   }
 
-  async act(bot: Bot, kind: ActionKind): Promise<ActionResult | null> {
+  /** `withDatabase`: a stop that stops the bot's database too. */
+  async act(bot: Bot, kind: ActionKind, withDatabase = false): Promise<ActionResult | null> {
     if (this.busy(bot.id)) return null;
     const run: ActionRun = { kind, botId: bot.id, name: botName(bot), result: null, progress: null };
     this.runs.set(bot.id, run);
     this.changed();
     let result: ActionResult;
     if (kind === 'stop') {
-      result = await stopBot(this.client, bot);
+      result = await stopBot(this.client, bot, withDatabase);
     } else {
       result = await lifecycleAction(this.client, bot, kind, (opId) => this.follow(run, bot, kind, opId));
     }

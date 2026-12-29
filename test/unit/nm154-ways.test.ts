@@ -362,7 +362,7 @@ describe('every text takes the same words', () => {
     h.peer = () => ({ kind: 'writable', systemId: '7001', timeline: 2, gen: { generation: 5, machine: 'b.example', since: null }, receiveMark: false }) as any;
     writeDumpMeta(backupDir('a'), DUMP);
     const LEAD = 'b.example (b.example:5450) replaced this database as the main and accepts writes now with generation 5, so a restore here would make a second main';
-    const TAIL = '. If the bot is to go on here all the same, stop the bot on b.example (S Stop on its bot screen there stops its database too), then restore again (nothing was changed)';
+    const TAIL = '. If the bot is to go on here all the same, stop the bot on b.example with "Also stop its database" ticked (if it is stopped already, start it there first), then restore again (nothing was changed)';
     expect((await fleetBackup.restoreFleetBackup('a', DUMP)).error).toBe(`${LEAD}; ${REJOIN} instead${TAIL}`);
     tmp.compose = false;
     expect((await fleetBackup.restoreFleetBackup('a', DUMP)).error).toBe(`${LEAD}; ${BUILD} and then ${REJOIN} instead${TAIL}`);

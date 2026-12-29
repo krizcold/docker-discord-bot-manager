@@ -393,7 +393,7 @@ describe('Remove replica', () => {
     const res = await fleetReplica.removeFleetReplica(bot(), { confirmPromoted: true });
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/can't confirm/);
-    expect(res.error).toMatch(/stop the instance \(its copy's container stops with it\), then Remove replica keeps the volume/);
+    expect(res.error).toMatch(/stop the bot with "Also stop its database" ticked, then Remove replica keeps the volume/);
     expect(h.replicaRemoved).toEqual([]);
   });
 
@@ -403,8 +403,8 @@ describe('Remove replica', () => {
     const res = await fleetReplica.removeFleetReplica(bot(), { confirmPromoted: true });
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/did not answer/);
-    expect(res.error).toContain(`docker stop ${REPLICA.containerName}`);
-    expect(res.error).not.toMatch(/stop the instance/);
+    expect(res.error).toContain(`docker stop ${REPLICA.containerName} (Stop refuses an instance that is not running), or Start the bot and then stop it with "Also stop its database" ticked, then `);
+    expect(res.error).not.toMatch(/stop the bot with "Also stop/);
     expect(h.replicaRemoved).toEqual([]);
   });
 
@@ -754,7 +754,7 @@ describe('a keep-data Remove of an instance whose copy was promoted', () => {
     const err = await containerManager.deleteBot('b1', true, true, false, true).then(() => null, (e: Error) => e.message);
     expect(err).toMatch(/can't confirm/);
     expect(err).toContain(`docker stop ${REPLICA.containerName}`);
-    expect(err).not.toMatch(/stop the instance/);
+    expect(err).not.toMatch(/stop the bot with "Also stop/);
     expect(registered()).toBe(true);
   });
 

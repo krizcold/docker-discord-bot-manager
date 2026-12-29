@@ -268,7 +268,8 @@ export class Views {
     view.work = null;
     const r = await readContainers(this.session.client, bot.id, READ_MS);
     if (this.live !== live) return;
-    const containers = r.ok === true ? r.value : [];
+    const databases = [bot.fleetDb?.containerName, bot.fleetDbReplica?.containerName];
+    const containers = r.ok === true ? r.value.filter((c) => !databases.includes(c.name)) : [];
     const own = containers.find((c) => c.app) ?? containers.find((c) => c.state === 'running') ?? containers[0];
     view.logError = r.ok !== true ? r.text || NO_REASON : null;
     if (!own) {

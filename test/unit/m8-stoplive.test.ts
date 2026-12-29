@@ -83,6 +83,22 @@ describe('m8 fix: Stop on a bot that is not running while docker runs its contai
     v.unmount();
   });
 
+  it('M10-12 17: has the tick only for a bot with a database', async () => {
+    const TICK = '[ ] Also stop its database: nothing is backed up until the bot is started';
+    for (const [over, shown] of [[{}, false], [{ fleetDb: { containerName: 'db' } }, true], [{ fleetDbReplica: { slot: 's' } }, true]] as const) {
+      const v = await start(oneBot({ status: 'stopped', hasBeenStarted: true, containersLive: ['redis'], ...over }));
+      await v.press('\r', 's');
+      await v.until("Stop takes the bot's containers down.");
+      expect(v.frame().replace(/\s+/g, ' ').includes(TICK)).toBe(shown);
+      expect(keyBar(v.frame()).includes('Space Database on/off')).toBe(shown);
+      await v.press('n');
+      await v.press('r');
+      await v.until('Restart mybot?');
+      expect(v.frame()).not.toContain('Also stop its database');
+      v.unmount();
+    }
+  });
+
   it('asks the plain Stop question on a running or starting bot with live containers', async () => {
     for (const status of ['running', 'starting']) {
       const sc = oneBot({ status, hasBeenStarted: true, containersLive: ['bot', 'db'] });

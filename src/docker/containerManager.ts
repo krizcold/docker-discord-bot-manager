@@ -30,6 +30,7 @@ import * as botReport from '../instance/botReport';
 import { AppAnswer, BackLane, InPlace, StartedAgain, clearUpdatePhase, endUpdate, confirmedToRun, isRestarting, newOneEnded, runText, setUpdatePhase, silentReason, tellOwner, UPDATE_TEXT } from '../instance/updateOutcome';
 import type { AppMemory } from '../instance/memoryRoom';
 import * as workEnds from '../instance/work';
+import { databaseEnd } from '../instance/stopTexts';
 import { chainOpenText, chainRules, ChainRule, chainWaits, chainWord } from '../instance/chain';
 import * as dockerClient from './dockerClient';
 import { DockerLogFn } from './outputStream';
@@ -2295,7 +2296,7 @@ const DB_DATA_MOUNT = '/var/lib/postgresql/data';
 
 /**
  * Bring ONLY the managed database sidecar up and wait for it to accept
- * connections. Stopping an instance takes its whole compose project down, so
+ * connections. A stop of the bot can have stopped its database too, and then
  * the stale-primary re-seed (PLAN_REPLICATION.md Stage 5) has no database to
  * dump until this runs; the app service is deliberately left down.
  * retireRetry: the caller proved the volume predates the retiring mark.
@@ -5835,22 +5836,32 @@ function standaloneNames(instance: InstanceConfig): Set<string> {
 
 const LIVE_STATES = new Set(['running', 'restarting', 'paused']);
 
-/** The bot's containers docker lists as running, restarting or paused, by the reconciler's matching, without the standalone ones. */
-function liveContainers(containers: ContainerInfo[], instance: InstanceConfig): ContainerInfo[] {
-  const skip = standaloneNames(instance);
+/** The bot's containers docker lists as running, restarting or paused, by the reconciler's matching, without the standalone ones unless `withStandalone`. */
+function liveContainers(containers: ContainerInfo[], instance: InstanceConfig, withStandalone = false): ContainerInfo[] {
+  const skip = withStandalone ? new Set<string>() : standaloneNames(instance);
   return ownedBotContainers(containers, instance.id, instance.sanitizedName).filter(c => !skip.has(c.name) && LIVE_STATES.has(c.state));
 }
 
 /** One listing of every bot's containers; for a bot, the containers Stop's gate counts. Null when docker did not answer. */
-export async function liveContainersNow(): Promise<((instance: InstanceConfig) => ContainerInfo[]) | null> {
+export async function liveContainersNow(): Promise<((instance: InstanceConfig, withStandalone?: boolean) => ContainerInfo[]) | null> {
   const list = await dockerClient.listBotContainersAsync();
-  return list ? (instance: InstanceConfig) => liveContainers(list, instance) : null;
+  return list ? (instance: InstanceConfig, withStandalone?: boolean) => liveContainers(list, instance, withStandalone) : null;
 }
 
 /** Stop's gate: the names of liveContainers; null when docker did not answer. */
-async function liveForStop(instance: InstanceConfig): Promise<string[] | null> {
+async function liveForStop(instance: InstanceConfig, withStandalone = false): Promise<string[] | null> {
   const live = await liveContainersNow();
-  return live ? live(instance).map(c => c.name) : null;
+  return live ? live(instance, withStandalone).map(c => c.name) : null;
+}
+
+/** The names of every running container of the compose project, also of one without the manager's labels; null when docker did not answer. */
+async function runningInProject(appName: string): Promise<string[] | null> {
+  try {
+    const { stdout } = await execAsync(`docker ps --filter "label=com.docker.compose.project=${appName}" --format "{{.Names}}"`, { timeout: 10000 });
+    return stdout.trim().split('\n').map(line => line.trim()).filter(Boolean);
+  } catch {
+    return null;
+  }
 }
 
 /** The containers Stop's gate counts for this bot (liveForStop); null when docker did not answer or the bot has no record. */
@@ -6120,6 +6131,17 @@ function deployedServiceSplit(botId: string, composePath: string): { compose: an
     return { compose, companions, apps: Object.keys(compose?.services ?? {}).filter(k => !keys.has(k)) };
   } catch {
     return null;
+  }
+}
+
+/** Whether a compose file reads without an error and has a map of services. */
+function namesServices(composePath: string): boolean {
+  try {
+    const doc = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8'));
+    const services = doc.errors.length === 0 ? doc.toJSON()?.services : null;
+    return !!services && typeof services === 'object' && !Array.isArray(services);
+  } catch {
+    return false;
   }
 }
 
@@ -6717,8 +6739,8 @@ async function getContainerIdsForBot(botId: string, appName: string): Promise<st
 
 // ─── Stop ───
 
-/** Stop under the 'stop' op; a bot whose status is not running is stopped when docker runs its container. */
-export async function stopBot(botId: string, opts: StepOption = {}): Promise<LaneResult> {
+/** Stop under the 'stop' op; a bot whose status is not running is stopped when docker runs its container. `keepDatabase`: the container of its recorded database, main or live copy, is left as it is. */
+export async function stopBot(botId: string, opts: StepOption & { keepDatabase?: true } = {}): Promise<LaneResult> {
   const stop = async (emit?: EmitFn, onFound?: () => void): Promise<LaneResult> => {
     try {
       clearLaneStop(botId);
@@ -6726,7 +6748,7 @@ export async function stopBot(botId: string, opts: StepOption = {}): Promise<Lan
       return { success: false, error: `The stop could not be recorded, so nothing was stopped: ${err instanceof Error ? err.message : String(err)}` };
     }
     const lane = getBot(botId)?.lane;
-    const result = await stopBotImpl(botId, emit, { onFound });
+    const result = await stopBotImpl(botId, emit, { onFound, ...(opts.keepDatabase ? { keep: 'database' } : {}), ...(opts.step ? {} : { tellDatabase: true }) });
     if (result.success) return withWarning(result, clearFinishedLane(botId, lane));
     if (result.error !== NOT_RUNNING) return result;
     const uncleared = clearFinishedLane(botId, lane);
@@ -6758,14 +6780,24 @@ export async function stopBotInOp(botId: string, op: string): Promise<LaneResult
 export const STOP_UNSEEN = 'Docker did not say whether the bot runs, so nothing was stopped';
 const NOT_RUNNING = 'Bot is not running';
 
-/** `onFound`: called when there is something to stop, before anything is. */
-async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?: boolean; onFound?: () => void } = {}): Promise<LaneResult> {
+/**
+ * `onFound`: called when there is something to stop, before anything is. `keep`: 'companions' leaves every database
+ * service the manager wrote as it is, 'database' the recorded databases alone. `tellDatabase`: the result says what docker
+ * shows of the recorded database afterwards.
+ */
+async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keep?: 'companions' | 'database'; tellDatabase?: boolean; onFound?: () => void } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: noBotText() };
+  const databases = [...standaloneNames(instance)];
+  const deployedPath = resolveComposePath(botId, resolveAppName(botId));
+  // A file that does not read names no service to remove, and a compose down of it takes the database too.
+  const lost = !fs.existsSync(deployedPath) || (opts.keep === 'database' && databases.length > 0 && !namesServices(deployedPath));
   let listed: string[] | null = null;
-  if (instance.status !== 'running') {
+  if (instance.status !== 'running' || lost) {
     listed = await liveForStop(instance);
     if (listed === null) return { success: false, error: STOP_UNSEEN };
+  }
+  if (instance.status !== 'running' && listed) {
     if (listed.length === 0) return { success: false, error: NOT_RUNNING };
     const line = `[Stop] ${instance.displayName}: the status reads ${instance.status}, but docker runs ${listed.join(', ')}; stopping the bot`;
     console.log(line);
@@ -6783,15 +6815,17 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
     let composeDownRan = false;
     let keptNames: string[] | null = null;
     let removedApps: string[] = [];
-    // An Update or Restart removes only the app's containers: the database services the manager wrote keep running.
-    const keptCompanions = (composePath: string) => {
-      if (!opts.keepCompanion) return null;
+    // A Restart removes only the app's containers: the database services the manager wrote keep running.
+    const keptCompanions = (composePath: string): { apps: string[] } | null => {
+      if (!opts.keep || (opts.keep === 'database' && databases.length === 0)) return null;
       const split = deployedServiceSplit(botId, composePath);
-      if (!split || split.companions.length === 0) return null;
-      keptNames = split.companions.map(c => c.containerName);
-      removedApps = split.apps;
-      emit?.(`[Stop] Removing the bot's containers (${split.apps.join(', ')}); the database container${keptNames.length === 1 ? '' : 's'} ${keptNames.join(', ')} keep${keptNames.length === 1 ? 's' : ''} running`, 'info');
-      return split;
+      if (!split || (opts.keep === 'companions' && split.companions.length === 0)) return null;
+      const stopped = opts.keep === 'database' ? split.companions.filter(c => !c.owner).map(c => c.key) : [];
+      keptNames = opts.keep === 'database' ? databases : split.companions.map(c => c.containerName);
+      removedApps = [...split.apps, ...stopped];
+      const one = keptNames.length === 1;
+      emit?.(`[Stop] Removing the bot's containers (${removedApps.join(', ')}); the database container${one ? '' : 's'} ${keptNames.join(', ')} ${opts.keep === 'database' ? `${one ? 'is' : 'are'} left as ${one ? 'it is' : 'they are'}` : `keep${one ? 's' : ''} running`}`, 'info');
+      return { apps: removedApps };
     };
     const stopByName = async (names: string[]) => {
       for (const name of names) {
@@ -6804,11 +6838,11 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
       }
     };
 
-    if (deploymentMode === 'casaos' && listed && !fs.existsSync(resolveComposePath(botId, appName))) {
-      await stopByName(listed);
+    if (lost) {
+      await stopByName([...listed!, ...(opts.keep ? [] : databases)]);
     } else if (deploymentMode === 'casaos') {
       composeDownRan = true;
-      const composePath = resolveComposePath(botId, appName);
+      const composePath = deployedPath;
       const kept = keptCompanions(composePath);
       const downResult = kept
         ? await casaosApi.composeRemoveServices(appName, composePath, kept.apps, emit ? (msg, key) => emit(`[Compose] ${msg}`, 'info', key) : undefined)
@@ -6823,43 +6857,33 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
         emit?.(`[Stop] Warning: compose down failed: ${downResult.error}`, 'warning');
       }
     } else {
-      const composePath = path.join(getBotDir(botId), 'docker-compose.yml');
-      if (fs.existsSync(composePath)) {
-        composeDownRan = true;
-        try {
-          const kept = keptCompanions(composePath);
-          if (kept) await dockerClient.composeRemoveServices(composePath, appName, kept.apps);
-          else await dockerClient.composeDown(composePath, appName);
-        } catch (err) {
-          downError = err instanceof Error ? err.message : String(err);
-          console.warn(`[ContainerManager] compose down failed for ${appName}:`, err);
-          emit?.(`[Stop] Warning: compose down failed: ${err}`, 'warning');
-        }
-      } else if (listed) {
-        await stopByName(listed);
-      } else {
-        // Fallback: stop tracked containers if the compose file is gone.
-        for (const containerId of instance.containerIds || []) {
-          try {
-            await dockerClient.stopContainer(containerId);
-            await dockerClient.removeContainer(containerId);
-          } catch (err) {
-            downError = err instanceof Error ? err.message : String(err);
-            console.warn(`[ContainerManager] Failed to stop container ${containerId}:`, err);
-          }
-        }
+      const own = path.join(getBotDir(botId), 'docker-compose.yml');
+      const composePath = fs.existsSync(own) ? own : deployedPath;
+      composeDownRan = true;
+      try {
+        const kept = keptCompanions(composePath);
+        if (kept) await dockerClient.composeRemoveServices(composePath, appName, kept.apps);
+        else await dockerClient.composeDown(composePath, appName);
+      } catch (err) {
+        downError = err instanceof Error ? err.message : String(err);
+        console.warn(`[ContainerManager] compose down failed for ${appName}:`, err);
+        emit?.(`[Stop] Warning: compose down failed: ${err}`, 'warning');
       }
     }
 
     let survivors: string[] | undefined;
-    if (listed) {
+    if (listed || (opts.tellDatabase && databases.length > 0)) {
+      const ofProject = !listed;
+      // A lost compose file leaves a step no other look at the databases it stopped by name.
+      const withDatabases = lost && !opts.keep && !opts.tellDatabase;
       const appsLeft = async () => {
-        const names = await liveForStop(instance);
-        const kept: string[] = keptNames ?? [];
+        const names = ofProject ? await runningInProject(appName) : await liveForStop(instance, withDatabases);
+        const kept: string[] = [...(keptNames ?? []), ...(withDatabases ? [] : databases)];
         return names && names.filter(n => !kept.includes(n));
       };
       let after = await appsLeft();
-      if (after && after.length > 0 && composeDownRan) {
+      // A stop of both whose compose down failed keeps the bot as running, so that Stop can be pressed again.
+      if (after && after.length > 0 && composeDownRan && (listed || opts.keep)) {
         await stopByName(after);
         after = await appsLeft();
       }
@@ -6879,6 +6903,7 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
       emit?.(`[Stop] ${error}`, 'error');
       return { success: false, error };
     }
+    const end: LaneResult = survivors && opts.tellDatabase ? await databaseAfterStop(instance, databases, !!opts.keep) : { success: true };
     const unrecorded = recordStatusAfterDockerStep(botId, 'stopped', []);
     if (survivors === undefined) {
       const warning = `The stop finished, but docker could not confirm that no container still runs${unrecorded ? `; the status could not be recorded: ${unrecorded}` : ''}`;
@@ -6886,17 +6911,30 @@ async function stopBotImpl(botId: string, emit?: EmitFn, opts: { keepCompanion?:
       return { success: true, warning, unsure: true };
     }
     emit?.('[Stop] Containers stopped', 'info');
+    if (end.error) emit?.(`[Stop] ${end.error}`, 'error');
+    if (end.warning) emit?.(`[Stop] Warning: ${end.warning}`, 'warning');
     if (unrecorded) {
       const warning = `The containers were stopped, but the status could not be recorded: ${unrecorded}`;
       emit?.(`[Stop] Warning: ${warning}`, 'warning');
-      return { success: true, warning };
+      return end.success ? { ...end, warning: end.warning ? `${end.warning}. ${warning}` : warning } : { ...end, error: `${end.error}; the status could not be recorded: ${unrecorded}` };
     }
-    return { success: true };
+    return end;
   } catch (error) {
     console.error(`[ContainerManager] Failed to stop instance ${botId}:`, error);
     await stampFailureFromDocker(botId, 'running');
     return { success: false, error: String(error) };
   }
+}
+
+/** How the stop of a bot whose app is gone ends for its recorded database, from docker's answer; the list then says the same. */
+async function databaseAfterStop(instance: InstanceConfig, databases: string[], kept: boolean): Promise<LaneResult> {
+  if (databases.length === 0) return { success: true };
+  // The first one is the main where a bot has a main and a copy.
+  const reads: Array<{ container: string; up: boolean | null }> = [];
+  for (const container of databases) reads.push({ container, up: await containerRunningExact(container) });
+  if (reads[0].up !== null) reconcileReads.set(instance.id, { ...(getReconcileRead(instance.id) ?? NOT_READ), databaseUp: reads[0].up });
+  const told = kept ? reads[0] : reads.find(r => r.up) ?? reads.find(r => r.up === null) ?? reads[0];
+  return databaseEnd(instance.displayName || instance.id, { kept, copy: told.container !== instance.fleetDb?.containerName, ...told });
 }
 
 // ─── Restart ───
@@ -6926,7 +6964,7 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
     };
     return endingLane(botId, async cleared => {
       log.step('stop');
-      const stopResult = await stopBotImpl(botId, emit, { keepCompanion: true });
+      const stopResult = await stopBotImpl(botId, emit, { keep: 'companions' });
       if (!stopResult.success && stopResult.error !== NOT_RUNNING) return stopResult;
       log.closeStep(stopResult.success ? 'done' : 'not-needed', 'stop');
       return startBotImpl(botId, { cleared });
@@ -8630,6 +8668,7 @@ export async function syncContainerStates(): Promise<void> {
       statusCheckedAt: new Date().toISOString(),
       servicesUp: runningContainers.map(c => c.service || c.name),
       containersLive: liveContainers(containers, instance).map(c => c.service || c.name),
+      databaseUp: standalone.size > 0 ? containers.some(c => c.name === [...standalone][0] && c.state === 'running') : null,
     };
     reconcileReads.set(instance.id, checked[instance.id]);
     // The start an ended lane reminds of is not owed to a bot that runs.
@@ -8656,11 +8695,14 @@ export async function syncContainerStates(): Promise<void> {
   if (broadcastFn && Object.keys(checked).length > 0) broadcastFn('bots:checked', checked);
 }
 
-type ReconcileRead = { statusCheckedAt: string; servicesUp: string[]; containersLive: string[] };
+/** `databaseUp`: whether the container of the recorded database runs, the main's where there is a copy too; null without one and before docker answered. */
+type ReconcileRead = { statusCheckedAt: string | null; servicesUp: string[] | null; containersLive: string[] | null; databaseUp: boolean | null };
+
+const NOT_READ: ReconcileRead = { statusCheckedAt: null, servicesUp: null, containersLive: null, databaseUp: null };
 
 const reconcileReads = new Map<string, ReconcileRead>();
 
-/** When the reconciler last read this bot's containers from docker, which services were up and which containers Stop's gate counts; null before its first read. */
+/** When the reconciler last read this bot's containers from docker, which services were up, which containers Stop's gate counts and whether its database runs; null before its first read. */
 export function getReconcileRead(botId: string): ReconcileRead | null {
   return reconcileReads.get(botId) ?? null;
 }

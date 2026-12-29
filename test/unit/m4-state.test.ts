@@ -8,7 +8,7 @@ import { Session } from '../../src/cli/tui/session';
 import { botList, fake, Fake, noAnswer, ok, refused, Reply } from './m2-fake';
 import { botRow } from './m3-fake';
 import {
-  backupsBody, connectionsBody, mainBot, memoryBody, migrateAccepted, migrateBody, orphansBody, replicaBody, replicationOff, stateAccepted, stateBusy,
+  backupsBody, connectionsBody, copyBot, mainBot, memoryBody, migrateAccepted, migrateBody, orphansBody, replicaBody, replicationOff, stateAccepted, stateBusy,
   stateInfo, switchBody, T0,
 } from './m4-fake';
 
@@ -594,6 +594,37 @@ describe('m4 the held warning in M1\'s dialogs, and S on an Off bot', () => {
     await w.press('s');
     await w.until('Stop mybot?');
     expect(flat(w.frame())).not.toContain('anyway');
+  });
+
+  it.each([['a main database', mainBot()], ['a live copy', copyBot()]])('M10-12 17: the Stop question of a bot with %s has a tick for it, and only the tick sends the field', async (_name, row) => {
+    const TICK = 'Also stop its database: nothing is backed up until the bot is started';
+    const stops = (f: WsFake) => posts(f, `${B}/stop`).map((c) => c.body);
+    const ask = async () => {
+      const f = routes(wsFake(), row).on('POST', `${B}/stop`, ok({ success: true }));
+      const v = await start(f);
+      await v.press(ENTER);
+      await v.until('Name mybot');
+      await v.press('s');
+      await v.until(`Stop mybot? The bot goes offline until it is started again. [ ] ${TICK}`);
+      expect(bars(v.frame())).toContain('Y Stop  Space Database on/off  any other key Cancel');
+      return { f, v };
+    };
+    const sent = async (f: WsFake) => { for (const end = Date.now() + WAIT_MS; Date.now() < end && stops(f).length === 0;) await tick(10); return stops(f); };
+    const off = await ask();
+    await off.v.press('y');
+    expect(await sent(off.f)).toEqual([undefined]);
+    const on = await ask();
+    await on.v.press(' ');
+    await on.v.until(`[x] ${TICK}`);
+    await on.v.press('y');
+    expect(await sent(on.f)).toEqual([{ database: true }]);
+    const back = await ask();
+    await back.v.press(' ');
+    await back.v.until(`[x] ${TICK}`);
+    await back.v.press(' ');
+    await back.v.until(`[ ] ${TICK}`);
+    await back.v.press('y');
+    expect(await sent(back.f)).toEqual([undefined]);
   });
 
   it('update asks only when there is a warning; another key sends nothing; without one it sends at once', async () => {

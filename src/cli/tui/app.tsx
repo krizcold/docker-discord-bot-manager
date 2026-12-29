@@ -28,6 +28,7 @@ import { CredentialsSection } from './settingscreds';
 import { KeyFilesSection } from './settingskeyfiles';
 import { ReposSection } from './settingsrepos';
 import type { PresentScreen } from './one/places';
+import { STOP_DATABASE_TICK } from '../../instance/stopTexts';
 import { SourcesExit, SourcesOptions, SourcesScreen, SourceUpdatesScreen } from './sources';
 import { VaultExit, VaultOptions, VaultScreen } from './vaultscreen';
 
@@ -213,8 +214,8 @@ function updateNote(bot: Bot): string {
   return 'The bot stays online while the new version is built, then goes offline while it starts.';
 }
 
-// The held warning joins the question when the bot holds changes it could not save.
-export function confirmText(kind: ActionKind, bot: Bot): string[] {
+// The held warning joins the question when the bot holds changes it could not save. withDatabase: the tick of a Stop question; undefined where there is none.
+export function confirmText(kind: ActionKind, bot: Bot, withDatabase?: boolean): string[] {
   const name = botName(bot);
   const action = kind === 'stop' ? 'stop' : kind === 'update' ? 'update' : kind === 'apply' ? 'apply' : 'restart';
   const warning = heldWarningText(bot, action);
@@ -223,7 +224,8 @@ export function confirmText(kind: ActionKind, bot: Bot): string[] {
     : kind === 'update' ? [`Update ${name}?`, '', updateNote(bot)]
       : kind === 'apply' ? [`Apply the pending change to ${name}?`, '', "The containers of the services the manager built are recreated, and any other container of the app whose definition changed. The bot goes offline while its own container is replaced."]
         : [`Restart ${name}?`, '', 'The bot goes offline while its containers restart.'];
-  return warning ? [...head, '', warning] : head;
+  const tick = withDatabase === undefined ? [] : ['', `[${withDatabase ? 'x' : ' '}] ${STOP_DATABASE_TICK}: nothing is backed up until the bot is started`];
+  return [...head, ...(warning ? ['', warning] : []), ...tick];
 }
 
 const CANCELLED: Partial<Record<ActionKind, (name: string) => string>> = {
@@ -513,13 +515,15 @@ export function createApp(ink: InkApi) {
     const askConfirm = (kind: ActionKind) => {
       if (!bot) return;
       const b = bot;
-      confirmDialog.current = new Dialog([], (inner) => confirmText(kind, b).flatMap((l) => (l ? wrap(l, inner) : [''])), `Y ${KIND_LABEL[kind]}`, () => act(kind));
+      let withDatabase = kind === 'stop' && (b.fleetDb || b.fleetDbReplica) ? false : undefined;
+      const space = withDatabase === undefined ? undefined : { label: 'Space Database on/off', press: () => { withDatabase = !withDatabase; } };
+      confirmDialog.current = new Dialog([], (inner) => confirmText(kind, b, withDatabase).flatMap((l) => (l ? wrap(l, inner) : [''])), `Y ${KIND_LABEL[kind]}`, () => act(kind, withDatabase), space);
       go({ screen: 'confirm', kind });
     };
 
-    const act = (kind: ActionKind) => {
+    const act = (kind: ActionKind, withDatabase?: boolean) => {
       if (!bot) return;
-      void session.act(bot, kind);
+      void session.act(bot, kind, withDatabase);
       go({ screen: 'action', kind });
     };
 

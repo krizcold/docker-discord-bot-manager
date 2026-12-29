@@ -134,7 +134,7 @@ describe('NM45: Cancel of a push reads the receiver first', () => {
 const ASK_UNPROVEN = `The push to srv did not finish here. srv's database answers with generation 4, and this push writes 4, but it holds no record that this push finished there. A restore on srv or another push into it leaves it so, also after this push finished, so the manager can't confirm whether srv holds this machine's data. Cancel only if the bot will not run on srv: otherwise two machines would each run the bot as the main.${LOGIN} Cancelling keeps this machine's database as the main. Cancel the push?`;
 
 describe('NM149: Cancel of a push that finished', () => {
-  const HERE = `If the bot is to run here again all the same, stop the bot on srv (S Stop on its bot screen there stops its database too), then press Cancel the move again: once the manager cannot read that database, it asks.${LOGIN}`;
+  const HERE = `If the bot is to run here again all the same, stop the bot on srv with "Also stop its database" ticked (if it is stopped already, start it there first), then press Cancel the move again: once the manager cannot read that database, it asks.${LOGIN}`;
   const LOST_ON = "Cancel only if srv is lost for good. What the bot saved on srv since the push is not in this machine's database, and it is lost if this machine goes on. If srv comes back, two machines may run the bot, and srv's manager may not find this database: choose Off for the bot there then.";
   const AFTER = "Cancelling makes this machine the main again, with a generation above the 4 the push gave srv; the bot's state here does not change until you choose Running. Cancel the push?";
   const SINCE = " Another machine can have taken over from srv since, with a higher generation. If one did, answer no and decommission this database and add a live copy with that machine's join code: a Cancel here makes a second main beside it, without what the bot saved there.";
@@ -205,7 +205,7 @@ describe('NM149: Cancel of a push that finished', () => {
       for (const args of [[false, ''], [true, read]] as Array<[boolean, string]>) {
         copy = at('writable', row);
         h.events.length = 0;
-        expect(await cancelHandOver('a', ...args)).toEqual({ success: false, status: 409, text: `copy.example (copy.example:5434) accepts writes now with generation ${row}, not below the 4 the push gave srv, so the push was not cancelled. To follow it, decommission this database and add a live copy with copy.example's join code. If the bot is to go on here all the same, stop the bot on copy.example (S Stop on its bot screen there stops its database too), then press Cancel the move again.` });
+        expect(await cancelHandOver('a', ...args)).toEqual({ success: false, status: 409, text: `copy.example (copy.example:5434) accepts writes now with generation ${row}, not below the 4 the push gave srv, so the push was not cancelled. To follow it, decommission this database and add a live copy with copy.example's join code. If the bot is to go on here all the same, stop the bot on copy.example with "Also stop its database" ticked (if it is stopped already, start it there first), then press Cancel the move again.` });
         expect(h.events.filter(e => e.startsWith('db-'))).toEqual(['db-start:override', 'db-stop']);
         kept();
       }

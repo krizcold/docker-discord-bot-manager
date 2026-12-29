@@ -177,7 +177,7 @@ describe('the search of a take-over', () => {
     certs[M] = MAIN;
     tmp.peers[M] = writable(1, 'contabo');
     tmp.peers[C] = recovery(1, 'contabo');
-    expect((await press()).text).toBe(`The main at ${M} still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop it first${NOTHING}`);
+    expect((await press()).text).toBe(`The main at ${M} still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first)${NOTHING}`);
     untouched();
   });
 
@@ -250,7 +250,7 @@ describe('the search of a take-over', () => {
     tmp.peers[E] = recovery(3, 'contabo');
     const asked = await press();
     expect(asked.needsConfirm).toBe(true);
-    expect(asked.text).toContain(` yundera (${C}) accepts writes with generation 2, below the 3 this copy holds, so it was not taken for the main. Its bot may still run there: stop the bot and the database there in its manager; no manager stops it after this take-over. Take over now?`);
+    expect(asked.text).toContain(` yundera (${C}) accepts writes with generation 2, below the 3 this copy holds, so it was not taken for the main. Its bot may still run there: stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first); no manager stops it after this take-over. Take over now?`);
     expect(asked.text).not.toContain('could not read');
     untouched();
   });
@@ -273,7 +273,7 @@ describe('the search of a take-over', () => {
     fake.dbs['c-pg'].generation = { generation: 3, machine: 'contabo', since: null };
     certs[M] = MAIN;
     tmp.peers = { [M]: writable(2, 'contabo'), [C]: recovery(3), [E]: recovery(3) };
-    expect((await press(true)).text).toBe(`The database at contabo (${M}) accepts writes with generation 2, below the 3 this copy holds, so it is an old main, and this copy was not promoted: two databases would accept writes. Stop the bot and the database there in its manager, then press Take over again${NOTHING}`);
+    expect((await press(true)).text).toBe(`The database at contabo (${M}) accepts writes with generation 2, below the 3 this copy holds, so it is an old main, and this copy was not promoted: two databases would accept writes. Stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first), then press Take over again${NOTHING}`);
     untouched();
   });
 
@@ -382,7 +382,7 @@ describe('NM169: a database that a push began to fill and did not finish is not 
     certs[M] = MAIN;
     tmp.peers[M] = inPush(2);
     tmp.peers[C] = recovery(2);
-    expect((await press(true)).text).toBe(`The database at contabo (${M}) ${HOLDS(2)}, so it was not taken for the main, and this copy was not promoted: two databases would accept writes. ${KEEPS} Otherwise stop the bot and the database there in its manager, then press Take over again${NOTHING}`);
+    expect((await press(true)).text).toBe(`The database at contabo (${M}) ${HOLDS(2)}, so it was not taken for the main, and this copy was not promoted: two databases would accept writes. ${KEEPS} Otherwise stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first), then press Take over again${NOTHING}`);
     untouched();
     gone(M);
     expect((await press(true)).text).toMatch(/^This machine is the main now \(generation 3, /);
@@ -427,7 +427,7 @@ describe('NM169: a database that a push began to fill and did not finish is not 
     tmp.peers[M] = recovery(2);
     tmp.peers[C] = recovery(2);
     tmp.peers[host] = unreadMark(gen);
-    expect((await press(true)).text).toBe(`The database at ${machine} (${host}) accepts writes with generation ${gen}, but whether it holds a push that did not finish could not be read. The manager can't confirm whether it is the main, so this copy was not promoted. Press Take over again; if that read keeps failing, stop the bot and the database there in its manager first${NOTHING}`);
+    expect((await press(true)).text).toBe(`The database at ${machine} (${host}) accepts writes with generation ${gen}, but whether it holds a push that did not finish could not be read. The manager can't confirm whether it is the main, so this copy was not promoted. Press Take over again; if that read keeps failing, first stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first)${NOTHING}`);
     untouched();
   });
 });

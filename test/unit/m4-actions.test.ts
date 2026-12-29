@@ -255,6 +255,8 @@ describe('m4 restore', () => {
     expect(t({ generation: 6 })).toContain(". The database's main generation is 6 now, above the dump's and the one it had before the restore");
     expect(restoreSharersText({ ok: true, value: { success: true, instances: [{ id: 'b1', displayName: 'mybot', running: true }] } }, 'b1')).toBe('No other instance on this manager shares it');
     expect(restoreSharersText({ ok: true, value: { success: true, instances: [{ id: 'b3', displayName: 'x', running: null }] } }, 'b1')).toContain('x (docker did not answer)');
+    expect(restoreSharersText({ ok: true, value: { success: true, instances: [{ id: 'b3', displayName: 'x', running: false, copyRunning: true }, { id: 'b4', displayName: 'y', running: false }] } }, 'b1')).toBe(
+      'Other instances on this manager share it: x (stopped now; its live copy is stopped for the restore and started again after it), y (stopped now). Each one docker shows running when the restore starts is stopped');
   });
 
   it('the question allows a dump with no counts file only when its rows could not be counted (NM52)', () => {

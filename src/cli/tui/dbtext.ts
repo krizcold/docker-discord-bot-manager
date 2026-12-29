@@ -978,7 +978,7 @@ export function restoreSharersText(r: Outcome<RestorePreview>, botId: string): s
   if (!res.success || !Array.isArray(res.instances)) return `The manager could not list the other instances that share it (${res.error || 'no answer'}); the ones docker shows running when the restore starts are stopped`;
   const others = res.instances.filter((i) => i.id !== botId);
   if (others.length === 0) return 'No other instance on this manager shares it';
-  const names = others.map((i) => `${i.displayName} (${i.running === true ? 'running now' : i.running === false ? 'stopped now' : 'docker did not answer'})`);
+  const names = others.map((i) => `${i.displayName} (${i.running === true ? 'running now' : i.running === false ? (i.copyRunning ? 'stopped now; its live copy is stopped for the restore and started again after it' : 'stopped now') : 'docker did not answer'})`);
   return `Other instances on this manager share it: ${names.join(', ')}. Each one docker shows running when the restore starts is stopped`;
 }
 

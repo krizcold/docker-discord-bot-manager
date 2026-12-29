@@ -53,7 +53,7 @@ beforeEach(() => {
 });
 afterAll(() => fs.rmSync(tmp.dir, { recursive: true, force: true }));
 
-const U_FOLLOW = " This manager checks the old main every 5 minutes; if it runs again as a main below generation 4, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first. If it holds a higher generation (a restore or a switch there that this machine never read), this manager blocks the bot's login here instead. At the same generation, both managers block the bot's login and ask you to choose. While this manager cannot reach the old main, no manager reports two mains: if it still runs, stop its bot there.";
+const U_FOLLOW = " This manager checks the old main every 5 minutes; if it runs again as a main below generation 4, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first. If it holds a higher generation (a restore or a switch there that this machine never read), this manager blocks the bot's login here instead. At the same generation, both managers block the bot's login and ask you to choose. While this manager cannot reach the old main, no manager reports two mains: if it still runs, stop the bot there with \"Also stop its database\" ticked (if it is stopped already, start it there first).";
 const P_LEAD = /^This machine is the main now \(generation 4, \d{4}-\d\d-\d\d \d\d:\d\d UTC\): the copy held every change of the old main and was promoted\./;
 
 describe('O3 Take over', () => {
@@ -110,7 +110,7 @@ describe('O3 Take over', () => {
   });
 
   it.each([
-    ['T5', peer('writable', 3), `The main at main.invalid:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop it first${NOTHING}`],
+    ['T5', peer('writable', 3), `The main at main.invalid:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first)${NOTHING}`],
     ['T6', peer('in-recovery'), `The database at main.invalid:15432 now follows another database, so the main moved somewhere else; Join with the current main's code${NOTHING}`],
     ['T31', peer('fenced'), `The main at main.invalid:15432 answers, but refuses every session except replication (FATAL:  pg_hba.conf rejects connection for host "1.2.3.4"): a lane on its machine, such as a restore, holds a write fence on it. Let that lane finish there, then hand over from its manager${NOTHING}`],
   ])('%s: the old main answers', async (_id, p, text) => {
@@ -597,8 +597,8 @@ describe('T29, T46 to T54: the promoted path, the copies list and the old main k
     expect(r.text).toMatch(/are not here\. This machine has no address for other machines, so the old main's manager cannot learn of this switch: if the old main runs again, choose Off for the bot in its manager\./);
   });
   it.each([
-    ['T49', 'writable', "The main at main.invalid:15432 still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now. Stop the old main's bot and database in its manager, then press Take over again; or remove this copy and add it again, which deletes every change made to it since it was promoted."],
-    ['T50', 'fenced', 'The main at main.invalid:15432 answers, but refuses every session except replication (FATAL:  pg_hba.conf rejects connection for host "1.2.3.4"): a lane on its machine, such as a restore, holds a write fence on it. This copy, which was promoted outside the manager, was not made the main; nothing was changed. Let that lane finish, then stop the old main and press Take over again; or remove this copy and add it again.'],
+    ['T49', 'writable', "The main at main.invalid:15432 still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now. Stop the bot on the old main's machine with \"Also stop its database\" ticked (if it is stopped already, start it there first), then press Take over again; or remove this copy and add it again, which deletes every change made to it since it was promoted."],
+    ['T50', 'fenced', 'The main at main.invalid:15432 answers, but refuses every session except replication (FATAL:  pg_hba.conf rejects connection for host "1.2.3.4"): a lane on its machine, such as a restore, holds a write fence on it. This copy, which was promoted outside the manager, was not made the main; nothing was changed. Let that lane finish, then stop the bot on the old main\'s machine with "Also stop its database" ticked (if it is stopped already, start it there first) and press Take over again; or remove this copy and add it again.'],
     ['T51', 'in-recovery', `The database at main.invalid:15432 now follows another database, so the main moved somewhere else; Join with the current main's code${NOTHING}`],
   ])('%s: promoted outside the manager, the old main %s: refused, no intent, no block', async (_id, kind, text) => {
     promoted();
@@ -849,8 +849,8 @@ describe('T29, T46 to T54: the promoted path, the copies list and the old main k
     set();
     markRow('11111');
     const r = takeOverMain('c', { confirm: true, confirmUnchecked: true });
-    if (_n === 'TK-MAINUP') expect((await r).text).toBe(`The main at main.invalid:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop it first; nothing was changed. ${TK_PUSHED}`);
-    else if (_n === 'TK-MAINUP-P') expect((await r).text).toBe(`The main at main.invalid:15432 still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now. Stop the old main's bot and database in its manager, then press Take over again; or remove this copy and add it again, which deletes every change made to it since it was promoted. ${TK_PUSHED}`);
+    if (_n === 'TK-MAINUP') expect((await r).text).toBe(`The main at main.invalid:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first); nothing was changed. ${TK_PUSHED}`);
+    else if (_n === 'TK-MAINUP-P') expect((await r).text).toBe(`The main at main.invalid:15432 still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now. Stop the bot on the old main's machine with "Also stop its database" ticked (if it is stopped already, start it there first), then press Take over again; or remove this copy and add it again, which deletes every change made to it since it was promoted. ${TK_PUSHED}`);
     else await refusedWithPushed(r, first);
     expect(stored('c').fleetDbReplica.takeover).toBeUndefined();
     expect(h.events).not.toContain('hba-block');

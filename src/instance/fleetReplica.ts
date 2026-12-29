@@ -22,6 +22,7 @@ import * as fleetBackupGuards from './fleetBackupGuards';
 import * as dbLogin from './dbLogin';
 import * as dbImage from './dbImage';
 import * as dbPin from './dbImagePin';
+import { STOP_DATABASE_TICK } from './stopTexts';
 import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
@@ -1285,8 +1286,8 @@ function unreadCopyRefusal(instance: InstanceConfig, rec: FleetDbReplicaRecord, 
     ? `${subject} is running, but its record has no database identity to read it with`
     : `${subject} is running but its database did not answer`;
   const stop = instance.status === 'running'
-    ? "stop the instance (its copy's container stops with it)"
-    : `stop the copy's container with docker stop ${rec.containerName} (Stop refuses an instance that is not running)${joinOwed(instance) ? '' : ', or Start the instance and then Stop it'}`;
+    ? `stop the bot with "${STOP_DATABASE_TICK}" ticked`
+    : `stop the copy's container with docker stop ${rec.containerName} (Stop refuses an instance that is not running)${joinOwed(instance) ? '' : `, or Start the bot and then stop it with "${STOP_DATABASE_TICK}" ticked`}`;
   const lead = state === 'no-identity' ? `To remove it, ${stop}` : `If it keeps not answering, ${stop}`;
   return `${why}, so the manager can't confirm whether it was promoted and now holds the fleet's writes; nothing was removed. ${lead}, then ${after}`;
 }
@@ -1778,9 +1779,9 @@ export async function reseedStalePrimary(
       throw new Error(`nothing was destroyed: ${keptVolumeQuestion(containerManager.getBot(instance.id) ?? instance, record.volume)}. Re-seed again and confirm to clear it`);
     }
     // The dump is the permit, as for decommission: the database is destroyed
-    // only after a dump taken under the write fence succeeded. Stopping the
-    // instance took its whole compose project down, so the database comes
-    // back up alone to be dumped. A volume PROVEN absent has nothing to
+    // only after a dump taken under the write fence succeeded. A database
+    // that was stopped with the bot comes back up alone to be dumped, and one
+    // that runs is dumped as it is. A volume PROVEN absent has nothing to
     // protect, and starting the sidecar would mint an empty database whose
     // dump would pose as the safety copy.
     let fenced = false;
@@ -2159,8 +2160,8 @@ export async function decommissionFleetDb(
         if (volState === 'exists') {
           const reminted = await remintedVolumeRefusal(instance.fleetDb);
           if (reminted) return { success: false, error: `Refused, nothing was destroyed: ${reminted}` };
-          // The permit. Stopping the instance took the sidecar down with its
-          // compose project, so it comes back up alone to be dumped at all.
+          // The permit. A database that was stopped with the bot comes back
+          // up alone to be dumped; one that runs is dumped as it is.
           // Under the write fence from its first connection, so a writer this manager cannot see (another machine's
           // worker) cannot land a row the dump misses.
           // Under a recorded move the fence is lifted only from a database that ran open before this run wrote anything.

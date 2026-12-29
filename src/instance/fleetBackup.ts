@@ -2351,9 +2351,9 @@ export async function runningDatabaseSharers(instance: InstanceConfig, url: stri
 
 /**
  * The instances a restore of this instance's database would stop, for its confirm: each sharer with whether docker
- * shows it running now (null when docker did not answer). An error when the stored URL or the list of bots cannot be read.
+ * shows it running now, its live copy aside (null when docker did not answer). An error when the stored URL or the list of bots cannot be read.
  */
-export async function previewFleetRestore(botId: string): Promise<{ success: true; instances: Array<{ id: string; displayName: string; running: boolean | null }> } | { success: false; error: string }> {
+export async function previewFleetRestore(botId: string): Promise<{ success: true; instances: Array<{ id: string; displayName: string; running: boolean | null; copyRunning?: true }> } | { success: false; error: string }> {
   const instance = containerManager.getBot(botId);
   if (!instance?.fleetDb) return { success: false, error: 'No fleet database record' };
   const store = envManager.getEnvVarsWithStatus(botId);
@@ -2361,12 +2361,14 @@ export async function previewFleetRestore(botId: string): Promise<{ success: tru
   if (store.corrupt || (urlKey && store.undecryptable.includes(urlKey))) return { success: false, error: 'The stored database URL cannot be read' };
   const url = urlKey ? (store.vars[urlKey] || '').trim() : '';
   if (!url) return { success: false, error: 'Instance has no stored database URL' };
-  const instances: Array<{ id: string; displayName: string; running: boolean | null }> = [];
+  const instances: Array<{ id: string; displayName: string; running: boolean | null; copyRunning?: true }> = [];
   const sharing = restoreSharers(instance, url);
   if (!sharing) return { success: false, error: containerManager.unlistedReason() };
   for (const b of sharing) {
     const live = await containerManager.runningInstanceContainers(b.id);
-    instances.push({ id: b.id, displayName: b.displayName, running: live === null ? null : live.length > 0 });
+    const copy = b.fleetDbReplica?.containerName;
+    const running = live === null ? null : live.some(name => name !== copy);
+    instances.push({ id: b.id, displayName: b.displayName, running, ...(running === false && copy && live?.includes(copy) ? { copyRunning: true as const } : {}) });
   }
   return { success: true, instances };
 }
@@ -3051,7 +3053,8 @@ const totalsOf = (counts: Record<string, number>) => ({ tables: Object.keys(coun
  * dump's rows of them written by dbm_meta in one transaction; pg_restore --exit-on-error of the chosen file as
  * dbm_work with the bot's role and the list, in the session exempted from the fence; every restored claim
  * and the claim sequence raised above the kept number, and every restored shard claim expired; fence lifted; the notice cleared only when the lift ended
- * lifted; the other stopped instances started. The dump's counts file is checked against the dump before anything
+ * lifted; the other stopped instances started. Of a stopped sharer whose live copy alone runs, only the copy is
+ * stopped, and every end of the lane starts it again. The dump's counts file is checked against the dump before anything
  * changes, and the restored tables are counted and compared with it right after pg_restore: on a difference the lane
  * still raises and lifts, but leaves a notice, keeps the other instances stopped and reports no success (a moved-
  * dump without a counts file is compared with the counts read from the dump itself, and only counted when those cannot
@@ -3354,9 +3357,23 @@ async function restoreLocked(
     return result;
   };
 
+  // The live copies of stopped sharers, stopped by name for this restore. The clause names each that did not start again.
+  const copiesStopped: Array<{ id: string; container: string }> = [];
+  const startCopies = async (): Promise<string> => {
+    let left = '';
+    for (const { id, container } of copiesStopped.splice(0)) {
+      const start = await execDocker(['start', container]);
+      if (start.ok) continue;
+      console.error(`[FleetBackup] Could not start the live copy of ${nameOf(id)} again after the restore: ${scrubbed(id, lastLine(start.stderr))}`);
+      left += `; the live copy of ${nameOf(id)} was stopped and could not be started again (start it with docker start ${container})`;
+    }
+    return left;
+  };
+
   // Before the drop nothing was restored: bring back the other instances that were stopped (the bot itself keeps the
   // state it is in), and stop a sidecar this lane started alone.
   const undo = async (): Promise<string> => {
+    const copiesLeft = await startCopies();
     release();
     const unstarted: string[] = [];
     for (const id of steps.stopped) {
@@ -3369,9 +3386,9 @@ async function restoreLocked(
       const stop = await execDocker(['stop', fleetDb.containerName]);
       if (!stop.ok) console.error(`[FleetBackup] Could not stop the database the refused restore started for ${botId}: ${scrubbed(botId, lastLine(stop.stderr))}`);
     }
-    return unstarted.length > 0
+    return (unstarted.length > 0
       ? `; these instances were stopped and could not be restarted: ${unstarted.join(', ')} (start them by hand)`
-      : '';
+      : '') + copiesLeft;
   };
 
   // An exit before the drop: the notice that stood before this lane comes back when no layer of the fence stays on.
@@ -3435,6 +3452,7 @@ async function restoreLocked(
   // down. The pg_hba layer goes, so the database is not left refusing every connection for as long as nobody restores.
   const keepFenced = async (reason: string, guards = 'a database that may be missing or partial', runningNow: string[] = []) => {
     fenced = false;
+    const copiesLeft = await startCopies();
     release();
     const opened = await liftOwnedFence(fleetDb, owner, { readOnly: false, hba: true }, layersHeld);
     const access = opened === 'lifted' ? '; the database is READ-ONLY and no longer refuses connections'
@@ -3454,7 +3472,7 @@ async function restoreLocked(
       : 'no pre-restore dump was taken, because the database was missing');
     const again = isLane ? againText : 'with the bot in Maintenance or Off, restore a dump again';
     setStuck(botId, fleetDb, `The database is READ-ONLY: a restore of ${file} failed (${reason}), so its write fence stays on${access}; ${again} (${back})`, 'left');
-    return `${reason}. ${runs}The write fence stays on${kept}, so nothing writes to ${guards}${access}; ${again}: ${back}`;
+    return `${reason}. ${runs}The write fence stays on${kept}, so nothing writes to ${guards}${access}; ${again}: ${back}${copiesLeft}`;
   };
 
   try {
@@ -3588,11 +3606,13 @@ async function restoreLocked(
       if (live.length === 0) continue;
       const self = b.id === botId;
       if (self && steps.botState === 'maintenance') continue;
+      const copy = self ? undefined : b.fleetDbReplica?.containerName;
       const stop = await asResult(self ? containerManager.stopBotInOp(botId, lane ?? RESTORE_OP) : containerManager.stopBot(b.id, { step: true }));
       if (!stop.success && stop.error === 'Bot is not running') {
         // Stop's gate counted none of the containers docker named here (a standby, or ones gone between the reads): they are stopped by name.
         const left = await stopListedContainers(b.id, live);
-        steps.stopped.push(b.id);
+        if (copy && live.every(name => name === copy)) copiesStopped.push({ id: b.id, container: copy });
+        else steps.stopped.push(b.id);
         if (left !== null) {
           const note = await undo();
           return { success: false, error: `Could not stop instance ${b.displayName}: its record says stopped while docker ran ${live.join(', ')}, and ${left}; the restore was refused${note}`, steps };
@@ -3992,6 +4012,7 @@ async function restoreLocked(
         : lift === 'held' ? 'a layer another lane owns was left on'
         : 'could not be lifted or stripped'}`);
     }
+    const copiesLeft = await startCopies();
     release();
 
     lastErrors.delete(familyKey(botId, 'main'));
@@ -4058,7 +4079,7 @@ async function restoreLocked(
     }
 
     if (doubtful) {
-      const handStart = stayStopped.length > 0 ? `. The other instances stopped for the restore stay stopped (${stayStopped.join(', ')}); start them by hand once the data is settled` : '';
+      const handStart = `${stayStopped.length > 0 ? `. The other instances stopped for the restore stay stopped (${stayStopped.join(', ')}); start them by hand once the data is settled` : ''}${copiesLeft}`;
       if (lift === 'lifted') {
         const self = steps.botState === 'off' ? 'The bot stays off' : 'The bot stays in maintenance';
         if (isLane && !pushCleared) return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running stays refused while the hand-over is recorded. ${stillBroken}${handStart}`, steps, saysAgain: true };
@@ -4084,7 +4105,7 @@ async function restoreLocked(
         console.error(`[FleetBackup] Failed to restart ${nameOf(id)} after restore: ${scrubbed(botId, start.error || 'unknown error')}`);
       }
     }
-    const startWarning = unstarted.length > 0 ? `; these instances were stopped and could not be restarted: ${unstarted.join(', ')} (start them by hand)` : '';
+    const startWarning = `${unstarted.length > 0 ? `; these instances were stopped and could not be restarted: ${unstarted.join(', ')} (start them by hand)` : ''}${copiesLeft}`;
 
     if (lift !== 'lifted') return { success: false, error: `${lift === 'gone' ? 'The restore ran' : 'Restored'}, but ${restoreLiftClause(lift, layersHeld, fleetDb.volume, true, retryLift)} (see manager logs)${startWarning}${stillReplaced}`, steps, ...liftSaysAgain(lift) };
     const warning = `${earlierRestore ? `; ${doubtBack}` : ''}${noticeWarning}${pushWarning}${startWarning}`;
@@ -4094,6 +4115,7 @@ async function restoreLocked(
     // retry's fresh fence could be dissolved by this stale lift mid-restore.
     const leftover = fenced ? await liftAndTrack(botId, fleetDb, owner, 'a restore', retryLift, BOTH_LAYERS, layersHeld) : null;
     settleNotice(leftover);
+    await startCopies();
     release();
     if (!isLane) busy.delete(botId);
   }

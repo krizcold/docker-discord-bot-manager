@@ -832,6 +832,26 @@ describe('NM50 decommission starts the database under the fence', () => {
   });
 });
 
+describe('M10-12 14: a bot that was stopped without its database', () => {
+  it('decommission writes the fence into the database that runs, keeps its container, dumps under the fence and retires it', async () => {
+    st.running = true;
+    expect(await decommissionFleetDb('a')).toMatchObject({ success: true });
+    expect(st.log.slice(0, 3)).toEqual(['sql:OPEN', 'fence-written(running=true)', 'up --no-recreate']);
+    expect(st.log.filter(e => e.startsWith('dump:'))).toEqual(['dump:fenced']);
+    expect(at('retire')).toBeGreaterThan(at('dump:fenced'));
+  });
+
+  it('decommission of one whose dump fails destroys nothing, as of a database that was down', async () => {
+    st.running = true;
+    st.dumpFails = true;
+    const r = await decommissionFleetDb('a');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^Refused, nothing was destroyed: the pre-decommission dump failed: /);
+    expect(st.log).toContain('fence-written(running=true)');
+    expect(st.log).not.toContain('retire');
+  });
+});
+
 describe('NM152 decommission under a recorded move, and of a database that no longer exists', () => {
   const HANDOVERS: Array<[string, Record<string, unknown>]> = [
     ['a hand-over', { mode: 'stream', phase: 'stopped', at: '2026-12-20T00:00:00.000Z', slot: 'fleet_standby_x', machine: 'other', host: 'other.invalid', port: 15432, cert: 'cert', generation: 2 }],
@@ -1234,6 +1254,15 @@ describe('NM50 the rejoin (stale-primary re-seed) starts the old main under the 
     expect(at('retire')).toBeGreaterThan(dumpAt);
     expect(connectionsFenced(at('retire')).every(e => e.endsWith(':fenced'))).toBe(true);
     expect({ provisions, generations }).toEqual({ provisions: 0, generations: 0 });
+  });
+
+  it('M10-12 14: of a bot that was stopped without its database: the fence goes into the running one, whose container is kept, then the dump and the retire', async () => {
+    st.running = true;
+    expect(await start()).toMatchObject({ success: true });
+    await settled();
+    expect(st.log.slice(0, 3)).toEqual(['sql:OPEN', 'fence-written(running=true)', 'up --no-recreate']);
+    expect(st.log.find(e => e.startsWith('dump:'))).toBe('dump:fenced');
+    expect(at('retire')).toBeGreaterThan(at('dump:fenced'));
   });
 
   it('R2: a failed dump parks the seed with the fence left on and named; nothing retired', async () => {

@@ -60,7 +60,7 @@ vi.mock('child_process', async (importOriginal) => {
       const ids = runs.filter(s => !service || s === service).map(s => `${project}-${s}-id`);
       return ids.join('\n');
     }
-    if (line.startsWith('docker ps')) return runs.map(s => `${project}-${s}-1`).join('\n');
+    if (line.startsWith('docker ps')) return runs.map(s => `${project}-${s}`).join('\n');
     const status = /^container inspect -f \{\{\.State\.Status\}\} (\S+)$/.exec(line);
     if (status) {
       const at = Object.entries(d.running).flatMap(([p, services]) => services.filter(s => `${p}-${s}` === status[1]).map(s => d.states[p]?.[s] ?? 'running'));

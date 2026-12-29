@@ -21,6 +21,9 @@ const pg = vi.hoisted(() => ({
   breakAt: '',
   breakAtStart: false,
   startOpts: [] as unknown[],
+  stopOpts: [] as unknown[],
+  startFails: false,
+  atDrop: null as null | (() => void),
 }));
 
 vi.mock('../../src/config/appCapabilities', async (importOriginal) => {
@@ -50,6 +53,7 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
     startFleetDbSidecar: async () => { pg.events.push('sidecar-up'); return { success: true }; },
     // The real stop's gate: unanswered, or a record not running with nothing docker runs outside its database and standby.
     stopBot: async (id: string, opts?: { step?: boolean }) => {
+      pg.stopOpts.push(opts);
       if (real.registryFault()) return real.stopBot(id, opts);
       if (pg.stopUnseen) return { success: false, error: 'Docker did not say whether the bot runs, so nothing was stopped' };
       if (real.getBot(id)?.status !== 'running' && !(pg.live[id] ?? []).some(n => !(pg.standalone[id] ?? []).includes(n))) return { success: false, error: 'Bot is not running' };
@@ -85,6 +89,10 @@ vi.mock('child_process', async (importOriginal) => {
       for (const [id, names] of Object.entries(pg.live)) if (names) pg.live[id] = names.filter(n => n !== args[args.length - 1] || n === pg.sticky);
       return cb(null, '', '');
     }
+    if (args[0] === 'start') {
+      pg.events.push(`docker-start:${args[args.length - 1]}`);
+      return pg.startFails ? cb(new Error('fail'), '', 'Error: No such container') : cb(null, '', '');
+    }
     if (args[0] === 'inspect') return cb(null, 'true\n', '');
     if (args[0] === 'volume' && args[1] === 'inspect') {
       if (args[args.length - 1].endsWith('-fleet-postgres-replica-data')) return cb(new Error('fail'), '', 'Error: No such volume');
@@ -96,7 +104,7 @@ vi.mock('child_process', async (importOriginal) => {
     if (sql.includes('FROM pg_database WHERE datname')) return cb(null, '1\n', '');
     if (sql.includes('pg_control_system()')) return cb(null, '7001|2\n', '');
     if (sql.includes('to_regclass')) return cb(null, 'f\n', '');
-    if (sql.includes('DROP DATABASE')) pg.events.push('drop');
+    if (sql.includes('DROP DATABASE')) { pg.events.push('drop'); pg.atDrop?.(); }
     return cb(null, '', '');
   });
   const exec = (_cmd: string, opts: any, cb?: any) => {
@@ -129,7 +137,7 @@ vi.mock('child_process', async (importOriginal) => {
 });
 
 import * as fs from 'fs';
-import { MAINTAINED, writeDumpMeta } from './restore-fake';
+import { claimDb, MAINTAINED, writeDumpMeta } from './restore-fake';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
@@ -152,6 +160,9 @@ beforeEach(() => {
   pg.breakAt = '';
   pg.breakAtStart = false;
   pg.startOpts = [];
+  pg.stopOpts = [];
+  pg.startFails = false;
+  pg.atDrop = null;
   fs.rmSync(DIR, { recursive: true, force: true });
   fs.mkdirSync(DIR, { recursive: true });
   fs.writeFileSync(path.join(DIR, 'old.dump'), 'dump');
@@ -177,6 +188,8 @@ describe('B14-2s: the restore stops what docker runs, whatever the record says',
     expect(pg.events).not.toContain('docker-stop:bot-w-app');
     expect(r.steps.stopped).toEqual(['w']);
     expect(r.steps.restarted).toEqual(['w']);
+    // Without keepDatabase the stop takes the live copy that w can hold.
+    expect(pg.stopOpts).toEqual([{ step: true }]);
   });
 
   it('stops through Stop a sharer whose app is down while another of its containers runs (NM16 C21)', async () => {
@@ -246,6 +259,137 @@ describe('B14-2s: the restore stops what docker runs, whatever the record says',
     expect(pg.events).toContain('drop');
     expect(r.warning).toBe('these instances were stopped and could not be restarted: First bot (start them by hand)');
     expect(lines).toEqual([expect.stringMatching(/^\[FleetBackup\] Failed to restart First bot after restore: The instance registry \(instances\.json\) cannot be read, .* Repair or replace instances\.json \([^)]*\)\.$/)]);
+  });
+});
+
+describe('M10-12: a sharer that is stopped while its live copy runs', () => {
+  const COPY = 'bot-w-replica';
+  const register = (change: (instances: Record<string, any>) => void) => {
+    const reg = JSON.parse(fs.readFileSync(REGISTRY, 'utf-8'));
+    change(reg.instances);
+    fs.writeFileSync(REGISTRY, JSON.stringify(reg));
+  };
+  beforeEach(() => {
+    register((bots) => {
+      bots.w.fleetDbReplica = { containerName: COPY, volume: 'bot-w-replica-data', user: 'app', db: 'app' };
+      bots.x = { ...bots.w, id: 'x', sanitizedName: 'bot-x', displayName: 'x', fleetDbReplica: undefined };
+    });
+    pg.standalone.w = [COPY];
+    pg.live.w = [COPY];
+  });
+  const count = (event: string) => pg.events.filter(e => e === event).length;
+
+  it('has its copy stopped before the fence and started after the lift, and the bot stays stopped', async () => {
+    const r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+    expect(r.warning).toBeUndefined();
+    expect(at(`docker-stop:${COPY}`)).toBeGreaterThanOrEqual(0);
+    expect(at(`docker-stop:${COPY}`)).toBeLessThan(at('fence'));
+    expect(at(`docker-start:${COPY}`)).toBeGreaterThan(at('lift'));
+    expect(count(`docker-start:${COPY}`)).toBe(1);
+    expect(pg.events).not.toContain('start:w');
+    expect(r.steps.stopped).toEqual([]);
+    expect(r.steps.restarted).toEqual([]);
+  });
+
+  it('is "stopped now" in the question of the restore, and "running now" once its app runs too', async () => {
+    const running = async () => {
+      const r = await fleetBackup.previewFleetRestore('a');
+      return r.success && r.instances.find(i => i.id === 'w')?.running;
+    };
+    expect(await running()).toBe(false);
+    pg.live.w = [COPY, 'bot-w-app'];
+    expect(await running()).toBe(true);
+    pg.live.w = null;
+    expect(await running()).toBeNull();
+  });
+
+  it('says in the question of the restore that its live copy is stopped for it, only while the copy runs and its app does not', async () => {
+    const copyRunning = async () => {
+      const r = await fleetBackup.previewFleetRestore('a');
+      return r.success && r.instances.find(i => i.id === 'w')?.copyRunning;
+    };
+    expect(await copyRunning()).toBe(true);
+    pg.live.w = [COPY, 'bot-w-app'];
+    expect(await copyRunning()).toBeUndefined();
+    pg.live.w = [];
+    expect(await copyRunning()).toBeUndefined();
+    pg.live.w = null;
+    expect(await copyRunning()).toBeUndefined();
+  });
+
+  it('is started as before when its app ran beside the copy', async () => {
+    pg.live.w = [COPY, 'bot-w-app'];
+    const r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+    expect(r.steps.stopped).toEqual(['w']);
+    expect(r.steps.restarted).toEqual(['w']);
+    expect(pg.events).toContain('start:w');
+    expect(pg.events).not.toContain(`docker-start:${COPY}`);
+  });
+
+  it('is started as before when its app was listed beside the copy and Stop no longer counted it', async () => {
+    pg.live.w = [COPY, 'bot-w-app'];
+    pg.standalone.w = [COPY, 'bot-w-app'];
+    const r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+    expect(r.steps.restarted).toEqual(['w']);
+    expect(pg.events).not.toContain(`docker-start:${COPY}`);
+  });
+
+  it('has only its copy started when the restore is refused before the fence', async () => {
+    pg.live.x = null;
+    const r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^Docker could not say whether instance x is running/);
+    expect(count(`docker-start:${COPY}`)).toBe(1);
+    expect(pg.events).not.toContain('start:w');
+    expect(pg.events).not.toContain('fence');
+  });
+
+  it('has only its copy started when the restore fails past the drop, and is not named among the instances to start', async () => {
+    pg.atDrop = () => { pg.live.x = ['bot-x-app']; };
+    const r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/bot-x-app was started outside the manager during the restore/);
+    expect(r.error).not.toMatch(/stay stopped/);
+    expect(count(`docker-start:${COPY}`)).toBe(1);
+    expect(at(`docker-start:${COPY}`)).toBeGreaterThan(at('drop'));
+    expect(pg.events).not.toContain('start:w');
+  });
+
+  it('has only its copy started when the restored tables cannot be counted, and is not named among the instances to start', async () => {
+    claimDb.fail = 'counts';
+    try {
+      const r = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+      expect(r.success).toBe(false);
+      expect(r.error).toMatch(/^The dump old\.dump was restored, but /);
+      expect(r.error).not.toMatch(/stay stopped/);
+      expect(count(`docker-start:${COPY}`)).toBe(1);
+      expect(pg.events).not.toContain('start:w');
+    } finally {
+      claimDb.fail = null;
+    }
+  });
+
+  it('is told of when its copy does not start again, at a finished restore, a refused one and one that failed past the drop', async () => {
+    const LEFT = `the live copy of w was stopped and could not be started again (start it with docker start ${COPY})`;
+    pg.startFails = true;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const done = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+      expect(done.success).toBe(true);
+      expect(done.warning?.endsWith(LEFT)).toBe(true);
+      pg.live = { w: [COPY], x: null };
+      const refused = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+      expect(refused.error).toMatch(/is running, so the restore was refused; the live copy/);
+      expect(refused.error?.endsWith(LEFT)).toBe(true);
+      pg.live = { w: [COPY], x: [] };
+      pg.atDrop = () => { pg.live.x = ['bot-x-app']; };
+      const failed = await fleetBackup.restoreFleetBackup('a', 'old.dump');
+      expect(failed.error?.endsWith(`; ${LEFT}`)).toBe(true);
+    } finally {
+      error.mockRestore();
+    }
   });
 });
 

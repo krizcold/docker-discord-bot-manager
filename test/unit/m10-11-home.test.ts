@@ -970,7 +970,13 @@ describe('m10-11 the words of a state', () => {
     [bot({ statusCheckedAt: new Date(now - 200_000).toISOString() }), "can't confirm", /^Can't confirm whether it runs, /],
     [bot({ maintenance: { state: 'maintenance', settled: true } }), 'in maintenance', /^In maintenance, /],
     [bot({}, { status: 'stopped' }), 'stopped', /^Stopped, nothing is backed up until you start it, /],
-    [bot({ fleetBackup: { enabled: true, main: { enabled: true, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, its backups go on, .*no backup yet$/],
+    [bot({ databaseUp: true, fleetBackup: { enabled: true, main: { enabled: true, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, its backups go on, .*no backup yet$/],
+    // M10-12 12: what the last due dump found is up to an hour old.
+    [bot({ databaseUp: true, fleetBackup: { enabled: true, main: { enabled: true, paused: true, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, its backups go on, /],
+    [bot({ databaseUp: false, fleetBackup: { enabled: true, main: { enabled: true, paused: false, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, nothing is backed up until you start it, /],
+    [bot({ databaseUp: true, fleetBackup: { enabled: true, copy: { enabled: true, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, its backups go on, /],
+    ...[{ databaseUp: null }, { databaseUp: undefined }, { databaseUp: true, enabled: false }, { databaseUp: true, skip: 'scope' }].map(({ databaseUp, ...main }): [Bot, string, RegExp] =>
+      [bot({ databaseUp, fleetBackup: { enabled: true, main: { enabled: true, paused: true, lastAt: null, ...main } } }, { status: 'stopped' }), 'stopped', /^Stopped, version /]),
     [bot({ status: 'error' }), 'failed', /^Not running: its last start or work failed, /],
     [bot({ containersLive: ['app'] }, { status: 'stopped' }), 'partly running', /^Stopped, but a part of it still runs, /],
     [bot({ activeOp: 'update' }), 'updating now', /^Updating now, /],
@@ -1268,6 +1274,27 @@ describe('m10-11 the log of the bot', () => {
     expect(log.lines.slice(4)).toEqual(['(Lines may be missing here.)', '10:00:08  l8', '10:00:09  l9']);
     log.add('\x1b[31mred\x1b[0m\r', null, times);
     expect(log.lines.at(-1)).toBe('red');
+  });
+
+  it('keeps the last lines of a bot that was stopped while its database, main or live copy, runs on (M10-12)', async () => {
+    for (const record of [{ fleetDb: { containerName: 'community-db-1' } }, { fleetDb: null, fleetDbReplica: { containerName: 'community-db-1' } }]) {
+      const manager = world({ bots: [madeUp('community', 'Community Bot', { list: record })] });
+      const w = await home(BIG, manager);
+      await w.see(LINES[2]);
+      const bot = manager.bot('community');
+      bot.status = 'stopped';
+      bot.containers = bot.containers.filter((c) => !c.app);
+      const reads = manager.count('GET', '/api/bots/community/containers');
+      await w.program.session.refresh();
+      await w.see('what the bot wrote last');
+      await pollUntil(() => manager.count('GET', '/api/bots/community/containers') > reads);
+      await tick(80);
+      await w.settle();
+      expect(w.text()).toContain(LINES[2]);
+      expect(new Set(manager.streams.map((s) => s.path))).toEqual(new Set([logPath('community')]));
+      expect(manager.open()).toEqual([]);
+      await endPrograms();
+    }
   });
 
   it('gives Ink fewer than two new texts for each new line, since Ink keeps every text for good', async () => {

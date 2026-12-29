@@ -1553,7 +1553,7 @@ describe('NM106: what the watcher, Remove replica and the refusals say of an owe
   it('Remove of a joined copy that does not answer names both ways to stop it', async () => {
     broken({ fleetJoin: fakeJoinRecord() });
     h.copyMute = true;
-    expect((await fleetReplica.removeFleetReplica(bot())).error).toContain("stop the copy's container with docker stop a-fleet-postgres-replica (Stop refuses an instance that is not running), or Start the instance and then Stop it, then Remove replica");
+    expect((await fleetReplica.removeFleetReplica(bot())).error).toContain('stop the copy\'s container with docker stop a-fleet-postgres-replica (Stop refuses an instance that is not running), or Start the bot and then stop it with "Also stop its database" ticked, then Remove replica');
   });
 
   it('Remove replica says the manager still tries to join when the kept code cannot be removed', async () => {

@@ -1192,7 +1192,7 @@ describe('review 1: what the half state holds and says', () => {
     await pending();
     h.copyMute = true;
     const r = await fleetReplica.removeFleetReplica(bot());
-    expect(r.error).toContain("If it keeps not answering, stop the copy's container with docker stop a-fleet-postgres-replica (Stop refuses an instance that is not running), then Remove replica");
+    expect(r.error).toContain('If it keeps not answering, stop the bot with "Also stop its database" ticked (if it is stopped already, stop its database), then Remove replica');
   });
 
   it('Take over starts the stopped copy through the real start, and says what to press when docker cannot', async () => {
@@ -1553,7 +1553,7 @@ describe('NM106: what the watcher, Remove replica and the refusals say of an owe
   it('Remove of a joined copy that does not answer names both ways to stop it', async () => {
     broken({ fleetJoin: fakeJoinRecord() });
     h.copyMute = true;
-    expect((await fleetReplica.removeFleetReplica(bot())).error).toContain('stop the copy\'s container with docker stop a-fleet-postgres-replica (Stop refuses an instance that is not running), or Start the bot and then stop it with "Also stop its database" ticked, then Remove replica');
+    expect((await fleetReplica.removeFleetReplica(bot())).error).toContain('If it keeps not answering, stop the bot with "Also stop its database" ticked (if it is stopped already, stop its database), then Remove replica');
   });
 
   it('Remove replica says the manager still tries to join when the kept code cannot be removed', async () => {

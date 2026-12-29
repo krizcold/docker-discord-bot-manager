@@ -975,7 +975,7 @@ describe('m10-11 the words of a state', () => {
     [bot({ databaseUp: true, fleetBackup: { enabled: true, main: { enabled: true, paused: true, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, its backups go on, /],
     [bot({ databaseUp: false, fleetBackup: { enabled: true, main: { enabled: true, paused: false, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, nothing is backed up until you start it, /],
     [bot({ databaseUp: true, fleetBackup: { enabled: true, copy: { enabled: true, lastAt: null } } }, { status: 'stopped' }), 'stopped', /^Stopped, its backups go on, /],
-    ...[{ databaseUp: null }, { databaseUp: undefined }, { databaseUp: true, enabled: false }, { databaseUp: true, skip: 'scope' }].map(({ databaseUp, ...main }): [Bot, string, RegExp] =>
+    ...[{ databaseUp: null }, { databaseUp: undefined }, { databaseUp: 'restarting' as const }, { databaseUp: 'paused' as const }, { databaseUp: true, enabled: false }, { databaseUp: true, skip: 'scope' }].map(({ databaseUp, ...main }): [Bot, string, RegExp] =>
       [bot({ databaseUp, fleetBackup: { enabled: true, main: { enabled: true, paused: true, lastAt: null, ...main } } }, { status: 'stopped' }), 'stopped', /^Stopped, version /]),
     [bot({ status: 'error' }), 'failed', /^Not running: its last start or work failed, /],
     [bot({ containersLive: ['app'] }, { status: 'stopped' }), 'partly running', /^Stopped, but a part of it still runs, /],

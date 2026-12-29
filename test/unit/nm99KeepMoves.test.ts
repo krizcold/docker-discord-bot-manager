@@ -787,7 +787,7 @@ describe('NM149: a restore on a replaced main reads the other databases it knows
 
   it.each([5, 7])('b.example is lost and its copy took over at %i: refused, naming that machine', async (g) => {
     peers['copy.example'] = accepts(g, 'copy.example');
-    expect(await replacedRestore('a', 'x.dump')).toEqual({ refuse: `copy.example (copy.example:5434) accepts writes now with generation ${g}, not below the 5 of b.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with copy.example's join code instead. If the bot is to go on here all the same, stop the bot on copy.example with "Also stop its database" ticked (if it is stopped already, start it there first), then restore again` });
+    expect(await replacedRestore('a', 'x.dump')).toEqual({ refuse: `copy.example (copy.example:5434) accepts writes now with generation ${g}, not below the 5 of b.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with copy.example's join code instead. If the bot is to go on here all the same, stop the bot on copy.example with "Also stop its database" ticked (if it is stopped already, stop its database on copy.example), then restore again` });
   });
   it('neither answers: the question says what was not read and that another machine can be the main', async () => {
     const r = await ask();
@@ -860,7 +860,7 @@ describe('NM149: a restore on a replaced main reads the other databases it knows
   describe('this database is stopped', () => {
     const NOT_RUNNING = 'Error response from daemon: container a-pg is not running';
     const dbEvents = () => h.events.filter(e => e.startsWith('db-') || e === 'require-maintenance');
-    const TOOK_OVER = "copy.example (copy.example:5434) accepts writes now with generation 7, not below the 5 of b.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with copy.example's join code instead. If the bot is to go on here all the same, stop the bot on copy.example with \"Also stop its database\" ticked (if it is stopped already, start it there first), then restore again";
+    const TOOK_OVER = "copy.example (copy.example:5434) accepts writes now with generation 7, not below the 5 of b.example, the main recorded here as the one that replaced this database, so a restore here would make a second main; rejoin this machine as a copy with copy.example's join code instead. If the bot is to go on here all the same, stop the bot on copy.example with \"Also stop its database\" ticked (if it is stopped already, stop its database on copy.example), then restore again";
     const restore = (replaced?: string) => fleetBackup.restoreFleetBackup('a', DUMP, replaced === undefined ? {} : { replaced });
     beforeEach(() => {
       const d = fake.dbs['a-pg'];

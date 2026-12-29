@@ -38,7 +38,7 @@ Raw:      api <METHOD> <path> [--body JSON]
 
 Global flags:
   MANAGER_SOCKET  environment: path of the manager's local socket (default /run/dbm/manager.sock)
-  --new          open the terminal program on its new screen, which shows no bots yet
+  --new          open the terminal program on its new screen, which shows the bots
   --json         force JSON output (also implied when stdout is not a TTY)
   --wait          block on the terminal WebSocket event for async lifecycle verbs
   --timeout S     seconds before --wait / wait / SSE gives up

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type * as Ink from 'ink';
 import {
-  ActionKind, Bot, botName, buildFrameLine, buildLogPath, Container, containerFrameLine, containerLogPath, dismissCutOp, listContainers, readContainers, StreamLines,
+  ActionKind, actionName, Bot, botName, buildFrameLine, buildLogPath, Container, containerFrameLine, containerLogPath, dismissCutOp, listContainers, readContainers, StreamLines,
 } from './api';
 import { runningContainers } from './shell';
 import { DeleteExit, DeleteScreen } from './botdelete';
@@ -206,7 +206,7 @@ const HANDOFF_KEY = 'H Hand-off';
 const SHELL_READ_MS = 20_000;
 const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
 
-const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', restart: 'Restart', build: 'Build', update: 'Update', apply: 'Apply' };
+const KIND_LABEL: Record<ActionKind, string> = { start: 'Start', stop: 'Stop', 'stop-database': 'Stop database', restart: 'Restart', build: 'Build', update: 'Update', apply: 'Apply' };
 
 // Only a bot whose status is running is asked about (heldWarningText); it can be Off all the same, when Off could not stop it.
 function updateNote(bot: Bot): string {
@@ -214,9 +214,20 @@ function updateNote(bot: Bot): string {
   return 'The bot stays online while the new version is built, then goes offline while it starts.';
 }
 
+// The question of the stop of a database whose bot does not run.
+function stopDatabaseText(bot: Bot): string[] {
+  const both = !!bot.fleetDb && !!bot.fleetDbReplica;
+  const its = bot.fleetDbReplica && !bot.fleetDb ? 'its copy of the database' : 'its database';
+  const state = both ? ', but a database of it does.'
+    : bot.databaseUp === 'restarting' ? `; docker keeps restarting ${its}.`
+      : bot.databaseUp === 'paused' ? `; ${its} is paused in docker.` : `, but ${its} does.`;
+  return [`${botName(bot)} does not run${state}`, '', `Stop ${both ? 'its databases' : its} too? Nothing is backed up until the bot is started.`];
+}
+
 // The held warning joins the question when the bot holds changes it could not save. withDatabase: the tick of a Stop question; undefined where there is none.
 export function confirmText(kind: ActionKind, bot: Bot, withDatabase?: boolean): string[] {
   const name = botName(bot);
+  if (kind === 'stop-database') return stopDatabaseText(bot);
   const action = kind === 'stop' ? 'stop' : kind === 'update' ? 'update' : kind === 'apply' ? 'apply' : 'restart';
   const warning = heldWarningText(bot, action);
   const head = kind === 'stop' && stopsLiveContainers(bot) ? [`Stop ${name}?`, '', `Docker still runs ${bot.containersLive!.join(', ')} for this bot; Stop takes the bot's containers down.`]
@@ -230,6 +241,7 @@ export function confirmText(kind: ActionKind, bot: Bot, withDatabase?: boolean):
 
 const CANCELLED: Partial<Record<ActionKind, (name: string) => string>> = {
   stop: (name) => `Cancelled: ${name} was not stopped.`,
+  'stop-database': (name) => `Cancelled: ${name} ${name.startsWith('the databases ') ? 'were' : 'was'} not stopped.`,
   update: (name) => `Cancelled: ${name} was not updated.`,
   restart: (name) => `Cancelled: ${name} was not restarted.`,
   apply: (name) => `Cancelled: the pending change was not applied to ${name}.`,
@@ -248,6 +260,12 @@ export function offersStop(bot: Bot): boolean {
   return bot.status === 'running' || bot.status === 'starting' || stopsLiveContainers(bot);
 }
 
+// The database of a bot that does not run, while docker shows it alive: Z stops it.
+export function offersDatabaseStop(bot: Bot, busy: boolean): boolean {
+  const up = bot.databaseUp === true || bot.databaseUp === 'restarting' || bot.databaseUp === 'paused';
+  return up && !!(bot.fleetDb || bot.fleetDbReplica) && !offersStop(bot) && !bot.activeOp && !busy;
+}
+
 export function canApply(bot: Bot, busy: boolean): boolean {
   return !busy && !bot.activeOp && bot.status === 'running' && bot.pendingApply === true;
 }
@@ -256,6 +274,7 @@ function waitingText(kind: ActionKind, name: string): string {
   return {
     start: `Asked the manager to start ${name}; waiting for the result.`,
     stop: `Asked the manager to stop ${name}; waiting for the answer.`,
+    'stop-database': `Asked the manager to stop ${name}; waiting for the answer.`,
     restart: `Asked the manager to restart ${name}; waiting for the result.`,
     build: `Asked the manager to build ${name}; waiting for the result.`,
     update: `Asked the manager to update ${name} from its source; waiting for the result.`,
@@ -289,7 +308,7 @@ function botKeys(bot: Bot, busy: boolean, hasRun: boolean, canHandOff: boolean, 
   const keys: string[] = [];
   if (canApply(bot, busy)) keys.push('A Apply');
   if (!busy) {
-    keys.push(offersStop(bot) ? 'S Stop' : 'S Start', 'R Restart', 'B Build');
+    keys.push(offersStop(bot) ? 'S Stop' : 'S Start', ...(offersDatabaseStop(bot, busy) ? ['Z Stop database'] : []), 'R Restart', 'B Build');
     if (bot.sourceType !== 'docker-image') keys.push('U Update');
   }
   if (hasRun) keys.push('P Progress');
@@ -930,7 +949,7 @@ export function createApp(ink: InkApi) {
         }
         confirmDialog.current = null;
         if (out === 'yes' && d) d.run();
-        else go({ screen: 'bot', notice: (CANCELLED[state.kind ?? 'restart'] ?? CANCELLED.restart!)(bot ? botName(bot) : 'the bot') });
+        else go({ screen: 'bot', notice: (CANCELLED[state.kind ?? 'restart'] ?? CANCELLED.restart!)(bot ? actionName(state.kind ?? 'restart', bot) : 'the bot') });
         return;
       }
       if (k === 'q') {
@@ -1068,6 +1087,8 @@ export function createApp(ink: InkApi) {
         if (offersStop(bot)) askConfirm('stop');
         else if (startOffRefusal(bot)) go({ notice: startOffRefusal(bot) });
         else act('start');
+      } else if (k === 'z') {
+        if (offersDatabaseStop(bot, false)) askConfirm('stop-database');
       } else if (k === 'r') askConfirm('restart');
       else if (k === 'b') act('build');
       else if (k === 'u' && bot.sourceType !== 'docker-image') {
@@ -1280,7 +1301,7 @@ export function createApp(ink: InkApi) {
       if (state.screen === 'confirm' && confirmDialog.current) return confirmDialog.current.view(innerWidth(size.columns), room);
       if (state.screen === 'action') {
         if (!run) return { body: ['No action has run on this bot in this session.'], keys: 'Esc Back  Q Quit' };
-        const head = [`${KIND_LABEL[run.kind]} ${run.name}`, ''];
+        const head = [`${run.kind === 'stop-database' ? 'Stop' : KIND_LABEL[run.kind]} ${run.name}`, ''];
         const inner = innerWidth(size.columns);
         const log = run.progress ? [...run.progress.lines, ...(run.progress.end ? ['', run.progress.end.text] : [])].flatMap((l) => wrap(l, inner)) : [];
         const tail = [...(run.progress ? [''] : []), ...wrap(run.result ? run.result.text : waitingText(run.kind, run.name), inner)];

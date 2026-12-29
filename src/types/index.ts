@@ -9,6 +9,8 @@ export type BotType = 'nodejs' | 'python' | 'go' | 'java' | 'rust' | 'csharp' | 
 export type DeploymentMode = 'casaos' | 'docker';
 export type BotStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'building';
 export type BotSourceType = 'git' | 'docker-image';
+/** Whether docker runs the container of a bot's recorded database: true only for one that runs without a restart loop and is not paused; null when docker did not say. */
+export type DatabaseUp = boolean | 'restarting' | 'paused' | null;
 
 export type PackageManager =
   | 'npm' | 'yarn' | 'pnpm' | 'bun'

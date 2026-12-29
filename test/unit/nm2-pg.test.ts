@@ -241,6 +241,29 @@ describe.skipIf(process.platform === 'win32' || !dockerRuns)('NM2 the dump snaps
     expect(run(['volume', 'inspect', `smdb-testrestore-${BOT}`]).status).not.toBe(0);
   }, 600000);
 
+  it('R11 (M10-12D) a base backup that runs reads as such, with the machine listed for its login, and is gone once it ends', async () => {
+    const { baseBackupFrom } = await import('../../src/instance/fleetSwitch');
+    const { ADDRESS_DDL_SQL, copyGroupEnsureSql } = await import('../../src/instance/switchSql');
+    const hex = 'c'.repeat(32);
+    expect(psql(NAME, `${copyGroupEnsureSql()} CREATE ROLE smdb_copy_${hex} LOGIN REPLICATION;`, 'postgres', ADMIN).status).toBe(0);
+    const ddl = run(['exec', '-i', NAME, 'psql', '-X', '-U', 'dbm_meta', '-d', DB, '-v', 'ON_ERROR_STOP=1'], ADDRESS_DDL_SQL);
+    expect(ddl.status, ddl.err).toBe(0);
+    const bot = instance(BOT, NAME, USER, DB);
+    bot.fleetDb.replication = { publicHost: 'main.example', hostPort: 15432 };
+    expect(await baseBackupFrom(bot)).toBeNull();
+    const backup = spawn('docker', ['exec', NAME, 'pg_basebackup', '-U', `smdb_copy_${hex}`, '-D', '/tmp/r11', '-X', 'stream', '--checkpoint=fast', '--max-rate=1M'], { stdio: 'ignore' });
+    const ended = new Promise<void>(resolve => backup.on('close', () => resolve()));
+    let seen = await baseBackupFrom(bot);
+    for (let i = 0; i < 40 && !seen; i++) { pause(250); seen = await baseBackupFrom(bot); }
+    expect(seen).toEqual({ machine: "A machine that connects from the database's own socket" });
+    expect(psql(NAME, `INSERT INTO smdb_manager.addresses (host, port, slot, cert, machine) VALUES ('srv.example', 5432, 'fleet_standby_${hex}', 'x', 'srv')`, DB, 'dbm_meta').status).toBe(0);
+    expect(await baseBackupFrom(bot)).toEqual({ machine: 'srv' });
+    run(['exec', NAME, 'pkill', 'pg_basebackup']);
+    await ended;
+    for (let i = 0; i < 40 && await baseBackupFrom(bot); i++) pause(250);
+    expect(await baseBackupFrom(bot)).toBeNull();
+  }, 300000);
+
   it('R6 df -Pk in postgres:16-alpine parses to the free KB', () => {
     const df = run(['exec', NAME, 'df', '-Pk', '/var/lib/postgresql/data']);
     expect(df.status, df.err).toBe(0);

@@ -129,7 +129,7 @@ function runsText(bot: Bot, now: number): Said {
   if (bot.status === 'error') return bad('Not running: its last start or work failed');
   if (bot.status === 'stopped') {
     const backups = bot.fleetBackup?.main ?? bot.fleetBackup?.copy;
-    return warn(`Stopped${bot.databaseUp === false ? ', nothing is backed up until you start it' : bot.databaseUp && backups?.enabled && !backups.skip ? ', its backups go on' : ''}`);
+    return warn(`Stopped${bot.databaseUp === false ? ', nothing is backed up until you start it' : bot.databaseUp === true && backups?.enabled && !backups.skip ? ', its backups go on' : ''}`);
   }
   if (bot.status !== 'running') return warn(`${capital(bot.status!)} now`);
   if (paused(bot)) return warn('In maintenance');

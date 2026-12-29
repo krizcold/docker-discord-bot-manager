@@ -16,8 +16,8 @@ import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
 import type { WebAuthScreen } from './webauth';
 import {
-  ActionKind, ActionResult, applyFrameLine, Bot, botName, buildFrameLine, buildLogPath, endResult, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
-  StreamLines, stopBot, VERSION_READ_MS,
+  ActionKind, actionName, ActionResult, applyFrameLine, Bot, botName, buildFrameLine, buildLogPath, endResult, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
+  StopKind, StreamLines, stopBot, VERSION_READ_MS,
 } from './api';
 
 export const LIST_EVERY_MS = 5000;
@@ -297,12 +297,12 @@ export class Session {
   /** `withDatabase`: a stop that stops the bot's database too. */
   async act(bot: Bot, kind: ActionKind, withDatabase = false): Promise<ActionResult | null> {
     if (this.busy(bot.id)) return null;
-    const run: ActionRun = { kind, botId: bot.id, name: botName(bot), result: null, progress: null };
+    const run: ActionRun = { kind, botId: bot.id, name: actionName(kind, bot), result: null, progress: null };
     this.runs.set(bot.id, run);
     this.changed();
     let result: ActionResult;
-    if (kind === 'stop') {
-      result = await stopBot(this.client, bot, withDatabase);
+    if (kind === 'stop' || kind === 'stop-database') {
+      result = await stopBot(this.client, bot, withDatabase, kind);
     } else {
       result = await lifecycleAction(this.client, bot, kind, (opId) => this.follow(run, bot, kind, opId));
     }
@@ -314,7 +314,7 @@ export class Session {
     return run.result;
   }
 
-  private follow(run: ActionRun, bot: Bot, kind: Exclude<ActionKind, 'stop'>, opId: string): void {
+  private follow(run: ActionRun, bot: Bot, kind: Exclude<ActionKind, StopKind>, opId: string): void {
     const progress: StreamLines = { lines: [], end: null };
     run.progress = progress;
     const abort = new AbortController();

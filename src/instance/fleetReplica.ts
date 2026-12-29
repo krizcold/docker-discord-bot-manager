@@ -22,7 +22,7 @@ import * as fleetBackupGuards from './fleetBackupGuards';
 import * as dbLogin from './dbLogin';
 import * as dbImage from './dbImage';
 import * as dbPin from './dbImagePin';
-import { STOP_DATABASE_TICK } from './stopTexts';
+import { stopBoth } from './stopTexts';
 import { getBotDir, getDataPath } from '../git/repoManager';
 import { getDeploymentMode } from '../casaos/detector';
 import { generateCertPair, enableFleetReplication } from './fleetReplication';
@@ -197,6 +197,16 @@ function seedRunning(botId: string): boolean {
   const bot = containerManager.getBot(botId);
   const seed = bot ? seedView(bot) : null;
   return seed !== null && seed.parked !== true;
+}
+
+/** The other bot of this manager whose copy is being made from this bot's main now; null when there is none. */
+export function copyMadeFrom(instance: InstanceConfig): InstanceConfig | null {
+  const main = instance.fleetDb?.replication;
+  if (!main) return null;
+  return containerManager.getAllBots().find(other => {
+    const seed = other.id === instance.id ? null : seedView(other);
+    return !!seed && !seed.parked && seed.primaryHost.toLowerCase() === main.publicHost.toLowerCase() && seed.primaryPort === main.hostPort;
+  }) ?? null;
 }
 
 /** The standby record is the whole copy this seed built: refiled at 'starting', and nothing cleared it since. */
@@ -1280,15 +1290,12 @@ async function copyHeld(rec: FleetDbReplicaRecord): Promise<'standby' | 'promote
   return rec.user && rec.db ? 'unanswered' : 'no-identity';
 }
 
-/** Why a running copy that cannot be read refuses, and the stop that works for the instance's status. */
-function unreadCopyRefusal(instance: InstanceConfig, rec: FleetDbReplicaRecord, state: 'unanswered' | 'no-identity', subject: string, after: string): string {
+/** Why a running copy that cannot be read refuses, and the stop that ends it. */
+function unreadCopyRefusal(state: 'unanswered' | 'no-identity', subject: string, after: string): string {
   const why = state === 'no-identity'
     ? `${subject} is running, but its record has no database identity to read it with`
     : `${subject} is running but its database did not answer`;
-  const stop = instance.status === 'running'
-    ? `stop the bot with "${STOP_DATABASE_TICK}" ticked`
-    : `stop the copy's container with docker stop ${rec.containerName} (Stop refuses an instance that is not running)${joinOwed(instance) ? '' : `, or Start the bot and then stop it with "${STOP_DATABASE_TICK}" ticked`}`;
-  const lead = state === 'no-identity' ? `To remove it, ${stop}` : `If it keeps not answering, ${stop}`;
+  const lead = `${state === 'no-identity' ? 'To remove it' : 'If it keeps not answering'}, ${stopBoth('')}`;
   return `${why}, so the manager can't confirm whether it was promoted and now holds the fleet's writes; nothing was removed. ${lead}, then ${after}`;
 }
 
@@ -1312,7 +1319,7 @@ export async function removeFleetReplica(instance: InstanceConfig, opts: { confi
   const copyState = await copyHeld(rec);
   if (copyState === 'unanswered' || copyState === 'no-identity') {
     const after = `Remove replica keeps the volume and records what it held as unknown${copyState === 'no-identity' ? '; a Provision after that stamps the identity' : ''}`;
-    return { success: false, error: unreadCopyRefusal(instance, rec, copyState, "The copy's container", after) };
+    return { success: false, error: unreadCopyRefusal(copyState, "The copy's container", after) };
   }
   if (copyState === 'promoted' && !opts.confirmPromoted) {
     return { success: false, needsConfirm: true, error: "This copy no longer follows a primary: it was promoted, so the fleet may be serving from it now, and it may hold writes no other database has. Adopt it below to keep it as this machine's database. Removing it takes its container down at once; the volume is kept, and a later Provision here asks before clearing it" };
@@ -1398,7 +1405,7 @@ export async function instanceRemovalRefusal(
     // Remove takes the copy's container down whether or not it keeps the data.
     const copyState = await copyHeld(instance.fleetDbReplica);
     if (copyState === 'unanswered' || copyState === 'no-identity') {
-      return { error: unreadCopyRefusal(instance, instance.fleetDbReplica, copyState, "The container of this instance's database copy", 'Remove') };
+      return { error: unreadCopyRefusal(copyState, "The container of this instance's database copy", 'Remove') };
     }
     if (copyState === 'promoted' && !confirmPromoted) {
       return { needsConfirm: true, confirmFlag: 'confirmPromoted', error: "This instance's database copy no longer follows a primary: it was promoted, so the fleet may be serving from it now, and it may hold writes no other database has. Removing the instance takes that copy's container down at once" };

@@ -18,6 +18,7 @@ import { parseConfig } from '../../config/configSerializer';
 import * as terminal from '../terminal';
 import * as sourceManager from '../../source/sourceManager';
 import * as fleetBackup from '../../instance/fleetBackup';
+import { claimFleetBackupBusy, isFleetBackupBusy, releaseFleetBackupBusy } from '../../instance/fleetBackupGuards';
 import * as fleetReplication from '../../instance/fleetReplication';
 import * as fleetReplica from '../../instance/fleetReplica';
 import * as fleetJoin from '../../instance/fleetJoin';
@@ -118,6 +119,19 @@ async function copyRequiredEnv(bot: InstanceConfig): Promise<RequiredEnvView> {
   } catch (err) {
     return { missing: [], unread: `the manager could not read the bot's variables (${err instanceof Error ? err.message : String(err)})` };
   }
+}
+
+/** Why a stop of the bot's database would lose a work that uses it now; null when none does. `copying`: the machine that takes a base backup from it. */
+function databaseStopRefusal(botId: string, copying: string | null): { success: false; error: string } | null {
+  const bot = containerManager.getBot(botId);
+  const no = (error: string) => ({ success: false as const, error });
+  const breaksOff = "this bot's database now, and stopping the database would break that off, so nothing was stopped; try again when the copy is made";
+  const other = bot && fleetReplica.copyMadeFrom(bot);
+  if (other) return no(`The copy of ${other.displayName || other.id} is being made from ${breaksOff}`);
+  if (copying) return no(`${copying} is copying ${breaksOff}`);
+  if (isFleetBackupBusy(botId)) return no('A backup of its database or another work on it is running, so nothing was stopped; try again when that has ended');
+  if (bot?.fleetDb?.receive) return no('Its database waits to receive the main from another machine, so nothing was stopped; press Stop receiving on the Database screen first');
+  return containerManager.keptOpRefusal(botId, 'db');
 }
 
 type HealthPush = { id: string } & ReturnType<typeof botHealth>;
@@ -708,22 +722,43 @@ export function createBotRoutes(wss: WebSocketServer): Router {
   });
 
   /**
-   * POST /api/bots/:id/stop - Stop a bot; its database keeps running unless the body says { "database": true }
+   * POST /api/bots/:id/stop - Stop a bot; its database keeps running unless the body says { "database": true }, which
+   * also stops the database of a bot that does not run. { "botStopped": true } beside it: nothing is stopped when the bot runs.
    */
   router.post('/:id/stop', async (req: Request, res: Response) => {
     const database: unknown = req.body?.database;
-    if (database !== undefined && typeof database !== 'boolean') {
-      res.status(400).json({ success: false, error: 'database must be true or false' });
+    const botStopped: unknown = req.body?.botStopped;
+    for (const [field, value] of Object.entries({ database, botStopped })) {
+      if (value === undefined || typeof value === 'boolean') continue;
+      res.status(400).json({ success: false, error: `${field} must be true or false` });
       return;
     }
+    const botId = req.params.id;
+    let slot = false;
     try {
+      const asked = database ? containerManager.getBot(botId) : null;
+      const copying = asked && await fleetSwitch.baseBackupFrom(asked);
+      // From here to the lock nothing waits, so that no other work can begin in between.
       const busyOp = containerManager.isBotBusy(req.params.id);
       if (busyOp) {
         res.status(409).json({ success: false, error: `Operation '${busyOp}' already in progress` });
         return;
       }
 
-      const result = await containerManager.stopBot(req.params.id, database ? {} : { keepDatabase: true });
+      if (database) {
+        const refusal = databaseStopRefusal(botId, copying && 'machine' in copying ? copying.machine : null);
+        if (refusal) {
+          res.status(409).json(refusal);
+          return;
+        }
+        slot = claimFleetBackupBusy(botId);
+        if (!slot) {
+          res.status(503).json({ success: false, error: containerManager.SHUTDOWN_REFUSAL });
+          return;
+        }
+        if (copying && 'unread' in copying) console.warn(`[Stop] ${botId}: whether another machine is copying its database could not be read (${copying.unread}); the stop goes on`);
+      }
+      const result = await containerManager.stopBot(botId, database ? { withDatabase: true, ...(botStopped ? { onlyStopped: true } : {}) } : { keepDatabase: true });
       if (!result.success) {
         res.status(400).json(result);
         return;
@@ -734,6 +769,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       res.json(result.warning ? { success: true, bot, warning: result.warning } : { success: true, bot });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
+    } finally {
+      if (slot) releaseFleetBackupBusy(botId);
     }
   });
 

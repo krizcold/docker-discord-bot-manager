@@ -903,6 +903,10 @@ LEFT JOIN pg_catalog.pg_replication_slots s ON s.slot_name = 'fleet_standby_' ||
 LEFT JOIN pg_catalog.pg_stat_replication st ON st.pid = s.active_pid
 WHERE r.rolname ~ '^smdb_copy_[0-9a-f]{32}$';`;
 
+/** The base backups that run from this main, as `<client address>|<the machine listed for the login's slot>`, either part empty when it is not known. */
+export const BASE_BACKUPS_SQL = `SELECT coalesce(pg_catalog.host(r.client_addr), '') || '|' || coalesce((SELECT a.machine FROM smdb_manager.addresses a WHERE a.slot = 'fleet_standby_' || pg_catalog.substr(r.usename, 11) LIMIT 1), '')
+FROM pg_catalog.pg_stat_replication r WHERE r.state = 'backup' ORDER BY r.pid;`;
+
 /** Whether the old main's host and port are listed as this main's copy, with a slot that exists (D56). */
 export function FORMER_LISTED_SQL(host: string, port: number): string {
   return `SELECT count(*) FROM smdb_manager.addresses a WHERE slot IS NOT NULL AND host = ${sqlLiteral(host)} AND port = ${Number(port)} AND EXISTS (SELECT 1 FROM pg_replication_slots s WHERE s.slot_name = a.slot);`;

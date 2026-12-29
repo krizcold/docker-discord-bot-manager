@@ -152,7 +152,7 @@ describe('L5 c: Take over', () => {
     withTakeover({ startedAt: 'x', planned: false, generation: 4 });
     h.failTakeoverWrite = 'disk full';
     const r = await takeOverMain('c');
-    expect(r.text).toBe(`The main at main.invalid:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop the bot there with "Also stop its database" ticked (if it is stopped already, start it there first)${NOTHING} The unfinished take-over stays recorded, and this copy still refuses the bot's login (disk full); press Take over again to retry the withdrawal.`);
+    expect(r.text).toBe(`The main at main.invalid:15432 still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or stop the bot there with "Also stop its database" ticked (if it is stopped already, stop its database there)${NOTHING} The unfinished take-over stays recorded, and this copy still refuses the bot's login (disk full); press Take over again to retry the withdrawal.`);
   });
 
   it('a resume after promotion: unplanned text with no replay time, intent not rewritten, the unplanned log line', async () => {

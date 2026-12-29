@@ -2,7 +2,7 @@ import { Client, CliResponse } from '../client';
 import { KeptVolume, readKeptVolume } from '../keptvolume';
 import type { ModuleRepoEntry } from '../../config/moduleRepos';
 import type { DevSiteView } from '../../instance/devSite';
-import type { ChainRecord, FailedWork, LastWork } from '../../types';
+import type { ChainRecord, DatabaseUp, FailedWork, LastWork } from '../../types';
 import { waitForEvent, WaitTimeoutError } from '../waiter';
 
 export interface Bot {
@@ -15,7 +15,7 @@ export interface Bot {
   statusCheckedAt?: string | null;
   servicesUp?: string[] | null;
   /** Served by the list: whether docker runs the container of the bot's database or live copy; null without one and before the first check. */
-  databaseUp?: boolean | null;
+  databaseUp?: DatabaseUp;
   fleetDb?: FleetDbView | null;
   fleetDbReplica?: {
     containerName?: string; copyCleared?: boolean; takeover?: unknown; slot?: string; primaryHost?: string; primaryPort?: number; autoRebuildHeldAt?: string; rebuildDumps?: number[]; restartOwed?: string;
@@ -286,8 +286,10 @@ export interface OwnerDmView {
   error?: string;
 }
 
-/** 'apply' is the start route on a running bot that holds a pending change (containerManager.ts startBotImpl). */
-export type ActionKind = 'start' | 'stop' | 'restart' | 'build' | 'update' | 'apply';
+/** 'apply' is the start route on a running bot that holds a pending change (containerManager.ts startBotImpl); 'stop-database' the stop route for the database of a bot that does not run. */
+export type ActionKind = 'start' | 'stop' | 'stop-database' | 'restart' | 'build' | 'update' | 'apply';
+/** The kinds that the stop route answers itself. */
+export type StopKind = 'stop' | 'stop-database';
 
 export interface ActionResult {
   ok: boolean | null;
@@ -310,7 +312,7 @@ export interface Container {
 const BUILD_WAIT_MS = 30 * 60_000;
 
 // The same routes and events as the dbm verbs in commands.ts. A start, restart or apply builds first when the image is missing, so it has a build's limit.
-const LIFECYCLE: Record<Exclude<ActionKind, 'stop'>, { route: string; success: string; fail: string; waitMs: number }> = {
+const LIFECYCLE: Record<Exclude<ActionKind, StopKind>, { route: string; success: string; fail: string; waitMs: number }> = {
   start: { route: 'start', success: 'bot:started', fail: 'bot:start-failed', waitMs: BUILD_WAIT_MS },
   restart: { route: 'restart', success: 'bot:restarted', fail: 'bot:restart-failed', waitMs: BUILD_WAIT_MS },
   build: { route: 'build', success: 'bot:built', fail: 'bot:build-failed', waitMs: BUILD_WAIT_MS },
@@ -320,6 +322,13 @@ const LIFECYCLE: Record<Exclude<ActionKind, 'stop'>, { route: string; success: s
 
 export function botName(bot: Bot): string {
   return bot.displayName || bot.id;
+}
+
+/** What an action is told to act on: the bot, or the database of the bot. */
+export function actionName(kind: ActionKind, bot: Bot): string {
+  if (kind !== 'stop-database') return botName(bot);
+  const what = !bot.fleetDbReplica ? 'database' : bot.fleetDb ? 'databases' : 'copy of the database';
+  return `the ${what} of ${botName(bot)}`;
 }
 
 function errorText(res: CliResponse): string {
@@ -362,12 +371,13 @@ export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploy
   return { bots: body.bots as Bot[], deploymentMode: mode, portBind, timeZone };
 }
 
-const VERB: Record<ActionKind, string> = { start: 'start', stop: 'stop', restart: 'restart', build: 'build', update: 'update', apply: 'apply the pending change to' };
+const VERB: Record<ActionKind, string> = { start: 'start', stop: 'stop', 'stop-database': 'stop', restart: 'restart', build: 'build', update: 'update', apply: 'apply the pending change to' };
 
 function doneText(kind: ActionKind, name: string, warning?: unknown): string {
   const base = {
     start: `Started ${name}.`,
     stop: `Stopped ${name}.`,
+    'stop-database': `Stopped ${name}.`,
     restart: `Restarted ${name}.`,
     build: `Built ${name}.`,
     update: `Updated ${name} from its source.`,
@@ -384,6 +394,7 @@ function unknownText(kind: ActionKind, name: string): string {
   return {
     start: `whether ${name} started`,
     stop: `whether ${name} stopped`,
+    'stop-database': `whether ${name} stopped`,
     restart: `whether ${name} restarted`,
     build: `whether the build of ${name} finished`,
     update: `whether the update of ${name} finished`,
@@ -391,18 +402,27 @@ function unknownText(kind: ActionKind, name: string): string {
   }[kind];
 }
 
-/** `withDatabase`: its database or live copy stops too. */
-export async function stopBot(client: Client, bot: Bot, withDatabase = false): Promise<ActionResult> {
-  const name = botName(bot);
+/** That the database runs on after a Stop, from the outcome that the answer's bot carries. */
+function databaseRunsOn(bot: Bot | undefined): string {
+  const work = bot?.lastWork;
+  return (work?.kind === 'stop' && / was stopped\. (Its (?:copy of the )?database keeps running\.)/.exec(work.text)?.[1]) || '';
+}
+
+/** `withDatabase`: its database or live copy stops too. 'stop-database': only that is stopped, and nothing when the bot runs. */
+export async function stopBot(client: Client, bot: Bot, withDatabase = false, kind: StopKind = 'stop'): Promise<ActionResult> {
+  const name = actionName(kind, bot);
+  const alone = kind === 'stop-database';
   let res: CliResponse;
   try {
-    res = await client.request('POST', `/api/bots/${bot.id}/stop`, withDatabase ? { body: { database: true } } : undefined);
+    res = await client.request('POST', `/api/bots/${bot.id}/stop`, alone ? { body: { database: true, botStopped: true } } : withDatabase ? { body: { database: true } } : undefined);
   } catch (err) {
-    return { ok: null, text: `can't confirm ${unknownText('stop', name)}: the manager did not answer (${why(err)}).` };
+    return { ok: null, text: `can't confirm ${unknownText(kind, name)}: the manager did not answer (${why(err)}).` };
   }
-  const b = res.body as { success?: boolean; warning?: unknown } | null;
-  if (!res.ok || !b || b.success === false) return { ok: false, text: `Could not stop ${name}: ${errorText(res)}` };
-  return { ok: true, text: doneText('stop', name, b.warning) };
+  const b = res.body as { success?: boolean; warning?: unknown; bot?: Bot } | null;
+  // The manager's sentence can say that it can't confirm the stop, or that nothing ran, so no failure is said in front of it.
+  if (!res.ok || !b || b.success === false) return { ok: false, text: alone ? `${botName(bot)}: ${errorText(res)}` : failText(kind, name, errorText(res)) };
+  const runsOn = databaseRunsOn(b.bot);
+  return { ok: true, text: doneText(kind, runsOn ? `${name}. ${runsOn.slice(0, -1)}` : name, b.warning) };
 }
 
 /**
@@ -413,7 +433,7 @@ export async function stopBot(client: Client, bot: Bot, withDatabase = false): P
 export async function lifecycleAction(
   client: Client,
   bot: Bot,
-  kind: Exclude<ActionKind, 'stop'>,
+  kind: Exclude<ActionKind, StopKind>,
   onAccepted?: (opId: string) => void,
 ): Promise<ActionResult> {
   const name = botName(bot);
@@ -489,7 +509,7 @@ export function buildFrameLine(frame: Frame): { line?: string; key?: string; end
 }
 
 /** The result a build log's done or failed frame gives an action; null for any other frame, or the end of another operation than `opId`. */
-export function endResult(kind: Exclude<ActionKind, 'stop'>, name: string, opId: string, frame: Frame): ActionResult | null {
+export function endResult(kind: Exclude<ActionKind, StopKind>, name: string, opId: string, frame: Frame): ActionResult | null {
   const d = frame.data as Record<string, unknown> | null;
   if (!d || (d.type !== 'done' && d.type !== 'failed') || d.opId !== opId) return null;
   return d.type === 'done' ? { ok: true, text: doneText(kind, name, d.warning) } : { ok: false, text: failText(kind, name, d.error) };

@@ -17,7 +17,7 @@ import * as fleetBackup from './fleetBackup';
 import * as fleetJoin from './fleetJoin';
 import * as fleetReplica from './fleetReplica';
 import * as maintenance from './maintenance';
-import { stopBothText } from './stopTexts';
+import { stopBoth } from './stopTexts';
 import { callAppHook, capabilityRefusal } from './appHookClient';
 import { notifyOwner } from './backupCheck';
 import { claimFleetBackupBusy, releaseFleetBackupBusy } from './fleetBackupGuards';
@@ -26,7 +26,7 @@ import { certFingerprint, decodeJoinCode, encodeJoinCode, formatBackendUrlList, 
 import { findAppCapabilities } from '../config/appCapabilities';
 import { backupDir, DM_RETRY_MS, utcText } from './backupFiles';
 import {
-  BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveBesideMain, moveModeText, RecordedMove, recordedMoves,
+  BASE_BACKUPS_SQL, BLOCKED_SESSIONS_SQL, closedCount, COPIES_READ_SQL, COPIES_SYNC_SQL, COPY_LOGIN_RE, copyLogin, copySlot, DB_OID_SQL, FOREIGN_READ_SQL, ForeignStream, LOBJ_SWEEP_SQL, NEW_LOGINS_READ_SQL, parseForeignStreams, parseRemoveBlock, REMOVE_BLOCK_SQL, TAINTED_SLOT_SQL, ensureGenerationSql, FORMER_LISTED_SQL, GEN_READ_SQL, GENERATION_SCHEMA_SQL, GenRow, generationBefore, HANDOVER_READ_SQL, handedOverNoAddress, handoverNoAddress, joinOwed, machineNameOf, missingTable, moveBesideMain, moveModeText, RecordedMove, recordedMoves,
   parseGenRow, parseReceiveMark, parseRestoreState, raiseSql, RECEIVE_MARK_READ_SQL, RECEIVED_OF_SQL, receiveMarkClearSql, receiveMarkVerdict, RESTORE_STATE_CLEAR, RESTORE_STATE_READ, RestoreState, TAKEOVER_ROLE_RE,
   SaveRows, SHARD_CAP_DO_SQL, takeoverBlockScript, takeoverLiftScript, LIST_READS_ENSURE_SQL, setWaysClause, ucFirst, type WayOpts,
 } from './switchSql';
@@ -39,6 +39,7 @@ export const SWITCH_TIMING = {
   replayWaitMs: 30_000,
   promoteMs: 90_000,
   noticeMs: 30_000,
+  baseBackupMs: 10_000,
   tickMs: 60_000,
   peerEveryMs: 5 * 60_000,
   rejoinRetryMs: 30 * 60_000,
@@ -1438,7 +1439,7 @@ async function onStartedDb(inst: InstanceConfig, refused: string, stays: boolean
 function finishedPushAnswers(inst: InstanceConfig, h: FleetDbHandover, r: PushRead): string {
   const machine = h.machine || 'another machine';
   const a = r.answered;
-  const here = `If the bot is to run here again all the same, ${stopBothText(`on ${machine}`)}, then press Cancel the move again: once the manager cannot read that database, it asks.${loginTail(inst, h, r)}`;
+  const here = `If the bot is to run here again all the same, ${stopBoth(` on ${machine}`, a !== 'fenced' && a?.receiveMark === true)}, then press Cancel the move again: once the manager cannot read that database, it asks.${loginTail(inst, h, r)}`;
   if (!a || a === 'fenced') return `The push to ${machine} finished, and ${machine}'s database runs there under a write fence (a restore or another step on ${machine} sets one), so the push was not cancelled. ${here}`;
   if (r.state === 'main' && r.receiveMark !== true) {
     return `${machine} is the main: its database answers as a main with generation ${r.generation}${r.since ? ` (since ${whenText(r.since)})` : ''} and holds the record of this push, so the push was not cancelled. ${followReceiver(inst, h, 'To follow it, ')} ${here}`;
@@ -2034,13 +2035,13 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
     const found = verdict.refusal === 'TK-MAINUP' || verdict.refusal === 'TK-MAINUP-P' || verdict.refusal === 'TK-MAINFENCED' || verdict.refusal === 'TK-MAINFENCED-P';
     const oldHost = place.old.find(s => s.own);
     const elsewhereText = !found ? null
-      : place.unsure ? `The database at ${dbAt(main!.code)} accepts writes with generation ${genOf(main!)}, but whether it holds a push that did not finish could not be read. The manager can't confirm whether it is the main, ${not}. Press Take over again; if that read keeps failing, first ${stopBothText('there')}${NOTHING}`
+      : place.unsure ? `The database at ${dbAt(main!.code)} accepts writes with generation ${genOf(main!)}, but whether it holds a push that did not finish could not be read. The manager can't confirm whether it is the main, ${not}. Press Take over again; if that read keeps failing, first ${stopBoth(' there', true)}${NOTHING}`
       : place.mains.length > 1 ? `${place.mains.length} databases accept writes with the same generation ${genOf(main!)}: ${place.mains.map(s => dbAt(s.code)).join(' and ')}. The manager can't confirm which one is the main, ${not}. Choose the one that stays the main in their managers; then Join here with its join code and press Re-seed${NOTHING}`
       : elsewhere ? `The main is at ${dbAt(main!.code)} now: it answers as the main (generation ${genOf(main!)}), ${not}. ${fleetJoin.sameAddress(main!.code, code!) ? 'The join code here names another certificate for that address.' : `The join code here still names ${where}.`}${also}${unreadList.length > 0 ? ` The manager could not read these other addresses of the list: ${unreadList.join('; ')}.` : ''} ${promoted
         ? "Both databases accept writes now. To keep that main, remove this copy, Join with that main's join code and add the copy again, which deletes every change made to it since it was promoted; nothing was changed."
         : `To move the main here, Join with that main's join code, press Re-seed, then hand over from that main's manager (that loses nothing)${NOTHING}`}`
-      : !main && oldMain === 'writable' && markOf(oldHost!) === true ? `The database at ${oldMainText(oldHost!, above)}, so it was not taken for the main, and ${not.replace(/^so /, '')}: two databases would accept writes. ${PUSHER_KEEPS} Otherwise ${stopBothText('there')}, then press Take over again${NOTHING}`
-      : !main && oldMain === 'writable' ? `The database at ${oldMainText(oldHost!, above)}, so it is an old main, and ${not.replace(/^so /, '')}: two databases would accept writes. ${ucFirst(stopBothText('there'))}, then press Take over again${NOTHING}`
+      : !main && oldMain === 'writable' && markOf(oldHost!) === true ? `The database at ${oldMainText(oldHost!, above)}, so it was not taken for the main, and ${not.replace(/^so /, '')}: two databases would accept writes. ${PUSHER_KEEPS} Otherwise ${stopBoth(' there', true)}, then press Take over again${NOTHING}`
+      : !main && oldMain === 'writable' ? `The database at ${oldMainText(oldHost!, above)}, so it is an old main, and ${not.replace(/^so /, '')}: two databases would accept writes. ${ucFirst(stopBoth(' there'))}, then press Take over again${NOTHING}`
       : fencedAt && !main ? `The database at ${dbAt(fencedAt.code)} answers, but refuses every session except replication (${'reason' in fencedAt ? fencedAt.reason : ''}): a lane on its machine, such as a restore, holds a write fence on it, and it may be the main, ${not}. Let that lane finish there, then press Take over again${NOTHING}`
       : null;
     const movedRead = shownMoved && seen.find(s => !s.own && fleetJoin.sameAddress(s.code, shownMoved));
@@ -2048,11 +2049,11 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
       : hostGen?.machine && code && hostGen.machine !== code.machine ? ` (its generation ${hostGen.generation} was written by ${hostGen.machine})` : '';
     const copyAhead = hostGen && hostGen.generation > ownGen ? `. If that main is gone for good, take over in the manager of the database at ${where}, which holds generation ${hostGen.generation}, above this copy's ${ownGen}` : '';
     const text = elsewhereText !== null ? elsewhereText
-      : verdict.refusal === 'TK-MAINUP' ? `The main at ${where} still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or ${stopBothText('there')}${NOTHING}`
+      : verdict.refusal === 'TK-MAINUP' ? `The main at ${where} still answers as the main, so this copy was not promoted. Hand it over from its own manager (that loses nothing), or ${stopBoth(' there')}${NOTHING}`
       : verdict.refusal === 'TK-MAINFENCED' ? `The main at ${where} answers, but refuses every session except replication (${reason}): a lane on its machine, such as a restore, holds a write fence on it. Let that lane finish there, then hand over from its manager${NOTHING}`
       : verdict.refusal === 'TK-MAINCOPY' ? `The database at ${where} now follows another database, so the main moved somewhere else${movedTo}; Join with the current main's code${copyAhead}${NOTHING}`
-      : verdict.refusal === 'TK-MAINUP-P' ? `The main at ${where} still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now. ${ucFirst(stopBothText("on the old main's machine"))}, then press Take over again; or remove this copy and add it again, which deletes every change made to it since it was promoted.`
-      : verdict.refusal === 'TK-MAINFENCED-P' ? `The main at ${where} answers, but refuses every session except replication (${reason}): a lane on its machine, such as a restore, holds a write fence on it. This copy, which was promoted outside the manager, was not made the main; nothing was changed. Let that lane finish, then ${stopBothText("on the old main's machine")} and press Take over again; or remove this copy and add it again.`
+      : verdict.refusal === 'TK-MAINUP-P' ? `The main at ${where} still answers as the main, so this copy, which was promoted outside the manager, was not made the main; nothing was changed. Both databases accept writes now. ${ucFirst(stopBoth(" on the old main's machine"))}, then press Take over again; or remove this copy and add it again, which deletes every change made to it since it was promoted.`
+      : verdict.refusal === 'TK-MAINFENCED-P' ? `The main at ${where} answers, but refuses every session except replication (${reason}): a lane on its machine, such as a restore, holds a write fence on it. This copy, which was promoted outside the manager, was not made the main; nothing was changed. Let that lane finish, then ${stopBoth(" on the old main's machine")} and press Take over again; or remove this copy and add it again.`
       : `The main was handed over to ${handover?.machine ?? 'another machine'}, not to this copy${otherRead && 'pem' in otherRead ? ` (it answers, as ${otherRead.kind === 'writable' ? 'a database that accepts writes' : 'a copy'})` : ''}; take over on ${handover?.machine ?? 'that machine'}'s manager${NOTHING}`;
     return withdraw(unchecked ? `${/[.?!]$/.test(text) ? text : `${text}.`} ${TK_PUSHED}` : text);
   }
@@ -2070,7 +2071,7 @@ async function takeOverLocked(botId: string, confirm: boolean, confirmUnchecked:
         ? ` This copy holds a hand-over to ${handover.machine} with generation ${handover.generation}, but generation ${known} is known here, so that hand-over was overtaken.`
         : !otherRow ? ` The main was being handed over to ${handover.machine} when this copy last received a change; that machine has no address here, so the manager can't read it; if it took over, taking over here makes two mains.`
         : ` The main was being handed over to ${otherRead ? dbAt(otherRead.code) : handover.machine} when this copy last received a change, and that machine did not answer (${otherRead && 'reason' in otherRead ? otherRead.reason : 'not read'}): if it took over, taking over here makes two mains.`) : '')
-      + place.old.map(s => ` ${oldMainText(s, above)}, so it was not taken for the main. ${markOf(s) === true ? PUSHER_KEEPS :`Its bot may still run there: ${stopBothText('there')}; no manager stops it after this take-over.`}`).join('')
+      + place.old.map(s => ` ${oldMainText(s, above)}, so it was not taken for the main. ${markOf(s) === true ? PUSHER_KEEPS :`Its bot may still run there: ${stopBoth(' there')}; no manager stops it after this take-over.`}`).join('')
       + place.newer.map(s => ` ${dbAt(s.code)} follows another database and holds generation ${genOf(s)}${'gen' in s && s.gen?.machine ? `, written by ${s.gen.machine}` : ''}, above this copy's ${ownGen}: this copy lacks the changes made since a switch or a restore raised it.`).join('')
       + (readBefore > ownGen ? ` This manager read generation ${readBefore} from the main before, above this copy's ${ownGen}: this copy lacks the changes made since a switch or a restore raised it.` : '');
     const body = switchWarning(ask === 'W-PROMOTED' || ('mode' in verdict && verdict.mode === 'promoted') ? 'W-PROMOTED' : 'W-UNPLANNED', movedRead ? dbAt(movedRead.code) : where, movedRead && 'reason' in movedRead ? movedRead.reason : reason, lastAt, verdict.inherit) + note;
@@ -2171,7 +2172,7 @@ function copyNames(line: string): string[] {
 }
 
 const FORMER_TAIL: Record<TakeoverTail['former'], string> = {
-  follow: ` This manager checks the old main every 5 minutes; if it runs again as a main below generation {target}, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first. If it holds a higher generation (a restore or a switch there that this machine never read), this manager blocks the bot's login here instead. At the same generation, both managers block the bot's login and ask you to choose. While this manager cannot reach the old main, no manager reports two mains: if it still runs, ${stopBothText('there')}.`,
+  follow: ` This manager checks the old main every 5 minutes; if it runs again as a main below generation {target}, this manager adds this machine to its copy list, and the old main's manager then blocks its bot's login there and puts the bot in Off once it holds nothing it could not save. Rebuild it as a copy with Rejoin as a copy in its manager, which keeps a dump of it first. If it holds a higher generation (a restore or a switch there that this machine never read), this manager blocks the bot's login here instead. At the same generation, both managers block the bot's login and ask you to choose. While this manager cannot reach the old main, no manager reports two mains: if it still runs, ${stopBoth(' there')}.`,
   alone: " This machine has no address for other machines, so the old main's manager cannot learn of this switch: if the old main runs again, choose Off for the bot in its manager.",
   norepl: ' Replication is not enabled here, so this manager checks the old main every 5 minutes but cannot add this machine to its copy list, and the old main\'s manager does not learn of this switch: if the old main runs again, choose Off for the bot in its manager.',
   nocode: ' The join code stored here could not be read, so this manager cannot check the old main: if it runs again, choose Off for the bot in its manager, then rejoin it there as a copy of this machine.',
@@ -2553,7 +2554,7 @@ async function readOtherMains(
   for (const d of others) await readOther(inst, d);
   const main = others.find(d => d.read?.main && d.read.generation >= gone.generation && d.read.receiveMark !== true);
   if (main) {
-    return { refuse: `${main.machine} (${main.host}:${main.port}) accepts writes now with generation ${main.read!.generation}, not below ${words.level}, ${words.refused(main.machine)}. If the bot is to go on here all the same, ${stopBothText(`on ${main.machine}`)}, then ${words.again}` };
+    return { refuse: `${main.machine} (${main.host}:${main.port}) accepts writes now with generation ${main.read!.generation}, not below ${words.level}, ${words.refused(main.machine)}. If the bot is to go on here all the same, ${stopBoth(` on ${main.machine}`)}, then ${words.again}` };
   }
   const seen = others.flatMap(d => {
     if (!d.read || (!d.read.main && d.read.generation <= gone.generation)) return [];
@@ -2589,7 +2590,7 @@ export async function replacedRestore(botId: string, file: string): Promise<({ r
     const instead = followWay(inst, {});
     const found = p.kind === 'fenced' ? `${at} replaced this database as the main, and its database runs there under a write fence (a restore or another step on ${w.machine} sets one)`
       : `${at} replaced this database as the main and accepts writes now with generation ${g}`;
-    return { refuse: `${found}, so a restore here would make a second main${instead ? `; ${instead.text} instead` : ''}. If the bot is to go on here all the same, ${stopBothText(`on ${w.machine}`)}, then restore again` };
+    return { refuse: `${found}, so a restore here would make a second main${instead ? `; ${instead.text} instead` : ''}. If the bot is to go on here all the same, ${stopBoth(` on ${w.machine}`)}, then restore again` };
   }
   const found = p?.kind === 'in-recovery' ? `${w.machine} is a live copy with generation ${g} now, so another database can be the main`
     : p?.kind === 'writable' ? `its database accepts writes with generation ${g} now, ${p.receiveMark === true ? `but it ${fleetJoin.RECEIVING}` : `below ${w.generation}`}`
@@ -3833,6 +3834,24 @@ export async function generationView(inst: InstanceConfig): Promise<{ machine: s
   const own = await ownGeneration({ container: db.containerName, user: db.user }, db.db);
   if (!own.ok) return { error: own.error };
   return own.row ? { machine: own.row.machine, generation: own.row.generation, since: own.row.since } : null;
+}
+
+/**
+ * The machine that takes a base backup from this main now; null when none does, and for a bot without a main that has
+ * replication and runs. `unread`: why the main could not be asked.
+ */
+export async function baseBackupFrom(inst: InstanceConfig): Promise<{ machine: string } | { unread: string } | null> {
+  const db = inst.fleetDb;
+  if (!db?.replication) return null;
+  const runs = await dbLogin.sidecarRunning(db.containerName);
+  if (runs === null) return { unread: 'docker did not answer' };
+  if (!runs) return null;
+  const r = await metaSql({ container: db.containerName, user: db.user }, db.db, BASE_BACKUPS_SQL, SWITCH_TIMING.baseBackupMs);
+  if (!r.ok) return { unread: failText(r) };
+  const first = /^([^|\s]*)\|(.*)$/m.exec(r.stdout);
+  if (!first) return null;
+  const [, address, machine] = first;
+  return { machine: machine.trim() ? machineText(machine.trim()) : `A machine that connects from ${address || "the database's own socket"}` };
 }
 
 /** The streaming copies of this main, for the Hand over buttons; empty when the database does not answer. */

@@ -6,6 +6,8 @@ export type Frame = { event: string; data: unknown };
 
 export interface FakeScript {
   requests: Array<{ method: string; path: string }>;
+  /** The body of each POST, undefined for one without. */
+  bodies: unknown[];
   reply: (method: string, path: string) => Reply | Promise<Reply>;
   /** WS frames broadcast after a POST the route accepted, as broadcastToClients sends them. */
   events: (path: string, opId: string) => Array<{ type: string; data: unknown }>;
@@ -38,6 +40,7 @@ export function listBody(bots: unknown[]): unknown {
 export function script(over: Partial<FakeScript> = {}): FakeScript {
   return {
     requests: [],
+    bodies: [],
     reply: () => refused(404, { success: false, error: 'Bot not found' }),
     events: () => [],
     streams: {},
@@ -53,8 +56,9 @@ export function fakeClient(s: FakeScript): Client {
   const listeners = new Set<(msg: { type: string; data: unknown }) => void>();
   const closers = new Set<(reason: string) => void>();
   const fake = {
-    async request(method: string, path: string): Promise<CliResponse> {
+    async request(method: string, path: string, opts?: { body?: unknown }): Promise<CliResponse> {
       s.requests.push({ method, path });
+      if (method === 'POST') s.bodies.push(opts?.body);
       const r = await s.reply(method, path);
       if (r instanceof Error) throw r;
       const b = r.body as { opId?: string } | null;

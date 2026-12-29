@@ -88,6 +88,18 @@ function withHealth<T extends { id: string } | null | undefined>(bot: T): T {
   return record ? { ...bot, ...botHealth(record) } : bot;
 }
 
+/** The manager's last read of the bot's containers in docker, as the list and the answers of Stop, Start and Restart carry it. */
+function dockerRead(bot: InstanceConfig): NonNullable<ReturnType<typeof containerManager.getReconcileRead>> {
+  const read = containerManager.getReconcileRead(bot.id) ?? { statusCheckedAt: null, servicesUp: null, containersLive: null, databaseUp: null };
+  return bot.fleetDb || bot.fleetDbReplica ? read : { ...read, databaseUp: null };
+}
+
+/** The bot as the end of a Stop, a Start or a Restart sends it. */
+function endedBot(botId: string) {
+  const record = containerManager.getBot(botId);
+  return record && { ...withHealth(withActiveOp(publicBot(record))), ...dockerRead(record) };
+}
+
 /** What Start on a new database's button and confirm read, for a hook app; {} for a bot that is gone or has no hooks. */
 function keptStartFields(bot: InstanceConfig | null | undefined): { keptStartVariant?: keptData.NewStartVariant | null; keptNoAdminOff?: boolean } {
   if (!bot || !hasAppHooks(bot)) return {};
@@ -268,8 +280,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           autoUpdateInterval: bot.autoUpdateInterval || 86400000,
           autoUpdateHour: bot.autoUpdateHour ?? 4,
           hasDbBackups,
-          ...(containerManager.getReconcileRead(bot.id) ?? { statusCheckedAt: null, servicesUp: null, containersLive: null, databaseUp: null }),
-          ...(bot.fleetDb || bot.fleetDbReplica ? {} : { databaseUp: null }),
+          ...dockerRead(bot),
           // Sidecar backup status (null without a managed fleet DB) and the
           // sampler's cached verdict; changes reach open tabs as bot:health.
           ...botHealth(bot),
@@ -707,7 +718,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
       const botId = req.params.id;
       containerManager.startBot(botId, { opId }).then((result) => {
-        const updatedBot = withHealth(withActiveOp(publicBot(containerManager.getBot(botId))));
+        const updatedBot = endedBot(botId);
         if (result.success) {
           broadcastToClients(wss, 'bot:started', { ...updatedBot, opId, ...(result.warning ? { warning: result.warning } : {}) });
         } else {
@@ -764,7 +775,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const bot = withHealth(withActiveOp(publicBot(containerManager.getBot(req.params.id))));
+      const bot = endedBot(botId);
       broadcastToClients(wss, 'bot:stopped', bot);
       res.json(result.warning ? { success: true, bot, warning: result.warning } : { success: true, bot });
     } catch (error) {
@@ -802,7 +813,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
       const botId = req.params.id;
       containerManager.restartBot(botId, { opId }).then((result) => {
-        const updatedBot = withHealth(withActiveOp(publicBot(containerManager.getBot(botId))));
+        const updatedBot = endedBot(botId);
         if (result.success) {
           broadcastToClients(wss, 'bot:restarted', { ...updatedBot, opId, warning: result.warning });
         } else {

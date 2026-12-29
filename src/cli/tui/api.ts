@@ -11,10 +11,10 @@ export interface Bot {
   status?: string;
   sourceType?: string;
   activeOp?: string | null;
-  /** Served by the list (containerManager getReconcileRead): when the manager last read the bot's containers; null before the first check. */
+  /** Served by the list (containerManager getReconcileRead): when the manager last read the bot's containers; null before the first check, and after an operation whose own check docker did not answer. */
   statusCheckedAt?: string | null;
   servicesUp?: string[] | null;
-  /** Served by the list: whether docker runs the container of the bot's database or live copy; null without one and before the first check. */
+  /** Served by the list: whether docker runs the container of the bot's database or live copy; null without one and while statusCheckedAt is null. */
   databaseUp?: DatabaseUp;
   fleetDb?: FleetDbView | null;
   fleetDbReplica?: {
@@ -114,7 +114,7 @@ export interface Bot {
   fleetJoin?: {
     host?: string; port?: number; machine?: string; addressesReadAt?: number; addressesError?: string; readFrom?: { host?: string; port?: number; machine?: string }; pending?: { since?: string; error?: string };
   } | null;
-  /** Served by the list (containerManager getReconcileRead): the services docker runs for the bot; null before the first check. */
+  /** Served by the list (containerManager getReconcileRead): the services docker runs for the bot; null while statusCheckedAt is null. */
   containersLive?: string[] | null;
 }
 

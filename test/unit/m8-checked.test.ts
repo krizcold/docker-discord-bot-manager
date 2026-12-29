@@ -13,9 +13,9 @@ const AT = Date.parse('2026-12-13T10:00:00.000Z');
 const ISO = new Date(AT).toISOString();
 
 describe('m8 fix: the status-checked line', () => {
-  it('says not yet checked with no check', () => {
-    expect(statusCheckedText({ id: 'b1', statusCheckedAt: null, servicesUp: ['bot'] }, AT)).toBe('status unknown: not yet checked');
-    expect(statusCheckedText({ id: 'b1' }, AT)).toBe('status unknown: not yet checked');
+  it('says that the next check is awaited while no check stands', () => {
+    expect(statusCheckedText({ id: 'b1', statusCheckedAt: null, servicesUp: ['bot'] }, AT)).toBe('status unknown: waiting for the next check');
+    expect(statusCheckedText({ id: 'b1' }, AT)).toBe('status unknown: waiting for the next check');
   });
 
   it('says last checked with the services up, up to 90 s old', () => {

@@ -42,7 +42,7 @@ export function lastBackupText(bot: Bot, now: number, detail = false): string {
 export const STATUS_CHECK_STALE_MS = 90_000;
 
 export function statusCheckedText(bot: Bot, now: number): string {
-  if (!bot.statusCheckedAt) return 'status unknown: not yet checked';
+  if (!bot.statusCheckedAt) return 'status unknown: waiting for the next check';
   const at = Date.parse(bot.statusCheckedAt);
   const up = bot.servicesUp && bot.servicesUp.length ? ` (up: ${bot.servicesUp.join(', ')})` : '';
   return `${now - at > STATUS_CHECK_STALE_MS ? 'status unknown: ' : ''}last checked ${clock(at)}${up}`;

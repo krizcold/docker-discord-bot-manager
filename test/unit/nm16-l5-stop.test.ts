@@ -357,17 +357,21 @@ describe('NM16 L5: the gate, the by-name pass and the reconcile read', () => {
     expect((await containerManager.stopBot('s1')).success).toBe(true);
     expect(after(from)).toEqual(['casaos-down:s1', 'stop:s1-worker']);
   });
-  it('P7 (docker) a stop whose compose down leaves nothing reads the listing twice', async () => {
+  it('P7 (docker) a stop whose compose down leaves nothing reads the listing twice, and once more for the list', async () => {
     await jsonBot('s1');
     expect((await containerManager.stopBot('s1')).success).toBe(true);
     d.running.s1 = ['app'];
     const lists = d.lists;
     expect((await containerManager.stopBot('s1')).success).toBe(true);
-    expect(d.lists - lists).toBe(2);
+    expect(d.lists - lists).toBe(3);
   });
   it('P8 the bot list carries null docker fields before a check and the check after one', async () => {
     await jsonBot('s1');
-    const before = (await call('get', '/', {})).body.bots.find((b: any) => b.id === 's1');
+    // A record that no operation has touched: the Start of s1 has read its containers.
+    const reg = JSON.parse(fs.readFileSync(registryPath(), 'utf-8'));
+    reg.instances.n1 = instance('n1');
+    fs.writeFileSync(registryPath(), JSON.stringify(reg));
+    const before = (await call('get', '/', {})).body.bots.find((b: any) => b.id === 'n1');
     expect(before).toMatchObject({ statusCheckedAt: null, servicesUp: null, containersLive: null });
     await containerManager.syncContainerStates();
     const read = containerManager.getReconcileRead('s1');

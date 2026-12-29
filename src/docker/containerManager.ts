@@ -5966,7 +5966,7 @@ export interface StepOption { step?: boolean }
 export interface ByOption { by?: WorkBy }
 
 export async function startBot(botId: string, opts: OpIdOption & StepOption = {}): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'start', () => startBotImpl(botId), opts);
+  return withLoggedBotOp(botId, 'start', () => thenRead(botId, startBotImpl(botId)), opts);
 }
 
 /** The synchronous refusal a start or restart answers before touching anything; null when it may proceed. */
@@ -6760,9 +6760,9 @@ export async function stopBot(botId: string, opts: StepOption & { keepDatabase?:
     const unrecorded = opts.withDatabase ? null : laneStopRefusal(botId);
     if (unrecorded) return unrecorded;
     const lane = getBot(botId)?.lane;
-    const result = await stopBotImpl(botId, emit, {
+    const result = await thenRead(botId, stopBotImpl(botId, emit, {
       onFound, withDatabase: opts.withDatabase, onlyStopped: opts.onlyStopped, ...(opts.keepDatabase ? { keep: 'database' } : {}), ...(opts.step ? {} : { tellDatabase: true }),
-    });
+    }));
     if (result.success) return withWarning(result, clearFinishedLane(botId, lane));
     if (result.error !== NOT_RUNNING && result.refused !== 'stopped') return result;
     const uncleared = clearFinishedLane(botId, lane);
@@ -6961,10 +6961,6 @@ async function readDatabases(databases: string[]): Promise<DatabaseRead[]> {
 /** The value for the list: the main's, and the copy's while the main does not run. */
 const databaseUpOf = ([main, copy]: DatabaseUp[]): DatabaseUp => (main === false && copy !== undefined ? copy : main);
 
-function setDatabaseUp(botId: string, databaseUp: DatabaseUp): void {
-  reconcileReads.set(botId, { ...(getReconcileRead(botId) ?? NOT_READ), databaseUp });
-}
-
 /**
  * The stop of the recorded databases of a bot of which docker shows no other part. The bot's status is not written,
  * since no part of the bot stops.
@@ -6972,7 +6968,6 @@ function setDatabaseUp(botId: string, databaseUp: DatabaseUp): void {
 async function stopDatabaseAlone(instance: InstanceConfig, databases: string[], deployedPath: string, emit?: EmitFn, onFound?: () => void): Promise<LaneResult> {
   const which = databases.length > 1 ? 'both' : instance.fleetDb?.containerName ? 'main' : 'copy';
   const endOf = (reads: DatabaseRead[], before: boolean): LaneResult => {
-    setDatabaseUp(instance.id, databaseUpOf(reads.map(r => r.up)));
     const end = databaseStopEnd(instance.displayName || instance.id, which, reads, before);
     emit?.(`[Stop] ${end.error ?? 'Containers stopped'}`, end.success ? 'info' : end.unsure ? 'warning' : 'error');
     return end;
@@ -6992,14 +6987,10 @@ async function stopDatabaseAlone(instance: InstanceConfig, databases: string[], 
   return endOf(await readDatabases(databases), false);
 }
 
-/** How the stop of a bot whose app is gone ends for its recorded database, from docker's answer; the list then says the same. */
+/** How the stop of a bot whose app is gone ends for its recorded database, from docker's answer. */
 async function databaseAfterStop(instance: InstanceConfig, databases: string[], kept: boolean): Promise<LaneResult> {
   if (databases.length === 0) return { success: true };
   const reads = await readDatabases(databases);
-  const up = databaseUpOf(reads.map(r => r.up));
-  // This read says "runs" for a database that docker keeps restarting too, and the last listing told the two apart.
-  const listed = getReconcileRead(instance.id)?.databaseUp;
-  if (up !== null) setDatabaseUp(instance.id, up && (listed === 'restarting' || listed === 'paused') ? listed : up);
   const told = kept ? reads[0] : reads.find(r => r.up) ?? reads.find(r => r.up === null) ?? reads[0];
   return databaseEnd(instance.displayName || instance.id, { kept, copy: told.container !== instance.fleetDb?.containerName, ...told });
 }
@@ -7029,13 +7020,13 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
       console.log(`[Restart ${botId}] ${msg}`);
       log.addLog(msg, type, key);
     };
-    return endingLane(botId, async cleared => {
+    return thenRead(botId, endingLane(botId, async cleared => {
       log.step('stop');
       const stopResult = await stopBotImpl(botId, emit, { keep: 'companions' });
       if (!stopResult.success && stopResult.error !== NOT_RUNNING) return stopResult;
       log.closeStep(stopResult.success ? 'done' : 'not-needed', 'stop');
       return startBotImpl(botId, { cleared });
-    });
+    }));
   }, opts);
 }
 
@@ -8704,6 +8695,7 @@ export async function syncContainerStates(): Promise<void> {
   const fault = registryFault();
   if (fault) { console.warn(`[Reconciler] Skipped: ${fault}`); return; }
   const registry = loadRegistry();
+  const began = ++readsBegun;
   const containers = await dockerClient.listBotContainers();
   if (!containers) { console.warn('[Reconciler] Skipped: docker did not answer the container listing'); return; }
 
@@ -8715,18 +8707,8 @@ export async function syncContainerStates(): Promise<void> {
     }
 
     const appName = resolveAppName(instance.id);
-    // Same matching as getContainerIdsForBot (ownedBotContainers).
-    // Standalone-capable service containers are excluded by exact name: the
-    // fleet sidecar or a replica routinely runs ALONE (dumps, re-seeds), and
-    // counting one as "the bot" flips the registry to running - which a later
-    // stop turns into a compose down that kills the standby a seed fills.
-    const standalone = standaloneNames(instance);
-    const databaseState = (name: string): DatabaseUp => {
-      const state = containers.find(c => c.name === name)?.state;
-      return state === 'restarting' || state === 'paused' ? state : state === 'running';
-    };
-    const botContainers = ownedBotContainers(containers, instance.id, appName)
-      .filter(c => !standalone.has(c.name));
+    const botContainers = recordRead(instance, containers, began);
+    if (!botContainers) continue;
     const runningContainers = botContainers.filter(c => c.state === 'running');
     const runningIds = runningContainers.map(c => c.id);
     // The bot runs when its app service runs; a redis or status-page sibling
@@ -8735,13 +8717,7 @@ export async function syncContainerStates(): Promise<void> {
     const appRunning = appService && botContainers.some(c => c.service)
       ? runningContainers.some(c => c.service === appService)
       : runningContainers.length > 0;
-    checked[instance.id] = {
-      statusCheckedAt: new Date().toISOString(),
-      servicesUp: runningContainers.map(c => c.service || c.name),
-      containersLive: liveContainers(containers, instance).map(c => c.service || c.name),
-      databaseUp: standalone.size > 0 ? databaseUpOf([...standalone].map(databaseState)) : null,
-    };
-    reconcileReads.set(instance.id, checked[instance.id]);
+    checked[instance.id] = reconcileReads.get(instance.id)!;
     // The start an ended lane reminds of is not owed to a bot that runs.
     if (appRunning && instance.lane?.ended && !activeOps.has(instance.id) && !clearFinishedLane(instance.id, instance.lane)) broadcastBotUpdated(instance.id);
 
@@ -8766,14 +8742,67 @@ export async function syncContainerStates(): Promise<void> {
   if (broadcastFn && Object.keys(checked).length > 0) broadcastFn('bots:checked', checked);
 }
 
-/** `databaseUp`: of the recorded database, where there is a main and a copy the main's while it is not false; null without one and before docker answered. */
+/** `databaseUp`: of the recorded database, where there is a main and a copy the main's while it is not false; null without one. Every field is null before the first read and where thenRead got no answer from docker. */
 type ReconcileRead = { statusCheckedAt: string | null; servicesUp: string[] | null; containersLive: string[] | null; databaseUp: DatabaseUp };
 
 const NOT_READ: ReconcileRead = { statusCheckedAt: null, servicesUp: null, containersLive: null, databaseUp: null };
 
 const reconcileReads = new Map<string, ReconcileRead>();
 
-/** When the reconciler last read this bot's containers from docker, which services were up, which containers Stop's gate counts and whether its database runs; null before its first read. */
+let readsBegun = 0;
+/** For each bot, the number of the listing its read comes from: a listing that began earlier does not replace it. */
+const readFrom = new Map<string, number>();
+
+/**
+ * The one writer of a bot's read. `containers`: docker's listing, null when docker gave none; `began`: its number.
+ * Answers the bot's containers without the standalone ones, null when the read of a later listing stands.
+ */
+function recordRead(instance: InstanceConfig, containers: ContainerInfo[] | null, began: number): ContainerInfo[] | null {
+  if ((readFrom.get(instance.id) ?? 0) > began) return null;
+  readFrom.set(instance.id, began);
+  if (!containers) {
+    reconcileReads.set(instance.id, NOT_READ);
+    return [];
+  }
+  // Same matching as getContainerIdsForBot (ownedBotContainers).
+  // Standalone-capable service containers are excluded by exact name: the
+  // fleet sidecar or a replica routinely runs ALONE (dumps, re-seeds), and
+  // counting one as "the bot" flips the registry to running - which a later
+  // stop turns into a compose down that kills the standby a seed fills.
+  const standalone = standaloneNames(instance);
+  const databaseState = (name: string): DatabaseUp => {
+    const state = containers.find(c => c.name === name)?.state;
+    return state === 'restarting' || state === 'paused' ? state : state === 'running';
+  };
+  const botContainers = ownedBotContainers(containers, instance.id, resolveAppName(instance.id)).filter(c => !standalone.has(c.name));
+  reconcileReads.set(instance.id, {
+    statusCheckedAt: new Date().toISOString(),
+    servicesUp: botContainers.filter(c => c.state === 'running').map(c => c.service || c.name),
+    containersLive: liveContainers(containers, instance).map(c => c.service || c.name),
+    databaseUp: standalone.size > 0 ? databaseUpOf([...standalone].map(databaseState)) : null,
+  });
+  return botContainers;
+}
+
+/**
+ * Awaits an operation that stops or starts containers of the bot, then reads them, however it ended. A stop refused with
+ * STOP_UNSEEN changed no container, so the read before it stands when docker does not answer this one either.
+ */
+async function thenRead(botId: string, operation: Promise<LaneResult>): Promise<LaneResult> {
+  let refused = false;
+  try {
+    const result = await operation;
+    refused = !!result.error?.startsWith(STOP_UNSEEN);
+    return result;
+  } finally {
+    const began = ++readsBegun;
+    const containers = await dockerClient.listBotContainersAsync();
+    const instance = getBot(botId);
+    if (instance && (containers || !refused)) recordRead(instance, containers, began);
+  }
+}
+
+/** When the manager last read this bot's containers from docker, which services were up, which containers Stop's gate counts and whether its database runs; null before the first read. */
 export function getReconcileRead(botId: string): ReconcileRead | null {
   return reconcileReads.get(botId) ?? null;
 }

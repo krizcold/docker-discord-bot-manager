@@ -9,7 +9,7 @@ const h = vi.hoisted(() => {
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), 'm10-12-stop-'));
   process.env.DATA_DIR = dir;
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
-  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', listFails: false, sent: [] as string[], dumpGate: null as Promise<void> | null, psqlHangs: false };
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), mode: 'docker' as 'docker' | 'casaos', listFails: false, sent: [] as string[], pushed: [] as Array<{ type: string; data: any }>, passGate: null as Promise<void> | null, readGate: null as Promise<void> | null, dumpGate: null as Promise<void> | null, psqlHangs: false };
 });
 
 vi.mock('child_process', async (importOriginal) => {
@@ -45,15 +45,15 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => {
     ...real,
     buildImage: async () => {},
     verifyComposeProjectRunning: async () => ({ allRunning: true, problems: [] }),
-    listBotContainers: async () => listing(),
-    listBotContainersAsync: async () => listing(),
+    listBotContainers: async () => { const seen = listing(); await h.passGate; return seen; },
+    listBotContainersAsync: async () => { const seen = listing(); await h.readGate; return seen; },
     listContainersByBotId: async () => [],
     listPublishedHostPorts: () => new Map(),
     checkDockerConnection: async () => true,
     imageState: async () => 'present',
   };
 });
-vi.mock('../../src/webui/server', () => ({ broadcastToClients: (_wss: unknown, type: string) => { h.sent.push(type); } }));
+vi.mock('../../src/webui/server', () => ({ broadcastToClients: (_wss: unknown, type: string, data: unknown) => { h.sent.push(type); h.pushed.push({ type, data }); } }));
 vi.mock('simple-git', () => {
   const make = () => {
     const client: any = { env: () => client, log: async () => ({ latest: { hash: h.head, message: 'm', date: 'd' } }), revparse: async (args: string[]) => (args[0] === 'HEAD' ? h.head : 'main'), raw: async () => '' };
@@ -82,9 +82,14 @@ vi.mock('../../src/instance/backupCheck', async (o) => ({ ...(await o<typeof imp
 
 import * as fs from 'fs';
 import * as path from 'path';
+import * as ink from 'ink';
+import { render } from 'ink-testing-library';
+import { createElement } from 'react';
 import YAML from 'yaml';
 import { dispatch } from '../../src/cli/commands';
 import { parseArgs } from '../../src/cli/args';
+import { createApp, offersDatabaseStop, offersStop } from '../../src/cli/tui/app';
+import { Session } from '../../src/cli/tui/session';
 import * as storeFile from '../../src/config/storeFile';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envManager from '../../src/env/manager';
@@ -98,6 +103,7 @@ import { reconcileMaintenance, resetMaintenanceState, runMaintenanceOrder } from
 import { stopBoth } from '../../src/instance/stopTexts';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { resetHolder } from './dump-fake';
+import { fakeClient, ok, script } from './m1-fake';
 import { COMPANION_URL, FLEET_DB, m, resetMigrate, SETTLED, SMDB } from './migrate-fake';
 import { composeCalls, fake, resetFake } from './nm72-fake';
 import { realNow, setNow, startedWithTick, tickOnce } from './nm2-harness';
@@ -201,7 +207,7 @@ beforeEach(() => {
   resetFake();
   resetMigrate();
   resetHolder();
-  Object.assign(h, { mode: 'docker', listFails: false, sent: [], dumpGate: null, psqlHangs: false });
+  Object.assign(h, { mode: 'docker', listFails: false, sent: [], pushed: [], passGate: null, readGate: null, dumpGate: null, psqlHangs: false });
   for (const left of ['bots', 'DATA', 'backups', 'work-logs', 'instances.json', 'active-ops.json']) fs.rmSync(path.join(h.dir, left), { recursive: true, force: true });
   containerManager.loadOpRecords();
   fs.mkdirSync(path.join(h.repo, '.git'), { recursive: true });
@@ -337,7 +343,7 @@ describe('M10-12 7: what docker says of the database after the stop', () => {
     expect(await databaseUp()).toBe(false);
   }, LONG);
 
-  it('kept, and docker does not answer: good, with a warning, and the list keeps the last answer', async () => {
+  it('kept, and docker does not answer about the container: good, with a warning, and the list has what its listing says', async () => {
     await databaseBot();
     await containerManager.syncContainerStates();
     fake.silent = ['inspect'];
@@ -758,7 +764,7 @@ describe('M10-12D 67 to 72: what the stop of the database leaves alone, and how 
     fake.silent = ['inspect'];
     expect(await stop(BOTH)).toEqual(refusal(400, 'Docker did not say whether its database runs, so nothing was stopped'));
     expect(told()).toEqual({ outcome: 'bad', text: 'The database of B1 could not be stopped: docker did not say whether it runs, so nothing was stopped.' });
-    expect(await databaseUp()).toBeNull();
+    expect(await databaseUp()).toBe(true);
     untouched(from);
     expect(stored().status).toBe('stopped');
   }, LONG);
@@ -768,6 +774,7 @@ describe('M10-12D 67 to 72: what the stop of the database leaves alone, and how 
     hooks((_cmd, args) => {
       if (!args.includes('down')) return undefined;
       fake.silent = ['inspect'];
+      h.listFails = true;
       if (code === 0) delete fake.containers[DB];
       return { code, out: '', err: code ? 'down failed' : '' };
     });
@@ -775,6 +782,7 @@ describe('M10-12D 67 to 72: what the stop of the database leaves alone, and how 
     expect(told()).toEqual({ outcome: 'unsure', text: "Can't confirm that the database of B1 is stopped: docker did not answer." });
     expect(stored().status).toBe('stopped');
     expect(await databaseUp()).toBeNull();
+    h.listFails = false;
     await containerManager.syncContainerStates();
     expect(await databaseUp()).toBe(code === 1);
   }, LONG);
@@ -1260,5 +1268,185 @@ describe('M10-12D 88: databaseUp', () => {
     await containerManager.syncContainerStates();
     expect((await stop()).status).toBe(200);
     expect(await databaseUp()).toBe('restarting');
+  }, LONG);
+});
+
+// NM215: an operation leaves the docker read of its bot fresh, with no pass of the reconciler in between.
+describe('NM215: what the list says of docker when an operation has ended', () => {
+  const READ = ['statusCheckedAt', 'servicesUp', 'containersLive', 'databaseUp'] as const;
+  const readOf = (row: any) => Object.fromEntries(READ.map(k => [k, row[k]]));
+  const row = async () => (await call('get', '/')).body.bots[0];
+  const pushOf = async (type: string) => { await vi.waitFor(() => expect(h.sent).toContain(type), { timeout: 20_000 }); return h.pushed.filter(p => p.type === type).at(-1)!.data; };
+  const NONE = { statusCheckedAt: null, servicesUp: null, containersLive: null, databaseUp: null };
+  const APP_DOWN = { servicesUp: [], containersLive: [], databaseUp: true };
+  /** b1 with both running, as a pass has read it. */
+  async function readBot(): Promise<any> {
+    await databaseBot();
+    await containerManager.syncContainerStates();
+    const before = await row();
+    expect(before.containersLive.length).toBeGreaterThan(0);
+    expect(before).toMatchObject({ servicesUp: before.containersLive, databaseUp: true });
+    h.sent = [];
+    h.pushed = [];
+    return before;
+  }
+  const held = () => { let open = () => {}; const gate = new Promise<void>(resolve => { open = resolve; }); return { gate, open }; };
+  /** The two lines above the frame's end that name the keys, of the program opened on b1 with this list. */
+  async function keyBar(list: unknown): Promise<string> {
+    const sc = script({ reply: () => ok(list) });
+    const session = new Session(fakeClient(sc), () => Date.now());
+    await session.refresh();
+    const view = render(createElement(createApp(ink), { machine: 'box1', session, onHandOff: vi.fn(), now: () => Date.now(), databaseOptions: { timeZone: 'UTC' } }));
+    const lines = () => (view.lastFrame() ?? '').split('\n').map(l => l.replace(/^\| ?|\s*\|$/g, '').trimEnd()).slice(-3, -1).join('  ');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    view.stdin.write('\r');
+    await vi.waitFor(() => expect(lines()).toMatch(/^S /), { timeout: 10_000 });
+    const said = lines();
+    view.unmount();
+    return said;
+  }
+
+  it.each(MODES)('1, 2. a Stop without the tick: the answer, the push and the list say that the app is down, and the program offers Start and Z (%s mode)', async (mode) => {
+    h.mode = mode;
+    const before = await readBot();
+    const r = await stop();
+    const listed = await row();
+    for (const said of [r.body.bot, await pushOf('bot:stopped'), listed]) expect(said).toMatchObject({ status: 'stopped', ...APP_DOWN });
+    expect(offersStop(listed)).toBe(false);
+    expect(offersDatabaseStop(listed, false)).toBe(true);
+    const list = (await call('get', '/')).body;
+    expect(await keyBar(list)).toMatch(/^S Start {2}Z Stop database/);
+    expect(await keyBar({ ...list, bots: [{ ...listed, containersLive: before.containersLive }] })).toMatch(/^S Stop {2}R Restart/);
+  }, LONG);
+
+  it('3. the stop of the database of a stopped bot: no database and no Z', async () => {
+    await readBot();
+    await stop();
+    h.sent = [];
+    const r = await stop(ALONE);
+    for (const said of [r.body.bot, await pushOf('bot:stopped'), await row()]) expect(said).toMatchObject({ servicesUp: [], containersLive: [], databaseUp: false });
+    expect(await keyBar((await call('get', '/')).body)).toMatch(/^S Start {2}R Restart/);
+  }, LONG);
+
+  it('4. a Stop with the tick: nothing of the bot is left', async () => {
+    await readBot();
+    const r = await stop(BOTH);
+    for (const said of [r.body.bot, await pushOf('bot:stopped'), await row()]) expect(said).toMatchObject({ servicesUp: [], containersLive: [], databaseUp: false });
+  }, LONG);
+
+  it('5. a Start of a bot whose database was stopped, and a Restart', async () => {
+    const { servicesUp, containersLive } = await readBot();
+    await stop(BOTH);
+    expect((await call('post', '/:id/start')).status).toBe(200);
+    for (const said of [await pushOf('bot:started'), await row()]) expect(said).toMatchObject({ status: 'running', servicesUp, containersLive, databaseUp: true });
+    // What docker shows changes with no pass to read it, so only the read of the Restart can set it right.
+    fake.containers[DB].state = 'exited';
+    for (const n of apps()) fake.containers[n].state = 'exited';
+    await containerManager.syncContainerStates();
+    expect(await row()).toMatchObject({ servicesUp: [], containersLive: [], databaseUp: false });
+    expect((await call('post', '/:id/restart')).status).toBe(200);
+    for (const said of [await pushOf('bot:restarted'), await row()]) expect(said).toMatchObject({ status: 'running', servicesUp, containersLive, databaseUp: true });
+  }, LONG);
+
+  it('a Stop and a Start that fail leave a fresh read too', async () => {
+    await readBot();
+    fake.containers[DB].state = 'exited';
+    fake.extra = (cmd, args) => (cmd === 'docker' && args[0] === 'compose' && (args.includes('rm') || args.includes('down') || args.includes('stop')) ? { code: 1, out: '', err: 'no' } : undefined);
+    expect((await stop()).status).toBe(400);
+    expect(await row()).toMatchObject({ status: 'running', databaseUp: false });
+    expect((await row()).containersLive.length).toBeGreaterThan(0);
+    fake.extra = null;
+    await stop();
+    fake.containers[DB].state = 'running';
+    fake.extra = (cmd, args) => (cmd === 'docker' && args.includes('up') ? { code: 1, out: '', err: 'no' } : undefined);
+    expect(await containerManager.startBot('b1')).toMatchObject({ success: false });
+    expect(await row()).toMatchObject(APP_DOWN);
+  }, LONG);
+
+  it('6. docker gives no list at the end of a Stop: it ends as before, the read is null, and the next pass fills it', async () => {
+    await readBot();
+    h.listFails = true;
+    const r = await stop();
+    expect(r).toMatchObject({ status: 200, body: { success: true, bot: { status: 'stopped' } } });
+    expect(Object.keys(r.body)).toEqual(['success', 'bot']);
+    expect(told()).toEqual({ outcome: 'good', text: 'B1 was stopped. Its database keeps running.' });
+    const listed = await row();
+    for (const said of [r.body.bot, await pushOf('bot:stopped'), listed]) expect(readOf(said)).toEqual(NONE);
+    expect(offersStop(listed)).toBe(false);
+    expect(offersDatabaseStop(listed, false)).toBe(false);
+    await containerManager.syncContainerStates();
+    expect(readOf(await row())).toEqual(NONE);
+    h.listFails = false;
+    await containerManager.syncContainerStates();
+    expect(await row()).toMatchObject({ ...APP_DOWN, status: 'stopped', statusCheckedAt: expect.any(String) });
+  }, LONG);
+
+  it.each([
+    ['Stop', 'error', () => stop()], ['Stop', 'stopped', () => stop()], ['Restart', 'error', () => containerManager.restartBot('b1')],
+  ] as const)('a %s refused because docker gave no list leaves the read of a bot in %s, and the program keeps S Stop', async (_name, status, press) => {
+    await readBot();
+    const [app] = apps();
+    fake.containers['b1-side'] = { ...fake.containers[app], service: 'side' };
+    fake.containers[app].state = 'restarting';
+    patchRecord({ status });
+    await containerManager.syncContainerStates();
+    const before = await row();
+    expect(before).toMatchObject({ status, servicesUp: ['side'], databaseUp: true });
+    expect(before.containersLive).toContain('side');
+    h.listFails = true;
+    const r: any = await press();
+    expect((r.body ?? r).error).toBe(containerManager.STOP_UNSEEN);
+    expect(readOf(await row())).toEqual(readOf(before));
+    expect(await keyBar((await call('get', '/')).body)).toMatch(/^S Stop {2}R Restart/);
+    h.listFails = false;
+    fake.containers['b1-side'].state = 'exited';
+    fake.containers[app].state = 'exited';
+    expect(await stop()).toMatchObject({ status: 400, body: { error: 'Bot is not running' } });
+    expect(await row()).toMatchObject(APP_DOWN);
+  }, LONG);
+
+  it.each([['answers', false], ['gives no list', true]])('7. a pass that listed docker before the Stop writes nothing of the bot after it, when the read of the Stop %s', async (_name, fails) => {
+    await readBot();
+    const checked: any[] = [];
+    containerManager.setContainerBroadcast((type: string, data: any) => { if (type === 'bots:checked') checked.push(data); });
+    // The ids differ from docker's, so a pass that took the bot for running would record it.
+    patchRecord({ containerIds: ['old'] });
+    const { gate, open } = held();
+    h.passGate = gate;
+    const pass = containerManager.syncContainerStates();
+    h.listFails = fails;
+    expect((await stop()).status).toBe(200);
+    const after = await row();
+    open();
+    await pass;
+    expect(readOf(await row())).toEqual(readOf(after));
+    expect(readOf(after)).toMatchObject(fails ? NONE : APP_DOWN);
+    expect(stored().status).toBe('stopped');
+    expect(checked).toEqual([]);
+    containerManager.setContainerBroadcast(() => {});
+  }, LONG);
+
+  it('7. the read of a Stop does not replace that of a pass which began after it', async () => {
+    await readBot();
+    const { gate, open } = held();
+    h.readGate = gate;
+    const ends = stop();
+    await vi.waitFor(() => expect(stored().status).toBe('stopped'));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    fake.containers[DB].state = 'exited';
+    await containerManager.syncContainerStates();
+    open();
+    expect((await ends).status).toBe(200);
+    expect(await row()).toMatchObject({ servicesUp: [], containersLive: [], databaseUp: false });
+  }, LONG);
+
+  it('8. statusCheckedAt is the time of the read', async () => {
+    const { statusCheckedAt } = await readBot();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const asked = Date.now();
+    await stop();
+    const at = Date.parse((await row()).statusCheckedAt);
+    expect(at).toBeGreaterThan(Date.parse(statusCheckedAt));
+    expect(at).toBeGreaterThanOrEqual(asked);
   }, LONG);
 });

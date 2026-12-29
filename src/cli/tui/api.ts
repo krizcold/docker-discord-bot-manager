@@ -2,7 +2,8 @@ import { Client, CliResponse } from '../client';
 import { KeptVolume, readKeptVolume } from '../keptvolume';
 import type { ModuleRepoEntry } from '../../config/moduleRepos';
 import type { DevSiteView } from '../../instance/devSite';
-import type { ChainRecord, DatabaseUp, FailedWork, LastWork } from '../../types';
+import type { WorkLine } from '../../instance/work';
+import type { ChainRecord, DatabaseUp, FailedWork, GoneWork, LastWork } from '../../types';
 import { waitForEvent, WaitTimeoutError } from '../waiter';
 
 export interface Bot {
@@ -16,6 +17,8 @@ export interface Bot {
   servicesUp?: string[] | null;
   /** Served by the list: whether docker runs the container of the bot's database or live copy; null without one and while statusCheckedAt is null. */
   databaseUp?: DatabaseUp;
+  /** Served by the list: the ids of the other bots on this machine whose Database URL names this bot's database; null when the manager can't tell. */
+  databaseUsers?: string[] | null;
   fleetDb?: FleetDbView | null;
   fleetDbReplica?: {
     containerName?: string; copyCleared?: boolean; takeover?: unknown; slot?: string; primaryHost?: string; primaryPort?: number; autoRebuildHeldAt?: string; rebuildDumps?: number[]; restartOwed?: string;
@@ -82,7 +85,9 @@ export interface Bot {
   /** How the bot's last Update ended (src/types/index.ts UpdateOutcome); absent before the first one. */
   lastUpdate?: { finishedAt?: string; text?: string; unsure?: true; result?: string };
   /** How the bot's last start, stop, restart, build, update or Back up now ended; null before the first one. */
-  lastWork?: LastWork | null;
+  lastWork?: LastWorkView | null;
+  /** The start, restart or update after which the manager waits until the bot says that it is online; null when it waits for none. */
+  onlineWait?: { id: string } | null;
   /** The last of them that failed and had lines. */
   failedWork?: FailedWork | null;
   /** A Back up now that runs; it does not show in activeOp. */
@@ -117,6 +122,9 @@ export interface Bot {
   /** Served by the list (containerManager getReconcileRead): the services docker runs for the bot; null while statusCheckedAt is null. */
   containersLive?: string[] | null;
 }
+
+/** `waits`: its containers run, and the manager still waits until the bot says that it is online; the outcome comes after that. */
+export type LastWorkView = LastWork & { waits?: true };
 
 /** A bot's last report (src/instance/botReport.ts current). */
 export interface BotReportView {
@@ -352,15 +360,15 @@ export async function listBots(client: Client): Promise<Bot[]> {
 /** The manager's BOT_PORT_BIND now, as GET /api/bots reports it. */
 export interface PortBind { bind: string; loopback: boolean }
 
-/** GET /api/bots: the bots, the deployment mode when the manager could decide it, and BOT_PORT_BIND. */
-export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploymentMode: string | null; portBind: PortBind | null; timeZone: string | null }> {
+/** GET /api/bots: the bots, how the works of removed bots ended, the deployment mode when the manager could decide it, and BOT_PORT_BIND. */
+export async function readBotList(client: Client): Promise<{ bots: Bot[]; goneWork: GoneWork[]; deploymentMode: string | null; portBind: PortBind | null; timeZone: string | null }> {
   let res: CliResponse;
   try {
     res = await client.request('GET', '/api/bots');
   } catch (err) {
     throw new Error(why(err));
   }
-  const body = res.body as { success?: boolean; bots?: unknown; deploymentMode?: unknown; portBind?: { bind?: unknown; loopback?: unknown }; timeZone?: unknown } | null;
+  const body = res.body as { success?: boolean; bots?: unknown; goneWork?: unknown; deploymentMode?: unknown; portBind?: { bind?: unknown; loopback?: unknown }; timeZone?: unknown } | null;
   if (!res.ok || !body || typeof body !== 'object' || body.success === false) throw new Error(errorText(res));
   if (!Array.isArray(body.bots)) throw new Error('the answer held no bot list');
   const mode = typeof body.deploymentMode === 'string' && body.deploymentMode ? body.deploymentMode : null;
@@ -368,7 +376,7 @@ export async function readBotList(client: Client): Promise<{ bots: Bot[]; deploy
   const portBind = pb && typeof pb === 'object' && typeof pb.bind === 'string' && pb.bind && typeof pb.loopback === 'boolean'
     ? { bind: pb.bind, loopback: pb.loopback } : null;
   const timeZone = typeof body.timeZone === 'string' && body.timeZone ? body.timeZone : null;
-  return { bots: body.bots as Bot[], deploymentMode: mode, portBind, timeZone };
+  return { bots: body.bots as Bot[], goneWork: Array.isArray(body.goneWork) ? body.goneWork as GoneWork[] : [], deploymentMode: mode, portBind, timeZone };
 }
 
 const VERB: Record<ActionKind, string> = { start: 'start', stop: 'stop', 'stop-database': 'stop', restart: 'restart', build: 'build', update: 'update', apply: 'apply the pending change to' };
@@ -2055,6 +2063,27 @@ export async function backUpNow(client: Client, botId: string): Promise<Outcome<
   const r = await call(client, 'POST', `/api/bots/${botId}/fleet-backups/now`);
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as { success?: boolean; file?: string; error?: string } };
+}
+
+/** `lines` is null when they were not kept or do not read, and `why` says so. */
+export interface WorkLog {
+  work?: { id?: string } | null;
+  lines?: WorkLine[] | null;
+  why?: string;
+}
+
+/** GET /api/bots/:id/work-log: the lines of the bot's last work, or of the last one that failed. */
+export async function readWorkLog(client: Client, botId: string, which: 'last' | 'failed', limitMs: number): Promise<Outcome<WorkLog>> {
+  const r = await call(client, 'GET', `/api/bots/${botId}/work-log?which=${which}`, undefined, limitMs);
+  if (r.ok !== true) return r;
+  return failed(r.value) ? { ok: false, text: bodyError(r.value, '') } : { ok: true, value: r.value as WorkLog };
+}
+
+/** PUT /api/bots/:id/last-work/seen: false when another work ended since. */
+export async function markWorkSeen(client: Client, botId: string, workId: string, limitMs: number): Promise<Outcome<boolean>> {
+  const r = await call(client, 'PUT', `/api/bots/${botId}/last-work/seen`, { id: workId }, limitMs);
+  if (r.ok !== true) return r;
+  return failed(r.value) ? { ok: false, text: bodyError(r.value, '') } : { ok: true, value: r.value.seen === true };
 }
 
 /** DELETE /api/bots/:id/fleet-backups/restore-error?at=, dismissRestoreNotice. */

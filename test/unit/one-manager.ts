@@ -2,7 +2,8 @@ import { randomUUID } from 'crypto';
 import { LOG_BOOT_ID, LogCollector } from '../../src/build/logCollector';
 import type { Client, CliResponse } from '../../src/cli/client';
 import { TERMINAL_OPTIONS } from '../../src/manager/terminalOptions';
-import type { WorkStep } from '../../src/types';
+import type { LastWorkView } from '../../src/cli/tui/api';
+import type { GoneWork, WorkOutcome, WorkStep } from '../../src/types';
 import { type Frame, listBody, ok, refused } from './m1-fake';
 
 export const OPTIONS_PATH = '/api/manager/terminal-options';
@@ -31,13 +32,14 @@ export interface MadeUpBot {
 /**
  * How an ordered failure looks: a refusal with its reason (HTTP 500 unless `status` says otherwise), a connection that
  * breaks, a call that is never answered, an answer that is no JSON, or an operation that is taken on and fails at a step.
+ * With 'lost' the manager does what it is asked and its answer does not arrive. A stop and a backup have the one step of their name.
  * An update that fails at "online" goes back when it had a newer version to build; one that fails at "back" fails there too.
  */
-export type Failure = { error: string; status?: number } | 'no answer' | 'hangs' | 'unreadable' | { error: string; atStep: string };
+export type Failure = { error: string; status?: number } | 'no answer' | 'lost' | 'hangs' | 'unreadable' | { error: string; atStep: string };
 
 export interface Request { method: string; path: string; body: unknown }
 
-interface Work { bot: MadeUpBot; op: string; opId: string; log: LogCollector; failure: { error: string; atStep: string } | null; run: Run; timer?: NodeJS.Timeout }
+interface Work { bot: MadeUpBot; op: string; opId: string; log: LogCollector; failure: { error: string; atStep: string } | null; run: Run; startedAt: string; timer?: NodeJS.Timeout }
 /** An operation: it halts where the real one waits for something, and gives back the error it fails with. */
 type Run = Generator<void, string | undefined>;
 
@@ -124,6 +126,16 @@ function* update(w: Work): Run {
   return notOnline;
 }
 
+const TITLES: Record<string, [good: string, bad: string]> = {
+  start: ['was started.', 'could not be started'], restart: ['was restarted.', 'could not be restarted'], build: ['was built. Its next start uses the new build.', 'could not be built'],
+};
+const UPDATED = 'Updated to 9f8e7d6 on 2026-12-28 10:00 UTC.';
+/** An update of a stopped bot. */
+const BUILT = 'Built 9f8e7d6. The bot is stopped, as it was before. The new version starts with the next Start.';
+const WAITS = 'The manager waits until it says that it is online, 10 minutes at most.';
+/** One entry of a kept log: src/instance/work.ts. */
+const kept = (message: string) => ({ message, type: 'info', timestamp: Date.UTC(2026, 11, 28, 10) });
+
 interface Operation { run: (w: Work) => Run; done: string; failed: string }
 const OPERATIONS: Record<string, Operation | undefined> = {
   start: { run: start, done: 'bot:started', failed: 'bot:start-failed' },
@@ -133,7 +145,7 @@ const OPERATIONS: Record<string, Operation | undefined> = {
 };
 
 const newWork = (bot: MadeUpBot, op: string, opId: string, log: LogCollector, failure: Work['failure']): Work => {
-  const w = { bot, op, opId, log, failure } as Work;
+  const w = { bot, op, opId, log, failure, startedAt: new Date().toISOString() } as Work;
   w.run = OPERATIONS[op]!.run(w);
   return w;
 };
@@ -180,6 +192,7 @@ export const madeUp = (id: string, displayName: string, over: Partial<MadeUpBot>
   list: {
     lastBuiltCommit: '1a2b3c4d5e6f', hasBeenStarted: true, publicUrl: `https://${id}-bot.example.com`, webUiReady: true, botSettings: true, fleetDb: {}, maintenance: null, cutOp: null, lane: null, behindBy: 0,
     migrate: null, keptOp: null, fenceStuck: null, maintenanceDrift: null, databaseUp: over.status !== 'stopped',
+    databaseUsers: [], lastWork: null, failedWork: null, backupRunning: null, onlineWait: null, chain: null,
     fleetBackup: { enabled: true, hour: 4, scoped: true, restoreError: null, main: family(over.status === 'stopped' ? { paused: true } : {}), copy: null },
     devSite: { place: 'served', next: `https://${id}.dev.example.com`, returnAddress: `https://${id}.dev.example.com/auth/discord/callback`, missing: ['the Discord client secret'] },
     ...over.list,
@@ -209,6 +222,12 @@ export class OneManager {
   listFails: string | null = null;
   version: Record<string, unknown> = { supported: true, bootId: 'boot-1', currentCommit: '7c8d9e0', stamped: true, checked: true, updateAvailable: false, updateInProgress: false, lastUpdate: null };
   secrets: string[] = [];
+  /** How long a bot takes to say that it is online after a start or a restart; null leaves it to online(). */
+  onlineMs: number | null = 10;
+  goneWork: GoneWork[] = [];
+  private readonly workLogs = new Map<string, Array<ReturnType<typeof kept>>>();
+  /** What ends the stop or the backup of a bot, whose answer comes at its end. */
+  private readonly held = new Map<string, () => void>();
   private readonly written = new Map<string, LogLine[]>();
   private readonly readers = new Set<{ id: string; take: (line: LogLine) => void }>();
   private seconds = 0;
@@ -292,11 +311,15 @@ export class OneManager {
     if (failure === 'no answer') throw new Error(SILENCE);
     if (failure === 'hangs') return new Promise(() => {});
     if (failure === 'unreadable') return ok('<html>');
-    if (failure && !('atStep' in failure)) return refused(failure.status ?? 500, { success: false, error: failure.error });
-    return JSON.parse(JSON.stringify(this.answer(method, path, body, failure ?? null)));
+    if (failure && failure !== 'lost' && !('atStep' in failure)) return refused(failure.status ?? 500, { success: false, error: failure.error });
+    if (failure === 'lost') {
+      void this.answer(method, path, body, null);
+      throw new Error(SILENCE);
+    }
+    return JSON.parse(JSON.stringify(await this.answer(method, path, body, failure ?? null)));
   }
 
-  private answer(method: string, path: string, body: unknown, failure: Work['failure']): CliResponse {
+  private answer(method: string, path: string, body: unknown, failure: Work['failure']): CliResponse | Promise<CliResponse> {
     if (path === OPTIONS_PATH && method === 'GET') return ok({ success: true, values: this.options, options: TERMINAL_OPTIONS, problems: [] });
     if (path === OPTIONS_PATH && method === 'PUT') return this.saveOptions(body as Record<string, string>);
     if (path === '/api/bots' && method === 'GET') {
@@ -305,8 +328,8 @@ export class OneManager {
       return ok({
         ...listBody(this.bots.map((bot) => ({
           sourceType: 'git', activeOp: this.work.get(bot.id)?.op ?? null, statusCheckedAt: new Date(at).toISOString(),
-          ...(bot.status === 'running' && bot.reportsOnline ? { report: { state: 'online', at } } : {}), ...shown(bot),
-        }))) as object, timeZone: 'UTC',
+          ...(bot.status === 'running' && bot.reportsOnline ? { report: { state: this.waits(bot) ? 'starting' : 'online', at } } : {}), ...shown(bot),
+        }))) as object, timeZone: 'UTC', goneWork: this.goneWork,
       });
     }
     if (path === '/api/manager/version' && method === 'GET') return ok({ success: true, ...this.version });
@@ -316,8 +339,13 @@ export class OneManager {
     }
     const removed = /^\/api\/bots\/([^/?]+)\?/.exec(path)?.[1];
     if (method === 'DELETE' && removed) return this.remove(removed, new URLSearchParams(path.split('?')[1]));
+    const seen = /^\/api\/bots\/([^/]+)\/last-work\/seen$/.exec(path)?.[1];
+    if (method === 'PUT' && seen) return this.markSeen(seen, (body as { id: string }).id);
+    const [, logOf, which] = /^\/api\/bots\/([^/]+)\/work-log\?which=(last|failed)$/.exec(path) ?? [];
+    if (method === 'GET' && logOf) return this.workLog(logOf, which);
+    if (method === 'POST' && path.endsWith('/fleet-backups/now')) return this.backUp(this.bot(path.split('/')[3]), failure);
     const [, id, what] = /^\/api\/bots\/([^/]+)\/([^/]+)$/.exec(path) ?? [];
-    const bot =this.bots.find((b) => b.id === id);
+    const bot = this.bots.find((b) => b.id === id);
     if (!what) return refused(404, { success: false, error: 'Not found' });
     if (!bot) return refused(404, { success: false, error: 'Bot not found' });
     if (method === 'GET' && what === 'env') {
@@ -334,6 +362,7 @@ export class OneManager {
       bot.list.webAuth = mode;
       return ok({ success: true, bot: shown(bot) });
     }
+    if (what === 'stop' && method === 'POST') return this.stop(bot, (body ?? {}) as { database?: boolean; botStopped?: boolean }, failure);
     if (OPERATIONS[what] && method === 'POST') return this.begin(bot, what, failure);
     return refused(404, { success: false, error: 'Not found' });
   }
@@ -367,6 +396,7 @@ export class OneManager {
     const running = this.work.get(bot.id);
     if (running) return refused(409, { success: false, error: `Operation '${running.op}' already in progress` });
     if (failure) checkFailure(bot, op, failure);
+    this.cutWait(bot, op);
     const log = this.log(bot.id);
     const opId = randomUUID();
     log.beginOp(op, opId);
@@ -375,7 +405,113 @@ export class OneManager {
     return ok({ success: true, message: `The ${op} began`, opId });
   }
 
-  private end({ bot, op, opId, log }: Work, error?: string): void {
+  private waits(bot: MadeUpBot): boolean {
+    return !!(bot.list.lastWork as LastWorkView | null)?.waits;
+  }
+
+  /** Stores how a work ended, with its lines. */
+  outcome(id: string, kind: string, outcome: WorkOutcome, text: string, over: Partial<LastWorkView> = {}, lines: string[] = [text]): LastWorkView {
+    const { list } = this.bot(id);
+    const at = new Date().toISOString();
+    const work: LastWorkView = { id: randomUUID(), kind, by: 'person', outcome, text, startedAt: at, endedAt: at, seen: false, steps: [], log: true, ...over };
+    list.lastWork = work;
+    if (outcome === 'bad') list.failedWork = { id: work.id, kind, endedAt: work.endedAt };
+    this.workLogs.set(work.id, lines.map(kept));
+    return work;
+  }
+
+  /** The bot says that it is online, or `tail` tells how else the wait for that ended. */
+  online(id: string, outcome: WorkOutcome = 'good', tail = 'It is online.'): void {
+    const { list } = this.bot(id);
+    const { waits: _waits, ...work } = list.lastWork as LastWorkView;
+    const state = { good: 'done', bad: 'failed', unsure: 'not-reached' }[outcome] as WorkStep['state'];
+    list.onlineWait = null;
+    this.outcome(id, work.kind, outcome, work.text.replace(WAITS, tail), { ...work, outcome, text: work.text.replace(WAITS, tail), endedAt: new Date().toISOString(), steps: work.steps.map((s) => (s.id === 'online' ? { ...s, state } : s)) }, this.workLogs.get(work.id)?.map((l) => l.message));
+  }
+
+  private cutWait(bot: MadeUpBot, op: string): void {
+    if (this.waits(bot)) this.online(bot.id, 'unsure', `Can't confirm that it is online: its ${op} began before it said so.`);
+  }
+
+  private markSeen(id: string, workId: string): CliResponse {
+    const gone = this.goneWork.find((g) => g.botId === id);
+    if (gone) {
+      this.goneWork = this.goneWork.filter((g) => g !== gone);
+      return ok({ success: true, seen: true });
+    }
+    const work = this.bot(id).list.lastWork as LastWorkView | null;
+    if (work?.id !== workId || work.waits) return ok({ success: true, seen: false });
+    this.bot(id).list.lastWork = { ...work, seen: true };
+    return ok({ success: true, seen: true });
+  }
+
+  private workLog(id: string, which: string): CliResponse {
+    const { lastWork, failedWork } = this.bot(id).list as { lastWork: LastWorkView | null; failedWork: { id: string } | null };
+    const work = which === 'last' ? lastWork : failedWork;
+    if (!work) return ok({ success: true, work: null, lines: [] });
+    if (which === 'last' && !lastWork!.log) return ok({ success: true, work, lines: null, why: 'The lines of this work were not kept.' });
+    return ok({ success: true, work, lines: this.workLogs.get(work.id) ?? [] });
+  }
+
+  /** Holds the answer until its time has passed or release() is called. */
+  private hold(id: string): Promise<void> {
+    return new Promise((resolve) => {
+      this.held.set(id, () => { this.held.delete(id); resolve(); });
+      if (this.stepMs !== null) setTimeout(() => this.held.get(id)?.(), this.stepMs * 3);
+    });
+  }
+
+  /** Ends the stop or the backup that a bot waits for. */
+  release(id: string): void {
+    const end = this.held.get(id);
+    if (!end) throw new Error(`nothing is held on ${id}`);
+    end();
+  }
+
+  /** The stop route of src/webui/routes/bots.ts, which answers at the end. */
+  private async stop(bot: MadeUpBot, { database, botStopped }: { database?: boolean; botStopped?: boolean }, failure: Work['failure']): Promise<CliResponse> {
+    const running = this.work.get(bot.id);
+    if (running) return refused(409, { success: false, error: `Operation '${running.op}' already in progress` });
+    const up = bot.status === 'running';
+    if (up && botStopped) return refused(400, { success: false, error: 'Docker runs app for this bot now, so nothing was stopped' });
+    if (!up && !database) return refused(400, { success: false, error: 'Bot is not running' });
+    if (!up && bot.list.databaseUp === false) return refused(400, { success: false, error: 'The bot and its database are stopped already' });
+    this.cutWait(bot, 'stop');
+    this.work.set(bot.id, newWork(bot, 'start', randomUUID(), new LogCollector(bot.id), null));
+    this.work.get(bot.id)!.op = 'stop';
+    await this.hold(bot.id);
+    this.work.delete(bot.id);
+    const name = bot.displayName;
+    if (failure) {
+      this.outcome(bot.id, 'stop', 'bad', `${name} could not be stopped: ${failure.error}`);
+      return refused(400, { success: false, error: `The stop failed: ${failure.error}` });
+    }
+    bot.status = 'stopped';
+    if (database) bot.list.databaseUp = false;
+    this.outcome(bot.id, 'stop', 'good', !up ? `The database of ${name} was stopped.` : database ? `${name} and its database were stopped.` : `${name} was stopped. Its database keeps running.`);
+    return ok({ success: true, bot: shown(bot) });
+  }
+
+  /** The route of "Back up now", which takes no lock of the bot. */
+  private async backUp(bot: MadeUpBot, failure: Work['failure']): Promise<CliResponse> {
+    if (bot.list.backupRunning) return ok({ success: false, error: 'A backup, a restore or another operation on this database is in progress; wait for it to finish. No backup was made' });
+    bot.list.backupRunning = { id: randomUUID(), startedAt: new Date().toISOString() };
+    await this.hold(bot.id);
+    bot.list.backupRunning = null;
+    if (failure) {
+      this.outcome(bot.id, 'backup', 'bad', `The backup of ${bot.displayName} failed: ${failure.error}`);
+      return ok({ success: false, error: `The backup failed: ${failure.error}` });
+    }
+    const made = dump(NEWEST + HOUR, 'hourly');
+    bot.backups = [made, ...bot.backups];
+    const { main } = bot.list.fleetBackup as { main: Record<string, unknown> };
+    Object.assign(main, { lastFile: made.file, lastAt: made.takenAt });
+    this.outcome(bot.id, 'backup', 'good', `The backup of ${bot.displayName} is made: ${made.file}`);
+    return ok({ success: true, file: made.file });
+  }
+
+  private end(w: Work, error?: string): void {
+    const { bot, op, opId, log } = w;
     this.work.delete(bot.id);
     if (error === undefined) {
       if (op === 'start' || op === 'restart') bot.status = 'running';
@@ -383,9 +519,41 @@ export class OneManager {
       // A running bot goes on with its old build until a start or a restart.
       bot.pendingApply = op === 'build' && bot.status === 'running';
     }
+    delete bot.list.status;
+    if (error !== undefined && (op === 'start' || op === 'restart') && w.failure?.atStep === 'start') {
+      bot.status = 'stopped';
+      bot.list.status = 'error';
+    }
     log.endOp(error === undefined ? 'done' : 'failed', error, bot.status);
+    this.store(w, error);
     const { done, failed } = OPERATIONS[op]!;
     for (const tell of [...this.windows]) tell(error === undefined ? { type: done, data: { ...shown(bot), opId } } : { type: failed, data: { id: bot.id, opId, error } });
+  }
+
+  private store({ bot, op, log, startedAt }: Work, error?: string): void {
+    const name = bot.displayName;
+    const steps = log.getSteps();
+    const lines = log.getLogs().map((l) => l.message);
+    if (op === 'update') {
+      const text = error === undefined ? (bot.status === 'running' ? UPDATED : BUILT) : `The update to 9f8e7d6 failed: ${error} Push a fix, then press Update.`;
+      const back = steps.some((s) => s.id === 'back' && s.state === 'done');
+      bot.list.lastUpdate = { result: error === undefined ? 'updated' : back ? 'went-back' : 'failed', text, finishedAt: new Date().toISOString() };
+      this.outcome(bot.id, op, error === undefined ? 'good' : 'bad', text, { startedAt, steps }, error === undefined ? lines : [...lines, text]);
+      return;
+    }
+    const [good, bad] = TITLES[op];
+    if (error === undefined && op !== 'build' && bot.list.fleetDb) {
+      bot.list.databaseUp = true;
+      Object.assign((bot.list.fleetBackup as { main?: object } | null)?.main ?? {}, { paused: false });
+    }
+    const waits = error === undefined && bot.reportsOnline && (op === 'start' || op === 'restart');
+    if (!waits) {
+      this.outcome(bot.id, op, error === undefined ? 'good' : 'bad', error === undefined ? `${name} ${good}` : `${name} ${bad}: ${error}`, { startedAt, steps }, error === undefined ? lines : [...lines, error]);
+      return;
+    }
+    const work = this.outcome(bot.id, op, 'unsure', `${name} ${good} ${WAITS}`, { startedAt, waits: true, steps: [...steps, { id: 'online', label: 'Waiting until it is online', state: 'working' }] }, lines);
+    bot.list.onlineWait = { id: work.id, since: Date.now(), until: Date.now() + 600_000 };
+    if (this.onlineMs !== null) setTimeout(() => { if ((bot.list.lastWork as LastWorkView).id === work.id && this.waits(bot)) this.online(bot.id); }, this.onlineMs);
   }
 
   /** The route of a container's log: the last lines, then each new one; docker logs of a container that is down ends after them. */

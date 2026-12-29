@@ -128,7 +128,7 @@ export function bottomRow(ui: Ui, items: ButtonItem[]): number {
 
 /** The place where a notice appears; without one it covers the row above the last. */
 export function noticeLine(ui: Ui, x: number, y: number, w = ui.columns - x): void {
-  const notice = ui.takeNotice();
+  const notice = ui.takeNotice(w);
   if (notice) ui.canvas.text(x, y, notice.text, notice.style, w);
 }
 

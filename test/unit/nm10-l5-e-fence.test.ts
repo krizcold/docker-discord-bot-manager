@@ -15,6 +15,8 @@ const h = vi.hoisted(() => {
     dir,
     urls: {} as Record<string, Record<string, string>>,
     corrupt: [] as string[],
+    undecryptable: [] as string[],
+    storeReads: [] as string[],
     addrs: { ok: true, addresses: ['172.18.0.4'] } as { ok: boolean; addresses?: string[]; error?: string },
     deployed: {} as Record<string, Record<string, string>>,
     envAsks: [] as string[],
@@ -43,7 +45,10 @@ vi.mock('../../src/env/manager', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../src/env/manager')>();
   return {
     ...real,
-    getEnvVarsWithStatus: (id: string) => ({ vars: h.urls[id] ?? {}, corrupt: h.corrupt.includes(id), undecryptable: [], encrypted: [] }),
+    getEnvVarsWithStatus: (id: string) => {
+      h.storeReads.push(id);
+      return { vars: h.urls[id] ?? {}, corrupt: h.corrupt.includes(id), undecryptable: h.undecryptable.includes(id) ? ['DATABASE_URL'] : [], encrypted: [] };
+    },
     getEnvVars: (id: string) => h.urls[id] ?? {},
   };
 });
@@ -97,7 +102,7 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
-import { databaseSharers, fenceMigrateSource, fenceStartWarning, fenceTiming, isFleetBackupScoped, liftMigrateFence, liftMigrateFenceScript, migrateFenceHbaScript } from '../../src/instance/fleetBackup';
+import { databaseSharers, databaseUserReader, fenceMigrateSource, fenceStartWarning, fenceTiming, isFleetBackupScoped, liftMigrateFence, liftMigrateFenceScript, migrateFenceHbaScript } from '../../src/instance/fleetBackup';
 
 const HBA = '/var/lib/postgresql/data/pg_hba.conf';
 const fleetDb = { containerName: 'bot-a-postgres', user: 'smdb', db: 'app', volume: 'bot-a-postgres-data' };
@@ -116,7 +121,7 @@ const execs = (re: RegExp) => h.calls.filter(c => re.test(c.join(' ')));
 beforeEach(() => {
   writeRegistry([base('a', { fleetDb })]);
   Object.assign(h, {
-    urls: {}, corrupt: [], addrs: { ok: true, addresses: ['172.18.0.4'] }, deployed: {}, envAsks: [], lists: 0, listFail: false, inspectFail: [], calls: [],
+    urls: {}, corrupt: [], undecryptable: [], storeReads: [], addrs: { ok: true, addresses: ['172.18.0.4'] }, deployed: {}, envAsks: [], lists: 0, listFail: false, inspectFail: [], calls: [],
     settings: { out: `${HBA}|0|0\n` }, write: { out: 'fenced\n' }, reload: { out: 't\n' }, rejects: true, sweeps: [], left: '1\n',
     vol: { out: '' }, lift: { out: '' }, strip: { out: '' }, layers: 'off|0||',
   });
@@ -315,6 +320,42 @@ describe('databaseSharers', () => {
   it('a bot whose URL is in a form is left out', () => {
     writeRegistry([base('a', { fleetDb }), other('b', 'postgresql://u:p@bot-a-postgres:5432/app?host=db.example.test')]);
     expect(ids()).toEqual(['a']);
+  });
+});
+
+describe('databaseUserReader (M10-13), the other bots of a main for each bot of the list', () => {
+  const MAIN = 'postgresql://u:p@bot-a-postgres:5432/app';
+  const own = (id: string) => ({ containerName: `bot-${id}-postgres`, user: 'smdb', db: 'app', volume: `v-${id}` });
+  const read = () => { const of = databaseUserReader(); return Object.fromEntries(containerManager.getAllBots().map(b => [b.id, of(b)])); };
+  beforeEach(() => {
+    h.urls = { a: { DATABASE_URL: MAIN }, b: { DATABASE_URL: MAIN }, c: { DATABASE_URL: 'postgresql://u:p@bot-c-postgres:5432/app' }, d: { DATABASE_URL: MAIN } };
+    writeRegistry([base('a', { fleetDb: own('a') }), base('b'), base('c', { fleetDb: own('c') }), base('d')]);
+  });
+  it('names them by their ids without the bot itself, and none for a main of one bot and a bot without a main', () => {
+    expect(read()).toEqual({ a: ['b', 'd'], b: [], c: [], d: [] });
+  });
+  it('reads each env store once, whatever the number of mains', () => {
+    read();
+    expect([...h.storeReads].sort()).toEqual(['a', 'b', 'c', 'd']);
+  });
+  it('answers null for every main while one of the URLs or the list of the bots cannot be read', () => {
+    h.corrupt = ['d'];
+    expect(read()).toEqual({ a: null, b: [], c: null, d: [] });
+    h.corrupt = [];
+    h.undecryptable = ['a'];
+    expect(read()).toEqual({ a: null, b: [], c: null, d: [] });
+    h.undecryptable = [];
+    const forms: Array<Record<string, string>> = [{ DATABASE_URL: `${MAIN}?host=bot-a-postgres` }, { DATABASE_URL: 'postgresql://u:p@bot-a-postgres/app', PGPORT: '5432' }];
+    for (const url of forms) {
+      h.urls.d = url;
+      expect(read(), url.DATABASE_URL).toEqual({ a: null, b: [], c: null, d: [] });
+    }
+    h.urls.d = { DATABASE_URL: MAIN };
+    const main = a();
+    fs.writeFileSync(path.join(h.dir, 'instances.json'), '{');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(databaseUserReader()(main)).toBeNull();
+    vi.restoreAllMocks();
   });
 });
 

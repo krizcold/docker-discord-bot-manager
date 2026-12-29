@@ -36,7 +36,7 @@ export interface QuestionOptions {
   w?: number;
 }
 
-export type StepState = 'waiting' | 'working' | 'done' | 'failed' | 'not reached';
+export type StepState = 'waiting' | 'working' | 'done' | 'failed' | 'not reached' | 'not needed';
 export interface Step {
   label: string;
   state: StepState;
@@ -65,7 +65,7 @@ const BOX_COLUMNS = 70;
 const LEAST_TEXT_ROWS = 3;
 const STATE_COLUMNS = 11;
 const SPIN_MS = 250;
-const STEP_STYLES: Record<StepState, Style> = { waiting: 'muted', working: 'accent', done: 'good', failed: 'bad', 'not reached': 'muted' };
+const STEP_STYLES: Record<StepState, Style> = { waiting: 'muted', working: 'accent', done: 'good', failed: 'bad', 'not reached': 'muted', 'not needed': 'muted' };
 
 /** An id for the text, a new one each time it comes to the screen, so that it starts at its top. */
 function freshId(ui: Ui, id: string): string {
@@ -105,7 +105,7 @@ function drawBox(ui: Ui, textId: string, o: BoxOptions, body?: Body): { atEnd: b
   else lines.forEach((line, i) => ui.canvas.text(x + 2, top + i, line, 'text', inner));
   body?.(x + 2, top + textRows + between * gap, inner, left);
   buttons(ui, x + 2, y + h - 1 - gap - under, inner, o.buttons);
-  const notice = ui.takeNotice();
+  const notice = ui.takeNotice(w - 6);
   if (notice) ui.canvas.text(x + 2, y + h - 1, ` ${notice.text} `, notice.style, w - 4);
   return { atEnd };
 }

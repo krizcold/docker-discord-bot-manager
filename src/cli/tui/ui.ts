@@ -1,4 +1,4 @@
-import { Canvas, CanvasNote, CanvasOptions, Style } from './canvas';
+import { Canvas, CanvasNote, CanvasOptions, Style, textCells } from './canvas';
 import { InputEvent } from './input';
 
 /** A click is a press of the left button. Columns and rows count from 0. */
@@ -30,6 +30,23 @@ export interface Control extends Area {
 export interface Notice {
   text: string;
   style: Style;
+}
+
+interface Message extends Notice {
+  keep: number;
+  until?: number;
+  /** Whether the window has shown it. */
+  stood?: boolean;
+  /** Called when the window shows it, with whether that is its whole text. */
+  onShown?: (whole: boolean) => void;
+}
+
+/** What the person can read in one frame, taken down as it is drawn. */
+export interface Held {
+  /** The ids given to hold(), with no layer over them. */
+  readonly ids: Set<string>;
+  message: Message | null;
+  whole: boolean;
 }
 
 /** Clicks are ignored for this long after a layer opened or closed, so a double click answers one screen. */
@@ -83,6 +100,7 @@ export class Ui {
   readonly options: CanvasOptions;
   /** The frame of the last draw. */
   canvas: Canvas;
+  held: Held = { ids: new Set(), message: null, whole: false };
   /** Counts the draws, so that a control can tell whether it stood in the frame before. */
   frame = 0;
   /** The time from which a click acts. */
@@ -109,7 +127,7 @@ export class Ui {
   private shape = '';
   private wanted: string | null = null;
   private lastKey: { id: string; at: number; repeat: boolean } | null = null;
-  private message: (Notice & { keep: number; until?: number }) | null = null;
+  private message: Message | null = null;
 
   constructor(private readonly show: (ui: Ui) => void, public columns: number, public rows: number, options: Partial<CanvasOptions> = {}) {
     this.options = { colours: true, borders: 'lines', spacing: 'roomy', ...options };
@@ -131,6 +149,12 @@ export class Ui {
     this.order = [];
     this.answerKey = null;
     this.noticeShown = false;
+    this.held = { ids: new Set(), message: null, whole: false };
+  }
+
+  /** Notes that this frame shows what has the id. */
+  hold(id: string): void {
+    this.held.ids.add(id);
   }
 
   /** A rectangle that takes the mouse and no focus. The one drawn last is on top. */
@@ -158,11 +182,19 @@ export class Ui {
     this.answerKey = onKey;
   }
 
-  /** The notice for the place where it is drawn, or null when there is none or another layer is on top. */
-  takeNotice(): Notice | null {
+  /** The notice for the place of `w` cells where it is drawn, or null when there is none or another layer is on top. */
+  takeNotice(w: number): Notice | null {
     if (!this.onTop()) return null;
     this.noticeShown = true;
+    this.holdNotice(w);
     return this.message;
+  }
+
+  private holdNotice(w: number): void {
+    if (!this.message) return;
+    const cells = textCells(this.message.text);
+    // One that is wider than the window is never shown whole, and must not wait for that.
+    if (w > 0 && Math.min(cells, this.columns) <= w) Object.assign(this.held, { message: this.message, whole: cells <= w });
   }
 
   /** What is remembered for a control of this screen or layer from one draw to the next. */
@@ -196,8 +228,22 @@ export class Ui {
   }
 
   /** Shows a text until the next key or click, and for `keep` milliseconds at least. */
-  notice(text: string, style: Style = 'accent', keep = 0): void {
-    this.message = { text, style, keep };
+  notice(text: string, style: Style = 'accent', keep = 0, onShown?: Message['onShown']): void {
+    this.message = { text, style, keep, onShown };
+  }
+
+  /** How many milliseconds the notice in place still has to stand, all of them until the window shows it; 0 without one. */
+  noticeLeft(now: number): number {
+    if (!this.message) return 0;
+    return this.message.stood ? Math.max(0, this.message.until! - now) : this.message.keep;
+  }
+
+  /** Tells that the window shows the frame that held this: its notice stands from now on. */
+  shown({ message, whole }: Held, now: number): void {
+    if (!message || message.stood) return;
+    message.stood = true;
+    message.until = now + message.keep;
+    message.onShown?.(whole);
   }
 
   // What the program around it calls
@@ -271,6 +317,7 @@ export class Ui {
     const y = this.rows - 2;
     for (const c of this.order) if (y >= c.y && y < c.y + c.h) this.problem(`the notice covers the control "${c.id}"`);
     this.area({ x: 0, y, w: this.columns, h: 1 });
+    this.holdNotice(this.columns);
     this.canvas.fill(0, y, this.columns, 1);
     this.canvas.text(0, y, this.message.text, this.message.style);
   }
@@ -284,6 +331,7 @@ export class Ui {
     this.found = [];
     this.layers = ['screen'];
     this.noticeShown = false;
+    this.held = { ids: new Set(), message: null, whole: false };
   }
 
   private onTop(): boolean {

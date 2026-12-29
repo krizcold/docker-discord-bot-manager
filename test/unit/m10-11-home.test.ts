@@ -71,7 +71,7 @@ const HOME_80 = `
 | ( Add a bot (A) )        || - + Activity (4) - 09:58:02  Checked the rem...- |
 +--------------------------++--------------------------------------------------+
 
- Bot: Community Bot  ( Back up now (B) ) ( Restart (E) ) ( Stop (X) )
+ Bot: Community Bot  [ Back up now (B) ] [ Restart (E) ] [ Stop (X) ]
  Setting: Discord token  ( Change it (C) )
 [ Help (F1) ] [ Quit (Q) ] [ Options (F2) ] [ Select text (F4) ]`.slice(1);
 
@@ -273,14 +273,13 @@ describe('m10-11 what the parts show', () => {
     await manager.client.request('POST', '/api/bots/community/restart');
     await w.program.session.refresh();
     await w.see('restarting now');
-    await w.see('what the manager does with it now: restarting');
+    await w.see('Restarting Community Bot');
     manager.advance('community');
     await w.see('restart: stop');
-    await w.see('Stopping: working');
+    expect(flat(w)).toMatch(/Stopping \.+ working/);
     expect(manager.open()).toEqual(['/api/bots/community/build-logs']);
     while (manager.log('community').opState === 'running') manager.advance('community');
-    await w.see('Community Bot: The restart finished.');
-    await w.program.session.refresh();
+    await w.see('Community Bot was restarted. It is online.');
     await w.see('what the bot is doing');
     await pollUntil(() => manager.open().includes(logPath('community')));
     expect(manager.open()).toEqual([logPath('community')]);
@@ -421,7 +420,7 @@ describe('m10-11 what the parts show', () => {
     const OLD = new Date(Date.now() - 200_000).toISOString();
     const cases: Array<[why: string, over: Partial<MadeUpBot>]> = [
       ['the file with its settings is damaged, so values may be missing.', { envAnswer: { storeBroken: true, missing: [] } }],
-      ['the work on it has not ended (restarting now).', { list: { statusCheckedAt: OLD, activeOp: 'restart' } }],
+      ['the work on it has not ended (being removed now).', { list: { statusCheckedAt: OLD, activeOp: 'delete' } }],
       ['the work on it has not ended (busy with its data).', { list: { activeOp: 'replication' } }],
     ];
     for (const size of SIZES) for (const [why, over] of cases) {
@@ -707,7 +706,7 @@ describe('m10-11 what the parts show', () => {
   it('says of a stopped bot whose containers still run that a part of it runs, with Stop', async () => {
     for (const size of SIZES) {
       const w = await home(size, world({ bots: [madeUp('community', 'Community Bot', { status: 'stopped', list: { devSite: undefined, containersLive: ['app'] } })] }));
-      expect(right(w).join(' ').replace(/\s+/g, ' ')).toContain('It is stopped, but a part of it still runs. ( Stop (X) )');
+      expect(right(w).join(' ').replace(/\s+/g, ' ')).toContain('It is stopped, but a part of it still runs. [ Stop (X) ]');
       expect(keysOf(w).filter((k) => k === 'x')).toHaveLength(1);
       expect(w.text()).not.toContain('Nothing needs doing.');
       expect(w.ui.problems).toEqual([]);
@@ -855,6 +854,29 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
   ];
 
   const GREEN = 'Nothing needs doing.';
+  const work = (over: Record<string, unknown>) => ({ lastWork: { id: 'w', kind: 'start', by: 'person', outcome: 'good', text: 'x', startedAt: AT, endedAt: AT, seen: true, steps: [], log: true, ...over } });
+  NEEDS.push(
+    ['lastWork bad', work({ kind: 'update', outcome: 'bad' }), 'its last update failed.'],
+    ['lastWork unsure', work({ kind: 'stop', outcome: 'unsure' }), "the manager can't confirm how its last stop ended."],
+    ['lastWork of a kind that is not known', work({ kind: 'refit', outcome: 'bad' }), 'its last work failed.'],
+    ['cutOp of an older work than lastWork', { ...work({ kind: 'backup' }), cutOp: { op: 'start', startedAt: '2026-12-27T08:00:00Z' } }, "the manager restarted during its last start, so it can't confirm how that ended."],
+  );
+  FACTS.push(
+    ['lastWork.waits', work({ outcome: 'unsure', waits: true }), 'it has not said since its last work that it is online'],
+    ['onlineWait', { onlineWait: { id: 'w' } }, 'it has not said since its last work that it is online'],
+    ['backupRunning', { backupRunning: { id: 'b', startedAt: AT } }, 'a backup of it is being made'],
+    ['chain', { chain: { id: 'c', kind: 'save', step: 'one' } }, 'a work of several steps on it has not ended'],
+    ['databaseUp false', { databaseUp: false }, 'its database does not run'],
+    ['databaseUp restarting', { databaseUp: 'restarting' }, 'docker keeps restarting its database'],
+    ['databaseUp paused', { databaseUp: 'paused' }, 'its database is paused in docker'],
+    ['databaseUp null', { databaseUp: null }, "the manager can't say whether its database runs"],
+  );
+
+  it('says that the version of an unsure update may not stay up until the bot is online', () => {
+    const unsure = { lastUpdate: { result: 'updated', text: 'Updated.', unsure: true } };
+    expect(judge({ ...unsure, report: { state: 'starting', at: MS } }).said).toContain("the manager can't confirm that the version of its last update stays up");
+    expect(judge(unsure).said).toBe(GREEN);
+  });
 
   it('is told as a need where a present screen has words for it', () => {
     expect(judge({})).toEqual({ needs: [], said: GREEN });
@@ -893,6 +915,10 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
       { fleetDbReplicaKept: [{ volume: 'v1', held: 'standby' }] }, { addressesPush: { state: 'refused', at: AT }, lastStartAt: MS + 1 }, { fleetCopyAlerts: { rebuilt: { since: MS, dm: 'sent' } } }, main({ test: { result: 'passed' } }),
       { fleetBackup: { enabled: false, scoped: false, main: { enabled: false, paused: true, lastFile: null, skip: 'scope' } } }, { lastUpdate: { result: 'updated', text: 'Updated.' }, ownerMessage: { sent: true } },
       { migrateLast: { outcome: 'done' }, keptLast: { outcome: 'done' } }, { maintenance: order }, { maintenance: { ...order, hook: 'missing', login: 'not-managed', savedByBot: null, held: { state: 'yes' }, fleet: { verdict: { kind: 'confirmed', text: 'x' } } } },
+      // The bot came online since, which settles how these ended.
+      work({ outcome: 'bad' }), work({ kind: 'restart', outcome: 'unsure' }), work({ kind: 'update', outcome: 'unsure' }),
+      // The outcome of the cut work tells of it.
+      { ...work({ outcome: 'unsure' }), cutOp: { op: 'start', startedAt: AT } }, { databaseUp: null, fleetDb: null },
       { webUiReady: false, publicUrl: undefined }, { devSite: { place: 'served', missing: [], url: 'https://a', next: 'https://a' } }, { keptSets: [{ id: 'x', by: 'restore', db: { noStart: true } }] },
     ];
     for (const list of fine) expect(judge(list), JSON.stringify(list)).toEqual({ needs: [], said: GREEN });
@@ -918,7 +944,7 @@ describe('m10-11 the top line', () => {
     expect(needsOf(stopped, Date.now(), times)).toMatchObject([{ plain: true, text: 'It is stopped.', buttons: [{ key: 's' }] }]);
     const w = await home(BIG);
     await w.key('down');
-    await w.see('It is stopped.  ( Start (S) ) [ And 1 more (V) ]');
+    await w.see('It is stopped.  [ Start (S) ] [ And 1 more (V) ]');
     expect(w.text()).toContain('Stopped, nothing is backed up until you start it');
   });
 
@@ -981,6 +1007,9 @@ describe('m10-11 the words of a state', () => {
     [bot({ containersLive: ['app'] }, { status: 'stopped' }), 'partly running', /^Stopped, but a part of it still runs, /],
     [bot({ activeOp: 'update' }), 'updating now', /^Updating now, /],
     [bot({ activeOp: 'migrate' }), 'busy with its data', /^Busy with its data, /],
+    [bot({ report: { state: 'starting', at: now }, onlineWait: { id: 'w' } }), 'not online yet', /^Started, not online yet, /],
+    [bot({ report: { state: 'starting', at: now }, lastWork: { waits: true } }), 'not online yet', /^Started, not online yet, /],
+    [bot({ backupRunning: { id: 'b' } }), 'backing up now', /^Running and online, /],
     [bot({ updateCantConfirm: 'x' }), 'running', /can't confirm whether an update waits/],
     [bot({ lastBuiltCommit: null, updateCantConfirm: 'x' }), 'running', /^Running and online, can't confirm its version, can't confirm whether an update waits, last backup/],
     [bot({ lastBuiltCommit: null, updateCantConfirm: 'x' }, { status: 'stopped' }), 'stopped', /, can't confirm its version, can't confirm whether an update waits, /],
@@ -1021,12 +1050,12 @@ describe('m10-11 the home with no bot', () => {
   });
 });
 
-describe('m10-11 read only', () => {
-  it('answers in words to every button and key of a bot that would change something, and sends the manager nothing', async () => {
+describe('m10-11 what a later version does', () => {
+  it('is answered in words to its button and its key, and sends the manager nothing', async () => {
     const manager = world();
     const w = await home(BIG, manager);
     await w.see('+ 9 more of 2026-12-27');
-    for (const [part, label, key] of [['2', 'Back up now', 'b'], ['2', 'Restart', 'e'], ['2', 'Stop', 'x'], ['2', 'Change it', 'c'], ['2', 'Turn on the dev site', 'd'], ['2', 'Not needed', 'h'], ['2', 'Add a bot', 'a'], ['4', 'Another log', 'l']] as const) {
+    for (const [part, label, key] of [['2', 'Change it', 'c'], ['2', 'Turn on the dev site', 'd'], ['2', 'Not needed', 'h'], ['2', 'Add a bot', 'a']] as const) {
       await w.key(part);
       const frames: string[] = [];
       for (const how of ['clicks', 'keys'] as How[]) {
@@ -1046,7 +1075,7 @@ describe('m10-11 read only', () => {
     await w.key('down');
     await w.press('Restore it');
     await w.see(`Restore it: ${LATER}`);
-    for (const key of ['t', 'u', 's', 'f', 'k']) {
+    for (const key of ['f', 'k', 'm']) {
       w.program.terminal.input.write('\t');
       await w.gone(LATER);
       w.program.terminal.input.write(key);

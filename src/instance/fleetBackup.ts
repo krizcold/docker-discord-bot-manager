@@ -2320,15 +2320,50 @@ export function databaseSharers(instance: InstanceConfig, url: string): Instance
   return bots && sharersIn(bots, instance, url);
 }
 
-function sharersIn(bots: InstanceConfig[], instance: InstanceConfig, url: string): InstanceConfig[] {
+type StoreReader = typeof envManager.getEnvVarsWithStatus;
+const databaseUrlKey = (b: InstanceConfig) => findAppCapabilities(b.sourceUrl)?.companionDb?.env.url;
+
+/**
+ * For the list of the bots, which asks it for each: the ids of the other bots on this manager whose stored Database URL
+ * names this bot's main; [] for none and for a bot without a main here, null while the bots or one of these URLs can't
+ * be read, or while one is in a form of D88. Each env store is read once.
+ */
+export function databaseUserReader(): (instance: InstanceConfig) => string[] | null {
+  const bots = containerManager.listedBots();
+  const stores = new Map<string, ReturnType<StoreReader>>();
+  const storeOf: StoreReader = (id) => {
+    const store = stores.get(id) ?? envManager.getEnvVarsWithStatus(id);
+    stores.set(id, store);
+    return store;
+  };
+  const unread = (b: InstanceConfig): boolean => {
+    const key = databaseUrlKey(b);
+    if (!key) return false;
+    try {
+      const store = storeOf(b.id);
+      return store.corrupt || store.undecryptable.includes(key) || readDatabaseUrl(store.vars[key] ?? '', store.vars).form !== null;
+    } catch {
+      return true;
+    }
+  };
+  let anyUnread: boolean | undefined;
+  return (instance) => {
+    if (!instance.fleetDb) return [];
+    if (!bots || (anyUnread ??= bots.some(unread))) return null;
+    const key = databaseUrlKey(instance);
+    return sharersIn(bots, instance, (key && storeOf(instance.id).vars[key]) || '', storeOf).filter(b => b.id !== instance.id).map(b => b.id);
+  };
+}
+
+function sharersIn(bots: InstanceConfig[], instance: InstanceConfig, url: string, storeOf: StoreReader = envManager.getEnvVarsWithStatus): InstanceConfig[] {
   const aliases = sharerAliases(instance, url);
   const sharers: InstanceConfig[] = [];
   for (const b of bots) {
     if (b.id === instance.id) { sharers.push(b); continue; }
-    const key = findAppCapabilities(b.sourceUrl)?.companionDb?.env.url;
+    const key = databaseUrlKey(b);
     if (!key) continue;
-    let store: ReturnType<typeof envManager.getEnvVarsWithStatus>;
-    try { store = envManager.getEnvVarsWithStatus(b.id); } catch { continue; }
+    let store: ReturnType<StoreReader>;
+    try { store = storeOf(b.id); } catch { continue; }
     if (store.corrupt || store.undecryptable.includes(key)) continue;
     const read = readDatabaseUrl(store.vars[key] ?? '', store.vars);
     if (read.form) continue;

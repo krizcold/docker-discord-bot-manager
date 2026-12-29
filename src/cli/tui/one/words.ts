@@ -1,10 +1,11 @@
-import { canBrowseFiles, offersStop, stopsLiveContainers } from '../app';
-import { BackupAlert, BackupEntry, BackupFamilyStatus, Bot, BotBackups, BotConfig, BotEnv, EditorVar, FleetDbView, OwnerDmView } from '../api';
+import { canBrowseFiles, offersDatabaseStop, offersStop, stopsLiveContainers } from '../app';
+import { BackupAlert, BackupEntry, BackupFamilyStatus, Bot, botName, BotBackups, BotConfig, BotEnv, EditorVar, FleetDbView, LastWorkView, OwnerDmView } from '../api';
 import { Style, textCells } from '../canvas';
 import { backupTestLine, emptyBackupsText, formatBackupSize, heldLineText, keptSetDate, layoutOf, replicationLines, seedPurposeText, stateName, switchBadges, waitingRepoText } from '../dbtext';
 import { lastUpdateText, STATUS_CHECK_STALE_MS } from '../format';
 import { matches } from '../install';
 import { dmOutcomeText } from '../../../instance/backupFiles';
+import type { WorkOutcome, WorkStep } from '../../../types';
 
 export interface Said {
   text: string;
@@ -56,39 +57,41 @@ export const NO_REASON = 'the manager gave no reason';
 export interface Action {
   label: string;
   key: string;
-  /** Where the present program has it, when it does. */
-  now: string;
+  /** Of one that a later version does here: where the present program has it, when it does. */
+  now?: string;
 }
 
-export const laterText = ({ label, now }: Action) => `${label}: this comes with a later version.${now && ` ${now}`}`;
+export const laterText = ({ label, now }: Action) => `${label}: this comes with a later version.${now ? ` ${now}` : ''}`;
 
 const IN_MORE = 'More (9) has it now.';
-/** What a later version does with a bot. */
+/** What can be done with a bot, here or in a later version. */
 export const ACTIONS = {
   add: { label: 'Add a bot', key: 'a', now: 'Now: Q, then I on the present list.' },
-  backup: { label: 'Back up now', key: 'b', now: IN_MORE },
+  backup: { label: 'Back up now', key: 'b' },
   change: { label: 'Change it', key: 'c', now: IN_MORE },
   site: { label: 'Turn on the dev site', key: 'd', now: IN_MORE },
-  restart: { label: 'Restart', key: 'e', now: IN_MORE },
+  restart: { label: 'Restart', key: 'e' },
   fill: { label: 'Fill it in', key: 'f', now: IN_MORE },
-  hide: { label: 'Not needed', key: 'h', now: '' },
-  file: { label: 'Get it as a file', key: 'k', now: '' },
-  log: { label: 'Another log', key: 'l', now: IN_MORE },
+  hide: { label: 'Not needed', key: 'h' },
+  conceal: { label: 'Hide this', key: 'h' },
+  file: { label: 'Get it as a file', key: 'k' },
+  log: { label: 'Another log', key: 'l' },
+  itsLog: { label: 'Its log', key: 'l' },
   rename: { label: 'Rename or move', key: 'm', now: 'Files (8) has it now.' },
   restore: { label: 'Restore it', key: 'r', now: IN_MORE },
-  start: { label: 'Start', key: 's', now: IN_MORE },
-  again: { label: 'Try again', key: 't', now: '' },
-  update: { label: 'Update', key: 'u', now: IN_MORE },
-  stop: { label: 'Stop', key: 'x', now: IN_MORE },
+  start: { label: 'Start', key: 's' },
+  again: { label: 'Try again', key: 't' },
+  update: { label: 'Update', key: 'u' },
+  stop: { label: 'Stop', key: 'x' },
 } satisfies Record<string, Action>;
 
 // How a bot is
 
 const WORK: Record<string, string | undefined> = {
-  start: 'starting', stop: 'stopping', restart: 'restarting', build: 'building', update: 'updating', delete: 'being removed', restore: 'restoring',
+  start: 'starting', stop: 'stopping', restart: 'restarting', build: 'building', update: 'updating', delete: 'being removed', restore: 'restoring', backup: 'backing up',
 };
 export const workWord = (op: string) => WORK[op] ?? 'busy with its data';
-const workNow = (op: string) => `${workWord(op)}${WORK[op] ? ' now' : ''}`;
+export const workNow = (op: string) => `${workWord(op)}${WORK[op] ? ' now' : ''}`;
 
 const good = (text: string): Said => ({ text, style: 'good' });
 const warn = (text: string): Said => ({ text, style: 'warn' });
@@ -100,6 +103,8 @@ const paused = (bot: Bot) => bot.status === 'running' && bot.maintenance?.state 
 /** The second line of a bot on the left. */
 export function leftWord(bot: Bot, now: number): Said {
   if (bot.activeOp) return { text: workNow(bot.activeOp), style: 'accent' };
+  if (waitsForOnline(bot)) return { text: 'not online yet', style: 'accent' };
+  if (bot.backupRunning) return { text: workNow('backup'), style: 'accent' };
   if (unknown(bot, now)) return warn("can't confirm");
   if (stopsLiveContainers(bot)) return warn('partly running');
   if (bot.status === 'error') return bad('failed');
@@ -111,6 +116,129 @@ export function leftWord(bot: Bot, now: number): Said {
   if (said?.state === 'waiting' || said?.state === 'starting') return warn(said.state);
   if (said && !said.state) return warn('running, not heard from');
   return bot.updateAvailable ? warn('running, update waiting') : good('running');
+}
+
+// The last work
+
+/** Whether the containers run and the manager waits until the bot says that it is online. */
+export const waitsForOnline = (bot: Bot) => !!bot.lastWork?.waits || !!bot.onlineWait;
+
+const KINDS = ['start', 'stop', 'restart', 'build', 'update', 'backup'];
+const noun = (kind: string) => (KINDS.includes(kind) ? kind : 'work');
+
+/** The outcome of the last work while nobody has seen it. One that the manager began itself is told only when it did not end well. */
+export function untold({ lastWork: work }: Bot): LastWorkView | null {
+  return !work || work.waits || work.seen || (work.outcome === 'good' && work.by !== 'person') ? null : work;
+}
+
+/** The last work when it failed or its end can't be confirmed, and the bot has not come online since, which would settle it. */
+export function workTrouble(bot: Bot): LastWorkView | null {
+  const { lastWork: work } = bot;
+  if (!work || work.waits || work.outcome === 'good') return null;
+  const came = bot.status === 'running' && bot.report?.state === 'online';
+  return came && (work.kind === 'start' || work.kind === 'restart' || (work.kind === 'update' && work.outcome === 'unsure')) ? null : work;
+}
+
+const troubleText = ({ kind, outcome }: LastWorkView) => (outcome === 'bad' ? `its last ${noun(kind)} failed` : `the manager can't confirm how its last ${noun(kind)} ended`);
+
+const ENDED: Record<WorkOutcome, string> = { good: 'it ended well', bad: 'it failed', unsure: "can't confirm how it ended" };
+
+/** What Activity shows in place of the bot's own log. */
+export function otherLogText({ lastWork, failedWork }: Bot, which: 'last' | 'failed', times: Times): string {
+  if (which === 'failed') return `the last failure: its ${noun(failedWork!.kind)}, ${times.minute(Date.parse(failedWork!.endedAt))}`;
+  return `the last work: its ${noun(lastWork!.kind)}, ${times.minute(Date.parse(lastWork!.endedAt))}, ${ENDED[lastWork!.outcome]}`;
+}
+
+/** What Try again would do; null when nothing failed that can be done again from here. */
+export function againKind(bot: Bot): string | null {
+  const { lane, cutOp } = bot;
+  if (lane?.op === 'delete') return null;
+  const kind = workTrouble(bot)?.kind ?? lane?.op ?? (cutOp && !cutOp.unknown ? cutOp.op : undefined) ?? (bot.status === 'error' ? 'start' : '');
+  return KINDS.includes(kind) ? kind : null;
+}
+
+const DOING: Record<string, string | undefined> = {
+  start: 'Starting', stop: 'Stopping', 'stop-database': 'Stopping the database of', restart: 'Restarting', build: 'Building', update: 'Updating', backup: 'Backing up',
+};
+export const doingText = (kind: string, name: string) => `${DOING[kind] ?? 'Working on'} ${name}`;
+
+/** How a work ended, as the bot's place shows it. */
+export interface End {
+  id: string;
+  kind: string;
+  outcome: WorkOutcome;
+  text: string;
+  steps: WorkStep[];
+  /** The manager holds no outcome of it: it refused the request, or its answer was lost. */
+  local?: true;
+}
+
+/** An update is told in the words of this screen, since the manager's name keys of the present one. */
+export function endTexts({ kind, outcome, text, steps, local }: End, name: string): { title: string; said: string | null } {
+  if (kind !== 'update' || local) return { title: capital(text), said: null };
+  const back = steps.some((s) => s.id === 'back' && s.state === 'done');
+  // An update of a bot that does not run has no start; one whose end a cut manager stored later has no steps at all.
+  const good = steps.some((s) => s.id === 'start') ? `${name} was updated.` : steps.length ? `The new version of ${name} is built. Its next start uses it.` : `The update of ${name} ended well.`;
+  const title = outcome === 'good' ? good : outcome === 'unsure' ? `Can't confirm how the update of ${name} ended.`
+    : back ? `The update of ${name} failed, and the version before it runs again.` : `The update of ${name} failed.`;
+  return { title, said: `What the manager said: ${text}` };
+}
+
+/** The one line of a work that ended well. The name of a backup's file says nothing that its row does not. */
+export const lineText = (text: string) => text.replace(/( is made): \S+/, '$1.');
+
+/** How the bot is now, as a sentence of its own. */
+export const nowText = (bot: Bot, now: number) => `Now: ${small(sentence(runsText(bot, now).text))}`;
+
+export const namesText = (names: string[]) => [names.slice(0, -1).join(', '), ...names.slice(-1)].filter(Boolean).join(' and ');
+
+/** The bots that lose the database with this one; empty for none. */
+export function usersText(bot: Bot, nameOf: (id: string) => string): string {
+  if (!bot.fleetDb) return '';
+  if (!bot.databaseUsers) return "Can't confirm whether other bots on this machine use this database too.";
+  const names = bot.databaseUsers.map(nameOf);
+  if (!names.length) return '';
+  return names.length === 1 ? `Another bot uses this database and loses it meanwhile: ${names[0]}.` : `${names.length} other bots use this database and lose it meanwhile: ${namesText(names)}.`;
+}
+
+/** What a stop or a restart of the bot loses; empty when it told of nothing that it could not save. */
+export function unsavedText(bot: Bot, does: string): string {
+  const { maintenance: order } = bot;
+  const held = order && order.state !== 'running' && bot.status === 'running' ? order.held : null;
+  if (held?.state === 'no') return `${botName(bot)} has changes it could not save yet (${plural(Number(held.guilds) || 0, 'server')}, ${plural(Number(held.files) || 0, 'file')}). ${does} it now loses them.`;
+  return held?.state === 'unknown' ? `Can't confirm that ${botName(bot)} saved every change it holds. ${does} it now loses what it has not saved.` : '';
+}
+
+/** What the database of this bot is called in a sentence about the bot. */
+export const itsDatabase = (bot: Bot) => (!bot.fleetDbReplica ? 'its database' : bot.fleetDb ? 'its databases' : 'its copy of the database');
+
+export function stopText(bot: Bot, withDatabase: boolean, nameOf: (id: string) => string): string {
+  const { fleetBackup: backups } = bot;
+  const family = backups?.main ?? backups?.copy;
+  const live = stopsLiveContainers(bot) ? 'It should be stopped, but a part of it still runs, and Stop takes that down too. ' : '';
+  const data = !bot.fleetDb && !bot.fleetDbReplica ? ''
+    : withDatabase ? ` ${[`${capital(itsDatabase(bot))} ${bot.fleetDb && bot.fleetDbReplica ? 'stop' : 'stops'} too, and nothing is backed up until then.`, usersText(bot, nameOf)].filter(Boolean).join(' ')}`
+      : family?.enabled && !family.skip && bot.databaseUp === true ? ' Its backups go on.' : '';
+  return [`${live}${botName(bot)} goes offline and stays off until you start it.${data}`, unsavedText(bot, 'Stopping')].filter(Boolean).join('\n\n');
+}
+
+export function stopDatabaseText(bot: Bot, nameOf: (id: string) => string): string {
+  const its = itsDatabase(bot);
+  const both = !!bot.fleetDb && !!bot.fleetDbReplica;
+  const state = both ? 'but a database of it does.' : bot.databaseUp === 'restarting' ? `and docker keeps restarting ${its}.` : bot.databaseUp === 'paused' ? `and ${its} is paused in docker.` : `but ${its} does.`;
+  return [`${botName(bot)} does not run, ${state}`, usersText(bot, nameOf), `Stop ${its} too? Nothing is backed up until the bot is started.`].filter(Boolean).join('\n\n');
+}
+
+export function updateQuestion(bot: Bot): string {
+  const name = botName(bot);
+  const what = bot.updateAvailable ? `${bot.behindBy ? `${plural(bot.behindBy, 'change')} ${bot.behindBy === 1 ? 'waits' : 'wait'}.` : 'An update waits.'}`
+    : `${bot.updateCantConfirm ? "Can't confirm whether an update waits." : 'No update is known.'} The manager gets the newest version and builds it.`;
+  const online = bot.report?.state === 'online';
+  const back = online ? ' If the new version does not come online, the manager puts the present one back.' : '';
+  const goes = bot.status !== 'running' ? `${name} is stopped and stays stopped. Its next start uses the new version.`
+    : bot.maintenance?.state === 'off' ? `The new version is built, and the next start of ${name} uses it.`
+      : `${name} ${online ? 'stays online' : 'goes on as it is'} while the new version is built and is offline while that one starts.${back}`;
+  return [`${what} ${goes} Its data and settings stay.`, bot.maintenance?.state === 'off' ? '' : unsavedText(bot, 'Updating')].filter(Boolean).join('\n\n');
 }
 
 const families = (bot: Bot) => [bot.fleetBackup?.main, bot.fleetBackup?.copy].filter((f): f is BackupFamilyStatus => !!f);
@@ -344,12 +472,19 @@ function siteMoves({ devSite: site, devSiteChoice }: Bot): string | null {
   return site.url === site.next ? null : site.next;
 }
 
-function failedWork(bot: Bot, now: number): string | null {
+/** Whether the last work is the one that a restart of the manager cut: its outcome tells of it then. */
+const cutIsTold = ({ cutOp, lastWork }: Bot) => !!cutOp && !cutOp.unknown && cutOp.startedAt !== undefined && cutOp.startedAt === lastWork?.startedAt;
+
+/** `hidden`: a person hid how the last work ended. */
+function failedWork(bot: Bot, now: number, hidden = false): string | null {
   const { lane, cutOp } = bot;
   if (bot.activeOp) return null;
   if (lane?.op === 'delete') return 'removing it did not finish, and nothing else can be done with it before that.';
+  const trouble = workTrouble(bot);
+  if (trouble) return hidden ? null : `${troubleText(trouble)}.`;
   if (lane && (lane.interrupted || (lane.ended && bot.status !== 'running'))) return `its last ${lane.op ?? 'work'} did not finish.`;
   if (cutOp?.unknown) return "the manager can't read what it did with it last, so it can't confirm how that ended.";
+  if (cutIsTold(bot)) return null;
   if (cutOp) return `the manager restarted during its last ${cutOp.op ?? 'work'}, so it can't confirm how that ended.`;
   if (bot.status !== 'error') return null;
   return unknown(bot, now) ? "its last start or work failed or was cut off, and the manager can't confirm whether it runs." : 'it is not running, and its last start or work failed.';
@@ -372,15 +507,16 @@ export interface Lacking {
 const others = (names: string[]) => (names.length > 1 ? `, and ${plural(names.length - 1, 'other setting')} too` : '');
 
 /** What a bot needs, the most urgent first. */
-export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, notes = [] }: Lacking = { missing: [], lost: [] }): Need[] {
+export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, notes = [] }: Lacking = { missing: [], lost: [] }, hidden = false): Need[] {
   const out: Need[] = [];
   const add = (rank: number, part: Need['part'], text: string, ...buttons: Action[]) => out.push({ rank, part, text, buttons });
   const A = ACTIONS;
   if (bot.migrate?.phase === 'waiting') add(1, 'more', `the move of its data waits for you${because(bot.migrate.text)}`);
   if (bot.status === 'running' && bot.report?.state === 'held') add(1, 'settings', `it gave up${because(bot.report.detail)} Put that right, then restart it.`, A.restart);
   for (const text of dataTroubles(bot, times)) add(2, 'backups', text);
-  const failed = failedWork(bot, now);
-  if (failed) add(3, 'activity', failed, A.again);
+  const failed = failedWork(bot, now, hidden);
+  const trouble = workTrouble(bot);
+  if (failed) add(3, 'activity', failed, ...(againKind(bot) ? [A.again] : []), ...(trouble ? [A.itsLog, A.conceal] : []));
   if (missing.length) add(4, 'settings', `its ${missing[0]} is missing${others(missing)}.`, A.fill);
   if (lost.length) add(4, 'settings', `its ${lost[0]} can't be read any more${others(lost)}. Enter it again.`, A.fill);
   for (const text of notes) add(4, 'settings', text);
@@ -392,9 +528,9 @@ export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, no
   for (const text of dataNotes(bot, times)) add(6, 'backups', text);
   if (paused(bot)) add(7, 'more', 'it is in maintenance.', A.start);
   if (bot.status === 'stopped' && !bot.activeOp && !unknown(bot, now)) {
-    out.push({ rank: 7, part: 'more', plain: true, ...(offersStop(bot) ? { text: 'It is stopped, but a part of it still runs.', buttons: [A.stop] } : { text: 'It is stopped.', buttons: [A.start] }) });
+    out.push({ rank: 7, part: 'more', plain: true, ...(offersStop(bot) ? { text: 'It is stopped, but a part of it still runs.', buttons: [A.stop] } : { text: 'It is stopped.', buttons: [A.start, ...(offersDatabaseStop(bot, false) ? [A.stop] : [])] }) });
   }
-  if (updateFailed(bot)) add(8, 'updates', `last update: ${sentence(lastUpdateText(bot) ?? NO_REASON)}`, A.update);
+  if (updateFailed(bot) && trouble?.kind !== 'update') add(8, 'updates', `last update: ${sentence(lastUpdateText(bot) ?? NO_REASON)}`, A.update);
   if (bot.updateAvailable) add(8, 'updates', `an update waits${bot.behindBy ? `: ${plural(bot.behindBy, 'change')}` : ''}.`, A.update);
   const repos = bot.firstRepos ?? [];
   if (repos.length) add(9, 'modules', `${repos.length === 1 ? 'one module collection' : `${repos.length} module collections`} of the first form ${repos.length === 1 ? 'is' : 'are'} not in the bot yet: ${waitingRepoText(repos[0])}`);
@@ -404,8 +540,10 @@ export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, no
   return out;
 }
 
-/** Which bot the program opens on: the one that needs something most, else the first. */
+/** Which bot the program opens on: one whose work failed and was not seen yet, else the one that needs something most, else the first. */
 export function neediest(bots: Bot[], now: number, times: Times): Bot | undefined {
+  const failed = bots.find((b) => (untold(b)?.outcome ?? 'good') !== 'good');
+  if (failed) return failed;
   const rank = (b: Bot) => needsOf(b, now, times).find((n) => !n.plain)?.rank ?? Infinity;
   const first = Math.min(...bots.map(rank));
   return bots.find((b) => rank(b) === first);
@@ -510,6 +648,8 @@ export interface Answers {
   /** When these two came; an answer that is as old as a status check may be says nothing about now. */
   envAt: number | null | undefined;
   configAt: number | null | undefined;
+  /** A person hid how the last work ended. */
+  hidden?: boolean;
 }
 
 interface Fact {
@@ -523,7 +663,7 @@ interface Fact {
 }
 
 /** What the list sends for every bot, null or false when there is nothing. */
-const SENT = ['activeOp', 'statusCheckedAt', 'updateAvailable', 'pendingApply', 'lane', 'cutOp', 'keptOp', 'migrate', 'maintenance', 'maintenanceDrift', 'fenceStuck', 'fleetBackup'] as const satisfies ReadonlyArray<keyof Bot>;
+const SENT = ['activeOp', 'statusCheckedAt', 'updateAvailable', 'pendingApply', 'lane', 'cutOp', 'keptOp', 'migrate', 'maintenance', 'maintenanceDrift', 'fenceStuck', 'fleetBackup', 'lastWork', 'failedWork', 'backupRunning', 'chain'] as const satisfies ReadonlyArray<keyof Bot>;
 const STATES = ['running', 'stopped', 'error'];
 const PASSING = ['starting', 'stopping', 'building'];
 const REPORTS: Record<string, string | undefined> = { held: '', starting: 'it is not online yet', waiting: 'it waits and is not online yet' };
@@ -534,7 +674,7 @@ const STRANGE = 'the manager gave an answer about it that this program does not 
 const settledRun = (order: Bot['maintenance']) => !!order?.settled && order.state === 'running';
 
 /** All that has to be known before a bot is said to need nothing. */
-function factsOf({ bot, now, listRead, needs, env, config, envAt, configAt }: Answers): Fact[] {
+function factsOf({ bot, now, listRead, needs, env, config, envAt, configAt, hidden }: Answers): Fact[] {
   const { status, report, lane, maintenance: order, fleetDbReplicaSeed: seed, devSite: site } = bot;
   const busy = !!bot.activeOp;
   const old = unknown(bot, now);
@@ -557,6 +697,9 @@ function factsOf({ bot, now, listRead, needs, env, config, envAt, configAt }: An
   const testing = dumps.find((f) => f.test?.result === 'running' || f.test?.result === 'interrupted')?.test;
   const unknownKept = (bot.fleetDbReplicaKept ?? []).filter((k) => k.held === 'unknown').map((k) => k.volume);
   const [unused] = unusedLost(config);
+  const trouble = workTrouble(bot);
+  const hasDatabase = !!(bot.fleetDb || bot.fleetDbReplica);
+  const databaseIs = bot.databaseUp === false ? 'its database does not run' : bot.databaseUp === 'restarting' ? 'docker keeps restarting its database' : bot.databaseUp === 'paused' && 'its database is paused in docker';
   const hasPage = !!(bot.publicUrl || bot.webOpenUrl || bot.hostPort);
   return [
     { known: listRead, why: 'the list of your bots could not be read' },
@@ -572,7 +715,13 @@ function factsOf({ bot, now, listRead, needs, env, config, envAt, configAt }: An
     { known: !unused, why: `${unused}, a settings file that is not in use, can't be read any more` },
     { known: work === null, why: `the work on it has not ended (${work})`, work: busy || moves },
     { known: !lane, why: !busy && !goesOn && !failedWork(bot, now) && `the manager still keeps a record of its last ${lane?.op ?? 'work'}` },
-    { known: !bot.cutOp && !bot.keptOp },
+    { known: (!bot.cutOp || cutIsTold(bot)) && !bot.keptOp },
+    { known: !waitsForOnline(bot), why: 'it has not said since its last work that it is online', work: true },
+    { known: !bot.backupRunning, why: 'a backup of it is being made', work: true },
+    { known: !bot.chain, why: !busy && 'a work of several steps on it has not ended', work: true },
+    { known: !trouble, why: trouble && hidden && troubleText(trouble) },
+    { known: !bot.lastUpdate?.unsure || (runs && report?.state === 'online'), why: "the manager can't confirm that the version of its last update stays up" },
+    { known: !runs || !hasDatabase || bot.databaseUp === true, why: databaseIs, ask: !databaseIs && 'its database runs' },
     { known: SENT.every((field) => bot[field] !== undefined), why: STRANGE },
     { known: runs, ask: !busy && old && 'it runs', why: fresh && !passes && !STATES.includes(status!) && `its state is "${status}", which this program does not know` },
     { known: runs && report?.state === 'online', ask: !busy && runs && !report?.state && 'it is online', why: !busy && runs && !!report?.state && (REPORTS[report.state] ?? STRANGE) },

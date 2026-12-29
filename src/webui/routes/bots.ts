@@ -235,6 +235,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
       // Join source info + compute commits-behind for bots that are behind
       const heads = new Map<string, Promise<string | null>>();
+      const databaseUsers = fleetBackup.databaseUserReader();
       const botsWithSource = await Promise.all(bots.map(async bot => {
         let source = null;
         let updateAvailable = false;
@@ -284,6 +285,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           // Sidecar backup status (null without a managed fleet DB) and the
           // sampler's cached verdict; changes reach open tabs as bot:health.
           ...botHealth(bot),
+          databaseUsers: databaseUsers(bot),
           ...reportField(bot.id),
           // Drives the Database button's replica surface: a node whose app
           // declares a companion database, set to that database's backend,

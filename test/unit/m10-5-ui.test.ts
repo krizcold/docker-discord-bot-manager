@@ -429,6 +429,31 @@ describe.each([[120, 50], [80, 24]])('m10-5 ui at %i by %i', (columns, rows) => 
       expect(h.click(0, 0).has('Music Bot: finished.')).toBe(false);
     });
 
+    it('stands from when the window shows its frame, and says whether that held its whole text', () => {
+      const st = { room: 0 };
+      const told: boolean[] = [];
+      const h = open((ui) => { ui.takeNotice(st.room); });
+      const show = (at: number) => { h.wait(0); h.ui.shown(h.ui.held, at); };
+      const notice = (text: string) => h.ui.notice(text, 'good', 3000, (whole) => told.push(whole));
+      notice('Music Bot: finished.');
+      for (const room of [0, 19]) {
+        st.room = room;
+        show(5000);
+        expect(h.ui.noticeLeft(9000)).toBe(3000);
+      }
+      expect(told).toEqual([]);
+      st.room = 20;
+      show(9000);
+      show(9500);
+      expect(h.ui.noticeLeft(10_000)).toBe(2000);
+      expect(told).toEqual([true]);
+      notice('x'.repeat(columns + 1));
+      st.room = columns;
+      show(20_000);
+      expect(told).toEqual([true, false]);
+      expect(h.ui.noticeLeft(23_000)).toBe(0);
+    });
+
     it('shows it once: on the top layer, and above the last row when no line was drawn there', () => {
       const st = { over: false, line: true };
       const h = open((ui) => {

@@ -1,14 +1,15 @@
-import { offersStop } from '../app';
+import { offersDatabaseStop, offersStop } from '../app';
 import { Bot, botName } from '../api';
 import { page } from '../boxes';
-import { Style, textCells } from '../canvas';
+import { textCells } from '../canvas';
 import { bottomRow, button, ButtonItem, buttonRows, buttons, buttonWidth, list, noticeLine, scrollText, wrapText } from '../controls';
 import type { Session } from '../session';
 import { Ui, WheelDir } from '../ui';
 import { Place, PLACES, PresentScreen } from './places';
-import { BotView, Part, Views } from './view';
+import { BotView, OtherLog, Part, Views } from './view';
+import { para, Works } from './work';
 import {
-  Action, ACTIONS, capital, countsText, dataRows, dumpRows, lackingOf, laterText, leftWord, Need, needsOf, needText, NO_BOT, noBackupsText, NOT_READ, nothingNeedsDoing, ownBackupRows, Row, Said, sentence, settingRows, stateLine, workWord,
+  Action, ACTIONS, capital, countsText, dataRows, dumpRows, lackingOf, laterText, leftWord, Need, needsOf, needText, NO_BOT, noBackupsText, NOT_READ, nothingNeedsDoing, otherLogText, ownBackupRows, Row, Said, sentence, settingRows, stateLine, workTrouble, workWord,
 } from './words';
 
 export interface HomeHooks {
@@ -40,22 +41,16 @@ const ROOMY_ROWS = 30;
 const WIDE_NAMES = 82;
 const MANAGER_ROWS = 3;
 const GUIDE = 'Click a bot to see it on the right. The key of a button stands in its brackets.';
-const FREE_KEYS =['g', 'i', 'j', 'o', 'p', 'w', 'y', 'n'];
+/** The actions that this version does itself, by their keys; the others come later. */
+const DONE_HERE = ['b', 'e', 's', 'x', 'u', 't'];
+const FREE_KEYS = ['g', 'i', 'j', 'o', 'p', 'w', 'y', 'n'];
 
 const clamp = (n: number, low: number, high: number) => Math.max(low, Math.min(high, n));
 const later = (action: Action, more: Partial<ButtonItem> = {}): ButtonItem => ({ id: `do ${action.key}`, label: action.label, key: action.key, disabled: laterText(action), onPress: () => {}, ...more });
 const widthOf = (items: ButtonItem[]) => items.reduce((n, b) => n + buttonWidth(b.label, b) + 1, -1);
 const isPress = (key: string) => key === 'enter' || key === ' ';
 
-/** Draws a text in at most `most` rows, the last one cut with its mark, and returns the rows. */
-function para(ui: Ui, x: number, y: number, w: number, text: string, style: Style = 'text', most = 3): number {
-  const rows = wrapText(text, w);
-  if (rows.length > most) rows.splice(most - 1, rows.length, rows.slice(most - 1).join(' '));
-  rows.forEach((row, i) => ui.canvas.text(x, y + i, row, style, w));
-  return rows.length;
-}
-
-/** The home: the bots on the left, the chosen one on the right, and what can be done with it at the bottom. It changes nothing. */
+/** The home: the bots on the left, the chosen one on the right, and what can be done with it at the bottom. */
 export class Home {
   /** The part in use has the whole window. */
   private large = false;
@@ -66,10 +61,12 @@ export class Home {
   /** The columns of the left side in the last draw. */
   left = 0;
 
-  constructor(private readonly session: Session, private readonly views: Views, private readonly hooks: HomeHooks) {}
+  constructor(private readonly session: Session, private readonly views: Views, private readonly works: Works, private readonly hooks: HomeHooks) {}
 
   /** What the screen shows, for the help about it. */
-  get showing(): 'home' | 'part' | 'needs' {
+  get showing(): 'home' | 'part' | 'needs' | 'work' {
+    const bot = this.views.bot();
+    if (bot && this.works.takes(bot)) return 'work';
     return this.listing ? 'needs' : this.large ? 'part' : 'home';
   }
 
@@ -77,6 +74,7 @@ export class Home {
     const { list: { bots, readAt, error } } = this.session;
     const bot = this.views.bot();
     if (!bot) this.large = this.listing = false;
+    if (bot && this.works.takes(bot)) return this.drawWork(ui, bot, bar);
     const needs = bot ? this.needs(bot) : [];
     if (bot && this.listing) return this.drawNeeds(ui, bot, needs, bar);
     const none = readAt !== null && !error && !bots.length;
@@ -87,7 +85,7 @@ export class Home {
       if (part) this.views.view(bot.id).part = part;
     }
     this.titleRow(ui);
-    const top = bot && !this.large ? this.topButtons(needs, ui) : [];
+    const top = bot && !this.large ? this.topButtons(bot, needs, ui) : [];
     const taken = new Set(top.map((b) => b.key));
     const bottom = bot ? this.bottomLines(ui, bot, taken) : [];
     const items = this.large ? [{ label: 'Smaller', key: 'esc', onPress: () => this.enlarge(ui, false) }, ...bar.filter((b) => b.key !== 'q')] : bar;
@@ -112,6 +110,22 @@ export class Home {
       y += line.rows;
     }
     bottomRow(ui, items);
+    ui.answer((key) => this.answer(ui, key));
+  }
+
+  /** The home with a work of the chosen bot, or how it ended, in the bot's place. */
+  private drawWork(ui: Ui, bot: Bot, bar: ButtonItem[]): void {
+    ui.screen(this.works.screenOf(bot));
+    this.titleRow(ui);
+    const line = this.works.free(bot) ? this.buttonLine(ui, 'Bot:', botName(bot), this.runButtons(ui, bot)) : { rows: 0, draw: () => {} };
+    const h = ui.rows - 2 - line.rows - buttonRows(bar, ui.columns);
+    const left = this.left = ui.columns >= WIDE_COLUMNS ? 32 : 28;
+    this.leftSide(ui, 1, left, h, false);
+    ui.canvas.box(left, 1, ui.columns - left, h, { title: botName(bot), style: 'muted' });
+    this.works.draw(ui, bot, left + 2, 2, ui.columns - left - 4, h - 2);
+    noticeLine(ui, 0, 1 + h);
+    line.draw(2 + h);
+    bottomRow(ui, bar);
     ui.answer((key) => this.answer(ui, key));
   }
 
@@ -147,8 +161,14 @@ export class Home {
   /** A key whose button is not on the screen goes to its part or is answered in words. */
   private answer(ui: Ui, given: string): boolean {
     const key = given.toLowerCase();
+    const shown = this.views.bot();
+    const taken = shown && this.works.takes(shown) ? shown : null;
+    if (taken && (key === 'esc' || /^[2-9a-pr-z]$/.test(key)) && !FREE_KEYS.includes(key) && key !== 'a') {
+      ui.notice(this.works.ends(taken) ? 'Close this first (Esc).' : this.works.busyText(taken), 'warn');
+      return true;
+    }
     if (key === 'esc' || key === 'q') {
-      if (this.large) this.enlarge(ui, false);
+      if (this.large && !taken) this.enlarge(ui, false);
       else this.hooks.back();
       return true;
     }
@@ -175,8 +195,52 @@ export class Home {
     else if (place) this.open(ui, place, bot);
     else if (key === 'v') this.listing = true;
     else if (key === 'z') this.enlarge(ui, !this.large);
+    else if (DONE_HERE.includes(key)) this.works.press(ui, key, bot);
+    else if (key === 'l') this.nextLog(ui, bot);
+    else if (key === 'h' && this.hide(ui, bot)) return true;
     else if (action) ui.notice(laterText(action), 'warn');
     return true;
+  }
+
+  /** The button of an action: it does it, says why it can't now, or that a later version does it. */
+  private button(ui: Ui, bot: Bot, action: Action): ButtonItem {
+    const { label, key } = action;
+    const id = `do ${key}`;
+    if (DONE_HERE.includes(key)) return { id, label, key, disabled: this.works.why(key, bot) ?? undefined, onPress: () => this.works.press(ui, key, bot) };
+    if (action === ACTIONS.log) return { id, label, key, onPress: () => this.nextLog(ui, bot) };
+    if (action === ACTIONS.itsLog) {
+      const { part, otherLog } = this.views.view(bot.id);
+      // From the log of the work this button has to lead on, since it takes the key of Another log.
+      if (part === 'activity' && otherLog && this.logsOf(bot).includes(otherLog)) return this.button(ui, bot, ACTIONS.log);
+      return { id, label, key, onPress: () => this.showLog(ui, bot, 'last') };
+    }
+    if (action === ACTIONS.conceal) return { id, label, key, onPress: () => { this.hide(ui, bot); } };
+    return later(action);
+  }
+
+  /** Takes how the last work ended out of the needs; false when nothing of it stands there. */
+  private hide(ui: Ui, bot: Bot): boolean {
+    if (!workTrouble(bot) || this.works.hidden(bot)) return false;
+    this.works.hide(bot);
+    ui.notice('Hidden until this program ends. Another log (L) in Activity still has it.');
+    return true;
+  }
+
+  private showLog(ui: Ui, bot: Bot, which: OtherLog | null): void {
+    this.views.view(bot.id).otherLog = which;
+    this.goTo(ui, bot, 'activity');
+  }
+
+  /** The bot's own log, that of its last work, and that of the last one that failed, when it is another. */
+  private nextLog(ui: Ui, bot: Bot): void {
+    const logs = this.logsOf(bot);
+    if (logs.length === 1) return ui.notice(`The manager has no log of an earlier work on ${botName(bot)}.`, 'warn');
+    this.showLog(ui, bot, logs[(logs.indexOf(this.views.view(bot.id).otherLog) + 1) % logs.length]);
+  }
+
+  private logsOf(bot: Bot): Array<OtherLog | null> {
+    const { lastWork: last, failedWork: failed } = bot;
+    return [null, ...(last && !last.waits ? ['last' as const] : []), ...(failed && failed.id !== last?.id ? ['failed' as const] : [])];
   }
 
   /** Right goes from the bots to the chosen one, and Left goes back. */
@@ -214,7 +278,12 @@ export class Home {
     m.shown = `${chosen} ${shown}`;
     m.top = clamp(m.top, 0, last);
     const rows = over ? h : Math.max(1, bots.length * per - (per - 2));
-    const pick = (index: number) => { if (bots.length) this.views.choose(bots[clamp(index, 0, bots.length - 1)].id); };
+    const pick = (index: number) => {
+      if (!bots.length) return;
+      this.views.choose(bots[clamp(index, 0, bots.length - 1)].id);
+      // A bot whose work has ended has a screen of its own, which would take the focus.
+      ui.focus('bots');
+    };
     const wheel = (dir: WheelDir) => { m.top = clamp(m.top + (dir === 'up' ? -1 : 1), 0, last); };
     const steps: Record<string, number | undefined> = { up: -1, down: 1, pageup: -shown, pagedown: shown, home: -bots.length, end: bots.length };
     const on = ui.control('bots', {
@@ -251,6 +320,8 @@ export class Home {
 
   /** While the list cannot be read, what it last said stands as what was. */
   private stateOf(bot: Bot): Said {
+    const work = this.session.list.error ? null : this.works.word(bot, bot.id === this.views.chosen);
+    if (work) return work;
     const said = leftWord(bot, this.session.list.error ? this.session.list.readAt! : Date.now());
     return this.session.list.error ? { text: said.text.startsWith("can't") ? said.text : `was ${said.text.replace(/ now$/, '')}`, style: 'muted' } : said;
   }
@@ -293,7 +364,7 @@ export class Home {
   private needs(bot: Bot): Need[] {
     const { env, config } = this.views.view(bot.id);
     // A list that is not of now says nothing about what has to be done now.
-    return this.session.list.error ? [] : needsOf(bot, Date.now(), this.views.times, env?.value && lackingOf(env.value, config?.value));
+    return this.session.list.error ? [] : needsOf(bot, Date.now(), this.views.times, env?.value && lackingOf(env.value, config?.value), this.works.hidden(bot));
   }
 
   /** What stands in place of the needs, or after them, with `most` reasons; null when the needs are all there is to say. */
@@ -301,13 +372,13 @@ export class Home {
     const { env, config, envAt, configAt } = this.views.view(bot.id);
     if (!env || !config) return { text: needs.length ? 'Its settings are still being read.' : 'Reading what it needs.', style: 'muted' };
     const { readAt, error } = this.session.list;
-    return nothingNeedsDoing({ bot, now: Date.now(), listRead: readAt !== null && !error, needs, env: env.value, config: config.value, envAt, configAt }, most);
+    return nothingNeedsDoing({ bot, now: Date.now(), listRead: readAt !== null && !error, needs, env: env.value, config: config.value, envAt, configAt, hidden: this.works.hidden(bot) }, most);
   }
 
-  private topButtons(needs: Need[], ui: Ui): ButtonItem[] {
+  private topButtons(bot: Bot, needs: Need[], ui: Ui): ButtonItem[] {
     if (!needs.length) return [];
     const more = needs.length > 1 ? [{ id: 'all needs', label: `And ${needs.length - 1} more`, key: 'v', onPress: () => { this.listing = true; ui.focus('Close'); } }] : [];
-    return [...needs[0].buttons.map((a) => later(a)), ...more];
+    return [...needs[0].buttons.map((a) => this.button(ui, bot, a)), ...more];
   }
 
   /** The line with what the bot needs, and the one with how it is; returns the rows. */
@@ -458,10 +529,15 @@ export class Home {
     return { id, info: 'the newest first', fold, rows: [...rows, ...dataRows(bot)] };
   }
 
-  private activity(bot: Bot, { work, log, logError, logRead }: BotView): PartView {
+  private activity(bot: Bot, { work, log, logError, logRead, otherLog }: BotView): PartView {
     if (work) {
+      const steps = work.steps.map((s) => `${s.label}: ${s.state}`);
       const info = `what the manager does with it now: ${workWord(work.op)}`;
-      return { id: 'activity', info, fold: work.steps.find((s) => s.endsWith(': working')) ?? info, lines: [...work.lines, ...(work.steps.length ? ['', ...work.steps] : [])] };
+      return { id: 'activity', info, fold: steps.find((s) => s.endsWith(': working')) ?? info, lines: [...work.lines, ...(steps.length ? ['', ...steps] : [])] };
+    }
+    if (otherLog && this.logsOf(bot).includes(otherLog)) {
+      const info = otherLogText(bot, otherLog, this.views.times);
+      return { id: 'activity', info, fold: info, lines: this.views.workLines(bot, otherLog) };
     }
     const info = logError !== null ? `can't be read now: ${logError}` : bot.status === 'running' ? 'what the bot is doing, the newest at the end' : 'what the bot wrote last';
     const none = logError !== null ? "Can't read its log." : logRead ? 'It has written nothing that is kept.' : 'Reading its log.';
@@ -482,31 +558,38 @@ export class Home {
     return [{ id: 'do c', label: open ? 'Close it' : 'Open it', key: 'c', onPress: () => { if (!view.opened.delete(row.key)) view.opened.add(row.key); } }];
   }
 
-  private bottomLines(ui: Ui, bot: Bot, taken: Set<string | undefined>): Array<{ rows: number; draw: (y: number) => void }> {
-    const line = (label: string, text: string, all: ButtonItem[]) => {
-      const items = all.filter((b) => !taken.has(b.key));
-      const full = label.length + textCells(text) + 4;
-      const width = widthOf(items);
-      const at = (ui.columns >= WIDE_COLUMNS ? [32, full] : [full, Math.min(full, label.length + 14)]).find((c) => c + width <= ui.columns - 1);
-      if (at === undefined) return { rows: buttonRows(items, ui.columns - 2), draw: (y: number) => { buttons(ui, 1, y, ui.columns - 2, items); } };
-      return {
-        rows: 1,
-        draw: (y: number) => {
-          ui.canvas.text(1, y, label, 'title');
-          ui.canvas.text(label.length + 2, y, text, 'text', at - label.length - 3);
-          buttons(ui, at, y, ui.columns - at, items);
-        },
-      };
+  /** A row of the bottom: what it is about, and the buttons for it. */
+  private buttonLine(ui: Ui, label: string, text: string, items: ButtonItem[]): { rows: number; draw: (y: number) => void } {
+    const full = label.length + textCells(text) + 4;
+    const width = widthOf(items);
+    const at = (ui.columns >= WIDE_COLUMNS ? [32, full] : [full, Math.min(full, label.length + 14)]).find((c) => c + width <= ui.columns - 1);
+    if (at === undefined) return { rows: buttonRows(items, ui.columns - 2), draw: (y: number) => { buttons(ui, 1, y, ui.columns - 2, items); } };
+    return {
+      rows: 1,
+      draw: (y: number) => {
+        ui.canvas.text(1, y, label, 'title');
+        ui.canvas.text(label.length + 2, y, text, 'text', at - label.length - 3);
+        buttons(ui, at, y, ui.columns - at, items);
+      },
     };
+  }
+
+  private runButtons(ui: Ui, bot: Bot): ButtonItem[] {
+    const { restart, stop, start } = ACTIONS;
+    const run = offersStop(bot) ? [stop] : [start, ...(offersDatabaseStop(bot, false) ? [stop] : [])];
+    return [...(bot.status === 'running' ? [restart] : []), ...run].map((a) => this.button(ui, bot, a));
+  }
+
+  private bottomLines(ui: Ui, bot: Bot, taken: Set<string | undefined>): Array<{ rows: number; draw: (y: number) => void }> {
+    const line = (label: string, text: string, all: ButtonItem[]) => this.buttonLine(ui, label, text, all.filter((b) => !taken.has(b.key)));
     const view = this.views.view(bot.id);
     const { id, rows } = this.partOf(ui, bot, view, view.part);
     const row = rows && this.chosenRow(view, id, rows);
     const larger = { label: 'Fill the window', key: 'z', onPress: () => this.enlarge(ui, true) };
-    const ofLine = row ? line(LINES[id], row.name.trim().replace(/^[+-] /, ''), this.rowButtons(ui, view, row)) : line(LINES[id], 'the wheel scrolls it', [later(ACTIONS.log), ...(this.large ? [] : [larger])]);
+    const ofLine = row ? line(LINES[id], row.name.trim().replace(/^[+-] /, ''), this.rowButtons(ui, view, row)) : line(LINES[id], 'the wheel scrolls it', [this.button(ui, bot, ACTIONS.log), ...(this.large ? [] : [larger])]);
     if (this.large) return [ofLine];
     // A bot that keeps its data in files makes its own backups, and nothing can ask it for one.
-    const own = [...(bot.fleetBackup ? [ACTIONS.backup] : []), ...(bot.status === 'running' ? [ACTIONS.restart] : []), offersStop(bot) ? ACTIONS.stop : ACTIONS.start];
-    return [line('Bot:', botName(bot), own.map((a) => later(a))), ofLine];
+    return [line('Bot:', botName(bot), [...(bot.fleetBackup ? [this.button(ui, bot, ACTIONS.backup)] : []), ...this.runButtons(ui, bot)]), ofLine];
   }
 
   // Everything that needs doing

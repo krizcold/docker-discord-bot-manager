@@ -47,6 +47,7 @@ export class FrameWriter extends EventEmitter {
   private ended = false;
   private writtenAt = -Infinity;
   private cancel: (() => void) | undefined;
+  private told: (() => void) | undefined;
 
   constructor(private readonly target: TerminalOutput, private readonly clock: WriterClock = systemClock) {
     super();
@@ -87,6 +88,7 @@ export class FrameWriter extends EventEmitter {
     if (this.ended) return true;
     if (CODES_ONLY.test(text)) return this.target.write(text);
     this.frame = text.split('\n');
+    this.told = undefined;
     this.plan();
     return true;
   }
@@ -103,6 +105,12 @@ export class FrameWriter extends EventEmitter {
     if (!this.cancel) return;
     this.cancel();
     this.draw();
+  }
+
+  /** Calls `run` once the terminal has the frame that was given last, and never when another frame takes its place before. */
+  whenShown(run: () => void): void {
+    if (this.cancel || this.held || this.away || this.ended) this.told = run;
+    else run();
   }
 
   /** true stops the drawing, so that a person can select text; false draws what changed meanwhile. */
@@ -159,9 +167,13 @@ export class FrameWriter extends EventEmitter {
     }
     this.shown = next;
     this.anew = false;
-    if (!out) return;
-    this.writtenAt = this.clock.now();
-    this.target.write(HIDE_CURSOR + WRAP_OFF + out + PLAIN + WRAP_ON + HOME);
-    this.emit('drawn');
+    const { told } = this;
+    this.told = undefined;
+    if (out) {
+      this.writtenAt = this.clock.now();
+      this.target.write(HIDE_CURSOR + WRAP_OFF + out + PLAIN + WRAP_ON + HOME);
+      this.emit('drawn');
+    }
+    told?.();
   };
 }

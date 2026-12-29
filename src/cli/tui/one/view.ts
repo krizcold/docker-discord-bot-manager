@@ -1,12 +1,14 @@
 import {
   applyLine, BackupEntry, Bot, BotBackups, BotConfig, BotEnv, botName, buildFrameLine, buildLogPath, containerLogPath, Frame, readBotBackups, readBotConfig, readBotEnv, readContainers, readFleetBackups, readVault,
-  StreamLines,
+  readWorkLog, StreamLines, WorkLog,
 } from '../api';
+import type { Step, StepState } from '../boxes';
 import type { Style } from '../canvas';
 import { layoutOf } from '../dbtext';
 import { STATUS_CHECK_STALE_MS } from '../format';
 import type { Session } from '../session';
-import { neediest, NO_REASON, noBackupsText, sentence, Times, timesIn } from './words';
+import type { WorkStep } from '../../../types';
+import { neediest, NO_REASON, noBackupsText, Times, timesIn } from './words';
 
 export type Part = 'settings' | 'backups' | 'activity';
 
@@ -62,8 +64,13 @@ export class Log {
 export interface Work {
   op: string;
   lines: string[];
-  steps: string[];
+  steps: Step[];
 }
+
+export const stepsOf = (steps: WorkStep[]): Step[] => steps.map(({ label, state }) => ({ label, state: state.replace('-', ' ') as StepState }));
+
+/** Another log than the bot's own: that of its last work, or of the last one that failed. */
+export type OtherLog = 'last' | 'failed';
 
 /** What is kept of one bot while the program runs: what was read, the part in use, the chosen rows and its log. */
 export class BotView {
@@ -86,6 +93,10 @@ export class BotView {
   /** Why the log of the bot cannot be read now. */
   logError: string | null = null;
   work: Work | null = null;
+  /** The log that Activity shows in place of the bot's own. */
+  otherLog: OtherLog | null = null;
+  /** The lines of these works, each read once for a work and a visit. */
+  readonly workLogs: Partial<Record<OtherLog, { of: string; read: Reading<WorkLog> }>> = {};
   /** The operation that runs and has no log of its own. */
   silentOp: string | null = null;
   readFor = '';
@@ -118,10 +129,9 @@ export class Views {
   private live: Live | null = null;
   private timer: NodeJS.Timeout | undefined;
   private look: NodeJS.Timeout | undefined;
-  /** The operations whose end was told. */
-  private readonly told = new Set<string>();
 
-  constructor(private readonly session: Session, private readonly changed: () => void, private readonly say: (text: string, style: Style) => void) {}
+  /** `settledOn` is called when the person has stayed on a bot that they chose. */
+  constructor(private readonly session: Session, private readonly changed: () => void, private readonly say: (text: string, style: Style) => void, private readonly settledOn: () => void) {}
 
   get times(): Times {
     return timesIn(this.session.managerTimeZone);
@@ -129,6 +139,33 @@ export class Views {
 
   bot(): Bot | undefined {
     return this.session.bot(this.chosen ?? undefined);
+  }
+
+  /** Whether the person stays on the chosen bot, and does not only pass it. */
+  get settled(): boolean {
+    return !this.timer;
+  }
+
+  /** The lines of the bot's last work or last failed one, or a sentence on why there are none. */
+  workLines(bot: Bot, which: OtherLog): string[] {
+    const { workLogs } = this.view(bot.id);
+    const work = which === 'last' ? bot.lastWork : bot.failedWork;
+    const of = `${this.visit} ${work?.id} ${work?.endedAt}`;
+    let kept = workLogs[which];
+    if (kept?.of !== of) {
+      const entry: { of: string; read: Reading<WorkLog> } = kept = workLogs[which] = { of, read: null };
+      void readWorkLog(this.session.client, bot.id, which, READ_MS).then((r) => {
+        // The lines of a newer work are not the ones that are shown; the next list names it.
+        if (r.ok === true && r.value.work?.id !== work?.id) return;
+        entry.read = settled(r);
+        this.changed();
+      });
+    }
+    const { read } = kept;
+    if (!read) return ['Reading its log.'];
+    if (read.error !== undefined) return [`Can't read its log: ${read.error}`];
+    if (!read.value.lines) return [read.value.why || NO_REASON];
+    return read.value.lines.map((l) => `${this.times.clock(l.timestamp)}  ${l.message.replace(CODES, '').trimEnd()}`);
   }
 
   view(botId: string): BotView {
@@ -167,6 +204,8 @@ export class Views {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.follow();
+      this.settledOn();
+      this.changed();
     }, SETTLE_MS);
     this.timer.unref?.();
   }
@@ -295,19 +334,17 @@ export class Views {
     let runs = false;
     const keys = new Map<string, number>();
     this.open(live, buildLogPath(bot), (frame: Frame) => {
-      const d = (frame.data ?? {}) as { type?: string; opId?: string; steps?: Array<{ label: string; state: string }> };
+      const d = (frame.data ?? {}) as { type?: string; steps?: WorkStep[] };
       if (d.type === 'status') {
         runs = true;
         view.work = work;
       }
-      if (d.type === 'steps') work.steps = (d.steps ?? []).map((s) => `${s.label}: ${s.state.replace('-', ' ')}`);
+      if (d.type === 'steps') work.steps = stepsOf(d.steps ?? []);
       const { line, key, end } = buildFrameLine(frame);
       applyLine({ lines: work.lines, end: null }, keys, { line: line?.replace(CODES, ''), key });
       if (!end) return {};
-      if (runs && d.opId && !this.told.has(d.opId)) {
-        this.told.add(d.opId);
-        this.say(`${botName(bot)}: ${sentence(end.text)}`, end.ok ? 'good' : 'bad');
-      }
+      // The list has the outcome.
+      if (runs) this.session.reread();
       return { end: { ok: true, text: '' } };
     }, () => {
       if (runs) return;

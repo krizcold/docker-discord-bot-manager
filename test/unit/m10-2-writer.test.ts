@@ -393,6 +393,44 @@ describe('m10-10a the size and the waiting frame', () => {
     expect(sizes).toEqual([[40, 8], [30, 6]]);
   });
 
+  it('says once that the terminal has a frame, and never of one that was held, replaced or not written', () => {
+    const { clock, writer, show } = setup();
+    const told: string[] = [];
+    const give = (name: string) => {
+      writer.write(name);
+      writer.whenShown(() => told.push(name));
+    };
+    show('one');
+    writer.whenShown(() => told.push('one'));
+    expect(told).toEqual(['one']);
+    give('two');
+    expect(told).toEqual(['one']);
+    clock.pass(FRAME_MS);
+    clock.pass(FRAME_MS);
+    expect(told).toEqual(['one', 'two']);
+    give('replaced');
+    writer.write('another screen');
+    clock.pass(FRAME_MS);
+    writer.setHold(true);
+    give('three');
+    clock.pass(FRAME_MS);
+    writer.flush();
+    expect(told).toEqual(['one', 'two']);
+    writer.setHold(false);
+    clock.pass(FRAME_MS);
+    expect(told).toEqual(['one', 'two', 'three']);
+    give('three');
+    clock.pass(FRAME_MS);
+    expect(told).toEqual(['one', 'two', 'three', 'three']);
+    writer.setAway(true);
+    give('away');
+    clock.pass(FRAME_MS);
+    writer.end();
+    writer.setAway(false);
+    clock.pass(FRAME_MS);
+    expect(told).toHaveLength(4);
+  });
+
   it('writes a waiting frame at once when it is asked to, and says when a frame was written', () => {
     const { terminal, writer, show, expectPicture } = setup();
     let drawn = 0;

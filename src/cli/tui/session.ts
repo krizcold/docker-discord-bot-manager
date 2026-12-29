@@ -15,6 +15,7 @@ import type { SourcesScreen, SourceUpdatesScreen } from './sources';
 import type { StateScreen } from './statescreen';
 import type { VaultScreen } from './vaultscreen';
 import type { WebAuthScreen } from './webauth';
+import type { GoneWork } from '../../types';
 import {
   ActionKind, actionName, ActionResult, applyFrameLine, Bot, botName, buildFrameLine, buildLogPath, endResult, followStream, lifecycleAction, Outcome, PortBind, readBotList, readOrphanBackups, readReplica,
   StopKind, StreamLines, stopBot, VERSION_READ_MS,
@@ -56,6 +57,8 @@ export interface ActionRun {
 /** What outlives one Ink instance: the bot list, its timer and the actions in flight (a hand-off remounts the frame). */
 export class Session {
   list: ListState = { bots: [], readAt: null, error: null };
+  /** How the works ended whose bot was removed meanwhile, from the newest list read; the manager drops one once it is marked seen. */
+  goneWork: GoneWork[] = [];
   runs = new Map<string, ActionRun>();
   /** The newest deployment mode a list read carried; kept when a later read has none. */
   deploymentMode: string | null = null;
@@ -96,7 +99,7 @@ export class Session {
   webAuthBusy = new Map<string, string>();
   /** Counts list reads that answered, so a read that started before an outcome is not taken as the one after it. */
   listSeq = 0;
-  /** The file write running per bot (the Files screen's guard), so a reopened screen sends nothing until it answers. */
+  /** A Files screen that is opened again must send nothing while the write of the one before it runs. */
   filesBusy = new Map<string, FilesBusy>();
   /** The dump folders of removed bots, read after each successful list read. */
   orphans: OrphanRead | null = null;
@@ -219,8 +222,9 @@ export class Session {
     this.reading = true;
     const seq = ++this.listStarts;
     try {
-      const { bots, deploymentMode, portBind, timeZone } = await readBotList(this.client);
+      const { bots, goneWork, deploymentMode, portBind, timeZone } = await readBotList(this.client);
       this.list = { bots, readAt: this.now(), error: null };
+      this.goneWork = goneWork;
       this.held.state?.listRead();
       if (deploymentMode) this.deploymentMode = deploymentMode;
       if (timeZone) this.managerTimeZone = timeZone;
@@ -251,10 +255,14 @@ export class Session {
     this.reread();
   }
 
-  /** A list read that starts after now; one already running is followed by another. */
-  reread(): void {
-    if (this.reading) this.rereadQueued = true;
-    else void this.refresh();
+  /** A list read that starts after now; one already running is followed by another. Returns its number, which `listSeq` reaches when it has answered. */
+  reread(): number {
+    if (this.reading) {
+      this.rereadQueued = true;
+      return this.listStarts + 1;
+    }
+    void this.refresh();
+    return this.listStarts;
   }
 
   /** A delete's outcome, kept per bot; a read that starts after it tells whether the bot is gone. */
@@ -293,8 +301,8 @@ export class Session {
     return !!run && run.result === null;
   }
 
-  /** `withDatabase`: a stop that stops the bot's database too. */
-  async act(bot: Bot, kind: ActionKind, withDatabase = false): Promise<ActionResult | null> {
+  /** `withDatabase`: a stop that stops the bot's database too. `quiet`: for a caller that follows the work itself and tells how it ended. */
+  async act(bot: Bot, kind: ActionKind, withDatabase = false, quiet = false): Promise<ActionResult | null> {
     if (this.busy(bot.id)) return null;
     const run: ActionRun = { kind, botId: bot.id, name: actionName(kind, bot), result: null, progress: null };
     this.runs.set(bot.id, run);
@@ -303,9 +311,13 @@ export class Session {
     if (kind === 'stop' || kind === 'stop-database') {
       result = await stopBot(this.client, bot, withDatabase, kind);
     } else {
-      result = await lifecycleAction(this.client, bot, kind, (opId) => this.follow(run, bot, kind, opId));
+      result = await lifecycleAction(this.client, bot, kind, (opId) => (quiet ? void this.reread() : this.follow(run, bot, kind, opId)));
     }
     run.result = result;
+    if (quiet) {
+      this.changed();
+      return result;
+    }
     this.notice = result.text;
     this.takeLogResult(run);
     this.changed();

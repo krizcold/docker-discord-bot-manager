@@ -27,6 +27,7 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { findAppCapabilities } from '../../src/config/appCapabilities';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 
 const instance = (id: string, sourceUrl: string) => ({
@@ -63,5 +64,19 @@ describe('m7 M3: the bot list says which bots have Bot settings', () => {
     const byId = Object.fromEntries((body.bots as any[]).map((b) => [b.id, b]));
     expect(byId.smdb.botSettings).toBe(true);
     expect(byId.other.botSettings).toBe(false);
+  });
+});
+
+describe('M10-13: the bot list names the other bots that use the database of a bot', () => {
+  it('by their ids, from the stored Database URLs', async () => {
+    const SOURCE = 'https://github.com/acme/fully-modular-discord-bot';
+    const url = 'postgresql://u:p@smdb-fleet-postgres:5432/smdb';
+    const key = findAppCapabilities(SOURCE)!.companionDb!.env.url;
+    fs.writeFileSync(path.join(tmp.dir, 'instances.json'), JSON.stringify({ instances: {
+      smdb: { ...instance('smdb', SOURCE), fleetDb: { containerName: 'smdb-fleet-postgres', user: 'smdb', db: 'smdb', volume: 'v' } },
+      other: instance('other', SOURCE),
+    } }));
+    for (const id of ['smdb', 'other']) fs.writeFileSync(path.join(tmp.dir, 'bots', id, 'env', 'storage.json'), JSON.stringify({ vars: { [key]: url }, encrypted: {} }));
+    expect(Object.fromEntries((await list()).bots.map((b: any) => [b.id, b.databaseUsers]))).toEqual({ smdb: ['other'], other: [] });
   });
 });

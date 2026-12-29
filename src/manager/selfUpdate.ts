@@ -175,12 +175,8 @@ function updateFile(): string {
 interface StoredUpdate extends LastUpdate { bootId: string; composeFile?: string; imageId?: string }
 
 function writeUpdate(u: Omit<StoredUpdate, 'bootId'>): void {
-  const file = updateFile();
-  const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify({ ...u, bootId: BOOT_ID }));
-    fs.renameSync(tmp, file);
+    writeFileAtomic(updateFile(), JSON.stringify({ ...u, bootId: BOOT_ID }));
   } catch (err) {
     console.warn(`[ManagerUpdate] Could not record the update state: ${err}`);
   }

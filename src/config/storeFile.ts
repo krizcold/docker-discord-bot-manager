@@ -124,10 +124,63 @@ function removeTmp(tmp: string): void {
   }
 }
 
+/** Flush tmp's text, owner and mode to the disk: a rename can reach the disk before the text of the file it names. */
+function flushTmp(tmp: string): void {
+  const fd = fs.openSync(tmp, 'r+');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** What a filesystem that has no flush of a folder answers. */
+const NO_FOLDER_FLUSH = ['EINVAL', 'EPERM', 'ENOTSUP', 'ENOSYS'];
+
+function orNoFolderFlush<T>(step: () => T): T | null {
+  try {
+    return step();
+  } catch (err: any) {
+    if (NO_FOLDER_FLUSH.includes(err?.code)) return null;
+    throw err;
+  }
+}
+
 /**
- * Atomic write: a fresh temp file, then rename over the target. A stale tmp is
- * removed first: writing into it would keep its mode and follow it if it is a
- * link. With mode, the tmp is chmodded before the rename, past the umask.
+ * Rename a flushed tmp over its target and flush the folder, which holds the
+ * rename. It throws only while the target is as it was: the folder is opened
+ * before the rename, and after the rename the write has succeeded, so a folder
+ * that cannot be flushed is logged. Windows cannot flush a folder.
+ */
+function putInPlace(tmp: string, target: string): void {
+  const folder = process.platform === 'win32' ? null : orNoFolderFlush(() => fs.openSync(path.dirname(target), 'r'));
+  try {
+    fs.renameSync(tmp, target);
+    if (folder !== null) flushFolder(folder, target);
+  } finally {
+    if (folder !== null) closeFolder(folder);
+  }
+}
+
+function flushFolder(folder: number, target: string): void {
+  try {
+    orNoFolderFlush(() => fs.fsyncSync(folder));
+  } catch (err: any) {
+    console.warn(`[Store] ${path.basename(target)} was written, but its folder could not be flushed (${err?.code || err}): a power cut right now could bring back the text from before.`);
+  }
+}
+
+function closeFolder(folder: number): void {
+  try {
+    fs.closeSync(folder);
+  } catch { /* nothing was written through it, and an error here would hide how the rename ended */ }
+}
+
+/**
+ * Atomic write: a fresh temp file, flushed to the disk, then renamed over the
+ * target. An error means that the target is as it was. A stale tmp is removed
+ * first: writing into it would keep its mode and follow it if it is a link.
+ * With mode, the tmp is chmodded before the rename, past the umask.
  */
 export function writeFileAtomic(filePath: string, data: string, mode?: number): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -140,7 +193,8 @@ export function writeFileAtomic(filePath: string, data: string, mode?: number): 
     }
     fs.writeFileSync(tmp, data, mode === undefined ? { flag: 'wx' } : { flag: 'wx', mode });
     if (mode !== undefined) fs.chmodSync(tmp, mode);
-    fs.renameSync(tmp, filePath);
+    flushTmp(tmp);
+    putInPlace(tmp, filePath);
   });
 }
 
@@ -156,7 +210,7 @@ export function writeFileKeepingOwner(filePath: string, data: string, mode?: num
   stageFileKeepingOwner(filePath, data, mode).put();
 }
 
-/** A file's new text, whole on the disk beside it: `put` renames it into place, `drop` removes it. */
+/** A file's new text, whole and flushed to the disk beside it: `put` renames it into place, `drop` removes it. */
 export interface StagedFile { put(): void; drop(): void }
 
 /** The first half of writeFileKeepingOwner: everything that needs disk space, with the target untouched. */
@@ -186,6 +240,7 @@ export function stageFileKeepingOwner(filePath: string, data: string, mode?: num
         console.warn(`[Files] Could not set mode ${finalMode.toString(8)} on ${target}: ${err}`);
       }
     }
+    flushTmp(tmp);
   });
-  return { put: () => replaceViaTmp(tmp, () => fs.renameSync(tmp, target)), drop: () => removeTmp(tmp) };
+  return { put: () => replaceViaTmp(tmp, () => putInPlace(tmp, target)), drop: () => removeTmp(tmp) };
 }

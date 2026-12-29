@@ -180,9 +180,9 @@ describe('nm31 l5 o: folder syncs (fsyncDir)', () => {
   });
 
   it('fsyncDir (2 of 2): on Windows no folder is opened', async () => {
+    setPlatform('win32');
     await seedMain();
     answerDatabase();
-    setPlatform('win32');
     const answer = await startOnNewDatabase('a');
     setPlatform(realPlatform);
     expect(answer).toMatchObject({ success: true });

@@ -131,7 +131,7 @@ describe('lane texts', () => {
     seedBot({ postgres: true });
     m.fence = { ok: true, on: true, owner: null, persisted: false };
     const a: any = await runMigration('b1', 'file', 'press');
-    expect(a.text ?? a.error).toBe("The bot's database is READ-ONLY (this manager cannot tell which step left it so), so the migration was refused; nothing was changed; its read-only setting is not saved in the database's configuration, so restarting the instance clears it");
+    expect(a.text ?? a.error).toBe("The bot's database is READ-ONLY (this manager cannot tell which step left it so), so the migration was refused; nothing was changed; its read-only setting is not saved in the database's configuration, so a Start or a Restart of the bot clears it");
   });
   it('a failed start with docker silent ends with the unknown clause', async () => {
     seedBot();

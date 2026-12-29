@@ -43,6 +43,7 @@ import {
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import * as maintenance from './maintenance';
+import { READ_ONLY_REASON } from './dbImagePin';
 import { databaseDown, watchDatabase, watchTiming } from './dbWatch';
 import { clearRecordedStore, DumpStore, RecordedStore, recordedStore, sameStore, StoreIdReader } from './storeIdentity';
 import { busy, destroyLaneWayOut, FENCE_HBA_COUNT_SQL, HAND_LIFT, NEEDS_RUNNING, FENCE_HBA_OWNER_SQL, FENCE_OWNER_FILE, FENCE_OWNER_FILE_SQL, FENCE_OWNER_TAG, FenceLane, fenceOwnerLane, fenceOwnerText, parseFenceOwner, WRITE_FENCE_MARK } from './fleetBackupGuards';
@@ -908,7 +909,7 @@ function fencedState(layers: FenceLayers, subject: string): string {
 /** The stuck-fence warning for a lift that did not land. */
 function stuckLiftText(result: FenceLift, lane: string, volume: string, failedRemedy: string): string {
   return result === 'stripped'
-    ? `The database is READ-ONLY, and may still refuse the bot's connections, until it restarts (${lane} write fence could not be lifted live); restart the instance to clear it`
+    ? `The database is READ-ONLY, and may still refuse the bot's connections, until it restarts (${lane} write fence could not be lifted live); start or restart the bot to clear it`
     : result === 'unknown'
     ? `This manager can't confirm whether the database is still READ-ONLY or refusing the bot's connections (${lane} write fence could not be lifted live, and docker did not answer whether the volume ${volume} exists); ${failedRemedy}`
     : result === 'locked'
@@ -918,12 +919,26 @@ function stuckLiftText(result: FenceLift, lane: string, volume: string, failedRe
     : `The database is READ-ONLY (${lane} write fence could not be lifted or stripped); ${failedRemedy}`;
 }
 
+/** Records the restart that ends a stripped fence, whose pg_hba lines can still be loaded in a database that is not read-only any more; `lifted` drops it. */
+function oweRestart(botId: string, containerName: string, lifted = false): void {
+  const instance = containerManager.getBot(botId);
+  const owner = (['fleetDb', 'fleetDbReplica'] as const).find(key => instance?.[key]?.containerName === containerName);
+  if (!owner) return;
+  try {
+    if (lifted) containerManager.dropRestartOwed(botId, owner, READ_ONLY_REASON);
+    else containerManager.markRestartOwed(botId, owner, READ_ONLY_REASON);
+  } catch (err) {
+    console.warn(`[Database] ${containerName}: ${lifted ? 'its write fence is lifted, but that it needs no restart' : 'the restart that ends its write fence'} could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 /** Lift and keep the per-bot stuck-fence warning truthful. A restart only
  * clears a STRIPPED fence; a 'failed', 'unreloaded' or 'locked' one survives in the volume's
  * files and would be re-applied by the restart, so its remedy is a retried lift instead. */
 async function liftAndTrack(botId: string, fleetDb: RestoreFleetDb, owner: string, lane = 'a restore', failedRemedy = 'running the restore again retries the lift', layers: FenceLayers = BOTH_LAYERS, held: FenceHeld = noneHeld()): Promise<FenceLift> {
   const result = await liftOwnedFence(fleetDb, owner, layers, held);
   if (result === 'lifted' || result === 'gone') {
+    if (result === 'lifted') oweRestart(botId, fleetDb.containerName, true);
     clearStuck(botId, fleetDb.containerName);
     return result;
   }
@@ -932,6 +947,7 @@ async function liftAndTrack(botId: string, fleetDb: RestoreFleetDb, owner: strin
     return result;
   }
   const heldNote = held.readOnly || held.hba ? `; and ${heldText(held, lane)}` : '';
+  if (result === 'stripped') oweRestart(botId, fleetDb.containerName);
   setStuck(botId, fleetDb, stuckLiftText(result, lane, fleetDb.volume, failedRemedy) + heldNote, result === 'unknown' ? 'may-have-left' : 'left');
   return result;
 }
@@ -1303,7 +1319,7 @@ async function seededFenceRemedy(instance: InstanceConfig, db: RestoreFleetDb, l
   const lane = `${ownersText(layers)}, and ${remedies.join('; ')}`;
   if (layers.hba) return `its pg_hba lines are saved in pg_hba.conf, so a restart keeps it on; ${lane}`;
   const persisted = await fencePersisted(db);
-  if (persisted === false) return `the setting is not saved in its configuration, so restarting the instance clears it; ${lane}`;
+  if (persisted === false) return `the setting is not saved in its configuration, so a Start or a Restart of the bot clears it; ${lane}`;
   if (persisted === true) return `the setting is saved in its configuration, so a restart keeps it on; ${lane}`;
   return `whether a restart clears it could not be confirmed (its saved configuration could not be read); ${lane}`;
 }
@@ -2455,7 +2471,8 @@ function restoreLiftNotice(start: string, lift: FenceLift, held: FenceHeld, volu
   const again = laneFile !== null ? `press Run the main here again, which restores ${laneFile} again` : 'restore a dump again';
   const then = doubtBack !== undefined ? (laneFile !== null ? `${again} (${doubtBack})` : `restore a dump again (${doubtBack}), or dismiss this notice to keep the restored data`)
     : merged ? again : 'dismiss this notice';
-  const tail = lift === 'stripped' ? `; restart the instance, then ${then}`
+  // A Start is refused while the notice stands, and for the lane every start while the hand-over does.
+  const tail = lift === 'stripped' ? (laneFile === null && !merged ? `; ${then}${doubtBack !== undefined ? ' and' : ','} then start or restart the bot` : `; ${again}${doubtBack !== undefined ? ` (${doubtBack})` : ''}`)
     : lift === 'held' ? `; once the fence is lifted, ${then}`
     : lift === 'gone' ? (laneFile !== null ? `; ${again}` : '; with the bot in Maintenance or Off, restore a dump again')
     : doubtBack !== undefined ? `; ${again} (${doubtBack})`
@@ -4087,7 +4104,7 @@ async function restoreLocked(
         return { success: false, error: `The dump ${file} was restored, but ${countsText}. ${self}, and Running is refused while the notice on the Database screen stands: restore a dump again (${doubtBack}), or dismiss the notice to keep the restored data${stillReplaced}${handStart}`, steps };
       }
       const keep = isLane ? `${againText} (${doubtBack})` : `restore a dump again (${doubtBack}), or dismiss the notice on the Database screen to keep the restored data`;
-      const way = lift === 'stripped' ? `Restart the instance, then ${keep}`
+      const way = lift === 'stripped' && !isLane ? `${capitalized(keep)} and then start or restart the bot`
         : lift === 'held' ? `Once the fence is lifted, ${keep}`
         : lift === 'gone' ? (isLane ? `Press Run the main here again, which restores ${file} again` : 'With the bot in Maintenance or Off, restore a dump again')
         : isLane ? `Press Run the main here again, which restores ${file} again (${doubtBack})` : `Restore a dump again (${doubtBack})`;

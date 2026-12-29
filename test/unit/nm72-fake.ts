@@ -294,6 +294,7 @@ export function answer(args: string[]): string {
     const format = args[args.indexOf('--format') + 1] ?? '';
     if (format.includes('\t')) return rows.map(([n, c]) => [n, c.state, 'Up', c.service].join('\t')).join('\n');
     if (format.startsWith('{{.Names}}|{{.State}}|{{.Status}}')) return rows.map(([n, c]) => [n, c.state, c.state === 'running' ? 'Up 2 seconds' : `${c.state === 'restarting' ? 'Restarting' : 'Exited'} (${c.exitCode ?? 0}) 2 seconds ago`, ...(format.includes('com.docker.compose.service') ? [c.service] : [])].join('|')).join('\n');
+    if (format === '{{.ID}}|{{.Names}}') return rows.map(([n, c]) => `${n}-id${c.created}|${n}`).join('\n');
     if (format.includes('|')) return rows.map(([n, c]) => `${n}|${c.service}|${c.image}`).join('\n');
     return rows.map(([n]) => n).join('\n');
   }

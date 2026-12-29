@@ -448,7 +448,8 @@ describe('NM183 the list of bots stops reading at a check of the open migrations
     await seedMain();
     const reads = countReads(n => n === 1);
     expect(containerManager.startPreflightRefusal('a')).toEqual({ success: false, error: 'the list of bots could not be read' });
-    expect(containerManager.startPreflightRefusal('a')).toEqual({ success: false, error: containerManager.OFF_START_REFUSAL });
+    expect(containerManager.startPreflightRefusal('a')).toBeNull();
+    expect(await containerManager.startBot('a', { step: true })).toEqual({ success: false, error: containerManager.OFF_START_REFUSAL });
     patchRegistry('a', { maintenance: undefined, fleetDb: { ...bot().fleetDb, retiringAt: '2026-12-26T00:00:00.000Z' } });
     reads.n = 0;
     expect(containerManager.startPreflightRefusal('a')).toEqual({ success: false, error: 'the list of bots could not be read' });

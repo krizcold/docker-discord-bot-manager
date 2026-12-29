@@ -442,7 +442,7 @@ describe('NM42 rows 7, 7b, 8, 8b, 20, 25: the broken push: the restore first, th
     expect(pushed.text).toBe(`${RA9_HEAD(after)} The hand-over to slot_c stays recorded and the bot does not start here.${GEN_ONLY}${PUSH}${STOPPED_AGAIN}`);
     vi.restoreAllMocks();
     vi.spyOn(fleetBackup, 'fenceLayers').mockResolvedValue(NO_LAYERS as any);
-    const unlifted = `Restored, but 1 table(s) differ from the counts recorded when the backup was taken: smdb_data.guild_ownership: 2 recorded, 5 restored, and the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts (see manager logs). Restart the instance, then ${AGAIN_BACK} (the pre-restore dump ${PRE} holds the database as it was)`;
+    const unlifted = `Restored, but 1 table(s) differ from the counts recorded when the backup was taken: smdb_data.guild_ownership: 2 recorded, 5 restored, and the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts (see manager logs). P${AGAIN_BACK.slice(1)} (the pre-restore dump ${PRE} holds the database as it was)`;
     spyRestore(() => ({ success: false, error: unlifted, saysAgain: true, steps: STEPS({ preRestoreDump: PRE, restored: true, generation: 5, counts: { result: 'differ', tables: 1, rows: 3, text: null } }) }));
     const doubtful = await runAgain('a', true, DUMP);
     expect(doubtful.text).toBe(`${RA9_HEAD(unlifted)} The hand-over to slot_c stays recorded and the bot does not start here.${GEN_ONLY}${PUSH}${STOPPED_AGAIN}`);

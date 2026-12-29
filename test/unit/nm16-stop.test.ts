@@ -66,7 +66,8 @@ vi.mock('child_process', async (importOriginal) => {
     const runs = d.running[project] ?? [];
     if (line.startsWith('docker ps -q')) {
       const service = /com\.docker\.compose\.service=([^"\s]+)/.exec(line)?.[1];
-      const ids = runs.filter(s => !service || s === service).map(s => `${project}-${s}-id`);
+      // Each up of the project makes its containers again.
+      const ids = runs.filter(s => !service || s === service).map(s => `${project}-${s}-id.${d.ups.filter(u => u === project).length}`);
       return ids.join('\n');
     }
     if (line.startsWith('docker ps')) return runs.map(s => `${project}-${s}-1`).join('\n');
@@ -77,7 +78,7 @@ vi.mock('child_process', async (importOriginal) => {
       return `${at[0]}\n`;
     }
     if (line.startsWith('docker inspect --format "{{json .Config.Env}}"')) {
-      const id = line.split(' ').pop() ?? '';
+      const id = (line.split(' ').pop() ?? '').replace(/\.\d+$/, '');
       if (d.inspectFail.includes(id)) throw fail('Error: No such object');
       const p = id.replace(/-[^-]+-id$/, '').replace(/-app$/, '');
       const env = d.envOf[id] ?? (d.inspect.length ? d.inspect.shift()! : d.appEnv[p] ?? d.appEnv[Object.keys(d.appEnv)[0]] ?? {});
@@ -210,7 +211,7 @@ import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
 import * as dockerClient from '../../src/docker/dockerClient';
 import * as envManager from '../../src/env/manager';
-import { runMaintenanceOrder } from '../../src/instance/maintenance';
+import { reconcileMaintenance, runMaintenanceOrder } from '../../src/instance/maintenance';
 import { laneDone, runMigration, MIGRATE_TIMING } from '../../src/instance/migrate';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import { fastTiming, m, resetMigrate, SMDB } from './migrate-fake';
@@ -323,6 +324,11 @@ describe('NM44: the real lanes and the mark of a lane\'s stop', () => {
     expect(mark()).toEqual(expect.any(String));
     expect((await containerManager.startBot('b1')).success).toBe(true);
     expect(d.ups.length).toBeGreaterThan(ups);
+    // The failed Start left its order to Running open, and the state check, which finishes it, ends the mark.
+    expect(mark()).toEqual(expect.any(String));
+    await reconcileMaintenance();
+    await vi.waitFor(() => expect(containerManager.isBotBusy('b1')).toBeNull(), { timeout: 15_000, interval: 5 });
+    expect(stored('b1').maintenance).toMatchObject({ state: 'running', settled: true });
     expect(mark()).toBeUndefined();
     setMark();
     expect((await containerManager.restartBot('b1')).success).toBe(true);

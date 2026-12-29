@@ -691,9 +691,15 @@ export function createBotRoutes(wss: WebSocketServer): Router {
   });
 
   /**
-   * POST /api/bots/:id/start - Start a bot (non-blocking)
+   * POST /api/bots/:id/start - Start a bot (non-blocking). A bot in Maintenance or Off is ordered to Running first;
+   * { "apply": true } applies the change that waits and leaves a bot in Maintenance there.
    */
   router.post('/:id/start', async (req: Request, res: Response) => {
+    const apply: unknown = req.body?.apply;
+    if (apply !== undefined && typeof apply !== 'boolean') {
+      res.status(400).json({ success: false, error: 'apply must be true or false' });
+      return;
+    }
     try {
       const bot = containerManager.getBot(req.params.id);
       if (!bot) {
@@ -717,7 +723,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       res.json({ success: true, message: 'Starting bot', opId });
 
       const botId = req.params.id;
-      containerManager.startBot(botId, { opId }).then((result) => {
+      containerManager.startBot(botId, { opId, ...(apply ? { apply } : {}) }).then((result) => {
         const updatedBot = endedBot(botId);
         if (result.success) {
           broadcastToClients(wss, 'bot:started', { ...updatedBot, opId, ...(result.warning ? { warning: result.warning } : {}) });

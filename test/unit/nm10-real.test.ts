@@ -57,7 +57,8 @@ vi.mock('child_process', async (importOriginal) => {
     const runs = d.running[project] ?? [];
     if (line.startsWith('docker ps -q')) {
       const service = /com\.docker\.compose\.service=([^"\s]+)/.exec(line)?.[1];
-      const ids = runs.filter(s => !service || s === service).map(s => `${project}-${s}-id`);
+      // Each up of the project makes its containers again.
+      const ids = runs.filter(s => !service || s === service).map(s => `${project}-${s}-id.${d.ups.filter(u => u === project).length}`);
       return ids.join('\n');
     }
     if (line.startsWith('docker ps')) return runs.map(s => `${project}-${s}`).join('\n');
@@ -68,7 +69,7 @@ vi.mock('child_process', async (importOriginal) => {
       return `${at[0]}\n`;
     }
     if (line.startsWith('docker inspect --format "{{json .Config.Env}}"')) {
-      const id = line.split(' ').pop() ?? '';
+      const id = (line.split(' ').pop() ?? '').replace(/\.\d+$/, '');
       const p = id.replace(/-[^-]+-id$/, '').replace(/-app$/, '');
       const env = d.inspect.length ? d.inspect.shift()! : d.appEnv[p] ?? d.appEnv[Object.keys(d.appEnv)[0]] ?? {};
       return JSON.stringify(Object.entries(env).map(([k, v]) => `${k}=${v}`));
@@ -669,7 +670,8 @@ describe('the lane against the real start, compose and gates (B-7)', () => {
     expect(stored().migrateLast.text).toMatch(/^The migration did not start: the restart into maintenance failed \(the bot's image or compose is missing, and a build in the middle of a migration would rewrite the compose, so the manager did not build it\)\. Nothing was copied, and the bot's state stays Maintenance\. The bot is stopped; start it before pressing Migrate again\.$/);
 
     gone = false;
-    expect((await containerManager.startBot('b1')).success).toBe(true);
+    // A Restart, because a Start would end the maintenance.
+    expect((await containerManager.restartBot('b1')).success).toBe(true);
     const at = d.builds;
     d.image = () => (stored().migrate?.phase === 'finishing' && d.builds === at ? 'absent' : 'present');
     m.bot.script = [{ state: 'done', stage: 'switching' }];

@@ -45,6 +45,7 @@ vi.mock('../../src/instance/maintenance', async (importOriginal) => ({
 import * as fs from 'fs';
 import * as path from 'path';
 import { createBotRoutes, collectHealthChanges } from '../../src/webui/routes/bots';
+import * as containerManager from '../../src/docker/containerManager';
 import { startPreflightRefusal } from '../../src/docker/containerManager';
 
 const SMDB = 'https://github.com/x/fully-modular-discord-bot';
@@ -185,19 +186,28 @@ describe('health pushes carry maintenanceDrift', () => {
 });
 
 describe('O11 Start on an Off bot', () => {
-  it('startPreflightRefusal answers S-OFF', () => {
-    expect(startPreflightRefusal('off1')).toEqual({ success: false, error: 'This bot is Off. Choose Running on its State screen to start it' });
+  it('M10-12: startPreflightRefusal lets it pass, since a Start and a Restart order Running first', () => {
+    expect(startPreflightRefusal('off1')).toBeNull();
+  });
+  it('a step start still answers S-OFF', async () => {
+    expect(await containerManager.startBot('off1', { step: true })).toEqual({ success: false, error: containerManager.OFF_START_REFUSAL });
   });
   it('a bot in Maintenance may start', () => {
     expect(startPreflightRefusal('b1')).toBeNull();
   });
-  it('the start route refuses with 409', async () => {
+  it('M10-12: the start route takes the request, and hands on the field of an Apply alone', async () => {
+    const started = vi.spyOn(containerManager, 'startBot').mockResolvedValue({ success: true });
     const layer = (router as any).stack.find((l: any) => l.route?.path === '/:id/start' && l.route.methods.post);
     const res: any = { statusCode: 200 };
     res.status = (c: number) => { res.statusCode = c; return res; };
     res.json = (b: unknown) => { res.body = b; return res; };
-    await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id: 'off1' }, query: {}, body: {} }, res);
-    expect(res.statusCode).toBe(409);
-    expect(res.body.error).toBe('This bot is Off. Choose Running on its State screen to start it');
+    for (const body of [{}, { apply: false }, { apply: true }]) {
+      res.statusCode = 200;
+      await layer.route.stack[layer.route.stack.length - 1].handle({ params: { id: 'off1' }, query: {}, body }, res);
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toMatchObject({ success: true, message: 'Starting bot' });
+      expect(started).toHaveBeenLastCalledWith('off1', { opId: res.body.opId, ...('apply' in body && body.apply ? { apply: true } : {}) });
+    }
+    started.mockRestore();
   });
 });

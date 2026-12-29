@@ -173,6 +173,21 @@ describe('M10-12D: Z Stop database', () => {
     v.unmount();
   });
 
+  it.each([['A in Maintenance', 'a', { status: 'running', pendingApply: true, maintenance: { state: 'maintenance', settled: true } }, { apply: true }],
+    ['S from Off', 's', { ...DOWN, maintenance: { state: 'off', settled: true } }, undefined]] as const)('M10-12 36: %s sends the start route its body', async (_name, key, over, body) => {
+    const { sc } = live({ hasBeenStarted: true, ...over });
+    const v = await start(sc);
+    await v.press('\r', key);
+    if (key === 'a') {
+      await tick(50);
+      if (sc.bodies.length === 0) await v.press('y');
+    }
+    for (let i = 0; i < 50 && sc.bodies.length === 0; i++) await tick(20);
+    expect(sc.requests.filter((r) => r.method === 'POST')).toEqual([{ method: 'POST', path: '/api/bots/b1/start' }]);
+    expect(sc.bodies).toEqual([body]);
+    v.unmount();
+  });
+
   it('78. Y sends both fields once, and is not offered while the stop runs', async () => {
     let end = (_r: Reply) => {};
     const { sc, now } = live({ ...DOWN, ...MAIN }, () => new Promise<Reply>((r) => { end = r; }));

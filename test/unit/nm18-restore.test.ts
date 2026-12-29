@@ -528,7 +528,7 @@ describe('NM18 Q28: a lift that does not end lifted after a difference', () => {
     {
       lift: 'stripped', drive: () => { pg.liftFails = true; },
       clause: "the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts",
-      tail: p => `; restart the instance, then ${WAY(p)}`, way: p => `Restart the instance, then ${ANSWER_WAY(p)}`,
+      tail: p => `; ${WAY(p)} and then start or restart the bot`, way: p => `R${ANSWER_WAY(p).slice(1)} and then start or restart the bot`,
     },
     { lift: 'held', drive: () => { lc.hba = 'held'; }, clause: HELD, tail: p => `; once the fence is lifted, ${WAY(p)}`, way: p => `Once the fence is lifted, ${ANSWER_WAY(p)}` },
     {
@@ -593,7 +593,7 @@ describe('NM18 Q28: a lift that does not end lifted after a difference', () => {
     const r = await restore();
     const notice = registryA().fleetRestoreError;
     expect(r.error).toBe("Restored, but the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts (see manager logs)");
-    expect(notice.text).toBe("Restore of old.dump ran, but the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts; restart the instance, then dismiss this notice");
+    expect(notice.text).toBe("Restore of old.dump ran, but the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts; dismiss this notice, then start or restart the bot");
     expect(notice.doubt).toBe(false);
     expect(notice.text).not.toContain('pre-restore');
   });

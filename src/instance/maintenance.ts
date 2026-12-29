@@ -11,6 +11,7 @@ import { readDatabaseUrl } from '../config/databaseUrl';
 import { callAppHook, AppHookResult, CUT_REASON } from './appHookClient';
 import * as dbLogin from './dbLogin';
 import { postgresBackend } from './dataPlace';
+import { READ_ONLY_REASON } from './dbImagePin';
 import * as fleetBackup from './fleetBackup';
 import { destroyLaneWayOut, fenceOwnerLane, fenceOwnerText, keepWayOut } from './fleetBackupGuards';
 import { randomBytes } from 'crypto';
@@ -23,6 +24,13 @@ import { BotRunState, InstanceConfig, MaintenanceHeld, MaintenanceRecord, Mainte
 export type MaintenanceKind = 'database' | 'copy' | 'external' | 'json' | 'none';
 export type PlanStep = 'hook' | 'db-up' | 'order' | 'acks' | 'block' | 'end-sessions' | 'final' | 'stop' | 'db-up-alone' | 'open' | 'start' | 'hook-wait';
 export type OrderResult = { settled: boolean; text: string };
+/**
+ * What the holder of the lock gets beside the result of its order. `why`: the reason of an order that did not settle.
+ * `warning`: what the starts of this pass warned of. `ran`: the app ran when the order began, so the order started
+ * nothing. `runs`: what docker said of the app when the order ended, null when it did not answer. `stays`: the bot took the
+ * order, and it stays in maintenance or can't confirm that it left.
+ */
+export type OrderEnd = { why?: string; warning?: string; ran: boolean; runs: boolean | null; stays?: string };
 export type Admission = { accepted: true } | { accepted: false; status: number; error: string };
 export type MaintenanceProof =
   | { ok: true; state: 'maintenance' | 'off'; enforcement: 'database' | 'hook' | 'stopped'; botConfirmed: boolean; held?: MaintenanceHeld }
@@ -52,12 +60,14 @@ const R9 = 'The bot is stopped, and it enters maintenance only through its own a
 const R10 = 'The bot did not confirm it saved maintenance before it was turned off, so starting it would run its modules until it answers. Choose Running, then Maintenance; nothing was changed';
 const R11 = 'Docker did not say whether the bot is running, so nothing was changed; retry in a moment';
 const R12 = (err: string) => `The state change was not recorded, so nothing was changed: ${err}`;
+const R12_BUILT = (err: string) => `The bot was built, but the restart that its database needs could not be recorded, so Running was refused: ${err}`;
 const R13 = (file: string) => `A restore of ${file} has not finished cleanly (its notice is on the Database screen), so Running was refused and nothing was changed; restore a dump again, or dismiss the notice to choose Running anyway`;
 const R13_FENCE = (f: FenceFound): string => {
   const w = fenceWords(f);
   const state = w.owned ? `The bot's database is READ-ONLY under ${w.state}, so` : `The bot's database is READ-ONLY, and ${w.state}.`;
   return `${state} Running was refused and nothing was changed${w.remedy ? `; ${w.remedy}` : ''}`;
 };
+const R13_RESTARTED = (left: string) => `The manager restarted the bot's database, and it ${left}, so Running was refused.`;
 
 /** The read-only layer as a read found it; owner and persisted are unknown when the read failed or said off. */
 export type FenceFound = { owner?: string | null; persisted?: boolean | null };
@@ -65,12 +75,12 @@ export type FenceFound = { owner?: string | null; persisted?: boolean | null };
 /** The layer as the operator reads it: whose it is, and the remedy its owner gives (null when no known step lifts it). */
 export function fenceWords(f: FenceFound): { owned: boolean; state: string; remedy: string | null; retry: string | null } {
   const lane = fenceOwnerLane(f.owner ?? null);
-  const remedy = f.persisted === false ? "its read-only setting is not saved in the database's configuration, so restarting the instance clears it"
+  const remedy = f.persisted === false ? "its read-only setting is not saved in the database's configuration, so a Start or a Restart of the bot clears it"
     : lane === 'restore' ? 'with the bot in Maintenance or Off, run a restore again to lift the fence'
     : lane === 'reseed' || lane === 'decommission' ? destroyLaneWayOut(lane)
     : null;
   const keep = keepWayOut();
-  const retry = f.persisted === false ? 'Restart the instance'
+  const retry = f.persisted === false ? 'Start or restart the bot'
     : lane === 'restore' ? 'With the bot in Maintenance or Off, run a restore again to lift the fence'
     : lane === 'reseed' || lane === 'decommission' ? `${keep.charAt(0).toUpperCase()}${keep.slice(1)}`
     : null;
@@ -78,7 +88,7 @@ export function fenceWords(f: FenceFound): { owned: boolean; state: string; reme
   return { owned: true, state: `a write fence of ${fenceOwnerText(f.owner ?? null)}`, remedy, retry };
 }
 const busyText = (op: string) => `Operation '${op}' already in progress`;
-const unexpectedText = (err: string) => `The order stopped on an unexpected error: ${err}`;
+export const unexpectedText = (err: string) => `The order stopped on an unexpected error: ${err}`;
 
 const D_LOGIN = "The bot's database login is blocked, but its state is Running, so every process of this bot answers with the maintenance message. Choose Running in State to restore the login.";
 const D_OFF = 'The state is Off, but the bot runs (it was started outside the manager). Choose Off in State to stop it, or Running.';
@@ -202,7 +212,7 @@ export function settledVerdict(p: { kind: MaintenanceKind; to: BotRunState; hook
     if (p.kind !== 'database') return p.hook === 'confirmed';
     return p.login === 'blocked' && (!p.startOwed || runs);
   }
-  if (p.kind === 'database' && p.login !== 'open') return false;
+  if (p.kind === 'database' && p.login !== 'open' && p.login !== 'not-managed') return false;
   return p.startOwed ? runs && hookOk : stopped || hookOk;
 }
 
@@ -464,6 +474,8 @@ interface Outcome {
   noStart?: string;
   /** The database had no dbm_admin when the manager last asked it, so the manager cannot block its login. */
   noAdmin?: boolean;
+  /** An order to Running met a database without dbm_admin, in which no block of the manager can stand. */
+  loginNotManaged?: boolean;
   fence?: FenceFound;
   startFail?: string;
   stopFail?: string;
@@ -497,10 +509,13 @@ async function readFenceAfterStart(o: Outcome, botId: string): Promise<void> {
   if (read !== undefined) o.fenceRead = read;
 }
 
+function startWarningsOf(o: Outcome): string {
+  return [...(o.startWarnings ?? []), ...(o.fenceRead ? [o.fenceRead] : [])].join('; ');
+}
+
 function withStartWarnings(text: string, o: Outcome): string {
-  const all = [...(o.startWarnings ?? []), ...(o.fenceRead ? [o.fenceRead] : [])];
-  if (!all.length) return text;
-  const joined = all.join('; ');
+  const joined = startWarningsOf(o);
+  if (!joined) return text;
   return `${text} ${joined.charAt(0).toUpperCase()}${joined.slice(1)}${/[.!?]$/.test(joined) ? '' : '.'}`;
 }
 
@@ -526,6 +541,16 @@ const STAYS: Record<Stays, string> = {
   file: 'its saved maintenance state still says maintenance.',
 };
 const STARTING = "The state is Running, and the bot started, but it was still starting when it took the order, so the manager can't confirm it runs normally: it stays in maintenance while the main database refuses its login or holds a maintenance order.";
+const unreadStays = (unread: string) => `the manager can't confirm the bot left maintenance: it could not read the main database (${unread}). It leaves once a read shows nothing holds it.`;
+
+/** What the bot's answer to Running says against its leaving maintenance, as a warning of its start. */
+function staysText(h: HookOutcome | undefined, managedMain: boolean): string | undefined {
+  if (h?.hook !== 'confirmed') return undefined;
+  if (h.stays) return `it stays in maintenance: ${STAYS[h.stays]}`;
+  if (h.unread !== undefined) return unreadStays(h.unread);
+  if (h.starting && !managedMain) return "it was still starting when it took the order to leave maintenance, so the manager can't confirm that it leaves: it stays in maintenance while the main database refuses its login or holds a maintenance order";
+  return undefined;
+}
 
 /** The operator text of a finished order, and the reason it stores as lastError (undefined = none). */
 function orderText(o: Outcome): { text: string; reason?: string } {
@@ -547,7 +572,7 @@ const blockLater = (o: Outcome): string => (o.noAdmin ? '' : ', and tries to blo
 const noStartReason = (o: Outcome): string => `${o.noStart}. The manager can't confirm that the bot's login in it is blocked${blockLater(o)}`;
 
 function baseOrderText(o: Outcome): { text: string; reason?: string } {
-  const db = o.kind === 'database';
+  const db = o.kind === 'database' && !o.loginNotManaged;
   const h = o.hook;
   const hookReason = h?.hook === 'unconfirmed' ? h.reason : h?.hook === 'missing' ? "its build has no maintenance hook" : undefined;
   if (o.to === 'maintenance') {
@@ -646,7 +671,7 @@ function baseOrderText(o: Outcome): { text: string; reason?: string } {
     return { text: `The state is Running${db ? ", and the bot's database login is restored" : ''}, and the bot took the order, but it stays in maintenance: ${STAYS[h.stays]}` };
   }
   if (h?.hook === 'confirmed' && h.unread !== undefined) {
-    return { text: `The state is Running${db ? ", and the bot's database login is restored" : ''}, but the manager can't confirm the bot left maintenance: it could not read the main database (${h.unread}). It leaves once a read shows nothing holds it.` };
+    return { text: `The state is Running${db ? ", and the bot's database login is restored" : ''}, but ${unreadStays(h.unread)}` };
   }
   if (h?.hook === 'confirmed' && h.starting && !db) return { text: STARTING };
   if (h?.hook === 'missing') return { text: `The bot is running normally${db ? ': its database login is restored' : ''}. Its build has no maintenance hook, so it was never in maintenance.` };
@@ -696,10 +721,28 @@ async function openWithSaveOrder(t: dbLogin.DbTarget, db: string): Promise<dbLog
   return dbLogin.openBotLogin(t);
 }
 
-type CoreResult = { refused: true; status: number; error: string } | { refused: false; result: OrderResult; notify: boolean };
+type CoreResult = { refused: true; status: number; error: string } | { refused: false; result: OrderResult; notify: boolean; end?: OrderEnd };
 type Mode = 'order' | 'resumed' | 'retry';
 
 const refuse = (status: number, error: string): CoreResult => ({ refused: true, status, error });
+
+/** Whether `inOp` is a Start or a Restart: its order starts a bot that is down, from maintenance too, and restarts a database that is READ-ONLY only until it restarts. */
+const startsTheBot = (inOp: string | undefined): boolean => inOp === 'start' || inOp === 'restart';
+
+/** Makes the database's container again, which ends a read-only setting that is not saved. What refuses the order, or null. */
+async function restartReadOnly(botId: string, target: dbLogin.DbTarget, inOp: string, readOnly: boolean): Promise<string | null> {
+  const built = await containerManager.buildForStartInOp(botId, inOp);
+  if (built && !built.success) return `${readOnly ? "The bot's database is READ-ONLY until its container restarts" : "A restart of the bot's database is owed"}, and the manager could not write the compose file that restart needs (${built.error}), so Running was refused.`;
+  try {
+    containerManager.markRestartOwed(botId, 'fleetDb', READ_ONLY_REASON);
+  } catch (err) {
+    return built ? R12_BUILT(errText(err)) : R12(errText(err));
+  }
+  const up = await containerManager.startFleetDbSidecar(botId);
+  if (!up.success) return R13_RESTARTED(`did not start (${up.error})`);
+  const fence = await dbLogin.readWriteFence(target);
+  return fence.ok && fence.on ? R13_RESTARTED('is still READ-ONLY') : null;
+}
 
 /**
  * One order under the op lock. 'order' records the intent first; 'resumed' (the reconciler's first look at a bot) runs
@@ -740,16 +783,23 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     const roleRefusal = dbLogin.botRoleRefusal(inst.fleetDb!.user);
     if (roleRefusal) return refuse(409, roleRefusal);
     target = { container: inst.fleetDb!.containerName, user: inst.fleetDb!.user };
-    if (mode === 'order' && to === 'running') {
-      const fence = await dbLogin.readWriteFence(target);
-      if (fence.ok && fence.on) return refuse(409, R13_FENCE(fence));
-    }
   }
   const app = await containerManager.appContainerRunning(botId);
   if (app === null) return refuse(409, R11);
+  let databaseRestarted = false;
+  if (target && mode === 'order' && to === 'running') {
+    const fence = await dbLogin.readWriteFence(target);
+    // A restart owed for it stands for the pg_hba lines too, which this read does not show.
+    const owed = fence.ok && !fence.on && !!inst.fleetDb!.restartOwed?.split(' and ').includes(READ_ONLY_REASON);
+    if (startsTheBot(inOp) && (owed || (fence.ok && fence.on && fence.persisted === false))) {
+      const left = await restartReadOnly(botId, target, inOp!, fence.ok && fence.on);
+      if (left) return refuse(409, left);
+      databaseRestarted = true;
+    } else if (fence.ok && fence.on) return refuse(409, R13_FENCE(fence));
+  }
 
   const fromOff = startsFromOff(current);
-  const laneStopped = !inOp && inst.laneStoppedAt !== undefined;
+  const laneStopped = inOp ? startsTheBot(inOp) : inst.laneStoppedAt !== undefined;
   const planned = orderPlan({ kind, to, fromOff, app, savedByBot: current.savedByBot, hooks, saveOrder, laneStopped });
   if ('refusal' in planned && mode === 'order') return refuse(409, planned.refusal === 'R7' ? R7 : planned.refusal === 'R9' ? R9 : R10);
   const fullPlan = 'steps' in planned ? planned.steps : [];
@@ -784,7 +834,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     try {
       containerManager.updateInstanceMaintenance(botId, rec);
     } catch (err) {
-      return refuse(500, R12(errText(err)));
+      return refuse(500, databaseRestarted ? R13_RESTARTED(`runs, but the state change was not recorded (${errText(err)})`) : R12(errText(err)));
     }
   } else {
     rec = { ...current, settled: false, ...(current.fleet ? { fleet: { ...current.fleet } } : {}) };
@@ -809,13 +859,18 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     if ('refusal' in planned) o.planRefused = planned.refusal;
   }
   if (mode !== 'order' && current.hook === 'missing') o.hook = { hook: 'missing' };
+  if (databaseRestarted) await readFenceAfterStart(o, botId);
   let roleReady = false;
   const ensureRole = async (): Promise<boolean> => {
     if (roleReady) return true;
+    if (o.loginNotManaged) return false;
     const role = await dbLogin.ensureManagerDbRole(target!);
     if (!role.ok) {
-      o.dbFail = adminFailText(role.error);
-      if (role.error === dbLogin.NO_ADMIN_ERROR) rec.noAdmin = true;
+      const noAdmin = role.error === dbLogin.NO_ADMIN_ERROR;
+      if (noAdmin) rec.noAdmin = true;
+      // The manager blocks a login as that role alone, so in a database without it Running has nothing to open.
+      if (noAdmin && to === 'running') o.loginNotManaged = true;
+      else o.dbFail = adminFailText(role.error);
       return false;
     }
     roleReady = true;
@@ -853,7 +908,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
 
   for (const step of steps) {
     if (step === 'hook') {
-      if (to === 'running' && kind === 'database' && !opened) continue;
+      if (to === 'running' && kind === 'database' && !opened && !o.loginNotManaged) continue;
       recordHook(hookOutcome(await sendHook(inst, hookState(to), message), hookState(to)));
       if (!save(rec)) break;
     } else if (step === 'hook-wait') {
@@ -863,7 +918,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     } else if (step === 'db-up') {
       dbTouched = true;
       if (await dbLogin.sidecarRunning(target!.container) !== true) {
-        const up = await containerManager.startFleetDbSidecar(botId);
+        const built = startsTheBot(inOp) ? await containerManager.buildForStartInOp(botId, inOp!) : null;
+        const up = built && !built.success ? built : await containerManager.startFleetDbSidecar(botId);
         if (!up.success) { o.dbFail = `the database did not start (${up.error})`; o.dbNotUp = true; continue; }
         await readFenceAfterStart(o, botId);
       }
@@ -985,7 +1041,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
       else await readFenceAfterStart(o, botId);
     } else if (step === 'start') {
       if (o.dbFail) continue;
-      const r = await containerManager.startBotInOp(botId, OP);
+      const r = await containerManager.startBotInOp(botId, inOp ?? OP);
       if (r.success || r.error === 'Bot is already running') o.started = true;
       else o.startFail = r.error || 'no reason given';
       if (r.success) addBotStartWarning(o, r);
@@ -993,15 +1049,17 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   }
   if (mode === 'retry' && stopped && fullPlan.includes('db-up-alone') && await dbLogin.sidecarRunning(target!.container) !== true) o.dbDownAfterStop = true;
 
+  const endOf = (why?: string): OrderEnd => ({ why, warning: startWarningsOf(o) || undefined, ran: app, runs: o.app, stays: staysText(o.hook, kind === 'database' && !o.loginNotManaged) });
   const notify = (r: MaintenanceRecord) => mode !== 'retry' || r.settled || (r.lastError ?? null) !== (current.lastError ?? null);
   const unsaved = (text: string): CoreResult => {
     const changed = mode !== 'retry' || unsavedText.get(botId) !== text;
     unsavedText.set(botId, text);
-    return { refused: false, result: { settled: false, text }, notify: changed };
+    return { refused: false, result: { settled: false, text }, notify: changed, end: endOf(`the manager could not record how it ended (${notRecorded})`) };
   };
   if (!notRecorded) {
     if (kind === 'database' && (dbTouched || retryDbFail)) {
       if (o.dbFail || o.orderStop !== undefined) rec.login = 'unconfirmed';
+      else if (o.loginNotManaged) rec.login = 'not-managed';
       else {
         // This pass reached the database, so an older cause ends before the read can fail.
         await readNoStart();
@@ -1039,7 +1097,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     if (save(rec, o.settled && o.app === true)) {
       drift.delete(botId);
       unsavedText.delete(botId);
-      return { refused: false, result: { settled: o.settled, text }, notify: notify(rec) };
+      return { refused: false, result: { settled: o.settled, text }, notify: notify(rec), end: endOf(reason) };
     }
     return unsaved(text + NOT_RECORDED(notRecorded!));
   }
@@ -1072,11 +1130,11 @@ export async function runMaintenanceOrder(botId: string, to: BotRunState, messag
   return core.refused ? { settled: false, text: core.error } : core.result;
 }
 
-/** An order run by a lane that already holds the bot's op lock under `op` (Migrate's Running after done). */
-export async function runOrderInOp(botId: string, to: BotRunState, message: string, op: string): Promise<OrderResult | { refused: true; error: string }> {
+/** An order run by the holder of the bot's op lock under `op`: a lane (Migrate's Running after done), a Start or a Restart. */
+export async function runOrderInOp(botId: string, to: BotRunState, message: string, op: string): Promise<(OrderResult & Partial<OrderEnd>) | { refused: true; error: string }> {
   if (containerManager.isBotBusy(botId) !== op) return { refused: true, error: `the order must run under the '${op}' operation, which is not held` };
   const core = await runLockedCore(botId, to, message, 'order', undefined, op);
-  return core.refused ? { refused: true, error: core.error } : core.result;
+  return core.refused ? { refused: true, error: core.error } : { ...core.result, ...core.end };
 }
 
 /** M4 of a migration: the bot's answer about the changes it holds, written beside the order it answers. */

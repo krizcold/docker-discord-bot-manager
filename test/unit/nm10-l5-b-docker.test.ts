@@ -170,7 +170,7 @@ describe('deleteBot with Keep data while the record holds a pg_hba fence', () =>
 });
 
 describe('appContainerEnv', () => {
-  const inspect = (stdout: string) => (cmd: string) => (cmd.startsWith('docker ps -q') ? 'abc123\n' : cmd.startsWith('docker inspect') ? stdout : '');
+  const inspect = (stdout: string) => (cmd: string) => (cmd.startsWith('docker ps -q') ? 'abc123\n' : cmd.startsWith('docker ps ') && cmd.includes('{{.ID}}|{{.Names}}') ? 'abc123|b1-app-1\n' : cmd.startsWith('docker inspect') ? stdout : '');
   it('answers docker did not answer when docker ps fails', async () => {
     h.answer = () => { throw new Error('no daemon'); };
     expect(await containerManager.appContainerEnv('b1', ['DATA_BACKEND'])).toEqual({ ok: false, error: 'docker did not answer' });

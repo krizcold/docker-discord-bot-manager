@@ -442,7 +442,7 @@ export async function lifecycleAction(
   try {
     const outcome = await waitForEvent(client, { successTypes: [spec.success], failTypes: [spec.fail], timeoutMs: spec.waitMs }, async () => {
       phase = 'sent';
-      const res = await client.request('POST', `/api/bots/${bot.id}/${spec.route}`);
+      const res = await client.request('POST', `/api/bots/${bot.id}/${spec.route}`, kind === 'apply' ? { body: { apply: true } } : undefined);
       const b = res.body as { success?: boolean; opId?: unknown } | null;
       if (!res.ok || !b || b.success === false) {
         phase = 'refused';

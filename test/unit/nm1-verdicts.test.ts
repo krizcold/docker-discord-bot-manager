@@ -167,7 +167,7 @@ function reference(p: { kind: MaintenanceKind; to: BotRunState; hook: string; lo
     if (p.login !== 'blocked') return false;
     return p.startOwed ? p.app : true;
   }
-  if (p.kind === 'database' && p.login !== 'open') return false;
+  if (p.kind === 'database' && p.login !== 'open' && p.login !== 'not-managed') return false;
   if (p.startOwed) return p.app && hookOk;
   return p.app ? hookOk : true;
 }

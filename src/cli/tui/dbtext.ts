@@ -854,13 +854,6 @@ export function orphanLines(r: Outcome<{ folders?: Array<{ id: string; dumps: nu
   ];
 }
 
-// OFF_START_REFUSAL, the start route's answer for an Off bot.
-export const OFF_START_REFUSAL = 'This bot is Off. Choose Running on its State screen to start it';
-
-export function startOffRefusal(bot: Bot): string {
-  return bot.maintenance?.state === 'off' ? OFF_START_REFUSAL : '';
-}
-
 export function heldLineText(held: Held | null | undefined): string {
   if (!held) return '';
   const line = held.state === 'yes' ? "The bot's last answer: it saved every change it held."

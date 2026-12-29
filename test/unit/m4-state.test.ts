@@ -27,7 +27,6 @@ const bars = (frame: string) => frame.split('\n').slice(-4, -1).join(' ');
 const never = () => new Promise<Reply>(() => undefined);
 
 const B = '/api/bots/b1';
-const OFF_REFUSAL = 'This bot is Off. Choose Running on its State screen to start it';
 
 // The /ws channel as client.openWs gives it: frames reach every open listener; the test sends them.
 interface WsFake extends Omit<Fake, 'on'> {
@@ -654,14 +653,13 @@ describe('m4 the held warning in M1\'s dialogs, and S on an Off bot', () => {
     expect(flat(w.frame())).not.toContain('Update anyway?');
   });
 
-  it('S on an Off bot shows the route\'s refusal and sends nothing', async () => {
-    const f = routes(wsFake(), mainBot({ status: 'stopped', maintenance: { state: 'off', settled: true } }));
+  it('M10-12 36: S on an Off bot sends the request', async () => {
+    const f = routes(wsFake(), mainBot({ status: 'stopped', maintenance: { state: 'off', settled: true } })).on('POST', `${B}/start`, ok({ success: true, opId: 's1' }));
     const v = await start(f);
     await v.press(ENTER);
     await v.until('State Off');
     await v.press('s');
-    await v.until(OFF_REFUSAL);
-    await tick(100);
-    expect(posts(f, `${B}/start`)).toEqual([]);
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && posts(f, `${B}/start`).length === 0;) await tick(10);
+    expect(posts(f, `${B}/start`)).toHaveLength(1);
   });
 });

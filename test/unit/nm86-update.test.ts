@@ -1160,7 +1160,7 @@ describe("NM86 docker's one answer at the end of an Update", () => {
     show('restarting');
     patchRecord({ maintenance: { state: 'off', message: '', orderedAt: '2026-12-22T00:00:00.000Z', settled: true, hook: 'none', login: 'not-managed', savedByBot: null } });
     await containerManager.pullAndRebuild('b1');
-    expectEnd('updated', `Built bbbbbbb. ${BEFORE.restarting} The bot is Off; choose Running on its State screen to start the new version.`, false, false);
+    expectEnd('updated', `Built bbbbbbb. ${BEFORE.restarting} The new version starts with the next Start.`, false, false);
   }, 40_000);
 
   it.each(['ended', 'unsaid', 'restarting', 'silent'] as const)('the start fails and the container ends for good (%s at the one read): the next Update starts the bot', async (shown) => {
@@ -1331,7 +1331,7 @@ describe('NM86 6. an Update of a bot that is down', () => {
     const from = fake.calls.length;
     expect(await containerManager.pullAndRebuild('b1')).toMatchObject({ success: true });
     expect(ups(from)).toEqual([]);
-    expect(stored().lastUpdate.text).toBe('Built bbbbbbb. The bot is stopped, as it was before. The bot is Off; choose Running on its State screen to start the new version.');
+    expect(stored().lastUpdate.text).toBe('Built bbbbbbb. The bot is stopped, as it was before. The new version starts with the next Start.');
     expect(stored().lane).toBeUndefined();
   }, 40_000);
 

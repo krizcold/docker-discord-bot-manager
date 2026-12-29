@@ -99,7 +99,7 @@ vi.mock('child_process', async (importOriginal) => {
   };
   const heldSpawn = (await import('./dump-fake')).withDumpHolder(spawn as any);
   const exec = (c: string, _o: any, cb?: any) => {
-    const stdout = h.addrs === null ? '' : c.startsWith('docker ps -q') ? 'bot1-app-id\n' : c.startsWith('docker inspect') && c.includes('IPAddress') ? h.addrs : '';
+    const stdout = h.addrs === null ? '' : c.startsWith('docker ps -q') ? 'bot1-app-id\n' : c.startsWith('docker ps ') && c.includes('{{.ID}}|{{.Names}}') ? 'bot1-app-id|bot1-app-1\n' : c.startsWith('docker inspect') && c.includes('IPAddress') ? h.addrs : '';
     (typeof _o === 'function' ? _o : cb)(null, { stdout, stderr: '' });
     return new EventEmitter();
   };

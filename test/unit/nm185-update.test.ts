@@ -481,7 +481,7 @@ describe('NM185 M7 the way by hand', () => {
     expect(app()).toBeUndefined();
     const from = fake.calls.length;
     expect(await pumped(containerManager.pullAndRebuild('b1'))).toMatchObject({ success: true });
-    const text = `Built ${short(commits.to)}. The bot is stopped, as it was before. The bot is Off; choose Running on its State screen to start the new version.`;
+    const text = `Built ${short(commits.to)}. The bot is stopped, as it was before. The new version starts with the next Start.`;
     const ended = outcome();
     expect(ended).toMatchObject({ result: 'updated', to: commits.to, text });
 

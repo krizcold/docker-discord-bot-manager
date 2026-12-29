@@ -72,20 +72,20 @@ describe('the stuck-fence warning seeded at start names a remedy that works', ()
   it('a fence saved in the configuration is not promised to clear on a restart', async () => {
     pg.saved = '1';
     const text = await seededWarning();
-    expect(text).not.toMatch(/restart the instance to clear it/);
+    expect(text).not.toMatch(/start or restart the bot to clear it/);
     expect(text).toMatch(/a restart keeps it on/);
     expect(text).toMatch(/running a restore again with the bot in Maintenance or Off retries the lift/);
   });
 
   it('a fence held only by the running server says a restart clears it', async () => {
     pg.saved = '0';
-    expect(await seededWarning()).toMatch(/restarting the instance clears it/);
+    expect(await seededWarning()).toMatch(/a Start or a Restart of the bot clears it/);
   });
 
   it('an unreadable configuration says the restart outcome cannot be confirmed', async () => {
     const text = await seededWarning();
     expect(text).toMatch(/could not be confirmed/);
-    expect(text).not.toMatch(/restart the instance to clear it/);
+    expect(text).not.toMatch(/start or restart the bot to clear it/);
   });
 
   it('a promoted copy is not sent to a re-seed the modal refuses', async () => {

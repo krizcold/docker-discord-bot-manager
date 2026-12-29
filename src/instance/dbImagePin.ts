@@ -384,6 +384,7 @@ export const DEFINITION_REASON = "the manager's database settings changed in thi
 export const REPLICATION_REASON = 'the replication settings';
 export const RESERVED_REASON = "the manager's 4 reserved connections";
 export const WRITTEN_REASON = 'the database service written for its volume';
+export const READ_ONLY_REASON = 'its configuration without the read-only setting';
 export const portReason = (port: string, opened: boolean) => `the replication port ${port}, ${opened ? 'opened' : 'closed'}`;
 
 /** `otherReasons`: what the container is recreated for anyway, which also applies the port its file names. */

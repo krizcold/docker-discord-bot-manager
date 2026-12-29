@@ -13,7 +13,7 @@ import { ConfigEditor, ConfigExit, ConfigOptions } from './configedit';
 import { DatabaseExit, DatabaseOptions, DatabaseScreen } from './database';
 import { Dialog } from './dialog';
 import {
-  botNoteBadges, cutDismissOutcome, cutOpText, databaseBadges, hasDatabaseScreen, heldWarningText, hostDataRoot, orphanLines, startOffRefusal, stateName, timeIn,
+  botNoteBadges, cutDismissOutcome, cutOpText, databaseBadges, hasDatabaseScreen, heldWarningText, hostDataRoot, orphanLines, stateName, timeIn,
 } from './dbtext';
 import { StateExit, StateOptions, StateScreen } from './statescreen';
 import { EditRequest } from './editbody';
@@ -1085,7 +1085,6 @@ export function createApp(ink: InkApi) {
         else act('apply');
       } else if (k === 's') {
         if (offersStop(bot)) askConfirm('stop');
-        else if (startOffRefusal(bot)) go({ notice: startOffRefusal(bot) });
         else act('start');
       } else if (k === 'z') {
         if (offersDatabaseStop(bot, false)) askConfirm('stop-database');

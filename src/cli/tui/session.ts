@@ -96,7 +96,6 @@ export class Session {
   webAuthBusy = new Map<string, string>();
   /** Counts list reads that answered, so a read that started before an outcome is not taken as the one after it. */
   listSeq = 0;
-  /** The number of the newest list that had each bot. */
   /** The file write running per bot (the Files screen's guard), so a reopened screen sends nothing until it answers. */
   filesBusy = new Map<string, FilesBusy>();
   /** The dump folders of removed bots, read after each successful list read. */

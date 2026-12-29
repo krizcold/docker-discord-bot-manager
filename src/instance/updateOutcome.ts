@@ -94,8 +94,8 @@ export const UPDATE_TEXT = {
     const runs = `${runText(answer, wasRunning, again && { error: again.error })}${answer.app === 'before' && !again ? ' Restart applies the version in place.' : ''}`;
     return `The update${to ? ` to ${short(to)}` : ''} was cut by a restart of the manager and failed when it was run again. ${inPlaceText(place)} ${runs} ${sentence(plain(error))}`;
   },
-  built: (to: string | undefined, runs: string, off: boolean): string =>
-    `Built ${to ? short(to) : 'the new version'}. ${runs} ${off ? 'The bot is Off; choose Running on its State screen to start the new version.' : 'The new version starts with the next Start.'}`,
+  built: (to: string | undefined, runs: string): string =>
+    `Built ${to ? short(to) : 'the new version'}. ${runs} The new version starts with the next Start.`,
   builtNotStarted: (to: string | undefined, error: string, runs: string): string =>
     `Built ${to ? short(to) : 'the new version'}, but it was not started: ${reason(error)}. ${runs} Restart applies the new version.`,
   updated: (to: string | undefined, at: number, detail?: string): string =>

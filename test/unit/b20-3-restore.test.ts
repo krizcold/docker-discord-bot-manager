@@ -16,6 +16,8 @@ const pg = vi.hoisted(() => ({
   live: {} as Record<string, string[] | null>,
   onSpawn: null as ((kind: 'dump' | 'pg_restore') => void) | null,
   liftOk: true,
+  /** The answers of the first live lifts, before liftOk's. */
+  lifts: [] as boolean[],
   strips: [] as boolean[],
 }));
 
@@ -52,7 +54,7 @@ vi.mock('child_process', async (importOriginal) => {
     const sql = args.join(' ');
     if (args[0] === 'inspect') return cb(null, 'true\n', '');
     if (sql.includes('ALTER SYSTEM SET default_transaction_read_only = on')) { pg.events.push('fence'); return cb(null, '0\n', ''); }
-    if (sql.includes('ALTER SYSTEM RESET')) { pg.events.push('lift'); return pg.liftOk ? cb(null, '', '') : cb(new Error('lift'), '', 'ERROR: lift'); }
+    if (sql.includes('ALTER SYSTEM RESET')) { pg.events.push('lift'); return pg.lifts.shift() ?? pg.liftOk ? cb(null, '', '') : cb(new Error('lift'), '', 'ERROR: lift'); }
     if (args[0] === 'run' && sql.includes('postgresql.auto.conf')) { pg.events.push('strip'); return pg.strips.shift() !== false ? cb(null, '', '') : cb(new Error('docker'), '', 'docker down'); }
     if (sql.includes('SHOW default_transaction_read_only')) return cb(null, 'off\n', '');
     if (sql.includes('FROM pg_database WHERE datname')) return cb(null, '1\n', '');
@@ -91,6 +93,7 @@ vi.mock('child_process', async (importOriginal) => {
 import * as fs from 'fs';
 import { MAINTAINED, writeDumpMeta } from './restore-fake';
 import * as path from 'path';
+import * as containerManager from '../../src/docker/containerManager';
 import * as fleetBackup from '../../src/instance/fleetBackup';
 
 const DIR = path.join(tmp.dir, 'backups', 'a', 'fleet-postgres');
@@ -101,6 +104,7 @@ beforeEach(() => {
   pg.live = { a: ['bot-a-app'], w: ['bot-w-app'] };
   pg.onSpawn = null;
   pg.liftOk = true;
+  pg.lifts = [];
   pg.strips = [];
   fs.rmSync(DIR, { recursive: true, force: true });
   fs.mkdirSync(DIR, { recursive: true });
@@ -125,6 +129,24 @@ describe('a restore whose fence was stripped once keeps saying a restart clears 
     const r = await restore();
     expect(pg.events.filter(e => e === 'strip').length).toBeGreaterThanOrEqual(2);
     expect(r.error ?? '').not.toMatch(/could not be lifted or stripped/);
-    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/restart the instance to clear it/);
+    expect(fleetBackup.getFleetFenceStuck('a')).toMatch(/start or restart the bot to clear it/);
+    // M10-12 16: the next Start or Restart makes that restart, also when the database no longer reads read-only.
+    expect(JSON.parse(fs.readFileSync(path.join(tmp.dir, 'instances.json'), 'utf-8')).instances.a.fleetDb.restartOwed).toBe('its configuration without the read-only setting');
+  });
+
+  it('a second lift that lands leaves no restart owed for the first, and one owed for another reason stays', async () => {
+    const file = path.join(tmp.dir, 'instances.json');
+    const db = () => JSON.parse(fs.readFileSync(file, 'utf-8')).instances.a.fleetDb;
+    const mark = vi.spyOn(containerManager, 'markRestartOwed');
+    containerManager.markRestartOwed('a', 'fleetDb', 'the replication settings');
+    pg.lifts = [false];
+    pg.strips = [true];
+    const r = await restore();
+    expect(r.success).toBe(true);
+    expect(pg.events.filter(e => e === 'lift')).toHaveLength(2);
+    expect(pg.events.filter(e => e === 'strip')).toHaveLength(1);
+    expect(db().restartOwed).toBe('the replication settings');
+    expect(fleetBackup.getFleetFenceStuck('a')).toBeNull();
+    mark.mockRestore();
   });
 });

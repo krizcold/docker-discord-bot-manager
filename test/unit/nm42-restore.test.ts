@@ -428,9 +428,20 @@ describe('NM42 R4, R6: the lane texts name the button', () => {
     err.mockRestore();
     expect(r.success).toBe(false);
     expect(r.steps.counts?.result).toBe('differ');
-    expect(r.error).toMatch(/\(see manager logs\)\. Restart the instance, then press Run the main here again, which restores old\.dump again \(the pre-restore dump pre-restore-.*\.dump holds the database as it was\)\. The other instances stopped for the restore stay stopped \(w\); start them by hand once the data is settled$/);
+    expect(r.error).toMatch(/\(see manager logs\)\. Press Run the main here again, which restores old\.dump again \(the pre-restore dump pre-restore-.*\.dump holds the database as it was\)\. The other instances stopped for the restore stay stopped \(w\); start them by hand once the data is settled$/);
+    expect(registryA().fleetRestoreError.text).toMatch(/until its container restarts; press Run the main here again, which restores old\.dump again \(the pre-restore dump pre-restore-.*\.dump holds the database as it was\)/);
     expect(r.saysAgain).toBe(true);
     expect(registryA().fleetDb.pushBroken).toBeDefined();
+  });
+
+  it('R4f: one whose counts match and whose fence was only stripped names no start, which the hand-over refuses', async () => {
+    broken();
+    claimDb.generation = LIVE;
+    pg.liftFails = true;
+    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect((await lane()).success).toBe(false);
+    err.mockRestore();
+    expect(registryA().fleetRestoreError.text).toMatch(/until its container restarts; press Run the main here again, which restores old\.dump again$/);
   });
 
   it('R4d: a restore whose counts match and whose lift ends failed says the next press restores again, and carries saysAgain', async () => {

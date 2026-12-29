@@ -30,6 +30,7 @@ import * as botReport from '../instance/botReport';
 import { AppAnswer, BackLane, InPlace, StartedAgain, clearUpdatePhase, endUpdate, confirmedToRun, isRestarting, newOneEnded, runText, setUpdatePhase, silentReason, tellOwner, UPDATE_TEXT } from '../instance/updateOutcome';
 import type { AppMemory } from '../instance/memoryRoom';
 import * as workEnds from '../instance/work';
+import { notReplacedEnd, orderSettledEnd, orderUnsettledEnd } from '../instance/startTexts';
 import { databaseEnd, DatabaseRead, databaseStopEnd } from '../instance/stopTexts';
 import { chainOpenText, chainRules, ChainRule, chainWaits, chainWord } from '../instance/chain';
 import * as dockerClient from './dockerClient';
@@ -642,8 +643,8 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 /**
  * fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran.
  * `applied`, `unsure`, `text` and `refused` tell the outcome of a work and never leave this file (withoutInnerFields): a
- * start applied a waiting change, docker gave no answer that confirms the end, the text an Update or a stop made of its
- * end, and why a stop had nothing to do, so that the outcome before it stands.
+ * start applied a waiting change, docker gave no answer that confirms the end, the text the work made of its end, and why
+ * a stop had nothing to do, so that the outcome before it stands.
  */
 export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running' };
 
@@ -1032,6 +1033,13 @@ export function markRestartOwed(botId: string, owner: 'fleetDb' | 'fleetDbReplic
   const reasons = before ? before.split(' and ') : [];
   if (reasons.includes(reason)) return;
   updateCompanionRecord(botId, owner, { restartOwed: [...reasons, reason].join(' and ') });
+}
+
+/** Drops one reason why the next start recreates the database container; the others stay owed. */
+export function dropRestartOwed(botId: string, owner: 'fleetDb' | 'fleetDbReplica', reason: string): void {
+  const owed = getBot(botId)?.[owner]?.restartOwed?.split(' and ') ?? [];
+  if (!owed.includes(reason)) return;
+  updateCompanionRecord(botId, owner, { restartOwed: owed.filter(r => r !== reason).join(' and ') || null });
 }
 
 /** Clears the reasons a recreate applied, keeping any added since, and records the definition version the container now has. */
@@ -3173,6 +3181,12 @@ function casaosBuildReason(botId: string, composePath: string): string | null {
   if (!services || typeof services !== 'object' || Object.keys(services).length === 0) return `${composePath} is not a whole compose file`;
   if (!fs.existsSync(path.join(getBotDir(botId), 'docker-compose.yml')) && !composeNamesBot(compose, botId)) return `${composePath} is not of this bot`;
   return null;
+}
+
+/** Why a start builds before it can deploy: there is no compose file to deploy, or on CasaOS none of this bot; null when there is one. */
+function startBuildReason(botId: string, appName: string, mode: Awaited<ReturnType<typeof getDeploymentMode>>): string | null {
+  if (mode === 'casaos') return casaosBuildReason(botId, resolveComposePath(botId, appName));
+  return fs.existsSync(path.join(getBotDir(botId), 'docker-compose.yml')) ? null : 'No compose file found';
 }
 
 /** Whether a start on CasaOS has a version of this bot to deploy; a compose file that cannot be read counts as one. */
@@ -5794,7 +5808,15 @@ async function runningAppContainerId(botId: string, appName: string): Promise<st
   let filters = `--filter "label=com.docker.compose.project=${appName}"`;
   const appService = appServiceName(botId, appName);
   if (appService) filters += ` --filter "label=com.docker.compose.service=${appService}"`;
+  // Without a compose file that names the app, the recorded databases must not pass for it.
+  const instance = appService ? null : getBot(botId);
+  const databases = instance ? standaloneNames(instance) : new Set<string>();
   try {
+    if (databases.size > 0) {
+      const { stdout } = await execAsync(`docker ps ${filters} --format "{{.ID}}|{{.Names}}"`, { timeout: 10000 });
+      const rows = stdout.split('\n').map(line => line.trim().split('|')).filter(([id, name]) => id && !databases.has(name));
+      return rows[0]?.[0] ?? null;
+    }
     const { stdout } = await execAsync(`docker ps -q ${filters}`, { timeout: 10000 });
     const id = stdout.trim().split('\n')[0]?.trim();
     return id ? id : null;
@@ -5965,25 +5987,54 @@ export interface StepOption { step?: boolean }
 /** Who asked for the work; a person when nothing is given. */
 export interface ByOption { by?: WorkBy }
 
-export async function startBot(botId: string, opts: OpIdOption & StepOption = {}): Promise<LaneResult> {
-  return withLoggedBotOp(botId, 'start', () => thenRead(botId, startBotImpl(botId)), opts);
+/** A bot in Maintenance or Off is ordered to Running first, unless this is a `step`. `apply`: applies the change that waits, and never ends a maintenance. */
+export async function startBot(botId: string, opts: OpIdOption & StepOption & { apply?: boolean } = {}): Promise<LaneResult> {
+  return withLoggedBotOp(botId, 'start', () => thenRead(botId, (async () => {
+    const state = getBot(botId)?.maintenance?.state ?? 'running';
+    if (opts.step || state === 'running' || (opts.apply && state === 'maintenance')) return startBotImpl(botId);
+    return startPreflightRefusal(botId) ?? (await orderRunning(botId, 'start')).end;
+  })()), opts);
 }
 
-/** The synchronous refusal a start or restart answers before touching anything; null when it may proceed. */
+/**
+ * The order Running of a Start, or of a Restart from Off, under its lock: it starts a bot that is down. `ran`: the app ran
+ * when the order was admitted, so its container is still the one from before.
+ */
+async function orderRunning(botId: string, op: 'start' | 'restart'): Promise<{ end: LaneResult; ran: boolean }> {
+  const log = logCollectors.get(botId);
+  listSteps(botId, ['ready']);
+  log.step('ready');
+  // Imported here: maintenance imports this module.
+  const maintenance = await import('../instance/maintenance');
+  const before = getBot(botId);
+  const name = before?.displayName || botId;
+  const order = await maintenance.runOrderInOp(botId, 'running', before?.maintenance?.message ?? '', op)
+    .catch(err => ({ settled: false, text: maintenance.unexpectedText(errorText(err)), why: errorText(err), ran: false, runs: null, warning: undefined, stays: undefined }));
+  if ('refused' in order) return { ran: false, end: { success: false, error: order.error } };
+  const ran = order.ran === true;
+  if (order.settled) {
+    const now = getBot(botId);
+    return { ran, end: orderSettledEnd(name, { ran, runs: order.runs ?? null, took: now?.maintenance?.hook === 'confirmed', stays: order.stays, waits: now?.pendingApply === true, warning: order.warning }) };
+  }
+  const why = cleanNow(botId, order.why ?? order.text);
+  return { ran, end: orderUnsettledEnd(op, name, { error: order.text, why, runs: await appContainerRunning(botId, before?.sanitizedName) }) };
+}
+
 export const OFF_START_REFUSAL = 'This bot is Off. Choose Running on its State screen to start it';
 
+/** The synchronous refusal a start or restart answers before touching anything; null when it may proceed. A bot in Off may: they order Running first. */
 export function startPreflightRefusal(botId: string): { success: false; error: string } | null {
-  return startRefusal(botId, false);
+  return startRefusal(botId, { ordered: true });
 }
 
-/** Only the migrate lane's own start (startBotInOp under 'migrate') skips MG-START. */
-function startRefusal(botId: string, migrateLane: boolean): { success: false; error: string } | null {
+/** `ordered`: Off is no refusal. Only the migrate lane's own start (startBotInOp under 'migrate') skips MG-START. */
+function startRefusal(botId: string, { migrateLane, ordered }: { migrateLane?: boolean; ordered?: boolean } = {}): { success: false; error: string } | null {
   const bots = listedBots();
   if (!bots) return unlistedRefusal();
   const instance = bots.find(b => b.id === botId);
   const kept = keptOpRefusal(botId, 'start');
   if (kept) return kept;
-  if (instance?.maintenance?.state === 'off') return { success: false, error: OFF_START_REFUSAL };
+  if (!ordered && instance?.maintenance?.state === 'off') return { success: false, error: OFF_START_REFUSAL };
   const retiringAt = instance?.fleetDb?.retiringAt;
   if (retiringAt) return { success: false, error: unfinishedRetireRefusal(retiringAt) };
   const switched = instance ? switchStartRefusal(instance) : null;
@@ -5999,7 +6050,7 @@ function startRefusal(botId: string, migrateLane: boolean): { success: false; er
 async function startBotImpl(botId: string, opts: { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void; commit?: string } = {}): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: noBotText() };
-  const preflight = startRefusal(botId, opts.migrateLane === true);
+  const preflight = startRefusal(botId, { migrateLane: opts.migrateLane });
   if (preflight) return preflight;
   let statusBefore = instance.status;
   let applyInPlace: { projectIds: string[] | undefined; webUiReady?: boolean; lastStartAt?: number } | null = null;
@@ -6030,9 +6081,12 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
   }
 
   listSteps(botId, ['start']);
+  const op = activeOps.get(botId);
+  const stillReadOnly = op === 'start' || op === 'restart' ? await oweWritableDatabase(instance) : null;
   const sourceType = instance.sourceType || 'git';
   const result = sourceType === 'docker-image' ? await startDockerImageBot(instance, statusBefore) : await startGitBot(instance, statusBefore, opts.commit);
   if (applyInPlace) result.applied = true;
+  if (stillReadOnly && result.success) result.warning = joinTexts(result.warning, stillReadOnly);
   // Any successful start deploys the current compose and image, whichever way
   // the project was reached (Restart, Stop then Start, Update).
   if (result.success) {
@@ -6120,6 +6174,23 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
     logCollectors.get(botId).addLog('[Start] The apply failed, and docker could not say whether the previous build still runs', 'warning');
   }
   return result;
+}
+
+/** Records the restart that ends a read-only setting the database's configuration does not hold; the start makes it. What could not be recorded, or null. */
+async function oweWritableDatabase(instance: InstanceConfig): Promise<Unsaved | null> {
+  const db = instance.fleetDb;
+  if (!db) return null;
+  // Imported here: dbLogin reaches this module through fleetReplication.
+  const fence = await (await import('../instance/dbLogin')).readWriteFence({ container: db.containerName, user: db.user });
+  if (!fence.ok || !fence.on || fence.persisted !== false) return null;
+  try {
+    markRestartOwed(instance.id, 'fleetDb', dbPin.READ_ONLY_REASON);
+    return null;
+  } catch (err) {
+    const unsaved = unsavedBy('The database is READ-ONLY until its container restarts, and that restart could not be recorded', err);
+    logCollectors.get(instance.id).addLog(`[Start] ${unsaved.text}`, 'warning');
+    return unsaved;
+  }
 }
 
 /** The deployed compose's database services the manager wrote, and its other services; null when the file cannot be read. */
@@ -6383,7 +6454,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, co
     const deploymentMode = await getDeploymentMode();
     const deployedComposePath = deploymentMode === 'casaos' ? resolveComposePath(botId, appName) : localComposePath;
 
-    const noCompose = deploymentMode === 'casaos' ? casaosBuildReason(botId, deployedComposePath) : fs.existsSync(localComposePath) ? null : 'No compose file found';
+    const noCompose = startBuildReason(botId, appName, deploymentMode);
     if (noCompose || (await builtImageMissing(latestInstance, deployedComposePath))) {
       const migrating = activeOps.get(botId) === 'migrate' ? getBot(botId)?.migrate : null;
       if (migrating && migrating.phase !== 'finishing') {
@@ -6634,12 +6705,11 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
   try {
     emit(`[Start] Starting ${instance.displayName}...`, 'system');
     const botDir = getBotDir(botId);
-    const localComposePath = path.join(botDir, 'docker-compose.yml');
 
     const appName = resolveAppName(botId);
     const deploymentMode = await getDeploymentMode();
 
-    const noCompose = deploymentMode === 'casaos' ? casaosBuildReason(botId, resolveComposePath(botId, appName)) : fs.existsSync(localComposePath) ? null : 'No compose file found';
+    const noCompose = startBuildReason(botId, appName, deploymentMode);
     if (noCompose) {
       emit(`[Build] ${noCompose}, running build first...`, 'info');
       const buildResult = await buildBotImpl(botId);
@@ -6781,6 +6851,24 @@ export async function stopBot(botId: string, opts: StepOption & { keepDatabase?:
 export async function startBotInOp(botId: string, op: string): Promise<LaneResult> {
   if (activeOps.get(botId) !== op) return { success: false, error: `the start must run under the '${op}' operation, which is not held` };
   return withoutInnerFields(await startBotImpl(botId, { migrateLane: op === 'migrate' }));
+}
+
+/** The build a start makes when it finds no compose file, for the holder of the op lock that starts the database from that file first; null when none is needed. */
+export async function buildForStartInOp(botId: string, op: string): Promise<LaneResult | null> {
+  if (activeOps.get(botId) !== op) return { success: false, error: `the build must run under the '${op}' operation, which is not held` };
+  const log = logCollectors.get(botId);
+  try {
+    const why = startBuildReason(botId, resolveAppName(botId), await getDeploymentMode());
+    if (!why) return null;
+    const line = `[Build] ${why}, running build first...`;
+    console.log(`[Start ${botId}] ${line}`);
+    log.addLog(line, 'info');
+    const built = await buildBotImpl(botId);
+    log.closeStep(built.success ? 'done' : 'failed');
+    return built.success ? { success: true } : { success: false, error: `Build failed: ${built.error || 'unknown error'}` };
+  } catch (err) {
+    return { success: false, error: errorText(err) };
+  }
 }
 
 /** Stop for a caller that already holds this instance's op lock under op (withExternalBotOp); refuses when it does not. */
@@ -7002,7 +7090,13 @@ export interface ResumeOption { resume?: boolean }
 
 export async function restartBot(botId: string, opts: ResumeOption & OpIdOption = {}): Promise<LaneResult> {
   return withLoggedBotOp(botId, 'restart', async work => {
-    const preflight = startPreflightRefusal(botId);
+    // A lane that a manager restart cut gives no order, so it asks for Off itself.
+    const preflight = startRefusal(botId, { ordered: !opts.resume });
+    if (!opts.resume && !preflight && getBot(botId)?.maintenance?.state === 'off') {
+      const { end, ran } = await orderRunning(botId, 'restart');
+      if (!ran) return thenRead(botId, Promise.resolve(end));
+      logCollectors.get(botId).closeStep(end.success ? 'done' : 'failed', 'ready');
+    }
     if (!preflight) listSteps(botId, ['stop', 'start']);
     if (opts.resume) {
       noteResumed(botId, 'restart');
@@ -7022,10 +7116,14 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
     };
     return thenRead(botId, endingLane(botId, async cleared => {
       log.step('stop');
+      const bot = getBot(botId);
+      const before = bot && await runningAppContainerId(botId, bot.sanitizedName);
       const stopResult = await stopBotImpl(botId, emit, { keep: 'companions' });
       if (!stopResult.success && stopResult.error !== NOT_RUNNING) return stopResult;
       log.closeStep(stopResult.success ? 'done' : 'not-needed', 'stop');
-      return startBotImpl(botId, { cleared });
+      const started = await startBotImpl(botId, { cleared });
+      if (!started.success || !before || await runningAppContainerId(botId, bot.sanitizedName) !== before) return started;
+      return { ...started, ...notReplacedEnd(bot.displayName || botId) };
     }));
   }, opts);
 }
@@ -7056,7 +7154,7 @@ async function pullAndRebuildImpl(botId: string, opts: UpdateOptions, work: Runn
   const appId = await runningAppContainerId(botId, instance.sanitizedName);
   const owed = owesStart(instance);
   const wasRunning = getBot(botId)?.maintenance?.state !== 'off' && (typeof appId === 'string' || instance.status === 'running' || owed);
-  const startRefused = wasRunning ? startRefusal(botId, false) : null;
+  const startRefused = wasRunning ? startRefusal(botId) : null;
   if (startRefused) return startRefused;
 
   const from = typeof appId === 'string' ? await runningCommit(instance, appId) : undefined;
@@ -7177,8 +7275,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
 
   if (!wasRunning) {
     const answer = await appAfterUpdate(botId, appName, 'unswapped');
-    const off = getBot(botId)?.maintenance?.state === 'off';
-    return finishUpdate(botId, { ...lane, to }, 'updated', UPDATE_TEXT.built(to, runText(answer, false), off), answer, emit, build);
+    return finishUpdate(botId, { ...lane, to }, 'updated', UPDATE_TEXT.built(to, runText(answer, false)), answer, emit, build);
   }
 
   const report = botReport.current(botId);

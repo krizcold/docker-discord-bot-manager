@@ -846,7 +846,7 @@ describe('NM4 round 2 fixes', () => {
     expect(notice.text).toMatch(/^Restore of older\.dump failed: pg_restore exited with code 1\. Then a restore of old\.dump was refused before the database was dropped, but the write fence could not be lifted live: /);
     expect(notice.text).not.toMatch(/unchanged/);
     expect(notice.text).not.toMatch(/dismiss this notice/);
-    expect(notice.text).toMatch(/; restart the instance, then restore a dump again$/);
+    expect(notice.text).toMatch(/until its container restarts; restore a dump again$/);
     expect(notice.file).toBe(PRIOR.file);
   });
 
@@ -898,7 +898,7 @@ describe('NM4 round 2 fixes', () => {
     expect(notice.text).toMatch(/^Restore of old.dump was refused before the database was dropped, so its data is unchanged, but /);
     expect(notice.text).not.toMatch(/Then a restore/);
     expect(notice.text).not.toMatch(/dismiss this notice.*restore a dump again/);
-    expect(notice.text.match(/; restart the instance, then /g)).toHaveLength(1);
+    expect(notice.text.match(/; dismiss this notice, then start or restart the bot/g)).toHaveLength(1);
     expect(notice.doubt).toBe(false);
   });
 

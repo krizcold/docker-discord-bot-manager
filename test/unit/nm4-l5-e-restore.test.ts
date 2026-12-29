@@ -345,7 +345,7 @@ describe('NM4 L5 e: the restore lane past the admission', () => {
     ex.strips = [true, false];
     const r = await restore();
     expect(r.error).toBe(`${FENCE_E}; the database may be READ-ONLY, and may still refuse the bot's connections, until its container restarts`);
-    expect(fleetBackup.getFleetFenceStuck('a')).toBe("The database is READ-ONLY, and may still refuse the bot's connections, until it restarts (a restore write fence could not be lifted live); restart the instance to clear it");
+    expect(fleetBackup.getFleetFenceStuck('a')).toBe("The database is READ-ONLY, and may still refuse the bot's connections, until it restarts (a restore write fence could not be lifted live); start or restart the bot to clear it");
   });
 
   it('a refusal past the fence whose lift is held names the holder in the reply', async () => {
@@ -540,6 +540,6 @@ describe('NM4 L5 e: the restore lane past the admission', () => {
     pg.existsFails = true;
     pg.liftFails = true;
     await restore();
-    expect(registryA().fleetRestoreError.text).toBe(`${earlier.replace(/\.$/, '')}. Then a restore of old.dump was refused before the database was dropped, but the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts; restart the instance, then restore a dump again`);
+    expect(registryA().fleetRestoreError.text).toBe(`${earlier.replace(/\.$/, '')}. Then a restore of old.dump was refused before the database was dropped, but the write fence could not be lifted live: the database is READ-ONLY, and may still refuse the bot's connections, until its container restarts; restore a dump again`);
   });
 });

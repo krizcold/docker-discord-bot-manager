@@ -33,6 +33,7 @@ export interface LineCleaner {
 const STEP_LABELS: Record<string, string> = {
   fetch: 'Getting the code',
   build: 'Building',
+  ready: 'Getting ready to run',
   stop: 'Stopping',
   start: 'Starting',
   online: 'Waiting until it is online',

@@ -15,6 +15,7 @@ import * as envManager from '../env/manager';
 import * as dbLogin from './dbLogin';
 import { getBotDir } from '../git/repoManager';
 import { findAppCapabilities } from '../config/appCapabilities';
+import { writeFileAtomic } from '../config/storeFile';
 import { dataPlace } from './dataPlace';
 import { callAppHook } from './appHookClient';
 import { redactSecrets, scramSha256Verifier } from '../config/secretText';
@@ -235,10 +236,7 @@ function writeOnce(file: string, content: string): void {
   try {
     if (fs.readFileSync(file, 'utf-8') === content) return;
   } catch { /* absent */ }
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, content);
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, content);
 }
 
 export function ensureProbeCert(botId: string, fp: string, pem: string): string {

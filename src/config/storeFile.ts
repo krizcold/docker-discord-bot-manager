@@ -71,7 +71,7 @@ function takeCorruptCopy(filePath: string): string | null {
     name = `${path.basename(filePath)}${COPY_INFIX}${stamp}-${n}`;
   }
   try {
-    fs.writeFileSync(path.join(path.dirname(filePath), name), bytes, { flag: 'wx', mode: 0o600 });
+    writeFileAtomic(path.join(path.dirname(filePath), name), bytes, 0o600);
     return name;
   } catch {
     return null;
@@ -166,7 +166,7 @@ function flushFolder(folder: number, target: string): void {
   try {
     orNoFolderFlush(() => fs.fsyncSync(folder));
   } catch (err: any) {
-    console.warn(`[Store] ${path.basename(target)} was written, but its folder could not be flushed (${err?.code || err}): a power cut right now could bring back the text from before.`);
+    console.warn(`[Store] ${path.basename(target)} was written, but its folder could not be flushed (${err?.code || err}): a power cut right now could lose a new file or bring back the text from before.`);
   }
 }
 
@@ -177,13 +177,49 @@ function closeFolder(folder: number): void {
 }
 
 /**
+ * mkdir -p that flushes the entry of each level it makes in the folder above,
+ * from the outermost level inward. When it throws, the levels it made are
+ * removed, so the next call makes and flushes them again.
+ */
+export function makeFolder(dir: string, mode?: number): void {
+  const missing = process.platform === 'win32' ? [] : missingLevels(dir);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode });
+    for (const level of missing) flushEntryOf(level);
+  } catch (err) {
+    for (const level of missing.reverse()) {
+      try {
+        fs.rmdirSync(level);
+      } catch { /* never made, or no longer empty */ }
+    }
+    throw err;
+  }
+}
+
+function missingLevels(dir: string): string[] {
+  const missing: string[] = [];
+  for (let at = path.resolve(dir); at !== path.dirname(at) && !fs.existsSync(at); at = path.dirname(at)) missing.unshift(at);
+  return missing;
+}
+
+function flushEntryOf(folder: string): void {
+  const above = orNoFolderFlush(() => fs.openSync(path.dirname(folder), 'r'));
+  if (above === null) return;
+  try {
+    orNoFolderFlush(() => fs.fsyncSync(above));
+  } finally {
+    closeFolder(above);
+  }
+}
+
+/**
  * Atomic write: a fresh temp file, flushed to the disk, then renamed over the
  * target. An error means that the target is as it was. A stale tmp is removed
  * first: writing into it would keep its mode and follow it if it is a link.
  * With mode, the tmp is chmodded before the rename, past the umask.
  */
-export function writeFileAtomic(filePath: string, data: string, mode?: number): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+export function writeFileAtomic(filePath: string, data: string | Buffer, mode?: number): void {
+  makeFolder(path.dirname(filePath));
   const tmp = `${filePath}.tmp`;
   replaceViaTmp(tmp, () => {
     try {

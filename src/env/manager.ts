@@ -14,7 +14,7 @@ import { getEnvPath, getDataDir } from '../git/repoManager';
 import { APP_CAPABILITIES } from '../config/appCapabilities';
 import { writePrivateFile } from '../config/fileModes';
 import { frontingGateway } from '../templates/pcsProcessing';
-import { storeFileState, preserveCorruptCopy, writeFileAtomic } from '../config/storeFile';
+import { storeFileState, preserveCorruptCopy, makeFolder, writeFileAtomic } from '../config/storeFile';
 
 /**
  * Why secret writes are refused, or null when the key material is healthy.
@@ -355,7 +355,7 @@ export function addBackingPasswords(botId: string, add: Record<string, string>):
     if (key in encrypted) throw new Error(`The generated ${key} password of bot ${botId} is already on record; refusing to replace it`);
     encrypted[key] = encrypt(value);
   }
-  fs.mkdirSync(getEnvPath(botId), { recursive: true });
+  makeFolder(getEnvPath(botId));
   writePrivateFile(backingPasswordsPath(botId), JSON.stringify({ encrypted }, null, 2));
 }
 

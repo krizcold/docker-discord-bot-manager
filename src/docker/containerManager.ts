@@ -125,7 +125,7 @@ import { substituteComposeNames } from '../compose/nameSubstitution';
 import YAML from 'yaml';
 import { capServiceLogs } from '../templates/logCaps';
 import * as dbPin from '../instance/dbImagePin';
-import { storeFileState, preserveCorruptCopy, corruptCopyNote, listCorruptCopies, writeFileAtomic, writeFileKeepingOwner } from '../config/storeFile';
+import { storeFileState, preserveCorruptCopy, corruptCopyNote, listCorruptCopies, makeFolder, writeFileAtomic, writeFileKeepingOwner } from '../config/storeFile';
 
 const DATA_DIR = process.env.DATA_DIR || '/data/data';
 const REGISTRY_FILE = path.join(DATA_DIR, 'instances.json');
@@ -794,8 +794,8 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
   // Create instance directory
   const botDir = getBotDir(instanceId);
   const envPath = getEnvPath(instanceId);
-  fs.mkdirSync(botDir, { recursive: true });
-  fs.mkdirSync(envPath, { recursive: true });
+  makeFolder(botDir);
+  makeFolder(envPath);
 
   // Detect bot type from source repo
   const repoPath = sourceManager.getSourceRepoPath(request.sourceId);
@@ -867,8 +867,8 @@ export async function createDockerImageInstance(request: CreateDockerImageInstan
   // Create instance directory
   const botDir = getBotDir(instanceId);
   const dataPath = getDataPath(instanceId);
-  fs.mkdirSync(botDir, { recursive: true });
-  fs.mkdirSync(dataPath, { recursive: true });
+  makeFolder(botDir);
+  makeFolder(dataPath);
 
   // Same create-time routing as the git lane: store first, filtered record.
   if (request.envVars && Object.keys(request.envVars).length > 0) {

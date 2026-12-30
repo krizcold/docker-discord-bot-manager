@@ -9,7 +9,7 @@ const h = vi.hoisted(() => {
   process.env.DATA_ROOT = dir;
   return {
     dir, chmodFaults: new Set<string>(), unlinkFaults: new Set<string>(), writeFaults: new Set<string>(),
-    openFaults: new Map<string, string>(), flushFaults: new Map<string, string>(),
+    mkdirFaults: new Map<string, string>(), openFaults: new Map<string, string>(), flushFaults: new Map<string, string>(),
     renameFaults: new Map<string, string>(), closeFaults: new Map<string, string>(), fds: new Map<number, string>(), steps: [] as string[],
   };
 });
@@ -56,6 +56,13 @@ vi.mock('fs', async (importOriginal) => {
       h.steps.push(`chmod ${nodePath.resolve(String(p))}`);
       return (real.chmodSync as any)(p, ...rest);
     },
+    // A faulted folder stops mkdir -p there, with the levels above it made.
+    mkdirSync: (p: any, ...rest: any[]) => {
+      const code = h.mkdirFaults.get(nodePath.resolve(String(p)));
+      if (!code) return (real.mkdirSync as any)(p, ...rest);
+      real.mkdirSync(nodePath.dirname(String(p)), { recursive: true });
+      throw fault(code, p);
+    },
     unlinkSync: (p: any) => {
       if (hit(h.unlinkFaults, p)) throw fault('EBUSY', p);
       return real.unlinkSync(p);
@@ -73,8 +80,8 @@ vi.mock('fs', async (importOriginal) => {
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { stageFileKeepingOwner, writeFileAtomic, writeFileKeepingOwner } from '../../src/config/storeFile';
-import { writePrivateFile } from '../../src/config/fileModes';
+import { corruptCopyNote, listCorruptCopies, preserveCorruptCopy, stageFileKeepingOwner, writeFileAtomic, writeFileKeepingOwner } from '../../src/config/storeFile';
+import { ensurePrivateDir, writePrivateFile } from '../../src/config/fileModes';
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
 const onPlatform = (value: string) => Object.defineProperty(process, 'platform', { ...realPlatform, value });
@@ -83,7 +90,7 @@ afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 afterEach(() => { Object.defineProperty(process, 'platform', realPlatform); });
 beforeEach(() => {
   h.chmodFaults.clear(); h.unlinkFaults.clear(); h.writeFaults.clear(); h.openFaults.clear(); h.flushFaults.clear();
-  h.renameFaults.clear(); h.closeFaults.clear(); h.fds.clear();
+  h.renameFaults.clear(); h.closeFaults.clear(); h.mkdirFaults.clear(); h.fds.clear();
   h.steps.length = 0;
 });
 
@@ -224,7 +231,7 @@ describe('NM218 a replace is flushed to the disk before it answers', () => {
         expect(caught(() => write(target, 'TOKEN=new\n'))).toBeNull();
         expect(held(target)).toEqual({ text: 'TOKEN=new\n', tmp: false, open: 0 });
         expect(logs.flatMap(log => log.mock.calls)).toEqual([[
-          '[Store] .env was written, but its folder could not be flushed (EIO): a power cut right now could bring back the text from before.',
+          '[Store] .env was written, but its folder could not be flushed (EIO): a power cut right now could lose a new file or bring back the text from before.',
         ]]);
         h.flushFaults.clear();
         write(target, 'TOKEN=newer\n');
@@ -306,5 +313,105 @@ describe('NM218 a replace is flushed to the disk before it answers', () => {
     h.flushFaults.set(`${target}.tmp`, 'ENOSPC');
     expect(caught(() => stageFileKeepingOwner(target, 'TOKEN=new\n'))?.code).toBe('ENOSPC');
     expect(held(target)).toEqual({ text: 'TOKEN=old\n', tmp: false, open: 0 });
+  });
+});
+
+describe('NM221 a new folder is flushed in the folder above it', () => {
+  // Each maker makes base/one/two; `after` is what it does once the folders are flushed.
+  const makers: Array<[string, (dir: string) => void, (dir: string) => string[]]> = [
+    ['writeFileAtomic', dir => writeFileAtomic(path.join(dir, 'a.json'), 'new'), dir => [
+      `flush ${path.join(dir, 'a.json.tmp')} holding new`, `rename ${path.join(dir, 'a.json')}`, `flush folder ${dir}`,
+    ]],
+    ['ensurePrivateDir', ensurePrivateDir, dir => [`chmod ${dir}`]],
+  ];
+  const levels = () => {
+    const base = path.resolve(caseDir());
+    return { base, one: path.join(base, 'one'), two: path.join(base, 'one', 'two') };
+  };
+  const codeOf = (run: () => void): string | null => {
+    try { run(); } catch (err: any) { return err.code; }
+    return null;
+  };
+
+  for (const [name, make, after] of makers) {
+    it(`${name}: two new levels, the outermost first, and nothing once they stand`, () => {
+      const { base, one, two } = levels();
+      onPlatform('linux');
+      make(two);
+      expect(h.steps).toEqual([`flush folder ${base}`, `flush folder ${one}`, ...after(two)]);
+      expect(h.fds.size).toBe(0);
+      h.steps.length = 0;
+      make(two);
+      expect(h.steps).toEqual(after(two));
+    });
+
+    it(`${name}: a folder that cannot be made, opened or flushed throws and leaves no new level, so the next call flushes them all`, () => {
+      onPlatform('linux');
+      for (const [faults, code] of [[h.mkdirFaults, 'ENOSPC'], [h.openFaults, 'EMFILE'], [h.flushFaults, 'EIO']] as const) {
+        const { base, one, two } = levels();
+        faults.set(faults === h.mkdirFaults ? two : one, code);
+        expect(codeOf(() => make(two))).toBe(code);
+        expect(fs.readdirSync(base)).toEqual([]);
+        expect(h.fds.size).toBe(0);
+        faults.clear();
+        h.steps.length = 0;
+        make(two);
+        expect(h.steps).toEqual([`flush folder ${base}`, `flush folder ${one}`, ...after(two)]);
+      }
+    });
+
+    it(`${name}: a filesystem without a folder flush is no error`, () => {
+      onPlatform('linux');
+      for (const faults of [h.openFaults, h.flushFaults]) {
+        for (const code of ['EINVAL', 'EPERM', 'ENOTSUP', 'ENOSYS']) {
+          const { base, one, two } = levels();
+          faults.set(base, code);
+          faults.set(one, code);
+          expect(codeOf(() => make(two))).toBeNull();
+          expect(fs.statSync(two).isDirectory()).toBe(true);
+          expect(h.fds.size).toBe(0);
+        }
+      }
+    });
+
+    it(`${name}: on Windows no folder is opened`, () => {
+      const { base, one, two } = levels();
+      onPlatform('win32');
+      for (const dir of [base, one, two]) h.openFaults.set(dir, 'EISDIR');
+      expect(codeOf(() => make(two))).toBeNull();
+      expect(h.steps).toEqual(after(two).filter(s => !s.startsWith('flush folder')));
+    });
+  }
+});
+
+describe('NM221 the incident copy of a damaged store is flushed', () => {
+  const damaged = () => {
+    const store = path.resolve(caseDir(), 'store.json');
+    fs.writeFileSync(store, Buffer.from([0x7b, 0xff, 0x00, 0x80]));
+    return store;
+  };
+
+  it('the bytes before the copy has its name, and the folder after it', () => {
+    const store = damaged();
+    onPlatform('linux');
+    const copy = path.join(path.dirname(store), preserveCorruptCopy(store)!);
+    expect(h.steps.filter(s => !s.startsWith('chmod')).map(s => s.replace(/ holding .*/s, '')))
+      .toEqual([`flush ${copy}.tmp`, `rename ${copy}`, `flush folder ${path.dirname(store)}`]);
+    expect(fs.readFileSync(copy)).toEqual(fs.readFileSync(store));
+    expect(listCorruptCopies(store)).toEqual([path.basename(copy)]);
+    expect(h.fds.size).toBe(0);
+  });
+
+  it('a copy that cannot be flushed is not named as kept', () => {
+    const store = damaged();
+    vi.useFakeTimers({ now: Date.parse('2026-12-30T10:00:00.000Z') });
+    try {
+      h.flushFaults.set(`${store}.corrupt-2026-12-30T10-00-00-000Z.tmp`, 'EIO');
+      expect(preserveCorruptCopy(store)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(corruptCopyNote(store)).toBe('no copy of the current store.json could be kept');
+    expect(fs.readdirSync(path.dirname(store))).toEqual(['store.json']);
   });
 });

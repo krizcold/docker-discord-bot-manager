@@ -12,7 +12,7 @@ import { v4 as uuidv4 } from 'uuid';
 import simpleGit, { SimpleGit } from 'simple-git';
 import { SourceMeta, SourceRegistry, CreateSourceRequest, UpdateSourceRequest } from '../types';
 import { hasExistingCompose, extractAppName } from '../templates/compose';
-import { storeFileState, preserveCorruptCopy, corruptCopyNote, writeFileAtomic } from '../config/storeFile';
+import { storeFileState, preserveCorruptCopy, corruptCopyNote, makeFolder, writeFileAtomic } from '../config/storeFile';
 import { redactSecrets } from '../config/secretText';
 
 const DATA_DIR = process.env.DATA_DIR || '/data/data';
@@ -261,7 +261,7 @@ async function createSourceCloned(request: CreateSourceRequest): Promise<SourceM
   // Create directory structure
   const sourceDir = getSourceDir(sourceId);
   const repoPath = getSourceRepoPath(sourceId);
-  fs.mkdirSync(sourceDir, { recursive: true });
+  makeFolder(sourceDir);
 
   let source: SourceMeta;
   try {
@@ -277,7 +277,7 @@ async function createSourceCloned(request: CreateSourceRequest): Promise<SourceM
     }
     try {
       const composePath = hasExistingCompose(repoPath);
-      if (composePath) fs.writeFileSync(getOriginalComposePath(sourceId), fs.readFileSync(composePath, 'utf-8'));
+      if (composePath) writeFileAtomic(getOriginalComposePath(sourceId), fs.readFileSync(composePath, 'utf-8'));
     } catch (err: any) {
       throw new Error(`The source was not added: the compose copy of the clone failed (${err?.message || err})`);
     }
@@ -485,7 +485,7 @@ function refreshSourceCopies(sourceId: string, repoPath: string, headHash: strin
   }
   try {
     const composePath = hasExistingCompose(repoPath);
-    if (composePath) fs.writeFileSync(getOriginalComposePath(sourceId), fs.readFileSync(composePath, 'utf-8'));
+    if (composePath) writeFileAtomic(getOriginalComposePath(sourceId), fs.readFileSync(composePath, 'utf-8'));
   } catch (err: any) {
     faults.push(`the compose copy of the source at ${at} failed: ${err?.message || err}`);
   }
@@ -513,7 +513,7 @@ export async function fetchSourceHeld(sourceId: string): Promise<FetchResult> {
   if (!fs.existsSync(path.join(repoPath, '.git'))) {
     console.log(`[SourceManager] Source ${sourceId} not cloned yet, cloning...`);
     const sourceDir = getSourceDir(sourceId);
-    fs.mkdirSync(sourceDir, { recursive: true });
+    makeFolder(sourceDir);
     let actualBranch: string;
     try {
       actualBranch = await cloneRepo(source.url, repoPath, source.branch);

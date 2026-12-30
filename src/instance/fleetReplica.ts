@@ -34,6 +34,7 @@ import { probeErrorTail, urlPassword, verifierAccepts } from '../config/secretTe
 import { InstanceConfig, FleetBackupAlert, FleetDbHandover, FleetDbReplicaRecord, FleetJoinRecord, FleetReplicaSeedPhase, FleetReplicaSeedPurpose, FleetReplicaSeedRecord } from '../types';
 import { decodeJoinCode, formatBackendUrlList, HOST_RE, JoinCode, lsnText, splitBackendUrls } from '../config/joinCode';
 import { hasHostParam, readDatabaseUrl } from '../config/databaseUrl';
+import { writeFileAtomic } from '../config/storeFile';
 import { alertStep, dmOutcomeText, ownerMessageKey, stampOf, utcText } from './backupFiles';
 import {
   AddressesOutcome, addressesText, clientReason, computeEnvList, copyLoginOf, deleteAddress, ensureClientImage, ensureCopyLogin, isLoginRefusal, rowFp, sameAddress, sendAddresses, inRecoveryText, machineNameOf,
@@ -972,9 +973,7 @@ async function assertSeedableSource(instance: InstanceConfig, intake: ValidatedI
   const certPem = shown.pem;
   // The primary's pinned cert: kept on disk for re-provisioning and mounted
   // into the seeding container; the standby's runtime copy lives in PGDATA.
-  const certPath = certFilePath(instance.id);
-  fs.mkdirSync(path.dirname(certPath), { recursive: true });
-  fs.writeFileSync(certPath, certPem.endsWith('\n') ? certPem : certPem + '\n');
+  writeFileAtomic(certFilePath(instance.id), certPem.endsWith('\n') ? certPem : certPem + '\n');
   const hostCertPath = hostCertPathFor(instance.id);
 
   const pulled = await dbImage.pullDatabaseTag(dbPin.PG_TAG);

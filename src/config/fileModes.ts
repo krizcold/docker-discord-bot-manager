@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import { getDeploymentMode } from '../casaos/detector';
-import { writeFileKeepingOwner } from './storeFile';
+import { makeFolder, writeFileKeepingOwner } from './storeFile';
 
 export const PRIVATE_FILE_MODE = 0o600;
 export const PRIVATE_DIR_MODE = 0o700;
@@ -15,7 +15,7 @@ export function writePrivateFile(filePath: string, data: string): void {
 
 /** mkdir -p whose created levels and target are private to the manager's user. */
 export function ensurePrivateDir(dirPath: string): void {
-  fs.mkdirSync(dirPath, { recursive: true, mode: PRIVATE_DIR_MODE });
+  makeFolder(dirPath, PRIVATE_DIR_MODE);
   try {
     fs.chmodSync(dirPath, PRIVATE_DIR_MODE);
   } catch (err) {

@@ -11,7 +11,7 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import { getEnvPath } from '../git/repoManager';
 import { encrypt, decryptOrNull } from '../env/manager';
-import { storeFileState, preserveCorruptCopy, writeFileAtomic } from './storeFile';
+import { storeFileState, preserveCorruptCopy, makeFolder, writeFileAtomic } from './storeFile';
 
 export interface BotConfigFile {
   path: string;       // in-container mount path, e.g. /app/config.json
@@ -143,7 +143,7 @@ export function setConfigFiles(botId: string, files: BotConfigFile[]): void {
   }
 
   const envPath = getEnvPath(botId);
-  fs.mkdirSync(envPath, { recursive: true });
+  makeFolder(envPath);
 
   // An undecryptable stored body must survive saves that do not deliberately
   // replace it: the editor renders it as '' (and drops emptied rows), so a

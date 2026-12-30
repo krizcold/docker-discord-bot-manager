@@ -758,7 +758,7 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
 
   const NEEDS: Array<[marker: string, list: Record<string, unknown>, text: string]> = [
     ['replication.disablingSince', { fleetDb: { replication: { slotWalKeepMb: 1, disablingSince: AT } } }, "a Disable of replication started on 2026-12-27 09:00 did not finish: some of its steps may already have run (the join login and the machines' logins may be closed, the copies' slots dropped). Press Disable replication to finish it."],
-    ['replication without slotWalKeepMb', { fleetDb: { replication: {} } }, 'enable replication has not finished on this database, so other machines may not be able to join or copy it. Disable replication, then Enable replication, runs all of its steps again.'],
+    ['replication without slotWalKeepMb', { fleetDb: { replication: {} } }, 'setting up its database for copies on other machines did not finish, so a new machine may not be able to join it.'],
     ['fleetDb.retiringAt', { fleetDb: { retiringAt: AT } }, 'a removal of this database began on 2026-12-27 09:00 and has not finished.'],
     ['fleetDb.noStart', { fleetDb: { noStart: true } }, 'this database could not start when a restore set it aside.'],
     ['fleetDb.keptPlain', { fleetDb: { keptPlain: ['1.2.3.4'] } }, 'the database keeps admitting connections without TLS from 1 address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.'],
@@ -816,8 +816,6 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
     ['rebuilt dm failed', { fleetCopyAlerts: { rebuilt: { text: 'x', since: MS, dm: 'failed', dmError: 'no answer' } } }, 'the copy was rebuilt automatically (the run started 2026-12-27 09:00). The owner could not be messaged: no answer.'],
     ['maintenance.hook not-sent', { maintenance: { ...order, hook: 'not-sent', savedByBot: null } }, 'the bot was stopped when its state was set to Running, so nothing was sent to it; its data folder says maintenance, so it boots in maintenance and leaves it when you choose Running again while it runs.'],
     ['maintenance.held', { maintenance: { ...order, held: { state: 'no', guilds: 2, files: 1 } } }, 'the bot reports changes it could not save: 2 guild(s), 1 file(s). Its log names them.'],
-    ['migrateLast', { migrateLast: { outcome: 'failed', at: AT, text: 'The copy stopped' } }, 'last migration (2026-12-27 09:00): The copy stopped.'],
-    ['migrateLast that left items out', { migrateLast: { outcome: 'done', at: AT, text: "Moved to the database. The copy left out 2 item(s) it could not place; they stay in the old store, and the bot's migration status lists them." } }, "last migration (2026-12-27 09:00): Moved to the database. The copy left out 2 item(s) it could not place; they stay in the old store, and the bot's migration status lists them."],
     ['keptLast', { keptLast: { outcome: 'failed', at: AT, text: 'Put back stopped' } }, 'kept data, last, at 2026-12-27 09:00 UTC: Put back stopped.'],
     ...['failed', 'not-online', 'went-back'].map((result): [string, Record<string, unknown>, string] => [`lastUpdate ${result}`, { lastUpdate: { result, finishedAt: AT, text: 'The update failed.' } }, 'last update: 2026-12-27 09:00 UTC: The update failed.']),
     ['devSite.next', { devSite: { place: 'served', missing: [], url: 'https://a', next: 'https://b' } }, 'dev site: its address changes to https://b at the next Build.'],
@@ -885,6 +883,8 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
       expect(needs, marker).toContain(text);
       expect(said, marker).not.toBe(GREEN);
     }
+    // A Disable that did not finish is told alone.
+    expect(judge({ fleetDb: { replication: { disablingSince: AT } } }).needs).toEqual([expect.stringMatching(/^a Disable of replication started/)]);
   });
 
   it('is told as what the manager cannot confirm where no screen has words for it', () => {
@@ -914,7 +914,10 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
       { fleetDb: { switchNotice: { generation: 2, state: 'already' } } }, { fleetDb: { formerMain: { machine: 'far-pc' } } }, { fleetDb: null, fleetDbReplica: copy, fleetJoin: joined }, { fleetDbReplica: { ...copy, rebuildDumps: [MS, MS + 1, MS + 90_000_000] } },
       { fleetDbReplicaKept: [{ volume: 'v1', held: 'standby' }] }, { addressesPush: { state: 'refused', at: AT }, lastStartAt: MS + 1 }, { fleetCopyAlerts: { rebuilt: { since: MS, dm: 'sent' } } }, main({ test: { result: 'passed' } }),
       { fleetBackup: { enabled: false, scoped: false, main: { enabled: false, paused: true, lastFile: null, skip: 'scope' } } }, { lastUpdate: { result: 'updated', text: 'Updated.' }, ownerMessage: { sent: true } },
-      { migrateLast: { outcome: 'done' }, keptLast: { outcome: 'done' } }, { maintenance: order }, { maintenance: { ...order, hook: 'missing', login: 'not-managed', savedByBot: null, held: { state: 'yes' }, fleet: { verdict: { kind: 'confirmed', text: 'x' } } } },
+      { migrateLast: { outcome: 'done' }, keptLast: { outcome: 'done' } },
+      // How a move of the data ended is told once, in the bot's place.
+      { migrateLast: { to: 'postgres', outcome: 'failed', at: AT, text: 'The copy stopped' } }, { migrateLast: { to: 'postgres', outcome: 'done', at: AT, text: 'Moved. The copy left out 2 item(s) it could not place.' } },
+      { maintenance: order }, { maintenance: { ...order, hook: 'missing', login: 'not-managed', savedByBot: null, held: { state: 'yes' }, fleet: { verdict: { kind: 'confirmed', text: 'x' } } } },
       // The bot came online since, which settles how these ended.
       work({ outcome: 'bad' }), work({ kind: 'restart', outcome: 'unsure' }), work({ kind: 'update', outcome: 'unsure' }),
       // The outcome of the cut work tells of it.

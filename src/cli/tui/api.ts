@@ -214,6 +214,8 @@ export interface MigrateLastView {
   outcome?: string;
   text?: string;
   at?: string;
+  /** A person saw how it ended. */
+  seen?: boolean;
 }
 
 export interface BackupAlert {
@@ -2079,7 +2081,7 @@ export async function readWorkLog(client: Client, botId: string, which: 'last' |
   return failed(r.value) ? { ok: false, text: bodyError(r.value, '') } : { ok: true, value: r.value as WorkLog };
 }
 
-/** PUT /api/bots/:id/last-work/seen: false when another work ended since. */
+/** PUT /api/bots/:id/last-work/seen, with the id of a work or the time at which a move of the data ended: false when another one ended since. */
 export async function markWorkSeen(client: Client, botId: string, workId: string, limitMs: number): Promise<Outcome<boolean>> {
   const r = await call(client, 'PUT', `/api/bots/${botId}/last-work/seen`, { id: workId }, limitMs);
   if (r.ok !== true) return r;

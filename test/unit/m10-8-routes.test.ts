@@ -375,6 +375,62 @@ describe('M10-8 55. the seen mark', () => {
   }, 40_000);
 });
 
+describe('NM225 the end of a move of the data', () => {
+  const AT = '2026-12-12T09:16:00.000Z';
+  const move = (over: Record<string, unknown> = {}) => ({ to: 'postgres', outcome: 'done', jobId: 'mgr-a', text: 'Moved.', at: AT, ...over });
+  /** A bot with an unseen last work, the mark of a backup that a restart cut, and the end of a move. */
+  function moved(over: Record<string, unknown> = {}): any {
+    writeBot(false);
+    const reg = registry();
+    // Each save encrypts it anew.
+    delete reg.instances.b1.updateToken;
+    Object.assign(reg.instances.b1, {
+      lastWork: { id: 'w1', kind: 'build', by: 'person', outcome: 'good', text: 'Built.', startedAt: AT, endedAt: AT, seen: false, steps: [], log: false },
+      backupRunning: { id: 'w0', startedAt: AT }, migrateLast: move(over),
+    });
+    fs.writeFileSync(registryFile, JSON.stringify(reg));
+    return stored();
+  }
+  const SEEN = { status: 200, body: { success: true, seen: true } };
+
+  it('its time marks it seen, on a record without the mark, and nothing else of the record changes', async () => {
+    const before = moved();
+    expect((await listed()).migrateLast).toEqual(move());
+    h.broadcasts.length = 0;
+    expect(await seen('b1', { id: AT })).toEqual(SEEN);
+    expect(stored()).toEqual({ ...before, migrateLast: move({ seen: true }) });
+    expect((await listed()).migrateLast).toEqual(move({ seen: true }));
+    expect(h.broadcasts.filter(b => b.type === 'bot:updated').map(b => [b.data.id, b.data.migrateLast, b.data.lastWork.seen])).toEqual([['b1', move({ seen: true }), false]]);
+  });
+
+  it('marked again: the same answer, and nothing is written', async () => {
+    moved({ seen: true });
+    const writes = vi.spyOn(storeFile, 'writeFileAtomic');
+    expect(await seen('b1', { id: AT })).toEqual(SEEN);
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it('another move ended since: nothing is written, and the newer end stays unseen', async () => {
+    moved({ at: '2026-12-13T09:16:00.000Z' });
+    const bytes = fs.readFileSync(registryFile);
+    expect(await seen('b1', { id: AT })).toEqual({ status: 200, body: { success: true, seen: false } });
+    expect(fs.readFileSync(registryFile).equals(bytes)).toBe(true);
+  });
+
+  it('the save is refused: 500 with the reason, still unseen, and a second try saves', async () => {
+    moved();
+    const bytes = fs.readFileSync(registryFile);
+    const lift = refuseWrites(/instances\.json$/);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await seen('b1', { id: AT })).toEqual({ status: 500, body: { success: false, error: 'The mark could not be saved: ENOSPC: no space left on device' } });
+    lift();
+    expect(fs.readFileSync(registryFile).equals(bytes)).toBe(true);
+    expect((await listed()).migrateLast).toEqual(move());
+    expect(await seen('b1', { id: AT })).toEqual(SEEN);
+    expect(stored().migrateLast).toEqual(move({ seen: true }));
+  });
+});
+
 describe('M10-8 both routes while the manager cannot serve them', () => {
   it('the list of bots cannot be read: 503 with its sentence', async () => {
     fs.writeFileSync(registryFile, '{broken');

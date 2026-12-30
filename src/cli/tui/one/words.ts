@@ -46,7 +46,7 @@ const because = (text: string | null | undefined) => (text ? `: ${sentence(text)
 /** A sentence of a present screen as it stands behind "Needs doing:". */
 const said = (text: string) => small(sentence(text));
 /** A migration that ended well and still left items in the old store. */
-const LEFT_OUT = /The copy left out \d+ item/;
+const LEFT_OUT = /The copy left out (\d+) item/;
 /** A reason of the manager as it stands in brackets. */
 const given = (reason: string | null | undefined) => (reason || 'no reason given').replace(/\.$/, '');
 
@@ -171,6 +171,22 @@ export interface End {
   steps: WorkStep[];
   /** The manager holds no outcome of it: it refused the request, or its answer was lost. */
   local?: true;
+}
+
+/**
+ * How the last move of the bot's data ended, while nobody has seen it. Its stored text is not quoted: it tells of the state of that day and
+ * names keys of the present program.
+ */
+export function untoldMove(bot: Bot, times: Times): End | null {
+  const { migrateLast: last } = bot;
+  if (!last?.at || last.seen || bot.migrate) return null;
+  const data = `the data of ${botName(bot)}`;
+  const [to, at] = [last.to === 'file' ? 'files' : 'a database', times.minute(Date.parse(last.at))];
+  const end = { id: last.at, kind: 'migrate', steps: [] };
+  if (last.outcome !== 'done') return { ...end, outcome: 'bad', text: `The move of ${data} to ${to} failed on ${at}. More (9) has the reason.` };
+  const left = Number(LEFT_OUT.exec(last.text ?? '')?.[1] ?? 0);
+  const stay = left ? ` ${plural(left, 'item')} could not be placed there and ${left === 1 ? 'stays where it was' : 'stay where they were'}.` : '';
+  return { ...end, outcome: 'good', text: `${capital(data)} was moved to ${to} on ${at}.${stay} More (9) has the whole text.` };
 }
 
 /** An update is told in the words of this screen, since the manager's name keys of the present one. */
@@ -398,8 +414,9 @@ function dataTroubles(bot: Bot, times: Times): string[] {
   const unsaved = order?.held?.state === 'yes' ? '' : heldLineText(order?.held);
   // While the manager works on the bot, what it has only begun is no trouble yet.
   const begun = bot.activeOp || !db ? [] : [
-    ...(db.replication ? replicationLines({ ok: true, value: { replication: { enabled: true, disablingSince: db.replication.disablingSince, enableUnfinished: !db.replication.disablingSince && db.replication.slotWalKeepMb === undefined } } }, times.minute) : [])
+    ...(db.replication?.disablingSince ? replicationLines({ ok: true, value: { replication: { enabled: true, disablingSince: db.replication.disablingSince } } }, times.minute) : [])
       .filter((l) => l.error).map((l) => said(l.text)),
+    db.replication && !db.replication.disablingSince && db.replication.slotWalKeepMb === undefined && 'setting up its database for copies on other machines did not finish, so a new machine may not be able to join it.',
     db.retiringAt && `a removal of this database began on ${times.minute(Date.parse(db.retiringAt))} and has not finished.`,
   ];
   const old = db?.formerMain;
@@ -430,7 +447,7 @@ const DAY_MS = 24 * 3_600_000;
 
 /** What waits, failed or can't be confirmed about its data, where the bot itself goes on. */
 function dataNotes(bot: Bot, times: Times): string[] {
-  const { fleetDb: db, fleetDbReplica: copy, fleetJoin: join, fleetBackup: backup, migrateLast, keptLast } = bot;
+  const { fleetDb: db, fleetDbReplica: copy, fleetJoin: join, fleetBackup: backup, keptLast } = bot;
   const day = (ms: number) => times.minute(ms).slice(0, 10);
   const skipped = (scoped: boolean | null, skip?: BackupFamilyStatus['skip']) => said(emptyBackupsText({ enabled: true, scoped, main: { skip } }).replace('No backups. ', ''));
   const plain = (db?.replication?.keptPlain ?? db?.keptPlain ?? []).length;
@@ -458,7 +475,6 @@ function dataNotes(bot: Bot, times: Times): string[] {
     dumps.length === 3 && dumps[2] - dumps[0] <= DAY_MS && `3 automatic rebuilds took a safety dump of this copy since ${day(dumps[0])}, and no more start until a Re-seed in its manager.`,
     read && (sameHost ? `${read} with another certificate than the join code names. Join with the current main's join code changes the code.` : `${read}. The join code still names ${join?.host}:${join?.port}; Join with the current main's join code changes that.`),
     plain > 0 && `the database keeps admitting connections without TLS from ${plain} address(es) that the bot may still use on its old URL, until a start finds none of them connected that way.`,
-    !!migrateLast && (migrateLast.outcome === 'failed' || LEFT_OUT.test(migrateLast.text ?? '')) && `last migration (${times.minute(Date.parse(migrateLast.at ?? ''))}): ${sentence(migrateLast.text || NO_REASON)}`,
     keptLast?.outcome === 'failed' && `kept data, last, at ${keptSetDate(keptLast.at)}: ${sentence(keptLast.text || NO_REASON)}`,
   ];
   return [...new Set(out.filter((text): text is string => !!text))];
@@ -540,9 +556,9 @@ export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, no
   return out;
 }
 
-/** Which bot the program opens on: one whose work failed and was not seen yet, else the one that needs something most, else the first. */
+/** Which bot the program opens on: one whose work or move of its data failed and was not seen yet, else the one that needs something most, else the first. */
 export function neediest(bots: Bot[], now: number, times: Times): Bot | undefined {
-  const failed = bots.find((b) => (untold(b)?.outcome ?? 'good') !== 'good');
+  const failed = bots.find((b) => [untold(b), untoldMove(b, times)].some((end) => end && end.outcome !== 'good'));
   if (failed) return failed;
   const rank = (b: Bot) => needsOf(b, now, times).find((n) => !n.plain)?.rank ?? Infinity;
   const first = Math.min(...bots.map(rank));

@@ -1050,8 +1050,9 @@ export function createBotRoutes(wss: WebSocketServer): Router {
   });
 
   /**
-   * PUT /api/bots/:id/last-work/seen - Marks the outcome named by `id` as seen, for every window. `seen` is false when
-   * another work ended since. The outcome of a bot that is gone goes with its lines.
+   * PUT /api/bots/:id/last-work/seen - Marks the outcome named by `id` as seen, for every window: the id of the last
+   * work, or `migrateLast.at` for the end of a move of the data. `seen` is false when another one ended since. The
+   * outcome of a bot that is gone goes with its lines.
    */
   router.put('/:id/last-work/seen', (req: Request, res: Response) => {
     const id: unknown = req.body?.id;

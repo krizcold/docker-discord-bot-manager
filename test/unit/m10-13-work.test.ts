@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Bot } from '../../src/cli/tui/api';
-import { againKind, type End, endTexts, lineText, neediest, otherLogText, stopDatabaseText, stopText, timesIn, unsavedText, untold, updateQuestion, usersText } from '../../src/cli/tui/one/words';
+import { againKind, type End, endTexts, lineText, neediest, otherLogText, stopDatabaseText, stopText, timesIn, unsavedText, untold, untoldMove, updateQuestion, usersText } from '../../src/cli/tui/one/words';
 import type { WorkStep } from '../../src/types';
 import { madeUp, type MadeUpBot, madeUpBots, OneManager } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
@@ -1046,5 +1046,111 @@ describe('m10-13 how the last work ended, after it was closed', () => {
     await says(w, 'Community Bot could not be started: x');
     await w.key('esc');
     await says(w, 'Backing up Community Bot');
+  });
+});
+
+const MOVED_AT = '2026-12-12T09:16:00.000Z';
+const LEFT = (n: number) => ` The copy left out ${n} item(s) it could not place; they stay in the old store, and the bot's migration status lists them.`;
+const move = (over: Record<string, unknown> = {}) => ({ to: 'postgres', outcome: 'done', jobId: 'mgr-a', text: 'Moved to Postgres.', at: MOVED_AT, ...over });
+/** The end of a move whose order Running was not confirmed on that day. */
+const UNSURE_THEN = `The data moved to db:5432/smdb (migration mgr-a), and the bot's Data Backend is now Postgres. The JSON files stay in the bot's data folder.${LEFT(3)} Running is not confirmed: its database login is restored, but the bot did not confirm it left maintenance (no answer within 30 seconds), so it may still answer with the maintenance message. The manager sends the order again every 30 seconds while the bot runs.`;
+const RUNNING = { state: 'running', settled: true, hook: 'confirmed', login: 'open', savedByBot: 'running' };
+const moveSeen = (manager: OneManager) => (manager.bot('community').list.migrateLast as { seen?: boolean }).seen === true;
+
+describe('nm225 the words of the end of a move of the data', () => {
+  const times = timesIn('UTC');
+  const told = (over: Record<string, unknown> = {}, list: Record<string, unknown> = {}) => untoldMove(bot({ migrateLast: move(over), ...list }), times);
+
+  it('name the bot, the direction, the time and what was left out, and quote nothing of the stored text', () => {
+    const DONE = 'The data of A was moved to a database on 2026-12-12 09:16.';
+    expect(told()).toEqual({ id: MOVED_AT, kind: 'migrate', outcome: 'good', steps: [], text: `${DONE} More (9) has the whole text.` });
+    expect(told({ text: LEFT(1) })?.text).toBe(`${DONE} 1 item could not be placed there and stays where it was. More (9) has the whole text.`);
+    expect(told({ text: LEFT(3) })?.text).toBe(`${DONE} 3 items could not be placed there and stay where they were. More (9) has the whole text.`);
+    expect(told({ to: 'file' })?.text).toBe('The data of A was moved to files on 2026-12-12 09:16. More (9) has the whole text.');
+    expect(told({ outcome: 'failed' })).toMatchObject({ outcome: 'bad', text: 'The move of the data of A to a database failed on 2026-12-12 09:16. More (9) has the reason.' });
+    expect(told({ outcome: 'failed', to: 'file' })?.text).toBe('The move of the data of A to files failed on 2026-12-12 09:16. More (9) has the reason.');
+    expect(untoldMove(bot({ migrateLast: move() }), timesIn('America/Sao_Paulo'))?.text).toContain('on 2026-12-12 06:16.');
+  });
+
+  it('there are none for one that was seen, for one without a time and while a move is open', () => {
+    for (const none of [told({ seen: true }), told({ at: undefined }), told({}, { migrate: { phase: 'following' } }), untoldMove(bot(), times), untoldMove(bot({ migrateLast: null }), times)]) expect(none).toBeNull();
+  });
+
+  it('the program opens on a bot whose failed move nobody saw', () => {
+    const urgent = { ...bot({ ...FINE, migrate: { phase: 'waiting' } }), id: 'urgent' };
+    const failed = (over: Record<string, unknown>) => ({ ...bot({ ...FINE, migrateLast: move({ outcome: 'failed', ...over }) }), id: 'failed' });
+    expect(neediest([urgent, failed({})], Date.now(), times)?.id).toBe('failed');
+    for (const over of [{ seen: true }, { outcome: 'done' }]) expect(neediest([urgent, failed(over)], Date.now(), times)?.id).toBe('urgent');
+  });
+});
+
+walkCases({
+  goal: 'see once how a move of the data ended',
+  start: 'The data of Community Bot was moved',
+  end: 'Nothing needs doing.',
+  manager: () => world([madeUp('community', 'Community Bot', { list: { ...FINE, maintenance: RUNNING, migrateLast: move({ text: UNSURE_THEN }) } })]),
+  steps: async (w, manager) => {
+    await says(w, 'The data of Community Bot was moved to a database on 2026-12-12 09:16. 3 items could not be placed there and stay where they were. More (9) has the whole text.');
+    expect(flat(w)).toContain('Now: running and online.');
+    expect(flat(w)).not.toMatch(/Running is not confirmed|30 seconds|Data Backend/);
+    expect(leftOf(w, 'Community Bot')).toBe('done');
+    noKeyTwice(w);
+    expect(moveSeen(manager)).toBe(false);
+    await w.press('Done');
+    await pollUntil(() => moveSeen(manager));
+    await w.see('Nothing needs doing.');
+    expect(w.text()).not.toContain('last migration');
+  },
+});
+
+describe('nm225 the end of a move of the data', () => {
+  const failedMove = (list: Record<string, unknown> = {}) => world([madeUp('community', 'Community Bot', {
+    list: { ...FINE, maintenance: { ...RUNNING, state: 'maintenance' }, migrateLast: move({ outcome: 'failed', text: 'The migration did not start: no room. Nothing was copied, and the bot stays in Maintenance; press Migrate again.' }), ...list },
+  })]);
+
+  it('is not told again at a second start of the program', async () => {
+    const manager = world([madeUp('community', 'Community Bot', { list: { ...FINE, migrateLast: move({ text: UNSURE_THEN }) } })]);
+    let w = await home([80, 24], manager);
+    await says(w, 'was moved to a database');
+    await w.press('Done');
+    await pollUntil(() => moveSeen(manager));
+    await endPrograms();
+    w = await home([80, 24], manager);
+    await w.see('Nothing needs doing.');
+    expect(flat(w)).not.toContain('was moved');
+  });
+
+  it('names no key of the present program for one that failed and shows no log and no Try again, and what the bot needs now stands after Close', async () => {
+    for (const size of SIZES) {
+      const manager = failedMove();
+      manager.outcome('community', 'start', 'good', 'Community Bot was started. It is online.', { seen: true }, ['a line of the start']);
+      const w = await home(size, manager);
+      await says(w, 'The move of the data of Community Bot to a database failed on 2026-12-12 09:16. More (9) has the reason.');
+      await tick(200);
+      await w.settle();
+      expect(flat(w)).toContain('Now: in maintenance.');
+      expect(flat(w)).not.toMatch(/Migrate|no room|its log|a line of the start/);
+      expect(w.buttons().map((b) => b.label)).not.toContain('Try again');
+      noKeyTwice(w);
+      await w.press('Close');
+      await says(w, 'Needs doing: it is in maintenance.');
+      await pollUntil(() => moveSeen(manager));
+      await endPrograms();
+    }
+  });
+
+  it('comes after that of the last work, and each is marked by its own Close', async () => {
+    const manager = failedMove({ maintenance: RUNNING });
+    manager.outcome('community', 'backup', 'bad', 'The backup of Community Bot failed: no room');
+    const w = await home([80, 24], manager);
+    await says(w, 'The backup of Community Bot failed: no room');
+    expect(flat(w)).not.toContain('The move of the data');
+    await w.press('Close');
+    await says(w, 'The move of the data of Community Bot to a database failed');
+    await pollUntil(() => seenOf(manager, 'community'));
+    expect(moveSeen(manager)).toBe(false);
+    await w.press('Close');
+    await pollUntil(() => moveSeen(manager));
+    await says(w, 'Needs doing: its last backup failed.');
   });
 });

@@ -70,6 +70,13 @@ describe('updateInstanceMigrate', () => {
     expect(stored('b1').migrateLast).toEqual(last);
     expect(stored('b1').migrate.phase).toBe('waiting');
   });
+  it('a new end over a seen one is unseen', () => {
+    const last = { to: 'file', outcome: 'failed', jobId: 'mgr-a', text: 'Migration failed', at: '2026-10-31T00:00:00.000Z' } as const;
+    writeRegistry({ b1: base('b1', { migrate: record(), migrateLast: { ...last, seen: true } }), s1: base('s1') });
+    const next = { ...last, outcome: 'done', text: 'Moved', at: '2026-11-01T00:00:00.000Z' } as const;
+    containerManager.updateInstanceMigrate('b1', null, next);
+    expect(stored('b1').migrateLast).toEqual(next);
+  });
 });
 
 describe('sharerRefusal', () => {

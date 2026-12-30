@@ -605,7 +605,7 @@ export interface MigrateRecord {
   text?: string;                      // the progress line, or the reason it waits
 }
 
-export interface MigrateLast { to: MigrateTo; outcome: 'done' | 'failed'; jobId: string | null; text: string; at: string }
+export interface MigrateLast { to: MigrateTo; outcome: 'done' | 'failed'; jobId: string | null; text: string; at: string; seen?: true }
 
 /** A database volume, a live copy's volume and a data folder this instance used before (NM31); kept unchanged until Put back or Delete. */
 export interface KeptDataSet {

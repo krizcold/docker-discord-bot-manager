@@ -4035,12 +4035,26 @@ export function goneWorks(): GoneWork[] {
   return [...held, ...(loadRegistry().goneWork ?? []).filter(g => !heldGoneWorks.has(g.botId))].slice(0, GONE_WORKS_KEPT);
 }
 
+/** Marks the end of the last move of the bot's data, named by its time, as seen. Throws when it cannot be saved. */
+function markMoveSeen(botId: string, at: string): boolean {
+  const registry = loadRegistry();
+  const inst = recordToUpdate(registry, botId, true);
+  const last = inst?.migrateLast;
+  if (last?.at !== at) return false;
+  if (!last.seen) {
+    inst!.migrateLast = { ...last, seen: true };
+    saveRegistry(registry);
+  }
+  return true;
+}
+
 /**
- * Marks the outcome a person saw: false when another work ended since or its bot is still waited for, null when there is neither such a bot nor an
+ * Marks the outcome a person saw, of a work or of a move of the data: false when another work ended since or its bot is still waited for, null when there is neither such a bot nor an
  * outcome of one that is gone. The outcome of a bot that is gone goes with its lines. Throws when it cannot be saved.
  */
 export function markWorkSeen(botId: string, workId: string): boolean | null {
   const bot = getBot(botId);
+  if (bot?.migrateLast?.at === workId) return markMoveSeen(botId, workId);
   if (bot) {
     const held = heldWorks.get(botId);
     const last = held?.work ?? storedWork(bot);

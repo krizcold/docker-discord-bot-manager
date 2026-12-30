@@ -8,7 +8,7 @@ import type { Session } from '../session';
 import type { Ui } from '../ui';
 import { BotView, stepsOf, Views } from './view';
 import {
-  ACTIONS, againKind, doingText, End, endTexts, itsDatabase, lineText, namesText, NO_REASON, nowText, Said, sentence, stopDatabaseText, stopText, unsavedText, untold, updateQuestion, waitsForOnline, workNow,
+  ACTIONS, againKind, doingText, End, endTexts, itsDatabase, lineText, namesText, NO_REASON, nowText, Said, sentence, stopDatabaseText, stopText, unsavedText, untold, untoldMove, updateQuestion, waitsForOnline, workNow,
 } from './words';
 
 /** Puts a line on the screen; `onShown` is called when the window shows it, with whether that is its whole text. */
@@ -106,10 +106,9 @@ export class Works {
     return asked ? { kind: asked.kind, phase: asked.over?.result.ok && this.session.list.error ? 'took' : 'asked' } : null;
   }
 
-  /** How the last work of the bot ended, while it is still to be told here. */
+  /** How the last work of the bot ended, while it is still to be told here, and after it how the last move of its data did. */
   end(bot: Bot): End | null {
-    const work = this.local.get(bot.id) ?? untold(bot);
-    return work && !this.closed.has(work.id) ? work : null;
+    return [this.local.get(bot.id) ?? untold(bot), untoldMove(bot, this.views.times)].find((end) => end && !this.closed.has(end.id)) ?? null;
   }
 
   /**
@@ -429,7 +428,8 @@ export class Works {
     at += para(ui, x, at, w, nowText(bot, Date.now()), 'text', 2) + gap;
     if (end.steps.length) at += steps(ui, x, at, Math.min(w, 56), stepsOf(end.steps), 0) + gap;
     const left = y + h - at - under - gap - 1;
-    if (!good && !end.local && left >= LOG_ROWS) {
+    // The log that the manager keeps is that of the last work, not of a move of the data.
+    if (!good && !end.local && end.kind !== 'migrate' && left >= LOG_ROWS) {
       ui.canvas.text(x, at, 'The last lines of its log:', 'title', w);
       scrollText(ui, 'end log', x + 2, at + 1, w - 2, left, { lines: this.views.workLines(bot, 'last'), follow: true });
       at += 1 + left + gap;

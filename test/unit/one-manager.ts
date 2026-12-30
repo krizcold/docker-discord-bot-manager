@@ -439,6 +439,11 @@ export class OneManager {
       this.goneWork = this.goneWork.filter((g) => g !== gone);
       return ok({ success: true, seen: true });
     }
+    const move = this.bot(id).list.migrateLast as { at?: string } | null | undefined;
+    if (move?.at === workId) {
+      this.bot(id).list.migrateLast = { ...move, seen: true };
+      return ok({ success: true, seen: true });
+    }
     const work = this.bot(id).list.lastWork as LastWorkView | null;
     if (work?.id !== workId || work.waits) return ok({ success: true, seen: false });
     this.bot(id).list.lastWork = { ...work, seen: true };

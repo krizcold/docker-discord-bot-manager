@@ -1457,6 +1457,8 @@ export interface BotConfigFile {
   manifest?: unknown;
   format?: string;
   parsed?: unknown;
+  /** The hash of the stored text, null for a file that is not stored. */
+  storedHash?: string | null;
 }
 
 export interface BotConfig {
@@ -1489,6 +1491,42 @@ export async function saveBotConfig(client: Client, botId: string, files: Config
   const r = await call(client, 'PUT', `/api/bots/${botId}/config`, { files });
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as ConfigSaveAnswer };
+}
+
+/** The changes one request carries; `was` is the storedHash that the file was read with. */
+export interface BotChanges {
+  settings?: Record<string, string>;
+  removed?: string[];
+  files?: Array<{ path: string; body?: string; readOnly?: boolean; enabled?: boolean; was: string | null }>;
+  removedFiles?: Array<{ path: string; was: string | null }>;
+  webAuth?: 'auto' | 'managed' | 'public';
+  devSite?: 'on' | 'off' | 'none';
+  source?: string;
+  accept?: Array<'version' | 'unsaved'>;
+}
+
+export interface ChangesNeed {
+  success?: boolean;
+  error?: string;
+  /** The settings with a wrong value. */
+  problems?: Array<{ key: string; text: string }>;
+  need?: 'none' | 'start' | 'restart' | 'build';
+  /** The bot is up afterwards. */
+  starts?: boolean;
+  because?: string[];
+  version?: 'kept' | 'newest';
+  commit?: string;
+  asks?: Array<{ kind: 'version' | 'unsaved'; text: string }>;
+  waits?: boolean;
+  /** The sentence beside Save. */
+  text?: string;
+}
+
+/** POST /api/bots/:id/changes/check: what a save of these changes would need. Nothing is stored. */
+export async function checkChanges(client: Client, botId: string, changes: BotChanges): Promise<Outcome<ChangesNeed>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/changes/check`, changes);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as ChangesNeed };
 }
 
 export interface VaultGroupEntry {

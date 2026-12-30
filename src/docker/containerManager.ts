@@ -34,6 +34,7 @@ import * as workEnds from '../instance/work';
 import { notReplacedEnd, orderSettledEnd, orderUnsettledEnd } from '../instance/startTexts';
 import { databaseEnd, DatabaseRead, databaseStopEnd } from '../instance/stopTexts';
 import { chainOpenText, chainRules, ChainRule, chainWaits, chainWord } from '../instance/chain';
+import { BuildFacts, BuildReason, buildReasons, BuiltFacts, NeedFacts, NotCompared, siteGoes, VersionInPlace } from '../instance/changeNeeds';
 import * as dockerClient from './dockerClient';
 import { DockerLogFn } from './outputStream';
 import { execFileGuarded } from './processStart';
@@ -58,7 +59,7 @@ import {
   BackingSecret,
   ComposeResult
 } from '../templates/compose';
-import { applyVariableSubstitution, substituteVariablesInNames } from '../templates/variableSubstitution';
+import { applyVariableSubstitution, buildSubstitutionVariables, substitutedNames, substituteVariablesInNames } from '../templates/variableSubstitution';
 import {
   processComposeForCasaOS,
   getMainServiceWebPort,
@@ -83,6 +84,9 @@ import {
   casaosBotDir,
   outsideConfigBinds,
   restoresRepoText,
+  repoTexts,
+  boundRepoFiles,
+  leftDeliveredTexts,
   otherConfigReaders,
   fixDockerBotOwnership,
   getAppServiceName,
@@ -111,7 +115,8 @@ import {
 import { generateStatusPageHtml } from '../templates/statusPage';
 import * as configFileManager from '../config/configFileManager';
 import * as envManager from '../env/manager';
-import { findAppCapabilities, managerEnvKeys } from '../config/appCapabilities';
+import { repoConfigDefaults } from '../env/envList';
+import { DevSiteSpec, findAppCapabilities, managerEnvKeys } from '../config/appCapabilities';
 import { devGateProof, devSiteHostName, devSiteMissing, devSitePlace, devSiteRoute, DevSiteView } from '../instance/devSite';
 import type { ModuleRepoEntry } from '../config/moduleRepos';
 import { databaseHostIn, namesDatabaseOf, readDatabaseUrl, URL_FORM, DatabaseUrlForm } from '../config/databaseUrl';
@@ -652,14 +657,15 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
  * (withoutInnerFields): a start applied a waiting change, docker gave no answer that confirms the end, the text the work made
  * of its end, why a stop had nothing to do, so that the outcome before it stands, that an update or a chain started the
  * bot and its report is to be waited for, and the warning without the bot's reason why it stays in maintenance. So do
- * `stopped`, the stop inside a restart failed and nothing was started, and `filesUnseen`, docker did not show an app
- * that has the settings files the start had to deliver: it gave no answer, none runs, or a file was not delivered.
+ * `stopped`, the stop inside a restart failed and nothing was started, `filesUnseen`, docker did not show an app
+ * that has the settings files the start had to deliver: it gave no answer, none runs, or a file was not delivered, and
+ * `unconfirmed`, something that tells what only a build brings in does not read now, so a change that waited may not be in use.
  */
-export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running'; online?: true; stays?: { besides?: string }; stopped?: false; filesUnseen?: true };
+export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running'; online?: true; stays?: { besides?: string }; stopped?: false; filesUnseen?: true; unconfirmed?: true };
 
 function withoutInnerFields<T extends LaneResult>(result: T): T {
-  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result || 'online' in result || 'stays' in result || 'stopped' in result || 'filesUnseen' in result)) return result;
-  const { applied, unsure, text, refused, online, stays, stopped, filesUnseen, ...answer } = result;
+  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result || 'online' in result || 'stays' in result || 'stopped' in result || 'filesUnseen' in result || 'unconfirmed' in result)) return result;
+  const { applied, unsure, text, refused, online, stays, stopped, filesUnseen, unconfirmed, ...answer } = result;
   return answer as T;
 }
 /** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed after a docker build had run or files of the bot may have been written. */
@@ -2954,6 +2960,29 @@ async function updateBotCore(botId: string, update: UpdateInstanceRequest, migra
   return instance;
 }
 
+/** The app's mode key while the env store alone holds it on a bot whose database this manager runs, as after a copy was adopted as the main, or on one that joined another main after that. It stays out of the record. */
+export function storeOnlyKey(instance: InstanceConfig): string | null {
+  const key = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.mode?.key;
+  return key && (instance.fleetDb || instance.fleetJoin) && instance.envVars?.[key] === undefined ? key : null;
+}
+
+/** The settings whose copy on the record differs from the env store's, which is the newer one: a save that was cut or refused between the two left them. The container gets the record's. */
+export function settingsApart(botId: string): string[] {
+  const stores = storesOf(botId);
+  return stores ? apartIn(stores).apart : [];
+}
+
+/** `unread`: why some copies cannot be compared, null when all can. */
+function apartIn({ instance, vars, envRead, lost }: BotStores): { apart: string[]; unread: string | null } {
+  if (!envRead) return { apart: [], unread: ENV_UNREAD };
+  const record = instance.envVars ?? {};
+  const storeOnly = storeOnlyKey(instance);
+  const plain = Object.keys(vars).filter(key => !envManager.isSensitive(key, vars[key]));
+  const keys = [...new Set([...Object.keys(record), ...plain])].filter(key => key !== storeOnly);
+  const unread = keys.filter(key => lost.includes(key));
+  return { apart: keys.filter(key => !lost.includes(key) && record[key] !== vars[key]), unread: unread.length > 0 ? lostText(unread) : null };
+}
+
 /**
  * Remove env keys from an instance. updateBot only merges, so key removal
  * needs its own path.
@@ -3110,6 +3139,11 @@ function resolveComposePath(botId: string, appName: string): string {
   if (fs.existsSync(metadataPath)) return metadataPath;
 
   return path.join(getBotDir(botId), 'docker-compose.yml');
+}
+
+/** The compose file that a start in this mode deploys; on CasaOS the bot's own copy while the platform's file is gone. */
+function startedComposePath(botId: string, appName: string, mode: DeploymentMode): string {
+  return mode === 'casaos' ? resolveComposePath(botId, appName) : path.join(getBotDir(botId), 'docker-compose.yml');
 }
 
 /**
@@ -5018,9 +5052,9 @@ function updateLastBuiltCommit(botId: string, commitHash: string | null): void {
 }
 
 /** `startUnrecorded`: why the 'starting' status was refused, told when the 'running' one was saved. */
-function startedResult(emit: EmitFn, startUnrecorded: string | null, unrecorded: string | null, notApplied: string[]): LaneResult {
+function startedResult(emit: EmitFn, startUnrecorded: string | null, unrecorded: string | null, { notApplied }: StartRun): LaneResult {
   const warnings: string[] = [];
-  const retry = notApplied.some(n => !n.includes('press Build')) ? '. Apply or Restart to retry' : '';
+  const retry = notApplied.some(n => !n.includes('press Build') && !n.includes('only in part')) ? '. Apply or Restart to retry' : '';
   if (notApplied.length > 0) warnings.push(`The bot is running, but these changes were not applied: ${notApplied.join('; ')}${retry}`);
   if (unrecorded) warnings.push(`The bot is running, but its status could not be recorded: ${unrecorded}`);
   else if (startUnrecorded) warnings.push(`The bot is running, but the time of its start and the volumes of its compose could not be recorded: ${startUnrecorded}`);
@@ -5030,21 +5064,259 @@ function startedResult(emit: EmitFn, startUnrecorded: string | null, unrecorded:
     : { success: true };
 }
 
+/** Why the record of the delivered files is lost, null when it is not. `built`: what the last build recorded; one that lists files wrote that record too. */
+function deliveredLost({ state }: configFileManager.DeliveredRecord, built: BuiltFacts | null): string | null {
+  if (state === 'damaged') return 'the record of the delivered files does not read';
+  return state === 'missing' && built?.files ? 'the record of the delivered files is gone' : null;
+}
+
+/** The files whose text is not known, as the record holds them. */
+const unknownTexts = (files: string[]): Record<string, null> => Object.fromEntries(files.map(file => [file, null]));
+
 /**
- * Store which override files a delivery wrote. A build replaces the record with
- * `carry` (the record it started from) plus what it wrote, so a file the build
- * did not rewrite keeps its entry; a start adds to it. Returns why it failed, or null.
+ * Store which override files a delivery wrote, beside the entries of the record before it (`carry`), so a file that
+ * was not written again keeps its entry.
  */
-function recordDeliveredOverrides(botId: string, report: DeliveryReport, replace: boolean, emit: EmitFn, carry: Record<string, string> = {}): string | null {
+function recordDeliveredOverrides(botId: string, report: DeliveryReport, emit: EmitFn, carry: Record<string, string | null>): void {
   try {
-    const record = replace ? carry : configFileManager.getDeliveredOverrides(botId);
-    configFileManager.setDeliveredOverrides(botId, { ...record, ...report.delivered });
-    return null;
+    configFileManager.setDeliveredOverrides(botId, { ...carry, ...report.delivered });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    emit(`[Config] Warning: could not record which config files were delivered (${msg}); a later build keeps them instead of restoring the repo template`, 'warning');
-    return msg;
+    undeliveredRecord(emit, err instanceof Error ? err.message : String(err));
   }
+}
+
+function undeliveredRecord(emit: EmitFn, why: string): void {
+  emit(`[Config] Warning: could not record which config files were delivered (${why}); a later build keeps them instead of restoring the repo template`, 'warning');
+}
+
+/** Adds what a start wrote to the record. */
+function addDeliveredOverrides(botId: string, report: DeliveryReport, mode: DeploymentMode, emit: EmitFn): void {
+  if (Object.keys(report.delivered).length === 0) return;
+  const before = configFileManager.readDeliveredOverrides(botId);
+  const lost = deliveredLost(before, deployedBuiltFacts(botId, resolveAppName(botId), mode));
+  // A record with this delivery alone would read, and hide that the ones before it are not known.
+  if (lost) undeliveredRecord(emit, lost);
+  else recordDeliveredOverrides(botId, report, emit, { ...before.record, ...unknownTexts(before.unknown) });
+}
+
+// What the last build used stands in the compose file it wrote, so the file and its facts are one write. Compose ignores x- keys.
+const BUILT_KEY = 'x-dbm-built';
+
+function readBuiltFacts(compose: any): BuiltFacts | null {
+  const isMap = (value: unknown, ok: (item: unknown) => boolean) => !!value && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every(ok);
+  const isText = (value: unknown) => typeof value === 'string';
+  const entry = compose?.[BUILT_KEY];
+  if (!isMap(entry, () => true) || !isText(entry.web) || !isMap(entry.names, name => name === null || isText(name))) return null;
+  if ((entry.source !== undefined && !isText(entry.source)) || (entry.files !== undefined && !isMap(entry.files, isText))) return null;
+  return entry;
+}
+
+/** What the build of the compose file that a start in this mode deploys recorded; null when that does not read. */
+function deployedBuiltFacts(botId: string, appName: string, mode: DeploymentMode): BuiltFacts | null {
+  try {
+    return readBuiltFacts(YAML.parse(fs.readFileSync(startedComposePath(botId, appName, mode), 'utf-8')));
+  } catch {
+    return null;
+  }
+}
+
+const webChoice = (instance: InstanceConfig): string => instance.webAuth ?? 'auto';
+
+/** The address and the branch of a bot's source; null for a ready image, and for a source that is not in the list or while the list does not read. */
+function sourceOf({ sourceType, sourceId }: InstanceConfig): { url: string; branch: string } | null {
+  const source = sourceType !== 'docker-image' && sourceId ? sourceManager.getSource(sourceId) : null;
+  return source && { url: source.url, branch: source.branch };
+}
+
+/** The fingerprint of a source, the login in its address left out. */
+function sourcePrint(source: ReturnType<typeof sourceOf>): string | null {
+  return source && envManager.fingerprint(JSON.stringify([sourceManager.normalizeSourceUrl(source.url ?? ''), source.branch]));
+}
+
+const settingPrint = (vars: Record<string, string>, name: string): string | null => (Object.prototype.hasOwnProperty.call(vars, name) ? envManager.fingerprint(vars[name]) : null);
+
+const LOGIN_SET = 'set';
+/** How a login of the web page counts where a start writes the new value itself: set, or null for blank. */
+const loginPrint = (vars: Record<string, string>, name: string): string | null => (vars[name]?.trim() ? LOGIN_SET : null);
+
+/** Whether a setting is another one than the build recorded. */
+function nameDiffers(built: string | null, vars: Record<string, string>, name: string): boolean {
+  const login = SUBSTITUTION_ONLY_ENV.includes(name) && (built === null || built === LOGIN_SET);
+  return built !== (login ? loginPrint : settingPrint)(vars, name);
+}
+
+/** The compose of a build with the facts of that build. `names`: the ones whose value it put into the text. */
+function withBuiltFacts(content: string, facts: { instance: InstanceConfig; source: string | null; vars: Record<string, string>; names: string[]; files: Record<string, string> }): string {
+  const { instance, source, vars, files } = facts;
+  const managerKeys = managerEnvKeys(instance.sourceUrl);
+  // A start writes a changed login into a gateway, but neither blanks one nor publishes a port that waits for a password, so the two are always in the list.
+  const names = [...new Set([...facts.names, ...SUBSTITUTION_ONLY_ENV])].filter(name => !managerKeys.has(name));
+  const built: BuiltFacts = {
+    web: webChoice(instance), ...(source ? { source } : {}),
+    names: Object.fromEntries(names.map(name => [name, (facts.names.includes(name) ? settingPrint : loginPrint)(vars, name)])),
+    ...(Object.keys(files).length > 0 ? { files } : {}),
+  };
+  const { [BUILT_KEY]: _replaced, ...compose } = YAML.parseDocument(content).toJSON();
+  return YAML.stringify({ ...compose, [BUILT_KEY]: built }, { lineWidth: 0 });
+}
+
+/** The stores of a bot, as they are or as a save would leave them. `lost`, `unreadable`: the settings and the paths of the files whose stored value no longer decrypts. */
+export interface BotStores {
+  instance: InstanceConfig;
+  vars: Record<string, string>;
+  lost: string[];
+  envRead: boolean;
+  files: configFileManager.BotConfigFile[];
+  unreadable: string[];
+  filesRead: boolean;
+  hasFilesStore: boolean;
+}
+
+export function storesOf(botId: string): BotStores | null {
+  const instance = getBot(botId);
+  if (!instance) return null;
+  const { files, undecryptable, corrupt } = configFileManager.getConfigFilesWithStatus(botId);
+  const env = envManager.getEnvVarsWithStatus(botId);
+  return { instance, vars: env.vars, lost: env.undecryptable, envRead: !env.corrupt, files, unreadable: undecryptable, filesRead: !corrupt, hasFilesStore: configFileManager.hasConfigStore(botId) };
+}
+
+/** The deployed compose file, on CasaOS the platform's, when it can be compared with what a build would write; `fault` says why it cannot. */
+function comparedCompose({ id: botId, sanitizedName }: InstanceConfig, mode: DeploymentMode): { content: string; compose: any } | { fault: string } {
+  const composePath = mode === 'casaos' ? casaosComposePath(sanitizedName) : path.join(getBotDir(botId), 'docker-compose.yml');
+  let content: string;
+  try {
+    content = fs.readFileSync(composePath, 'utf-8');
+  } catch (err: any) {
+    return { fault: err?.code === 'ENOENT' ? 'the deployed compose file is gone' : 'the deployed compose file cannot be read' };
+  }
+  let compose: any;
+  try {
+    compose = YAML.parse(content);
+  } catch {
+    return { fault: 'the deployed compose file does not parse' };
+  }
+  const services = compose?.services;
+  if (!services || typeof services !== 'object' || Array.isArray(services) || Object.keys(services).length === 0) return { fault: 'the deployed compose file has no services' };
+  if (mode === 'casaos' && casaosBuildReason(botId, composePath) !== null) return { fault: 'the deployed compose file is not of this bot' };
+  return { content, compose };
+}
+
+const ENV_UNREAD = 'the env store does not read';
+const FILES_STORE_UNREAD = 'the store of the settings files does not read';
+const lostText = (names: string[]): string => `the stored value of ${names.join(', ')} no longer decrypts`;
+
+/** The deployed compose file of a bot beside what a build of these stores would write. Docker is not asked. */
+export function buildFactsOf(stores: BotStores, mode: DeploymentMode): BuildFacts | NotCompared {
+  const { instance, vars, files } = stores;
+  const unread: string[] = [];
+  const cannot = (what: string, why: string | null | false) => { if (why) unread.push(`can't confirm ${what}: ${why}`); };
+  cannot('that every setting is saved whole', apartIn(stores).unread);
+  const file = comparedCompose(instance, mode);
+  if ('fault' in file) {
+    cannot('that every saved change is in use', file.fault);
+    return { notCompared: true, unread };
+  }
+  const { content, compose } = file;
+  const name = instance.displayName;
+  const built = readBuiltFacts(compose);
+  const casaos = mode === 'casaos';
+  const caps = instance.sourceType === 'docker-image' ? null : findAppCapabilities(instance.sourceUrl);
+  const env = deployedEnv(instance, vars);
+  const stored = { ...env, ...vars };
+  const database = caps?.companionDb;
+  const container = fleetDbContainer(instance);
+  const folder = casaos ? casaosBotDir(instance.sanitizedName) : hostBotDirFor(instance.id);
+  const on = files.filter(f => f.enabled !== false).map(f => f.path);
+
+  // Why the values of these settings cannot be told; a plain one is read from the record, whatever the env store does.
+  const unknown = (keys: string[]): string | null => {
+    const lost = keys.filter(key => stores.lost.includes(key));
+    return lost.length > 0 ? lostText(lost) : !stores.envRead && keys.some(key => !(key in env)) ? ENV_UNREAD : null;
+  };
+  const source = sourcePrint(sourceOf(instance));
+  if (built && !source && instance.sourceType !== 'docker-image') cannot(`that ${name} runs the code of its source`, sourceManager.sourceRegistryFault() ? 'the list of sources does not read' : "the source is not in the manager's list");
+
+  const deployedSite = caps?.devSite ? devSiteHost(compose) : null;
+  const siteUnread = caps?.devSite && !casaos ? siteUnknown(caps.devSite, instance, env, unknown) : null;
+  cannot(`whether ${name} should have a dev site`, siteUnread);
+
+  const deployedPlace = !!database && Object.values<any>(compose.services).some(svc => svc?.container_name === container);
+  const placeUnread = database ? unknown([database.env.url, ...(database.env.mode ? [database.env.mode.key] : [])]) : null;
+  cannot(`that ${name} keeps its data where its settings say`, placeUnread);
+
+  const names = built ? Object.keys(built.names) : [];
+  const unreadNames = names.filter(key => unknown([key]));
+  if (unreadNames.length > 0) cannot(`that the compose file has the saved value of ${unreadNames.join(', ')}`, unknown(unreadNames));
+
+  const mounts = mountsLeft(stores);
+  cannot('that the config file mounts are those of the last build', mounts.unread);
+
+  const delivered = configFileManager.readDeliveredOverrides(instance.id);
+  const deliveredFault = deliveredLost(delivered, built);
+  const texts = built?.files && stores.filesRead && !deliveredFault
+    ? leftDeliveredTexts(content, built.files, on, delivered, folder, casaos ? folder : getBotDir(instance.id)) : { left: [], unread: [], unknown: [] };
+  if (built?.files) {
+    cannot("that the settings files which are off have the repository's own text", !stores.filesRead ? FILES_STORE_UNREAD
+      : deliveredFault ?? (texts.unread.length > 0 && `the text of ${texts.unread.join(', ')} on the host does not read`));
+  }
+  for (const p of texts.unknown) cannot(`that ${p} holds the repository's own text`, 'the record of the delivered files was lost. Turn the file on and save, turn it off again, then Build');
+
+  return {
+    built, unread,
+    site: { deployed: deployedSite, wanted: siteUnread ? deployedSite : caps?.devSite && !casaos ? devSiteRoute(caps.devSite, instance, env)?.host ?? null : null },
+    mounts: mounts.left,
+    web: webChoice(instance),
+    source,
+    place: placeUnread ? { deployed: deployedPlace, wanted: deployedPlace, joinCode: false } : {
+      deployed: deployedPlace,
+      wanted: !!database && managedBackend(instance, stored, instance.migrate?.companion === true) !== null,
+      joinCode: !!database && isJoinCode(stored[database.env.url]),
+    },
+    names: names.filter(key => !unreadNames.includes(key) && nameDiffers(built!.names[key], env, key)),
+    files: texts.left,
+  };
+}
+
+/** Why it cannot be told whether the bot should have a dev site; null when it can. `unknown`: as in buildFactsOf. */
+function siteUnknown(spec: DevSiteSpec, instance: InstanceConfig, env: Record<string, string>, unknown: (keys: string[]) => string | null): string | null {
+  if (instance.devSiteChoice || !process.env.BOT_DOMAIN_BASE) return null;
+  const unread = spec.needs.filter(n => unknown([n.key]));
+  if (devSiteMissing({ ...spec, needs: spec.needs.filter(n => !unread.includes(n)) }, env).length > 0) return null;
+  if (unread.length > 0) return unknown(unread.map(n => n.key));
+  return (instance.updateToken ?? '').trim() ? null : 'the manager holds no readable update token of this bot';
+}
+
+/** Why what is stored needs a build before the bot can use it; empty when a start uses it all. Docker is not asked. */
+export async function buildReasonsOf(botId: string): Promise<BuildReason[]> {
+  const mode = await getDeploymentMode();
+  const stores = storesOf(botId);
+  if (!stores) return registryFault() ? ['unbuilt'] : [];
+  return buildReasons(buildFactsOf(stores, mode));
+}
+
+/** The facts of docker and of the deployed files that a save is judged by, beside the stores as they are; 'silent' when docker did not say whether the app runs. */
+export async function deployedFacts(stores: BotStores): Promise<NeedFacts | 'silent'> {
+  const { instance } = stores;
+  const { id: botId, sanitizedName: appName } = instance;
+  const app = await runningAppContainerId(botId, appName);
+  if (app === undefined) return 'silent';
+  const mode = await getDeploymentMode();
+  const composePath = startedComposePath(botId, appName, mode);
+  let deployed = true;
+  try {
+    deployed = startBuildReason(botId, appName, mode) === null;
+  } catch { /* a file that cannot be read is there */ }
+  const imageGone = deployed && await builtImageMissing(instance, composePath);
+  const facts = buildFactsOf(stores, mode);
+  const service = appServiceName(botId, appName);
+  const split = deployedServiceSplit(botId, composePath);
+  return {
+    name: instance.displayName, state: instance.maintenance?.state ?? 'running', held: instance.maintenance?.held, app, deployed, imageGone,
+    appBuilt: !!service && isBuiltImage(instance, split?.compose.services?.[service]?.image),
+    versionRecorded: instance.sourceType === 'docker-image' || (!('notCompared' in facts) && !!facts.built) || !!instance.lastBuiltCommit,
+    marked: instance.pendingApply === true, apart: settingsApart(botId).length > 0,
+    earlier: { reasons: buildReasons(facts), files: filesWait(instance, app), siteGoes: siteGoes(facts) },
+  };
 }
 
 /** A build refuses to finish when a bind or config file it authored was not delivered. */
@@ -5078,11 +5350,11 @@ export async function markPendingApplyIfRunning(botId: string): Promise<void> {
 /**
  * Whether the settings files that are on have texts which this container of the app did not start with; true for a stale
  * record whatever the texts are. False when no app runs (null), and for files that cannot be delivered, which the start names.
+ * `print`: the fingerprint of the files, null for none or for ones that cannot be delivered.
  */
-function filesWait(instance: InstanceConfig, container: string | null): boolean {
+export function filesWait(instance: InstanceConfig, container: string | null, print = configFileManager.filesFingerprint(instance.id)): boolean {
   if (container === null) return false;
   if (instance.filesInUse?.stale) return true;
-  const print = configFileManager.filesFingerprint(instance.id);
   return print !== null && (instance.filesInUse?.container !== container || instance.filesInUse.print !== print);
 }
 
@@ -5108,8 +5380,11 @@ export async function markFilesWaiting(botId: string, changed: boolean): Promise
 /** The settings files a start wrote: the fingerprint of the list it read, null for none, and whether each reached the place the container reads it from. */
 interface Delivery { print: string | null; all: boolean }
 
-/** What a start did on its way, also when it fails after that. `files`: absent until the settings files are written. */
-interface StartRun { notApplied: string[]; files?: Delivery }
+/** What a start did on its way, also when it fails after that. `files`: absent until the settings files are written. `mode`: the deployment mode, once the start has looked for what only a build brings in; `left`: what it found then. */
+interface StartRun { notApplied: string[]; files?: Delivery; mode?: DeploymentMode; left?: LeftEntry[] }
+
+/** One entry of what a start leaves out. `names`: the settings or files it lists, none for a reason that has no list. */
+interface LeftEntry { reason: BuildReason | 'saved' | 'removed'; names: string[]; tell: (names: string[]) => string }
 
 /**
  * Docker's word at the end of a start on the app's container. 'another': not the one from before, or none ran before.
@@ -5134,9 +5409,9 @@ export function endOfStart({ app, delivered, stored, all, left, marked }: StartE
   return { mark: stays || waits || left || !all, waits, unseen: app === 'silent' };
 }
 
-/** Saves the end of a start in one write: the mark, and after a start that succeeded, delivered every file and saw another container, the record: valid with the files it started with, absent when none is on. `failed`: such a start clears no mark. */
-function saveStartEnd(botId: string, files: Delivery, app: AppSeen, container: string | null | undefined, left: boolean, failed = false): ReturnType<typeof endOfStart> & { refused?: { err: unknown } } {
-  const endWith = (marked: boolean) => endOfStart({ app, delivered: files.print, stored: configFileManager.filesFingerprint(botId), all: files.all, left: left || (failed && marked), marked });
+/** Saves the end of a start in one write: the mark, and after a start that succeeded, delivered every file and saw another container, the record: valid with the files it started with, absent when none is on. `failed`, `unconfirmed`: such a start clears no mark, and sets none for that. */
+function saveStartEnd(botId: string, files: Delivery, app: AppSeen, container: string | null | undefined, left: boolean, { failed = false, unconfirmed = false }: { failed?: boolean; unconfirmed?: boolean } = {}): ReturnType<typeof endOfStart> & { refused?: { err: unknown } } {
+  const endWith = (marked: boolean) => endOfStart({ app, delivered: files.print, stored: configFileManager.filesFingerprint(botId), all: files.all, left: left || ((failed || unconfirmed) && marked), marked });
   let end = endWith(false);
   try {
     const registry = loadRegistry();
@@ -6395,6 +6670,9 @@ function startRefusal(botId: string, { migrateLane, ordered }: { migrateLane?: b
 /** `replaced`: replaceApp has just removed the app, so this start does not do it again. */
 interface StartOptions { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void; commit?: string; replaced?: true }
 
+const NO_BUILD_RECORD = "can't confirm that every saved change is in use: no build has recorded what it used (press Build, then Restart)";
+/** Whether the end of an Apply may say how it went with the waiting changes. */
+const tellsApplied = (result: LaneResult): boolean => !result.unconfirmed || !!result.notApplied;
 const FILES_UNSEEN = "can't confirm that the changed settings files are in use: docker did not answer";
 const FILES_UNRECORDED = 'It could not be recorded that the changed settings files wait, so Apply may not be offered';
 const LEFT_UNRECORDED = 'The changes listed as not applied could not be recorded as pending, so this instance may not offer to apply them';
@@ -6481,7 +6759,7 @@ async function startBotImpl(botId: string, opts: StartOptions = {}): Promise<Lan
   if (result.success && (files.print !== null || filesRecord()?.stale) && appSeen() === 'same' && !opts.replaced) {
     const restarted = await restartForFiles(botId, op, opts);
     if ('unrecorded' in restarted) result = filesNotApplied(botId, result, restarted.unrecorded);
-    else if (restarted.success) return applyInPlace && !restarted.filesUnseen ? { ...restarted, applied: true } : restarted;
+    else if (restarted.success) return applyInPlace && !restarted.filesUnseen && tellsApplied(restarted) ? { ...restarted, applied: true } : restarted;
     else {
       result = restarted;
       ended = !('stopped' in restarted);
@@ -6503,10 +6781,11 @@ async function startBotImpl(botId: string, opts: StartOptions = {}): Promise<Lan
         console.error(`[ContainerManager] ${botId}: the mark that a lane stopped the bot could not be removed after the start; the maintenance check removes it at its next pass: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    result = withLeftSince(botId, run, result);
     const app = appSeen();
-    const end = saveStartEnd(botId, files, app, appAfter, !!result.notApplied);
+    const end = saveStartEnd(botId, files, app, appAfter, !!result.notApplied, { unconfirmed: result.unconfirmed });
     if (!files.all || app === 'same' || app === 'none' || app === 'silent') result.filesUnseen = true;
-    else if (applyInPlace) result.applied = true;
+    else if (applyInPlace && tellsApplied(result)) result.applied = true;
     if (end.unseen) {
       logCollectors.get(botId).addLog(`[Start] Warning: ${FILES_UNSEEN}`, 'warning');
       result.warning = joinTexts(result.warning, FILES_UNSEEN);
@@ -6516,7 +6795,7 @@ async function startBotImpl(botId: string, opts: StartOptions = {}): Promise<Lan
         ? FILES_UNRECORDED
         : result.notApplied
           ? LEFT_UNRECORDED
-          : end.unseen || app === 'none' || !deploysBuild(instance)
+          : end.unseen || app === 'none' || result.unconfirmed || !deploysBuild(instance)
             ? WAIT_UNRECORDED
             : 'The deployed build is applied, but that could not be recorded', end.refused.err);
       logCollectors.get(botId).addLog(`[Start] ${unsaved.text}`, 'warning');
@@ -6561,7 +6840,7 @@ async function startBotImpl(botId: string, opts: StartOptions = {}): Promise<Lan
   }
   const appLeft = result.success ? null : asked ? appAfter : applyInPlace ? await lookForApp() : null;
   if (!result.success && !ended && asked && appLeft !== null) {
-    const end = saveStartEnd(botId, files, appSeen(), appLeft, textLeft || run.notApplied.length > 0, true);
+    const end = saveStartEnd(botId, files, appSeen(), appLeft, textLeft || run.notApplied.length > 0, { failed: true });
     if (end.refused) {
       const left = run.notApplied.length > 0 ? `. Not applied: ${run.notApplied.join('; ')}` : '';
       const unsaved = end.waits || textLeft ? FILES_UNRECORDED : left ? LEFT_UNRECORDED : WAIT_UNRECORDED;
@@ -6895,11 +7174,10 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, ru
 
     const latestInstance = getBot(botId) || instance;
     const botDir = getBotDir(botId);
-    const localComposePath = path.join(botDir, 'docker-compose.yml');
 
     const appName = resolveAppName(botId);
     const deploymentMode = await getDeploymentMode();
-    const deployedComposePath = deploymentMode === 'casaos' ? resolveComposePath(botId, appName) : localComposePath;
+    const deployedComposePath = startedComposePath(botId, appName, deploymentMode);
 
     const noCompose = startBuildReason(botId, appName, deploymentMode);
     if (noCompose || (await builtImageMissing(latestInstance, deployedComposePath))) {
@@ -6931,7 +7209,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, ru
       // Re-apply edited config files so config changes made while stopped take
       // effect on start (mirrors the env re-sync above). Binds already exist from
       // the build, so this only rewrites the bind-mounted host files.
-      run.files = await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied, instance.filesInUse !== undefined);
+      run.files = await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, run, instance);
 
       log.step('start');
       emit(`[Start] Starting containers (${appName})...`, 'info');
@@ -6974,7 +7252,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, ru
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
 
       // Re-apply edited config files so changes made while stopped take effect.
-      run.files = reapplyConfigFilesDocker(botId, botDir, composePath, emit, notApplied, instance.filesInUse !== undefined);
+      run.files = reapplyConfigFilesDocker(botId, botDir, composePath, emit, run, instance);
 
       // Re-assert ownership of manager-delivered files (written root) to the bot's
       // PUID:GID before the container starts; mirrors casaos fixPostDeployOwnership.
@@ -6996,7 +7274,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, ru
     }
 
     emit(`[Success] ${instance.displayName} is now running!`, 'success');
-    return startedResult(emit, startUnrecorded, unrecorded, notApplied);
+    return startedResult(emit, startUnrecorded, unrecorded, run);
   } catch (error) {
     const msg = String(error);
     emit(`[Error] Start failed: ${msg}`, 'error');
@@ -7041,24 +7319,98 @@ function noteUndelivered(report: DeliveryReport, emit: EmitFn, notApplied: strin
 /** Whether every file of the report is in the place the container reads it from. */
 const allDelivered = (report: DeliveryReport): boolean => report.failed.length === 0 && report.unbound.length === 0;
 
-/** A start never edits the compose: a mount added, removed or flipped since the last build waits for Update. */
-function noteMountsChanged(botId: string, notApplied: string[]): void {
-  const { files, undecryptable, corrupt } = configFileManager.getConfigFilesWithStatus(botId);
-  if (corrupt) return;
+/** `left`: what a start tells of mounts added, removed or flipped since the last build; null when they match. `unread`: why that cannot be told. A start never edits the compose. */
+function mountsLeft({ instance, files, unreadable, filesRead, hasFilesStore }: BotStores): { left: string | null; unread: string | null } {
+  if (!filesRead) return { left: null, unread: FILES_STORE_UNREAD };
+  const told = (left: string | null) => ({ left, unread: null });
   let built: string[] | null;
-  try { built = configFileManager.getBuiltMounts(botId); } catch (err) {
-    notApplied.push(`config file mounts (can't confirm they match the last build: ${err instanceof Error ? err.message : String(err)}; press Build, then Restart)`);
-    return;
+  try { built = configFileManager.getBuiltMounts(instance.id); } catch (err) {
+    return told(`config file mounts (can't confirm they match the last build: ${err instanceof Error ? err.message : String(err)}; press Build, then Restart)`);
   }
-  if (built === null) {
-    if (!configFileManager.hasConfigStore(botId)) return;
-    notApplied.push('config file mounts (no record of the mounts the last build authored; press Build, then Restart, to be sure)');
-    return;
-  }
-  if (!configFileManager.mountsMatch(built, files, undecryptable)) notApplied.push('config file mounts changed since the last build (press Build, then Restart)');
+  if (built === null) return told(hasFilesStore ? 'config file mounts (no record of the mounts the last build authored; press Build, then Restart, to be sure)' : null);
+  if (!configFileManager.mountsMatch(built, files, unreadable)) return told('config file mounts changed since the last build (press Build, then Restart)');
+  const lost = configFileManager.mountsUnread(built, files, unreadable);
+  return { left: null, unread: lost.length > 0 ? `the stored text of ${lost.join(', ')} no longer decrypts` : null };
 }
 
-/** Store the config file mounts of the compose just deployed, for noteMountsChanged at the next start; outside as mountKeys takes it. */
+/**
+ * What a start in this mode leaves out because only a build brings it in, and the settings that are saved only in part.
+ * No name stands in two entries. `unread`: what cannot be confirmed, a sentence for each fact.
+ */
+function leftToBuild(botId: string, mode: DeploymentMode): { entries: LeftEntry[]; unread: string[]; databaseLeft: boolean } {
+  const stores = storesOf(botId);
+  if (!stores) return { entries: [], unread: registryFault() ? [`can't confirm that every saved change is in use: ${brokenRegistryError().message}`] : [], databaseLeft: false };
+  const facts = buildFactsOf(stores, mode);
+  const { apart } = apartIn(stores);
+  const entries: LeftEntry[] = [];
+  const list = (reason: LeftEntry['reason'], names: string[], tell: LeftEntry['tell']) => { if (names.length > 0) entries.push({ reason, names, tell }); };
+  if (!('notCompared' in facts)) listDifferences(facts, apart, entries, list);
+  list('saved', apart.filter(key => key in stores.vars), names => `${names.join(', ')}, saved only in part (save them again)`);
+  // The Env screen lists what the env store has, so it cannot remove a setting that is on the record alone.
+  list('removed', apart.filter(key => !(key in stores.vars)), names => `${names.join(', ')}, removed only in part (add them on the Env screen and save, then remove them there)`);
+  // Without the mark nobody was told of a change that a build could hold.
+  const noRecord = !('notCompared' in facts) && !facts.built && stores.instance.pendingApply === true;
+  return { entries, unread: noRecord ? [...facts.unread, NO_BUILD_RECORD] : facts.unread, databaseLeft: !('notCompared' in facts) && leavesDatabase(facts) };
+}
+
+/** The start gave the app its new data place, and only the service that it left stays until a build. */
+const leavesDatabase = ({ place }: BuildFacts): boolean => place.deployed && !place.wanted && !place.joinCode;
+
+/** Adds an entry for each reason of these facts that a start names. */
+function listDifferences(facts: BuildFacts, apart: string[], entries: LeftEntry[], list: (reason: LeftEntry['reason'], names: string[], tell: LeftEntry['tell']) => void): void {
+  const press = '(press Build, then Restart)';
+  const texts: Record<Exclude<BuildReason, 'names' | 'files'>, string | null> = {
+    mounts: facts.mounts,
+    web: `who can open the web page ${press}`,
+    source: `the changed source ${press}`,
+    site: `the dev site ${press}`,
+    place: leavesDatabase(facts) ? null : `where the bot keeps its data ${press}`,
+    unbuilt: null,
+  };
+  for (const reason of buildReasons(facts)) {
+    // A setting that is saved only in part has to be saved again before a build can bring it in.
+    if (reason === 'names') list(reason, facts.names.filter(name => !apart.includes(name)), names => `${names.join(', ')} in the compose file ${press}`);
+    else if (reason === 'files') list(reason, facts.files, names => `the repository's own text of ${names.join(', ')} ${press}`);
+    else {
+      const text = texts[reason];
+      if (text !== null) entries.push({ reason, names: [], tell: () => text });
+    }
+  }
+}
+
+/** Names what a start leaves to a build. What cannot be confirmed is told at its end (withLeftSince). */
+function noteLeftToBuild(botId: string, mode: DeploymentMode, emit: EmitFn, run: StartRun): void {
+  run.mode = mode;
+  const left = leftToBuild(botId, mode);
+  if (left.databaseLeft) emit("[Database] The settings name another place for the data than the bot's own database, whose service is still in the compose file. A Build takes it out.", 'info');
+  run.left = left.entries;
+  run.notApplied.push(...left.entries.map(({ names, tell }) => tell(names)));
+}
+
+/** What `now` has and the start had not listed `before`: an entry without a list by its reason, any other by its names. */
+function entriesSince(before: LeftEntry[], now: LeftEntry[]): string[] {
+  const listed = new Set(before.flatMap(({ names }) => names));
+  return now.flatMap(({ reason, names, tell }) => {
+    const fresh = names.filter(name => !listed.has(name));
+    return (names.length > 0 ? fresh.length > 0 : !before.some(entry => entry.reason === reason)) ? [tell(fresh)] : [];
+  });
+}
+
+/** The result of a start with what was saved while it ran and only a build brings in, and what cannot be confirmed. No await between this and saveStartEnd, so that no save comes between them. */
+function withLeftSince(botId: string, run: StartRun, result: LaneResult): LaneResult {
+  if (!run.mode) return result;
+  const { entries, unread } = leftToBuild(botId, run.mode);
+  const since = entriesSince(run.left ?? [], entries);
+  const warnings = [...(since.length > 0 ? [`The bot is running, but these changes were saved while it started and were not applied: ${since.join('; ')}`] : []), ...unread];
+  if (warnings.length === 0) return result;
+  for (const warning of warnings) logCollectors.get(botId).addLog(`[Warning] ${warning}`, 'warning');
+  return {
+    ...result, warning: warnings.reduce<string | undefined>(joinTexts, result.warning),
+    ...(since.length > 0 ? { notApplied: [...(result.notApplied ?? []), ...since] } : {}), ...(unread.length > 0 ? { unconfirmed: true as const } : {}),
+  };
+}
+
+/** Store the config file mounts of the compose just deployed, for mountsLeft at the next start; outside as mountKeys takes it. */
 function recordBuiltMounts(botId: string, configFiles: configFileManager.BotConfigFile[], emit: EmitFn, outside: Iterable<string> = []): void {
   try { configFileManager.setBuiltMounts(botId, configFileManager.mountKeys(configFiles, outside)); }
   catch (err) {
@@ -7093,13 +7445,14 @@ function mayRedeliver(botId: string, print: string | null, emit: EmitFn, notAppl
   return false;
 }
 
-/** Writes the stored settings files again. `hadFiles`: the bot had a record of settings files when the start began. */
-async function reapplyConfigFilesCasaOS(botId: string, appName: string, composePath: string, emit: EmitFn, notApplied: string[], hadFiles: boolean): Promise<Delivery> {
-  noteMountsChanged(botId, notApplied);
+/** Writes the stored settings files again, and names what the start leaves to a build. `before`: the bot when the start began. */
+async function reapplyConfigFilesCasaOS(botId: string, appName: string, composePath: string, emit: EmitFn, run: StartRun, before: InstanceConfig): Promise<Delivery> {
+  const { notApplied } = run;
+  noteLeftToBuild(botId, 'casaos', emit, run);
   const cfgFiles = reapplyableConfigFiles(botId, emit, notApplied);
   if (!cfgFiles) return { print: null, all: false };
   const print = configFileManager.fingerprintOf(cfgFiles);
-  if ((print !== null || hadFiles) && !mayRedeliver(botId, print, emit, notApplied)) return { print: null, all: false };
+  if ((print !== null || before.filesInUse !== undefined) && !mayRedeliver(botId, print, emit, notApplied)) return { print: null, all: false };
   if (print === null) return { print, all: true };
   const report = newDeliveryReport();
   let threw = false;
@@ -7113,18 +7466,19 @@ async function reapplyConfigFilesCasaOS(botId: string, appName: string, composeP
     notApplied.push(`config files (${err})`);
   }
   noteUndelivered(report, emit, notApplied);
-  recordDeliveredOverrides(botId, report, false, emit);
+  addDeliveredOverrides(botId, report, 'casaos', emit);
   return { print, all: !threw && allDelivered(report) };
 }
 
 /** As reapplyConfigFilesCasaOS. */
-function reapplyConfigFilesDocker(botId: string, botDir: string, composePath: string, emit: EmitFn, notApplied: string[], hadFiles: boolean): Delivery {
-  noteMountsChanged(botId, notApplied);
+function reapplyConfigFilesDocker(botId: string, botDir: string, composePath: string, emit: EmitFn, run: StartRun, before: InstanceConfig): Delivery {
+  const { notApplied } = run;
+  noteLeftToBuild(botId, 'docker', emit, run);
   const cfgFiles = reapplyableConfigFiles(botId, emit, notApplied);
   if (!cfgFiles) return { print: null, all: false };
   const print = configFileManager.fingerprintOf(cfgFiles);
   if (print !== null && !fs.existsSync(composePath)) return { print, all: false };
-  if ((print !== null || hadFiles) && !mayRedeliver(botId, print, emit, notApplied)) return { print: null, all: false };
+  if ((print !== null || before.filesInUse !== undefined) && !mayRedeliver(botId, print, emit, notApplied)) return { print: null, all: false };
   if (print === null) return { print, all: true };
   const report = newDeliveryReport();
   let threw = false;
@@ -7139,7 +7493,7 @@ function reapplyConfigFilesDocker(botId: string, botDir: string, composePath: st
     notApplied.push(`config files (${err})`);
   }
   noteUndelivered(report, emit, notApplied);
-  recordDeliveredOverrides(botId, report, false, emit);
+  addDeliveredOverrides(botId, report, 'docker', emit);
   return { print, all: !threw && allDelivered(report) };
 }
 
@@ -7211,7 +7565,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
       // Re-apply edited config files so config changes take effect on start.
-      run.files = await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied, instance.filesInUse !== undefined);
+      run.files = await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, run, instance);
 
       await upProjectKeepingDatabase(botId, composePath, appName, true, emit, syncedPorts);
 
@@ -7230,7 +7584,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       const dotenvErr = writeDockerEnvFile(botDir, buildEffectiveEnv(latestInstance));
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
 
-      run.files = reapplyConfigFilesDocker(botId, botDir, composePath, emit, notApplied, instance.filesInUse !== undefined);
+      run.files = reapplyConfigFilesDocker(botId, botDir, composePath, emit, run, instance);
 
       // Re-assert ownership of manager-delivered files (written root) to the bot's
       // PUID:GID before the container starts; mirrors casaos fixPostDeployOwnership.
@@ -7249,7 +7603,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
     }
 
     emit(`[Success] ${instance.displayName} is now running!`, 'success');
-    return startedResult(emit, startUnrecorded, unrecorded, notApplied);
+    return startedResult(emit, startUnrecorded, unrecorded, run);
   } catch (error) {
     const msg = String(error);
     emit(`[Error] Start failed: ${msg}`, 'error');
@@ -7681,8 +8035,20 @@ async function versionInPlace(botId: string, appName: string): Promise<InPlace> 
   if (typeof image !== 'string' || !image) return { unknown: 'the deployed compose file names no image for the bot' };
   const label = await dockerClient.imageLabel(image, IMAGE_COMMIT_LABEL);
   if ('gone' in label) return { unknown: 'the image it names is gone' };
-  if ('error' in label) return { unknown: 'docker did not answer' };
+  if ('error' in label) return { unknown: 'docker did not answer', silent: true };
   return label.value ? { commit: label.value } : { unknown: 'its image names no commit' };
+}
+
+/** The version that a build of this record can keep: the commit in place when the source's clone holds it, or the ready image that is on this machine; null when docker did not answer. */
+export async function versionToKeep(instance: InstanceConfig): Promise<VersionInPlace | null> {
+  if (instance.sourceType === 'docker-image') {
+    const image = await dockerClient.imageState(instance.imageRef ?? '');
+    return image === 'unknown' ? null : image === 'exists' ? { kept: true } : 'unknown';
+  }
+  const place = await versionInPlace(instance.id, instance.sanitizedName);
+  if ('silent' in place) return null;
+  if (!('commit' in place) || !instance.sourceId || !await sourceManager.sourceHoldsCommit(instance.sourceId, place.commit)) return 'unknown';
+  return { kept: true, commit: place.commit };
 }
 
 /** The commit the running app container was built from, when the source's clone holds it. */
@@ -7985,7 +8351,7 @@ export function updatePreflightRefusal(botId: string): { success: false; error: 
 }
 
 /** An Update of a bot whose source is gone has nothing to build; a clone that is missing is made by the build. */
-function sourceRefusal(instance: InstanceConfig): { success: false; error: string } | null {
+export function sourceRefusal(instance: InstanceConfig): { success: false; error: string } | null {
   if (instance.sourceType === 'docker-image') return null;
   if (!instance.sourceId) return { success: false, error: 'This instance has no source, so there is nothing to update it from' };
   if (!sourceManager.getSource(instance.sourceId)) return { success: false, error: 'The source of this instance is not in the source list, so there is nothing to update it from' };
@@ -8070,7 +8436,7 @@ function deployedBindMode(instance: InstanceConfig): DeploymentMode | null {
  * the only thing that re-authors a compose, so the guard would block its own
  * recovery path.
  */
-async function modeMismatchRefusal(instance: InstanceConfig, emit?: EmitFn): Promise<string | null> {
+export async function modeMismatchRefusal(instance: InstanceConfig, emit?: EmitFn): Promise<string | null> {
   const current = await getDeploymentMode();
   const deployed = deployedBindMode(instance);
   if (!deployed || deployed === current) return null;
@@ -8132,6 +8498,8 @@ async function stampBuildOutcome({ id: botId, sanitizedName: appName, status: st
   if (appId === undefined) {
     emit('[Build] Could not check whether the project is running; keeping what was known before the build', 'warning');
     const kept: BotStatus = statusBefore === 'running' || statusBefore === 'stopped' || statusBefore === 'error' ? statusBefore : 'error';
+    // An app that may still run has the build before, so Apply has to be offered.
+    if (kept === 'running' || !forStart) saveBesideBuild(unrecorded, 'whether the build waits for Apply', () => setPendingApply(botId, true));
     return stamp(kept);
   }
   const running = appId !== null;
@@ -8323,7 +8691,7 @@ async function buildDockerImageInstance(
     // Docker mode: align the ./data bind + deliver/bind config files locally.
     const restore = configFileManager.getDeliveredOverrides(botId);
     composeContent = prepareDockerBotFiles(composeContent, getBotDir(botId), hostBotDirFor(botId), null, configFiles, (msg) => emit(msg, 'info'), delivery, restore);
-    recordDeliveredOverrides(botId, delivery, true, emit, restore);
+    recordDeliveredOverrides(botId, delivery, emit, restore);
   }
   refuseUndelivered(delivery);
 
@@ -8341,6 +8709,7 @@ async function buildDockerImageInstance(
   }
 
   composeContent = await pinCompanionsForBuild(instance, composeContent, emit);
+  composeContent = withBuiltFacts(composeContent, { instance, source: null, vars: envWithToken, names: [], files: {} });
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
   if (isCasaOS) {
@@ -8352,7 +8721,7 @@ async function buildDockerImageInstance(
       emit('[PCS] Writing config files...', 'info');
       const restore = configFileManager.getDeliveredOverrides(botId);
       const written = await writeConfigFiles(appName, configFiles, (msg) => emit(msg, 'info'), newDeliveryReport(), restore);
-      recordDeliveredOverrides(botId, written, true, emit, restore);
+      recordDeliveredOverrides(botId, written, emit, restore);
       refuseUndelivered(written);
     }
   }
@@ -8411,6 +8780,40 @@ function fillKnownDockerfileArgs(dockerfilePath: string, provided: Record<string
   return out;
 }
 
+const fleetDbContainer = (instance: InstanceConfig): string => instance.fleetDb?.containerName || `${instance.sanitizedName}-fleet-postgres`;
+
+/**
+ * The app's own managed database that a build attaches, or null: the decision of ensureFleetDataBackend, without what that
+ * one makes. `stored`: the record's env under the whole env store. A blank `url` has no password yet.
+ */
+function managedBackend(instance: InstanceConfig, stored: Record<string, string>, forMigrate = false): { containerName: string; url: string; password: string } | null {
+  const spec = findAppCapabilities(instance.sourceUrl)?.companionDb;
+  if (!spec) return null;
+  // An app declaring no mode key has no operator opt-in gate: the URL semantics
+  // below decide alone.
+  if (!forMigrate && spec.env.mode && (stored[spec.env.mode.key] || '').trim().toLowerCase() !== spec.env.mode.value) return null;
+  const containerName = fleetDbContainer(instance);
+  const url = (stored[spec.env.url] || '').trim();
+  if (!instance.fleetDb && (instance.fleetJoin || joinOwed(instance) || isJoinCode(url) || isBackendUrlList(url))) return null;
+  if (url === '') return { containerName, url, password: '' };
+  let password: string;
+  try {
+    password = decodeURIComponent(new URL(url).password);
+  } catch {
+    return null;
+  }
+  const a = readDatabaseUrl(url).addresses[0];
+  if (!a) return null;
+  const bare = (h: string) => h.replace(/^\[|\]$/g, '').toLowerCase();
+  // Managed = the sidecar's container name, OR the replication posture's public
+  // host (the canonical URL rewrite points at the same sidecar through the
+  // published port; treating it as external would drop the database service
+  // from the next rebuild's compose).
+  const replicationHost = instance.fleetDb?.replication?.publicHost;
+  if (a.host !== containerName.toLowerCase() && !(replicationHost && a.host === bare(replicationHost))) return null;   // external lane
+  return { containerName, url, password };
+}
+
 /**
  * Managed fleet data backend (Postgres sidecar). Structural trigger, no bot
  * names: the app's capability record declares a companion database AND the
@@ -8429,16 +8832,12 @@ export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigr
   // Decision logic reads the FULL store over the record (the adopt lane writes
   // the mode key store-only); mergedEnvVars first so a broken store refuses
   // here instead of reading as opted-out and dropping the sidecar service.
-  const stored = { ...mergedEnvVars(instance), ...envManager.getEnvVars(instance.id) };
-  // An app declaring no mode key has no operator opt-in gate: the URL semantics
-  // below decide alone.
-  if (!opts.forMigrate && spec.env.mode && (stored[spec.env.mode.key] || '').trim().toLowerCase() !== spec.env.mode.value) return null;
+  const managed = managedBackend(instance, { ...mergedEnvVars(instance), ...envManager.getEnvVars(instance.id) }, opts.forMigrate);
+  if (!managed) return null;
 
-  const containerName = instance.fleetDb?.containerName || `${instance.sanitizedName}-fleet-postgres`;
+  const { containerName, url } = managed;
   const plainVolume = `${instance.sanitizedName}-fleet-postgres-data`;
   const volume = instance.fleetDb?.volume || (keptVolumeReason(plainVolume) ? `${plainVolume}-${stampOf(Date.now())}` : plainVolume);
-  const url = (stored[spec.env.url] || '').trim();
-  if (!instance.fleetDb && (instance.fleetJoin || joinOwed(instance) || isJoinCode(url) || isBackendUrlList(url))) return null;
 
   if (url === '') {
     // Postgres keeps the password a volume was initialized with, so a new one
@@ -8463,24 +8862,8 @@ export function ensureFleetDataBackend(instance: InstanceConfig, opts: { forMigr
     return { containerName, volume, password, user: spec.user, db: spec.database };
   }
 
-  let password: string;
-  try {
-    password = decodeURIComponent(new URL(url).password);
-  } catch {
-    return null;
-  }
-  const a = readDatabaseUrl(url).addresses[0];
-  if (!a) return null;
-  const bare = (h: string) => h.replace(/^\[|\]$/g, '').toLowerCase();
-  // Managed = the sidecar's container name, OR the replication posture's public
-  // host (the canonical URL rewrite points at the same sidecar through the
-  // published port; treating it as external would drop the database service
-  // from the next rebuild's compose).
-  const replicationHost = instance.fleetDb?.replication?.publicHost;
-  if (a.host !== containerName.toLowerCase() && !(replicationHost && a.host === bare(replicationHost))) return null;   // external lane
-
   if (!instance.fleetDb) stampFleetDb(instance, { containerName, user: spec.user, db: spec.database, volume });
-  return { containerName, volume, password, user: instance.fleetDb!.user, db: instance.fleetDb!.db };
+  return { containerName, volume, password: managed.password, user: instance.fleetDb!.user, db: instance.fleetDb!.db };
 }
 
 /** Whether an install under the same name, given these stored env values, opens this instance's managed database again. */
@@ -8618,6 +9001,8 @@ async function buildGitInstanceHeld(
 
   // Resolve source repo path: fetch from origin first so build uses latest commits
   let repoPath: string;
+  // Read before the fetch: a source that is changed while the build runs differs from this one and is built next.
+  const builtSource = sourceOf(instance);
   if (instance.sourceId) {
     repoPath = sourceManager.getSourceRepoPath(instance.sourceId);
     log.step('fetch');
@@ -8634,6 +9019,7 @@ async function buildGitInstanceHeld(
     } else try {
       emit('[Fetch] Pulling latest commits from origin...', 'info');
       const fetchResult = await sourceManager.fetchSourceHeld(instance.sourceId);
+      if (builtSource && fetchResult.clonedBranch) builtSource.branch = fetchResult.clonedBranch;
       if (fetchResult.hasUpdates) {
         emit(`[Fetch] Source updated with ${fetchResult.behindBy} new commit(s)`, 'success');
       } else {
@@ -8741,6 +9127,7 @@ async function buildGitInstanceHeld(
   let sidecarInjected = false;
   let droppedGatewayBinds: string[] = [];
   let composeBuildArgs: Record<string, string> = {};
+  let builtNames: string[] = [];
   let usedGeneratedDockerfile = false;
 
   if (existingComposePath) {
@@ -8790,6 +9177,7 @@ async function buildGitInstanceHeld(
     }
 
     // Apply variable substitution
+    builtNames = substitutedNames(rawCompose, buildSubstitutionVariables(botWithEnv));
     rawCompose = applyVariableSubstitution(rawCompose, botWithEnv);
 
     // Apply deployment processing (mode-aware: casaos vs plain docker)
@@ -8964,7 +9352,8 @@ async function buildGitInstanceHeld(
   const configFiles = storedFiles.filter(c => c.enabled !== false);
   const botFolder = isCasaOS ? casaosBotDir(appName) : hostBotDirFor(botId);
   // Overrides an earlier build wrote: one disabled or removed since gets the repo template back.
-  const restore = configFileManager.getDeliveredOverrides(botId);
+  const before = configFileManager.readDeliveredOverrides(botId);
+  const restore = before.record;
   staleFilesInUseForBuild(instance, configFiles.length > 0 || restoresRepoText(composeContent, repoPath, restore, botFolder, isCasaOS ? botFolder : getBotDir(botId)));
   const outsideBinds = outsideConfigBinds(composeContent, configFiles.map(c => c.path), botFolder, isCasaOS ? botFolder : getBotDir(botId));
   const files = configFiles.map(c => ({ ...c, repoText: configFileManager.isRepoText(c), leftToRepo: leftToRepoBind(c, outsideBinds) }));
@@ -8998,7 +9387,12 @@ async function buildGitInstanceHeld(
     emit('[Docker] Preparing volumes and config files...', 'info');
     composeContent = prepareDockerBotFiles(composeContent, getBotDir(botId), botFolder, repoPath, files, (msg) => emit(msg, 'info'), delivery, restore, droppedGatewayBinds);
   }
-  recordDeliveredOverrides(botId, delivery, true, emit, restore);
+  // A file with a text that is not known keeps it: it can be the bot's own.
+  const unknown = deliveredLost(before, deployedBuiltFacts(botId, appName, isCasaOS ? 'casaos' : 'docker'))
+    ? boundRepoFiles(composeContent, repoPath, [...storedFiles.map(c => c.path), ...repoConfigDefaults(repoPath, instance.sourceUrl ?? '').keys()], botFolder, isCasaOS ? botFolder : getBotDir(botId))
+    : before.unknown;
+  const carried = { ...restore, ...unknownTexts(unknown) };
+  recordDeliveredOverrides(botId, delivery, emit, carried);
   refuseUndelivered(delivery);
   for (const line of otherConfigReaders(composeContent, ownFiles.filter(c => !c.repoText).map(c => c.path), botFolder)) emit(`[Config] In the new compose, ${line}`, 'info');
 
@@ -9015,7 +9409,7 @@ async function buildGitInstanceHeld(
     if (bindOnlyConfigs.length > 0) {
       emit('[PCS] Writing config files...', 'info');
       const written = await writeConfigFiles(appName, bindOnlyConfigs, (msg) => emit(msg, 'info'), newDeliveryReport(), restore);
-      recordDeliveredOverrides(botId, written, false, emit);
+      recordDeliveredOverrides(botId, written, emit, { ...carried, ...delivery.delivered });
       refuseUndelivered(written);
     }
   }
@@ -9023,6 +9417,7 @@ async function buildGitInstanceHeld(
   // Docker mode: publish the bot's web UI on a host port (no gateway).
   if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance, unrecorded);
   composeContent = withDevSite(composeContent, instance, isCasaOS);
+  composeContent = withBuiltFacts(composeContent, { instance, source: sourcePrint(builtSource), vars: envWithToken, names: builtNames, files: repoTexts(composeContent, repoPath, botFolder) });
 
   await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit, () => recordBuiltMounts(botId, configFiles, emit, outsideBinds.keys()));
   saveBesideBuild(unrecorded, 'the address of the dev site', () => recordDevSite(instance, YAML.parseDocument(composeContent).toJSON()));

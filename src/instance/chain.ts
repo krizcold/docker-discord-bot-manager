@@ -23,6 +23,11 @@ export function chainWord(kind: string): string {
   return chainRules.get(kind)?.word ?? kind;
 }
 
+/** The refusal for a bot that the operation `op` holds; each caller puts its own ending behind it. */
+export function beingWorkedOn(name: string, op: string): string {
+  return `${name} is being worked on (${chainWord(op)}).`;
+}
+
 export function chainOpenText(rec: ChainRecord): string {
   return `Its ${chainWord(rec.kind)} has not ended. Wait for it; when nothing works on this bot, a restart of the manager goes on with it or ends it; nothing was changed`;
 }

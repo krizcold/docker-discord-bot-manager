@@ -7,7 +7,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { WebSocketServer } from 'ws';
 import { randomUUID } from 'crypto';
 import * as containerManager from '../../docker/containerManager';
-import { fsWriteBody } from '../fsWriteBody';
+import { fsWriteBody, largeJsonBody } from '../fsWriteBody';
 import { pipeContainerLogs } from '../logStream';
 import * as dockerClient from '../../docker/dockerClient';
 import * as envManager from '../../env/manager';
@@ -52,6 +52,7 @@ import { hasAppHooks } from '../../instance/appHookClient';
 import { dataPlace } from '../../instance/dataPlace';
 import { findAppCapabilities, managerEnvKeys } from '../../config/appCapabilities';
 import { devSitePlace } from '../../instance/devSite';
+import { CHANGES_BODY, checkChanges } from '../../instance/changes';
 import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
 import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';
@@ -1516,7 +1517,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
   });
 
   /**
-   * GET /api/bots/:id/config - Get config files for a bot
+   * GET /api/bots/:id/config - Get config files for a bot. storedHash is the hash of a file's stored text, null for one
+   * that is not stored; it goes back as `was` with a change of the file.
    */
   router.get('/:id/config', async (req: Request, res: Response) => {
     try {
@@ -1543,7 +1545,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           const r = parseConfig(manifest.format, body);
           if (r.ok) parsed = r.data ?? {};
         }
-        return { ...f, body, ...(f.fromTemplate ? { defaultHash: configFileManager.textHash(body) } : {}), format, manifest, parsed };
+        return { ...f, body, storedHash: f.fromTemplate ? null : configFileManager.textHash(f.body), ...(f.fromTemplate ? { defaultHash: configFileManager.textHash(body) } : {}), format, manifest, parsed };
       });
       res.json({
         success: true,
@@ -1603,6 +1605,19 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         ...(waits ? { notApplied: true } : {}),
         ...(warning ? { warning } : {}),
       });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /**
+   * POST /api/bots/:id/changes/check - What a save of these changes (BotChanges) would need, or why it would be refused.
+   * Nothing is stored. Answers { need, starts, because, version, waits, asks, text }; a question in asks is no refusal here.
+   */
+  router.post('/:id/changes/check', largeJsonBody(CHANGES_BODY), async (req: Request, res: Response) => {
+    try {
+      const { status, body } = await checkChanges(req.params.id, req.body);
+      res.status(status).json(body);
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

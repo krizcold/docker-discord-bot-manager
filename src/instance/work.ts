@@ -19,7 +19,7 @@ import type { ChainRule } from './chain';
 export interface WorkEnd { outcome: WorkOutcome; text: string; onlineText?: string }
 
 /** What the end of a start, stop, restart, build or update is told from. */
-export interface WorkResult { success: boolean; error?: string; warning?: string; applied?: true; unsure?: true; text?: string }
+export interface WorkResult { success: boolean; error?: string; warning?: string; notApplied?: string[]; applied?: true; unsure?: true; text?: string }
 
 /** Behind the text of an outcome that only the memory holds. */
 export const NOT_SAVED = ' (this result is not saved, and a restart of the manager drops it)';
@@ -61,7 +61,8 @@ export function endOfWork(kind: string, name: string, result: WorkResult, chainT
   if (result.text) return { outcome, text: outcome === 'bad' ? result.text : warned(result.text) };
   if (outcome === 'unsure' && UNSURE[kind]) return { outcome, text: UNSURE[kind](name) };
   const change = kind === 'start' && result.applied;
-  if (outcome !== 'bad') return { outcome, text: warned(change ? `The waiting change was applied to ${name}.` : GOOD[kind](name)) };
+  const applied = result.notApplied?.length ? `Not every waiting change was applied to ${name}.` : `The waiting change was applied to ${name}.`;
+  if (outcome !== 'bad') return { outcome, text: warned(change ? applied : GOOD[kind](name)) };
   const failed = change ? `The waiting change could not be applied to ${name}` : `${name} could not be ${BAD[kind]}`;
   return { outcome, text: `${failed}: ${reasonOf(kind, result.error)}` };
 }

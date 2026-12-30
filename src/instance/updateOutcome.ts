@@ -33,8 +33,8 @@ export function newOneEnded(answer: AppAnswer): boolean {
   return answer.app === 'other' && !!answer.restarts?.count;
 }
 
-/** The version the deployed compose names: its commit, none when nothing is deployed, or why it cannot be told. */
-export type InPlace = { commit: string } | { none: true } | { unknown: string };
+/** The version the deployed compose names: its commit, none when nothing is deployed, or why it cannot be told; `silent`: docker did not answer. */
+export type InPlace = { commit: string } | { none: true } | { unknown: string; silent?: true };
 
 const short = (commit: string): string => commit.slice(0, 7);
 const newVersion = (to?: string): string => (to ? `The new version ${short(to)}` : 'The new version');

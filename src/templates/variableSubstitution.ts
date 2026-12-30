@@ -4,7 +4,9 @@
  * Replaces placeholder variables in docker-compose.yml files with actual values.
  */
 
+import { parseDocument } from 'yaml';
 import { BotConfig } from '../types';
+import { getAppServiceName } from './pcsProcessing';
 
 /**
  * Standard variables that can be substituted in compose files.
@@ -77,6 +79,10 @@ export function buildSubstitutionVariables(bot: BotConfig): SubstitutionVariable
   return vars;
 }
 
+// '$$' is compose's escape for '$' and never starts a name.
+const REFERENCE = /\$\$|\$\{([^{}$]*)\}|\$([A-Za-z0-9_]+)/g;
+const has = (vars: SubstitutionVariables, key: string): boolean => Object.prototype.hasOwnProperty.call(vars, key);
+
 /**
  * Applies variable substitution to a compose file content.
  *
@@ -91,13 +97,60 @@ export function buildSubstitutionVariables(bot: BotConfig): SubstitutionVariable
 export function applyVariableSubstitution(compose: string, bot: BotConfig): string {
   const vars = buildSubstitutionVariables(bot);
 
-  // One pass, so '$$' (compose's escape for '$') never starts a name and an inserted value is never scanned again
-  return compose.replace(/\$\$|\$\{([^{}$]*)\}|\$([A-Za-z0-9_]+)/g, (match, braced, bare) => {
+  // One pass, so an inserted value is never scanned again
+  return compose.replace(REFERENCE, (match, braced, bare) => {
     const key: string | undefined = braced ?? bare;
-    if (key === undefined || !Object.prototype.hasOwnProperty.call(vars, key)) return match;
+    if (key === undefined || !has(vars, key)) return match;
     // compose interpolates every string in the file, so a literal '$' is written '$$'
     return String(vars[key] ?? '').replace(/\$/g, '$$$$');
   });
+}
+
+const LOGIN_ENTRIES: Record<string, string> = { USER: 'WEBUI_USER', PASSWORD: 'WEBUI_PASSWORD' };
+
+/**
+ * The names whose value applyVariableSubstitution puts into this compose. An entry of the app's environment that is
+ * exactly `NAME: $NAME` does not count, because every start writes it again, and neither does the login of a gateway,
+ * `USER: $WEBUI_USER` or `PASSWORD: $WEBUI_PASSWORD` in the environment of any service.
+ */
+export function substitutedNames(compose: string, vars: SubstitutionVariables): string[] {
+  const found = new Set<string>();
+  const read = (text: string) => {
+    for (const [, braced, bare] of text.matchAll(REFERENCE)) {
+      const key: string | undefined = braced ?? bare;
+      if (key !== undefined && has(vars, key)) found.add(key);
+    }
+  };
+  let parsed: any;
+  try {
+    const doc = parseDocument(compose);
+    if (doc.errors.length === 0) parsed = doc.toJSON();
+  } catch { /* read as one text below */ }
+  if (!parsed || typeof parsed !== 'object') {
+    read(compose);
+    return [...found];
+  }
+  const app = getAppServiceName(parsed);
+  const appEnv = app ? parsed.services[app]?.environment : undefined;
+  const environments = new Set<unknown>(Object.values<any>(parsed.services ?? {}).map(svc => svc?.environment));
+  const is = (name: string, value: unknown) => value === `$${name}` || value === `\${${name}}`;
+  const writtenAgain = (env: unknown, key: string, value: unknown) => (env === appEnv && is(key, value))
+    || (environments.has(env) && has(LOGIN_ENTRIES, key) && is(LOGIN_ENTRIES[key], value));
+  const walk = (value: unknown) => {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const [, key, text] = (environments.has(value) && typeof item === 'string' && /^([^=]+)=(.*)$/s.exec(item)) || [];
+        if (key === undefined || !writtenAgain(value, key, text)) walk(item);
+      }
+    } else if (value && typeof value === 'object') {
+      for (const [key, item] of Object.entries(value)) {
+        read(key);
+        if (!writtenAgain(value, key, item)) walk(item);
+      }
+    } else if (typeof value === 'string') read(value);
+  };
+  walk(parsed);
+  return [...found];
 }
 
 /** Names taken from a compose before applyVariableSubstitution, as they stand in the compose after it. */

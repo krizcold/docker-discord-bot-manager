@@ -9,7 +9,7 @@ const URL = 'https://mybot.dev.dbot.example.com';
 const OLD = 'https://mybot.dev.old.example';
 const OFF = 'off: it was turned off for this bot.';
 const WAITS = 'off after the next Apply or Restart: it was turned off for this bot.';
-const OPEN = "can't confirm that it is off: a build or a saved value waits for Apply or Restart, and until then the bot may still have the site. It was turned off for this bot.";
+const OPEN = "can't confirm that it is off: a build or a saved value is not in use yet, and until it is the bot may still have the site. It was turned off for this bot.";
 const listed = (choice: string | null, site: Record<string, unknown>, over: Record<string, unknown> = {}) =>
   bot({ devSiteChoice: choice, devSite: { place: 'served', next: URL, returnAddress: `${URL}/auth/discord/callback`, missing: [], ...site }, ...over }) as unknown as Bot;
 const times = { day: String, minute: String } as any;

@@ -2573,6 +2573,60 @@ export function restoresRepoText(composeContent: string, repoPath: string, resto
   });
 }
 
+/** The hash of the repository's own text of each file that the compose mounts from the bot's folder, by its path in the container. */
+export function repoTexts(composeContent: string, repoPath: string, botFolder: string): Record<string, string> {
+  const { mounts, prefix } = readMounts(composeContent, botFolder);
+  const out: Record<string, string> = {};
+  for (const { source, target } of mounts) {
+    if (!ownFile(source, prefix)) continue;
+    const inRepo = path.join(repoPath, source.slice(prefix.length));
+    const repoSrc = fs.existsSync(inRepo) ? inRepo : findConfigTemplate(inRepo);
+    const hash = repoSrc && fileHash(repoSrc);
+    if (hash) out[target] = hash;
+  }
+  return out;
+}
+
+/**
+ * The files of the bot's folder that the compose mounts at these paths of settings files and that have a text of the
+ * repository, as a delivery names them in its record.
+ */
+export function boundRepoFiles(composeContent: string, repoPath: string, paths: string[], botFolder: string, localBotDir: string): string[] {
+  const texts = repoTexts(composeContent, repoPath, botFolder);
+  const { mounts, prefix } = readMounts(composeContent, botFolder);
+  return [...new Set(mounts
+    .filter(m => ownFile(m.source, prefix) && paths.includes(m.target) && Object.prototype.hasOwnProperty.call(texts, m.target))
+    .map(m => (localBotDir === botFolder ? m.source! : hostSrcToLocal(m.source!, prefix, localBotDir))))];
+}
+
+/**
+ * The paths of the settings files that no start writes any more, while the host still has the text delivered last, or none:
+ * only a build puts the repository's own text back. `texts`: that text as repoTexts gave it to the build of this compose.
+ * `on`: the paths of the files that are on. `delivered` as readDeliveredOverrides gives it. `unread`: the paths whose text on
+ * the host does not read. `unknown`: the ones where it is another text than the repository's and nothing tells whose.
+ */
+export function leftDeliveredTexts(composeContent: string, texts: Record<string, string>, on: string[], delivered: { record: Record<string, string>; unknown: string[] }, botFolder: string, localBotDir: string): { left: string[]; unread: string[]; unknown: string[] } {
+  const { mounts, prefix } = readMounts(composeContent, botFolder);
+  const written = new Set(mounts.filter(m => on.includes(m.target)).map(m => m.source));
+  const left = new Set<string>();
+  const unread = new Set<string>();
+  const unknown = new Set<string>();
+  for (const { source, target } of mounts) {
+    if (!ownFile(source, prefix) || written.has(source) || !Object.prototype.hasOwnProperty.call(texts, target)) continue;
+    const local = hostSrcToLocal(source, prefix, localBotDir);
+    if (delivered.unknown.includes(local) || delivered.unknown.includes(source)) {
+      if (fileHash(local) !== texts[target]) unknown.add(target);
+      continue;
+    }
+    const last = delivered.record[local] ?? delivered.record[source];
+    if (!last || last === texts[target]) continue;
+    const now = fs.existsSync(local) ? fileHash(local) : last;
+    if (now === null) unread.add(target);
+    else if (now === last) left.add(target);
+  }
+  return { left: [...left], unread: [...unread], unknown: [...unknown] };
+}
+
 /**
  * Docker-mode equivalent of createVolumeDirectories + applyUserConfigOverrides +
  * addConfigFileBinds + writeConfigFiles, using Node fs against the bot's own data

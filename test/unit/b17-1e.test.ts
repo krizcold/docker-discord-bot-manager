@@ -59,6 +59,7 @@ vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 import * as fs from 'fs';
 import * as path from 'path';
 import * as containerManager from '../../src/docker/containerManager';
+import { fingerprint } from '../../src/env/manager';
 
 const botDir = path.join(h.dir, 'bots', 'b1');
 const composePath = path.join(botDir, 'docker-compose.yml');
@@ -77,15 +78,18 @@ const seed = (source: Record<string, unknown>, extra: Record<string, unknown> = 
   }));
 };
 
+const SOURCE = { id: 'src1', url: 'https://example.invalid/bot', branch: 'main', sourceType: 'git' };
 const lanes: Array<[string, Record<string, unknown>]> = [
   ['docker-image', { sourceType: 'docker-image', imageRef: 'img:1' }],
-  ['git', { sourceType: 'git', gitUrl: 'https://example.invalid/bot.git', gitBranch: 'main' }],
+  ['git', { sourceType: 'git', sourceId: SOURCE.id, sourceUrl: SOURCE.url }],
 ];
 
 beforeEach(() => {
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
   fs.mkdirSync(path.join(botDir, 'env'), { recursive: true });
-  fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n    env_file: .env\n');
+  fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n    env_file: .env\nx-dbm-built:\n  web: auto\n  source: ' + fingerprint(JSON.stringify([SOURCE.url, SOURCE.branch])) + '\n  names: {}\n');
+  fs.writeFileSync(path.join(h.dir, 'sources.json'), JSON.stringify({ sources: { [SOURCE.id]: SOURCE } }));
+  fs.writeFileSync(path.join(botDir, 'env', 'storage.json'), JSON.stringify({ vars: { A: 'new' }, encrypted: {} }));
 });
 
 afterAll(() => {

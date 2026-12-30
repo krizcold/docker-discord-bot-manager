@@ -23,7 +23,7 @@ describe('the Dev site line of the bot screen', () => {
 
   it('says when the bot does not run, and when a change waits for Apply', () => {
     expect(text(served({ url: URL }), { status: 'stopped' })).toBe(`${URL} (the bot is not running)`);
-    expect(text(served({ url: URL }), { pendingApply: true })).toBe(`${URL} (a build or a saved value waits for Apply or Restart)`);
+    expect(text(served({ url: URL }), { pendingApply: true })).toBe(`${URL} (a build or a saved value is not in use yet)`);
   });
 
   it('names what is missing and what to do', () => {
@@ -37,7 +37,7 @@ describe('the Dev site line of the bot screen', () => {
   });
 
   it('does not call the site off after a build that took it away, until that build is applied', () => {
-    const open = "can't confirm that it is off: a build or a saved value waits for Apply or Restart, and until then the bot may still have the site.";
+    const open = "can't confirm that it is off: a build or a saved value is not in use yet, and until it is the bot may still have the site.";
     const todo = `${open} The Discord client secret is not set. Stop the bot, enter it with E Env, then press B Build.`;
     expect(text(served({ missing: [SECRET] }), { pendingApply: true })).toBe(todo);
     expect(text(served({ missing: [SECRET] }), { status: 'starting', pendingApply: true })).toBe(todo);

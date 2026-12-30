@@ -391,6 +391,25 @@ function botRows(detected: WizardEnvVar[], botId: string, tokenVarName?: string)
   return result;
 }
 
+/** What is wrong with these values by the number form, the bounds and the choices of their rows; a blank passes. No text quotes a value. */
+export function valueProblems(rows: Array<Pick<WizardEnvVar, 'key' | 'displayLabel' | 'options' | 'inputType' | 'min' | 'max' | 'step'>>, values: Record<string, string>): Array<{ key: string; text: string }> {
+  return Object.entries(values).flatMap(([key, given]) => {
+    const row = rows.find(r => r.key === key);
+    const value = given.trim();
+    if (!row || value === '') return [];
+    const wrong = (what: string) => [{ key, text: `${row.displayLabel || key} takes ${what}.` }];
+    if (row.options?.length) return row.options.some(o => o.value === value) ? [] : wrong(`one of: ${row.options.map(o => o.value).join(', ')}`);
+    if (row.inputType !== 'number') return [];
+    const n = Number(value);
+    if (!Number.isFinite(n)) return wrong('a number');
+    const { min, max } = row;
+    const whole = row.step === 1;
+    if ((!whole || /^-?[0-9]+$/.test(value)) && (min === undefined || n >= min) && (max === undefined || n <= max)) return [];
+    const bounds = min !== undefined ? ` from ${min}${max !== undefined ? ` to ${max}` : ''}` : max !== undefined ? ` of ${max} or less` : '';
+    return wrong(`${whole ? 'a whole number' : 'a number'}${bounds}`);
+  });
+}
+
 /** The required variables of a bot that have no value, by name; unread says why some or all could not be checked. */
 export interface RequiredEnvView {
   missing: string[];

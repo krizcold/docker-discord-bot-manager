@@ -343,6 +343,8 @@ describe('the start lane (C23, C24, R3.4)', () => {
 
   it('LANE-NOANSWER: no answer within the bound gives the new text and no provisioning', async () => {
     Object.assign(containerManager.START_DB_READY, { deadlineMs: 30, pauseMs: 1 });
+    // The env store of this rig has the key too.
+    arrange({ envVars: { DATABASE_URL: '' } });
     h.notReady = true;
     logCollectors.get('b1').clear();
     const r = await lanes.tracked(containerManager.startBot('b1'));

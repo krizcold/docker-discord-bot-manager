@@ -750,7 +750,7 @@ describe('NM86 4. the check of the new version', () => {
     const write = atomicFile.writeFileAtomic;
     const seen = vi.spyOn(atomicFile, 'writeFileAtomic').mockImplementation((file, data, ...rest) => {
       if (/"step":\s*"start"/.test(String(data))) {
-        expect(JSON.parse(String(data)).instances.b1.pendingApply).toBeUndefined();
+        expect(JSON.parse(String(data)).instances.b1.pendingApply).toBe(true);
         fake.silent = [];
       }
       return write(file, data, ...rest);
@@ -1631,7 +1631,7 @@ describe('NM133 instances.json stops reading while an operation runs', () => {
       head.mockRestore();
       kept.mockRestore();
     }
-    expect(r).toEqual({ success: true, warning: expect.stringMatching(new RegExp(`^The bot is running, but its status could not be recorded: ${UNREAD}; The deployed build is applied, but that could not be recorded; The build completed, but its outcome could not be recorded: the built commit; The manager could not record how the update ended$`)) });
+    expect(r).toEqual({ success: true, warning: expect.stringMatching(new RegExp(`^The bot is running, but its status could not be recorded: ${UNREAD}; can't confirm that every saved change is in use; It could not be recorded whether a change still waits, so Apply may be offered or missing wrongly; The build completed, but its outcome could not be recorded: the built commit; The manager could not record how the update ended$`)) });
   }, 40_000);
 
   it.each([

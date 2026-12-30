@@ -125,7 +125,7 @@ export function devSiteText(bot: Bot): string | null {
   const waits = bot.status === 'running' && bot.pendingApply === true;
   // The record follows the compose file, and a container that is still up may be older than that file.
   const maybeOn = bot.pendingApply === true && bot.status !== 'stopped' && bot.status !== 'error';
-  const until = 'a build or a saved value waits for Apply or Restart, and until then the bot may still have the site';
+  const until = 'a build or a saved value is not in use yet, and until it is the bot may still have the site';
   if (bot.devSiteChoice) {
     const off = 'it was turned off for this bot.';
     if (site.url && bot.status !== 'stopped' && bot.status !== 'error') return `off after the next Apply or Restart: ${off}`;
@@ -142,7 +142,7 @@ export function devSiteText(bot: Bot): string | null {
   if (maybeOn && !site.url) return `can't confirm that it is off: ${until}. Its address is written by a Build. Press B Build.`;
   if (!site.url) return 'off: its address is written by a Build. Press B Build.';
   if (site.url !== site.next) return `its address changes to ${site.next} at the next Build. Press B Build.`;
-  if (waits) return `${site.url} (a build or a saved value waits for Apply or Restart)`;
+  if (waits) return `${site.url} (a build or a saved value is not in use yet)`;
   return bot.status === 'running' ? site.url : `${site.url} (the bot is not running)`;
 }
 

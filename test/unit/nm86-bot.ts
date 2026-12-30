@@ -86,7 +86,7 @@ export function buildBench(h: Host) {
     fs.mkdirSync(path.join(h.dir, 'bots', 'b1', 'env'), { recursive: true });
     fs.writeFileSync(registryPath(), JSON.stringify({ instances: { b1: {
       id: 'b1', sanitizedName: 'b1', displayName: 'B1', titleName: 'B1', status: 'stopped', sourceType: 'git', sourceId: 'src1', sourceUrl: SMDB,
-      envVars: {}, lastBuiltCommit: null, updateToken: 'tok-b1-0123456789', createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z',
+      envVars: database ? {} : { DATA_BACKEND: 'file' }, lastBuiltCommit: null, updateToken: 'tok-b1-0123456789', createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z',
       ...(database ? { fleetDb: { ...FLEET_DB, password: 'pw' } } : {}), ...over,
     } } }));
     envManager.setEnvVars('b1', database ? { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: COMPANION_URL } : { DATA_BACKEND: 'file' });

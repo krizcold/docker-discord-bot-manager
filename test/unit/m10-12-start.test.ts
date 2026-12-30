@@ -132,7 +132,7 @@ function writeBot(kind: Kind = 'database', over: Record<string, unknown> = {}): 
   fs.writeFileSync(registryPath, JSON.stringify({ instances: { b1: {
     id: 'b1', sanitizedName: 'b1', displayName: 'B1', titleName: 'B1', status: 'stopped', sourceType: 'git', sourceId: 'src1',
     sourceUrl: kind === 'plain' ? 'https://github.com/x/plain-bot' : SMDB,
-    envVars: {}, lastBuiltCommit: 'f'.repeat(40), updateToken: 'tok-b1-0123456789', createdAt: '2026-12-28T00:00:00.000Z', updatedAt: '2026-12-28T00:00:00.000Z',
+    envVars: kind === 'files' ? { DATA_BACKEND: 'file' } : {}, lastBuiltCommit: 'f'.repeat(40), updateToken: 'tok-b1-0123456789', createdAt: '2026-12-28T00:00:00.000Z', updatedAt: '2026-12-28T00:00:00.000Z',
     ...(kind === 'database' ? { fleetDb: { ...FLEET_DB, password: 'pw' } } : {}), ...over,
   } } }));
   envManager.setEnvVars('b1', kind === 'database' ? { DATA_BACKEND: 'postgres', DATA_BACKEND_URL: COMPANION_URL } : kind === 'files' ? { DATA_BACKEND: 'file' } : {});

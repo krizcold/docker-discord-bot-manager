@@ -1,39 +1,44 @@
 /**
- * Request bodies for the Files editor's save. The global JSON parser keeps its
- * 100 kB default, which would refuse a save the 1 MB file cap allows with only
- * "request entity too large", so the save route gets a parser of its own and
- * the global one skips it.
+ * The JSON bodies of the local socket. Every route takes up to JSON_BODY_LIMIT_KB; the ones in LARGE_BODIES carry whole
+ * files and take 2 MB through largeJsonBody, the one way to take more.
  */
 
 import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import { JSON_BODY_LIMIT_KB, RequestBodyError } from './requestErrors';
 
-const FS_WRITE_ROUTE = /^\/api\/bots\/[^/]+\/fs\/write\/?$/;
+/** The routes that the default parser passes by. Each of them has to run largeJsonBody itself. */
+export const LARGE_BODIES: ReadonlyArray<{ method: string; address: string }> = [
+  { method: 'PUT', address: '/api/bots/:id/fs/write' },
+  { method: 'POST', address: '/api/bots/:id/changes/check' },
+];
 
-// Above the 1 MB file cap with room for JSON escaping (a newline or a quote
-// takes two bytes), so the cap itself is judged on the decoded file.
-const FS_WRITE_JSON_LIMIT = '2mb';
+// As Express matches a route: without regard to capitals, and with or without a slash at the end.
+const passedBy = LARGE_BODIES.map(({ method, address }) => ({ method, address: new RegExp(`^${address.replace(/:\w+/g, '[^/]+')}/?$`, 'i') }));
 
-const isFsWrite = (req: Request): boolean => req.method === 'PUT' && FS_WRITE_ROUTE.test(req.path);
-
-/** The JSON parser for every route except the save. Its errors go on as a RequestBodyError. */
+/** The JSON parser for every route but those of LARGE_BODIES. Its errors go on as a RequestBodyError. */
 export function jsonBodies(): RequestHandler {
   const parse = express.json({ limit: JSON_BODY_LIMIT_KB * 1024 });
   return (req: Request, res: Response, next: NextFunction) => {
-    if (isFsWrite(req)) { next(); return; }
+    if (passedBy.some(({ method, address }) => req.method === method && address.test(req.path))) { next(); return; }
     parse(req, res, (err?: unknown) => (err ? next(new RequestBodyError(err)) : next()));
   };
 }
 
-const parseFsWrite = express.json({ limit: FS_WRITE_JSON_LIMIT });
+// The Files editor saves a file of up to 1 MB, and JSON takes two bytes for a line end or a quote.
+const parseLarge = express.json({ limit: '2mb' });
 
-export function fsWriteBody(req: Request, res: Response, next: NextFunction): void {
-  parseFsWrite(req, res, (err?: unknown) => {
-    if (!err) { next(); return; }
-    const tooLarge = (err as { type?: string }).type === 'entity.too.large';
-    res.status(tooLarge ? 413 : 400).json({
-      success: false,
-      error: tooLarge ? 'Too large to save here (over 1 MB); the file was not changed' : 'The save request was not valid JSON; the file was not changed',
+/** The parser of a route in LARGE_BODIES. It answers its errors with the route's own two sentences and hands none on, since they carry the body. */
+export function largeJsonBody({ tooLarge, damaged }: { tooLarge: string; damaged: string }): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    parseLarge(req, res, (err?: unknown) => {
+      if (!err) { next(); return; }
+      const large = (err as { type?: string }).type === 'entity.too.large';
+      res.status(large ? 413 : 400).json({ success: false, error: large ? tooLarge : damaged });
     });
-  });
+  };
 }
+
+export const fsWriteBody = largeJsonBody({
+  tooLarge: 'Too large to save here (over 1 MB); the file was not changed',
+  damaged: 'The save request was not valid JSON; the file was not changed',
+});

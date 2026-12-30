@@ -222,6 +222,13 @@ export function mountsMatch(built: string[], files: BotConfigFile[], unreadable:
   return mountKeys(files.filter(f => f.enabled !== false), outside).sort().join('\n') === recorded.sort().join('\n');
 }
 
+/** The paths of mountsMatch whose text decides the mount and does not decrypt, so that this is not compared. */
+export function mountsUnread(built: string[], files: BotConfigFile[], unreadable: string[]): string[] {
+  const on = files.filter(f => f.enabled !== false).map(f => f.path);
+  const outside = built.flatMap(k => { const key = OUTSIDE_KEY.exec(k)?.[1]; return key === undefined ? [] : [key.slice(0, key.lastIndexOf(':'))]; });
+  return outside.filter(p => unreadable.includes(p) && on.includes(p));
+}
+
 /** The config file mounts the last finished build authored; null when no build recorded them. Throws when the record is unreadable. */
 export function getBuiltMounts(botId: string): string[] | null {
   let raw: string;
@@ -252,18 +259,28 @@ function deliveredFile(botId: string): string {
  * still holds exactly that body; an unreadable record restores nothing.
  */
 export function getDeliveredOverrides(botId: string): Record<string, string> {
+  return readDeliveredOverrides(botId).record;
+}
+
+/** `unknown`: the files whose text is not known, because the record before this one was lost. */
+export interface DeliveredRecord { record: Record<string, string>; unknown: string[]; state: 'reads' | 'missing' | 'damaged' }
+
+export function readDeliveredOverrides(botId: string): DeliveredRecord {
+  const none = (state: DeliveredRecord['state']): DeliveredRecord => ({ record: {}, unknown: [], state });
   try {
     const parsed = JSON.parse(fs.readFileSync(deliveredFile(botId), 'utf-8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) if (typeof v === 'string') out[k] = v;
-    return out;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return none('damaged');
+    const texts = Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string');
+    const unknown = Object.keys(parsed).filter(file => parsed[file] === null);
+    return { record: Object.fromEntries(texts), unknown, state: texts.length + unknown.length === Object.keys(parsed).length ? 'reads' : 'damaged' };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`[ConfigFiles] Could not read the delivered-file record for bot ${botId}: ${err}`);
-    return {};
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return none('missing');
+    console.error(`[ConfigFiles] Could not read the delivered-file record for bot ${botId}: ${err}`);
+    return none('damaged');
   }
 }
 
-export function setDeliveredOverrides(botId: string, record: Record<string, string>): void {
+/** Null for a file whose text is not known. */
+export function setDeliveredOverrides(botId: string, record: Record<string, string | null>): void {
   writeFileAtomic(deliveredFile(botId), JSON.stringify(record, null, 2));
 }

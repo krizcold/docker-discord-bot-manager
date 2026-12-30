@@ -3,7 +3,7 @@
  * it, so it is replaced by a RequestBodyError, which holds no part of the request.
  */
 
-/** The largest JSON body of every route on the local socket but the Files editor's save. */
+/** The largest JSON body of every route on the local socket but those of LARGE_BODIES (fsWriteBody.ts). */
 export const JSON_BODY_LIMIT_KB = 100;
 
 function bodySentence(type: string, status: number): string {

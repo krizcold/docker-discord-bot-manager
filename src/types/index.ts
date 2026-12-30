@@ -751,6 +751,9 @@ export interface FailedWork { id: string; kind: string; endedAt: string }
  */
 export interface BackupRunning { id: string; startedAt: string; after?: string; before?: string }
 
+/** A question of the manager, which a person answers with yes before it goes on. */
+export interface Question { kind: string; text: string }
+
 /** A work of several steps, from its opening to its end; the save that stores its outcome removes it. */
 export interface ChainRecord {
   /** The id of its work. */

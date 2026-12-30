@@ -235,7 +235,8 @@ export function getSource(sourceId: string): SourceMeta | null {
 // so a second add of the same URL during the clone must be refused here.
 const cloningUrls = new Set<string>();
 
-function normalizeSourceUrl(u: string): string {
+/** The address without a login, a trailing slash and .git, by which two sources are the same one. */
+export function normalizeSourceUrl(u: string): string {
   return u.replace(/\/+$/, '').replace(/\.git$/, '').replace(/\/\/([^@]+)@/, '//');
 }
 
@@ -498,12 +499,13 @@ function refreshSourceCopies(sourceId: string, repoPath: string, headHash: strin
 /**
  * Fetch source repo and pull if behind. Returns whether updates were found.
  */
-export function fetchSource(sourceId: string): Promise<FetchResult> {
-  return withSourceLock(sourceId, () => fetchSourceHeld(sourceId));
+export async function fetchSource(sourceId: string): Promise<FetchResult> {
+  const { clonedBranch: _cloned, ...result } = await withSourceLock(sourceId, () => fetchSourceHeld(sourceId));
+  return result;
 }
 
-/** fetchSource for a caller that already holds withSourceLock for this source. */
-export async function fetchSourceHeld(sourceId: string): Promise<FetchResult> {
+/** fetchSource for a caller that already holds withSourceLock for this source. `clonedBranch`: set when the fetch was the first clone; the source's branch from then on. */
+export async function fetchSourceHeld(sourceId: string): Promise<FetchResult & { clonedBranch?: string }> {
   const source = getSource(sourceId);
   if (!source) throw new Error(`Source ${sourceId} not found`);
 
@@ -537,7 +539,7 @@ export async function fetchSourceHeld(sourceId: string): Promise<FetchResult> {
     }
 
     const copyError = refreshSourceCopies(sourceId, repoPath, headHash);
-    return copyError ? { hasUpdates: false, behindBy: 0, copyError } : { hasUpdates: false, behindBy: 0 };
+    return { hasUpdates: false, behindBy: 0, clonedBranch: actualBranch, ...(copyError ? { copyError } : {}) };
   }
 
   const git: SimpleGit = gitFor(source.url, repoPath);

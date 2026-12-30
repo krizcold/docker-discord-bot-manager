@@ -911,9 +911,16 @@ describe('the life of the record filesInUse (the table of fix6.md)', () => {
   /** The record after a start that delivered every file and saw a new container. */
   const inUse = (state: State) => (/no file|template|off/.test(state) ? 'absent' : 'valid');
   const unasked = (state: State) => delivered[state] === 'absent';
-  // No build has mounted the first text of a bot yet, so a start names that and the mark stays.
-  const unbuilt = (state: State) => state === 'absent, a first text';
   const APPLIED = /^The waiting change was applied to B1\./;
+  const LEFT = 'Not every waiting change was applied to B1. The bot is running, but these changes were not applied: ';
+  const REPO_TEXT = `${LEFT}the repository's own text of ${P} (press Build, then Restart).`;
+  /** Only a build mounts the first text of a bot, and only one puts the repository's text back over a file that was turned off: a start names that, and the mark stays. */
+  const toBuild = (state: State) => (state === 'absent, a first text' ? LEFT : state.endsWith('off') ? REPO_TEXT : null);
+  const toldAfter = (state: State) => {
+    const left = toBuild(state);
+    if (left) expect(outcome().text.startsWith(left), outcome().text).toBe(true);
+    else expect(outcome().text).toMatch(APPLIED);
+  };
 
   it.each(all)('%s: a start whose up brings a new container', async (state) => {
     const before = await reach(state);
@@ -924,8 +931,8 @@ describe('the life of the record filesInUse (the table of fix6.md)', () => {
     expect(await apply()).toMatchObject({ success: true });
     expect({ atUp, stops: stops(from) }).toEqual({ atUp: delivered[state], stops: 0 });
     expect(app()).not.toBe(before);
-    expect(now()).toEqual({ record: inUse(state), marked: unbuilt(state) });
-    expect(outcome().text).toMatch(APPLIED);
+    expect(now()).toEqual({ record: inUse(state), marked: toBuild(state) !== null });
+    toldAfter(state);
   }, LONG);
 
   const sameContainer = async (state: State) => {
@@ -934,8 +941,8 @@ describe('the life of the record filesInUse (the table of fix6.md)', () => {
     expect(await apply()).toMatchObject({ success: true });
     const restarts = delivered[state] === 'stale';
     expect({ restarted: stops(from) > 0, another: app() !== before }).toEqual({ restarted: restarts, another: restarts });
-    expect(now()).toEqual({ record: inUse(state), marked: unbuilt(state) });
-    expect(outcome().text).toMatch(APPLIED);
+    expect(now()).toEqual({ record: inUse(state), marked: toBuild(state) !== null });
+    toldAfter(state);
   };
   it.each(all)('%s: a start whose up leaves the container goes on to the real restart for a stale record, and for no other', sameContainer, LONG);
   it.each(['valid, every file off', 'stale, every file off'] as State[])('%s: the same in CasaOS mode', async (state) => { h.mode = 'casaos'; await sameContainer(state); }, LONG);
@@ -990,7 +997,8 @@ describe('the life of the record filesInUse (the table of fix6.md)', () => {
   it('absent: a build that restores the text of a file that was turned off without a build', async () => {
     await startedThenOff();
     expect(await apply()).toMatchObject({ success: true });
-    expect(now()).toEqual({ record: 'absent', marked: false });
+    expect(now()).toEqual({ record: 'absent', marked: true });
+    expect(outcome().text.startsWith(REPO_TEXT), outcome().text).toBe(true);
     expect(bound()).toBe('A');
     const before = app();
     expect(await containerManager.buildBot('b1')).toMatchObject({ success: true });
@@ -1126,8 +1134,8 @@ describe('the life of the record filesInUse (the table of fix6.md)', () => {
     expect(await apply()).toMatchObject({ success: true });
     expect(app()).not.toBeNull();
     expect(app()).not.toBe(before);
-    expect(now()).toEqual({ record: 'absent', marked: false });
-    expect(outcome().text).toMatch(APPLIED);
+    expect(now()).toEqual({ record: 'absent', marked: true });
+    expect(outcome().text.startsWith(REPO_TEXT), outcome().text).toBe(true);
   }, LONG);
 
   it('every settings file turned off, a Build, then an Apply: the app is restarted', async () => {

@@ -100,7 +100,7 @@ beforeEach(() => {
   h.cfgCorrupt = false;
   fs.rmSync(path.join(h.dir, 'bots'), { recursive: true, force: true });
   fs.mkdirSync(path.join(botDir, 'env'), { recursive: true });
-  fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\n');
+  fs.writeFileSync(composePath, 'services:\n  app:\n    image: img:1\nx-dbm-built:\n  web: auto\n  names: {}\n');
   seed('running');
 });
 

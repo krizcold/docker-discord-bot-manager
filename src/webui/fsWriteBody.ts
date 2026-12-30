@@ -9,6 +9,7 @@ import { JSON_BODY_LIMIT_KB, RequestBodyError } from './requestErrors';
 /** The routes that the default parser passes by. Each of them has to run largeJsonBody itself. */
 export const LARGE_BODIES: ReadonlyArray<{ method: string; address: string }> = [
   { method: 'PUT', address: '/api/bots/:id/fs/write' },
+  { method: 'POST', address: '/api/bots/:id/changes' },
   { method: 'POST', address: '/api/bots/:id/changes/check' },
 ];
 
@@ -25,7 +26,8 @@ export function jsonBodies(): RequestHandler {
 }
 
 // The Files editor saves a file of up to 1 MB, and JSON takes two bytes for a line end or a quote.
-const parseLarge = express.json({ limit: '2mb' });
+// Of any content type: one that the parser passes by reaches the route as {}, which a save takes for a request of its own.
+const parseLarge = express.json({ limit: '2mb', type: () => true });
 
 /** The parser of a route in LARGE_BODIES. It answers its errors with the route's own two sentences and hands none on, since they carry the body. */
 export function largeJsonBody({ tooLarge, damaged }: { tooLarge: string; damaged: string }): RequestHandler {

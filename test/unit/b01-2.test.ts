@@ -165,7 +165,7 @@ describe('removing one env key', () => {
     writeCompose({ OLD_FLAG: 'yes', OTHER: 'o' });
     const casaos = path.join(process.env.DATA_ROOT!, 'AppData', 'casaos', 'apps', 'bot1', 'docker-compose.yml');
     fs.mkdirSync(casaos, { recursive: true });
-    expect(containerManager.removeEnvKeyFromDeployedCompose('b1', 'OLD_FLAG')).toEqual([casaos]);
+    expect(containerManager.removeEnvKeyFromDeployedCompose('b1', ['OLD_FLAG'])).toEqual([casaos]);
     expect(composeEnv()).toEqual({ OTHER: 'o' });
     fs.rmSync(path.join(process.env.DATA_ROOT!), { recursive: true, force: true });
   });

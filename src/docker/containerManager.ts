@@ -483,7 +483,7 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): ServedRecord 
   delete out.fleetServerCert;
   // Explicit either way: the browser merges pushed records over what it holds,
   // and an absent key cannot clear a flag it already shows.
-  out.pendingApply = inst.pendingApply === true;
+  out.pendingApply = isMarked(inst);
   out.lane = inst.lane ?? null;
   out.maintenance = inst.maintenance ?? null;
   out.migrate = inst.migrate ?? null;
@@ -1288,16 +1288,25 @@ export function openChainIf(botId: string, record: ChainRecord): string | null {
   return null;
 }
 
-/** Applies patch to the open chain with this id; answers KEPT_RECORD_CLOSED when there is none. Throws when the registry cannot be written. */
-export function saveChainIf(botId: string, id: string, patch: Partial<Omit<ChainRecord, 'id' | 'kind'>>): string | null {
+/** Applies patch to the open chain with this id, and `also` to the bot's record in the same save; answers KEPT_RECORD_CLOSED when there is none. Throws when the registry cannot be written. */
+export function saveChainIf(botId: string, id: string, patch: ChainPatch, also?: (inst: InstanceConfig) => void): string | null {
   const registry = loadRegistry();
   refuseBrokenRegistry(registry);
   const instance = registry.instances[botId];
   if (!instance) throw new Error('the bot is no longer in the registry');
   if (instance.chain?.id !== id || !chainOpen(instance)) return KEPT_RECORD_CLOSED;
   instance.chain = { ...instance.chain, ...patch };
+  also?.(instance);
   saveRegistry(registry);
   return null;
+}
+
+type ChainPatch = Partial<Omit<ChainRecord, 'id' | 'kind'>>;
+
+/** Records the next step of a chain, before that step begins. Throws when it could not be saved or the record is closed; nothing is changed then. */
+export function chainStep(botId: string, id: string, step: string, patch: ChainPatch = {}, also?: (inst: InstanceConfig) => void): void {
+  const closed = saveChainIf(botId, id, { ...patch, step }, also);
+  if (closed) throw new Error(closed);
 }
 
 /** Records in one save that the chains of these bots are handed to their rules. Throws when the registry cannot be written. */
@@ -2702,7 +2711,7 @@ function removeFleetDbServices(content: string): string {
 }
 
 /** `clean`: takes the secrets out before the text is cut to its last line. */
-function errorText(err: unknown, clean: (text: string) => string = text => text): string {
+export function errorText(err: unknown, clean: (text: string) => string = text => text): string {
   const e = err as { stderr?: unknown; message?: unknown } | null;
   const text = clean(String(e?.stderr || e?.message || err)).trim();
   return text.split('\n').pop() || text;
@@ -2960,10 +2969,10 @@ async function updateBotCore(botId: string, update: UpdateInstanceRequest, migra
   return instance;
 }
 
-/** The app's mode key while the env store alone holds it on a bot whose database this manager runs, as after a copy was adopted as the main, or on one that joined another main after that. It stays out of the record. */
-export function storeOnlyKey(instance: InstanceConfig): string | null {
-  const key = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.mode?.key;
-  return key && (instance.fleetDb || instance.fleetJoin) && instance.envVars?.[key] === undefined ? key : null;
+/** The app's mode key while the env store alone holds it, with the value that an adopted copy gets, on a bot whose database this manager runs or that joined another main after that. It stays out of the record. Any other value there is a change that has not reached the record. */
+export function storeOnlyKey({ instance, vars }: Pick<BotStores, 'instance' | 'vars'>): string | null {
+  const mode = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.mode;
+  return mode && (instance.fleetDb || instance.fleetJoin) && instance.envVars?.[mode.key] === undefined && vars[mode.key] === mode.value ? mode.key : null;
 }
 
 /** The settings whose copy on the record differs from the env store's, which is the newer one: a save that was cut or refused between the two left them. The container gets the record's. */
@@ -2976,7 +2985,7 @@ export function settingsApart(botId: string): string[] {
 function apartIn({ instance, vars, envRead, lost }: BotStores): { apart: string[]; unread: string | null } {
   if (!envRead) return { apart: [], unread: ENV_UNREAD };
   const record = instance.envVars ?? {};
-  const storeOnly = storeOnlyKey(instance);
+  const storeOnly = storeOnlyKey({ instance, vars });
   const plain = Object.keys(vars).filter(key => !envManager.isSensitive(key, vars[key]));
   const keys = [...new Set([...Object.keys(record), ...plain])].filter(key => key !== storeOnly);
   const unread = keys.filter(key => lost.includes(key));
@@ -2999,13 +3008,13 @@ export function removeBotEnvVars(botId: string, keys: string[]): InstanceConfig 
 }
 
 /**
- * Strip a deleted env key from the DEPLOYED compose copies. syncComposeEnvVars
+ * Strip deleted env keys from the DEPLOYED compose copies, each in one write. syncComposeEnvVars
  * deliberately keeps keys it does not manage, so without this the baked
  * literal keeps flowing to the container until the next full rebuild.
- * Returns the compose files that could not be edited.
+ * Returns the compose files that could not be edited; no text quotes why, since a parser's error quotes the file.
  */
-export function removeEnvKeyFromDeployedCompose(botId: string, key: string): string[] {
-  const instance = getBot(botId);
+export function removeEnvKeyFromDeployedCompose(botId: string, keys: string[]): string[] {
+  const instance = keys.length > 0 ? getBot(botId) : null;
   if (!instance) return [];
   const failed: string[] = [];
   const dataRoot = process.env.DATA_ROOT || '/DATA';
@@ -3016,16 +3025,19 @@ export function removeEnvKeyFromDeployedCompose(botId: string, key: string): str
   for (const composePath of candidates) {
     if (!fs.existsSync(composePath)) continue;
     try {
-      const compose = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8')).toJSON();
+      const doc = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8'));
+      // toJSON answers the part it understood of a damaged file, which must not be written over it.
+      if (doc.errors.length > 0) throw new Error('it does not parse');
+      const compose = doc.toJSON();
       const services = compose?.services;
       if (!services || typeof services !== 'object') continue;
       const appName = getAppServiceName(compose);
       const svc = appName ? services[appName] : undefined;
       if (!svc?.environment) continue;
-      if (!deleteComposeEnv(svc.environment, key)) continue;
+      if (keys.filter(key => deleteComposeEnv(svc.environment, key)).length === 0) continue;
       rewriteComposeFile(composePath, YAML.stringify(compose, { lineWidth: 0 }));
-    } catch (err) {
-      console.warn(`[ContainerManager] Failed to strip env key ${key} from ${composePath}: ${err}`);
+    } catch {
+      console.warn(`[ContainerManager] ${composePath} could not be changed, so ${keys.join(', ')} was not taken out of it`);
       failed.push(composePath);
     }
   }
@@ -3038,7 +3050,7 @@ export function removeEnvKeyFromDeployedCompose(botId: string, key: string): str
  * stored, so a retry repeats the whole removal. Returns the unedited files.
  */
 export function removeEnvKeyEverywhere(botId: string, key: string): string[] {
-  const unedited = removeEnvKeyFromDeployedCompose(botId, key);
+  const unedited = removeEnvKeyFromDeployedCompose(botId, [key]);
   if (unedited.length > 0) return unedited;
   const storeBefore = envManager.snapshotStoredKeys(botId, [key]);
   envManager.deleteEnvVar(botId, key);
@@ -3114,6 +3126,85 @@ export function reassignSource(botId: string, newSourceId: string): InstanceConf
 
   console.log(`[ContainerManager] Instance ${botId} reassigned to source ${newSourceId}`);
   return instance;
+}
+
+// ─── A save of several changes ───
+
+/** What a save writes. `composeKeys`: the settings that go out of the deployed compose files. `files`, `env`: absent when nothing changes there. `mark`: the bot has to be started again for it. */
+export interface ChangesToStore {
+  composeKeys: string[];
+  files?: { changed: configFileManager.ConfigFileChange[]; removed: string[] };
+  env?: { set: Record<string, string>; removed: string[] };
+  record: (inst: InstanceConfig) => void;
+  mark: boolean;
+}
+
+/** Which text each store has after storeChanges: the one of the save, or the one from before. */
+export interface StoreEnd { files: 'new' | 'before'; env: 'new' | 'before'; record: 'new' | 'before'; why?: string }
+
+/** The bots whose mark "Not applied" the disk refused. An entry ends once the mark is saved, or by the decision that clears a saved one; a restart of the manager drops them all. */
+const unmarked = new Set<string>();
+
+/** Whether the bot has the mark "Not applied": saved on its record, or kept in memory. Whatever decides by the mark asks here. */
+export function isMarked(instance: InstanceConfig | null | undefined): boolean {
+  return !!instance && (instance.pendingApply === true || unmarked.has(instance.id));
+}
+
+/** Keeps in memory that the bot has to be started again, for a mark that could not be saved. */
+export function rememberMark(botId: string): void {
+  unmarked.add(botId);
+}
+
+/**
+ * Writes what a save changes, without a pause: the deployed compose files, the settings files, the settings, then the
+ * record with the next step of the chain. When one is refused, the stores before it are put back in reverse order, and
+ * `why` says what refused, cleaned. A key that is out of a compose file and still stored is written there by the next start.
+ */
+export function storeChanges(botId: string, chainId: string, step: string, parts: ChangesToStore): StoreEnd {
+  const end: StoreEnd = { files: 'before', env: 'before', record: 'before' };
+  const unedited = removeEnvKeyFromDeployedCompose(botId, parts.composeKeys);
+  if (unedited.length > 0) return { ...end, why: `${unedited.join(' and ')} could not be changed` };
+  const putBack: Array<{ store: 'files' | 'env'; undo: () => void }> = [];
+  const wrote = (store: 'files' | 'env', undo: () => void) => {
+    putBack.unshift({ store, undo });
+    end[store] = 'new';
+  };
+  const clean = (text: string) => cleanNow(botId, text);
+  try {
+    if (parts.files) {
+      const undo = configFileManager.snapshotConfigFiles(botId);
+      configFileManager.mergeConfigFiles(botId, parts.files.changed, parts.files.removed);
+      wrote('files', undo);
+    }
+    if (parts.env) wrote('env', envManager.changeEnvVars(botId, parts.env.set, parts.env.removed));
+    chainStep(botId, chainId, step, {}, (inst) => {
+      parts.record(inst);
+      if (parts.mark) inst.pendingApply = true;
+      inst.updatedAt = new Date().toISOString();
+    });
+    end.record = 'new';
+    if (parts.mark) unmarked.delete(botId);
+    return end;
+  } catch (err) {
+    for (const { store, undo } of putBack) {
+      try {
+        undo();
+        end[store] = 'before';
+      } catch (undoErr) {
+        console.error(`[Error] ${botId}: ${store === 'files' ? 'the store of its settings files' : 'its env store'} could not be put back after a refused save: ${errorText(undoErr, clean)}`);
+      }
+    }
+    if (parts.mark && (end.files === 'new' || end.env === 'new')) rememberMark(botId);
+    const why = errorText(err, clean);
+    const back = putBack.filter(({ store }) => end[store] === 'before').map(({ store }) => (store === 'files' ? 'the store of its settings files' : 'its env store'));
+    console.error(`[Error] ${botId}: a save was refused: ${why}${back.length > 0 ? `; put back as before: ${back.join(' and ')}` : ''}`);
+    return { ...end, why };
+  }
+}
+
+/** The settings that an open data migration, Start on a new database or Put back holds; no save touches them. */
+export function heldEnvKeys(instance: InstanceConfig): string[] {
+  return instance.migrate || keptOpOpen(instance) ? migrateKeys(instance).all : [];
 }
 
 // ─── Name Resolution ───
@@ -3506,6 +3597,8 @@ export function dismissCutOp(botId: string): { success: true; dismissed: boolean
 export interface RunningWork {
   id: string; botId: string; name: string; kind: string; by: WorkBy; startedAt: string;
   after?: string; before?: string; lane?: string; chainText?: ChainRule['text'];
+  /** The mark of the request that began the chain. */
+  request?: string;
   /** From when a waiting report may end the wait after it (ms), once it settled an order Running. */
   waitingFrom?: number;
   /** The bot's state when the work began. */
@@ -3578,9 +3671,16 @@ function hiddenNow(botId: string): workEnds.HiddenValues {
   return hidden;
 }
 
-/** An error goes through this before it is reworded or cut: a secret that lost one character of its own matches nothing after that. */
-function cleanNow(botId: string, text: string): string {
-  return readHidden(botId, hiddenNow(botId)).clean(text);
+/** An error goes through this before it is reworded or cut: a secret that lost one character of its own matches nothing after that. `typed`: the secrets of a request that no store holds yet. */
+export function cleanNow(botId: string, text: string, typed: string[] = []): string {
+  const hidden = readHidden(botId, hiddenNow(botId));
+  hidden.add(typed);
+  return hidden.clean(text);
+}
+
+/** Adds the typed secrets of a request to what is taken out of the lines and the outcome of the operation that holds the bot's lock. */
+export function hideInOp(botId: string, values: string[]): void {
+  opHidden.get(botId)?.add(values);
 }
 
 /** The errorText of an error that its caller is answered with as it came; cleaned when its last line holds a part of a secret. */
@@ -3600,7 +3700,7 @@ logCollectors.cleaner = {
 };
 
 /** What the work of a chain takes from its record and its rule. */
-type ChainRun = Required<Pick<RunningWork, 'id' | 'startedAt' | 'chainText'>>;
+type ChainRun = Required<Pick<RunningWork, 'id' | 'startedAt' | 'chainText'>> & Pick<RunningWork, 'request'>;
 
 /** Null for a bot that is not in the registry: there is nothing to work on, and no record to store an outcome in. */
 function beginWork(botId: string, kind: string, by: WorkBy = 'person', lane?: string, chain?: ChainRun): RunningWork | null {
@@ -3704,7 +3804,7 @@ function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector, b
   const now = Date.now();
   const outcome: LastWork = {
     id, kind, by, outcome: end.outcome, text: workEnds.cutText(text), startedAt, endedAt: new Date(now).toISOString(),
-    seen: false, steps: log?.getSteps() ?? [], log: true,
+    seen: false, steps: log?.getSteps() ?? [], log: true, ...(work.request ? { request: work.request } : {}),
   };
   const registry = loadRegistry();
   const gone = !brokenRegistryLoads.has(registry) && !registry.instances[botId];
@@ -3912,7 +4012,7 @@ export function endBackupWork(work: RunningWork | null, result: { file: string }
 }
 
 /** What a work that the manager's stop cut left on the disk: its note, its chain, onlineWait (`wait`) or backupRunning. `before`: the works that an earlier stop had cut. */
-interface CutMark { id: string; kind: string; by: WorkBy; startedAt: string; after?: string; before: Array<string | undefined>; lane?: string; chain?: true; wait?: true }
+interface CutMark { id: string; kind: string; by: WorkBy; startedAt: string; after?: string; before: Array<string | undefined>; lane?: string; chain?: true; wait?: true; request?: string }
 /** `cut`: it ran until the manager stopped. `failed`: it ended bad and its file has lines. */
 interface CutEnd { work: LastWork; cut: boolean; failed?: FailedWork; before: CutMark['before'] }
 
@@ -3924,7 +4024,7 @@ function cutEndOf(inst: InstanceConfig, mark: CutMark): Omit<CutEnd, 'before'> |
   if (!mark.chain && !mark.wait && lastWork && mark.after !== lastWork.id && !inst.ranBeside?.includes(mark.id)) return null;
   const stored = (text: string) => workEnds.cutText(cleanNow(inst.id, text));
   const ended = (end: workEnds.WorkEnd, log = false, endedAt = new Date().toISOString()): LastWork => ({
-    id: mark.id, kind: mark.kind, by: mark.by, outcome: end.outcome, text: stored(end.text), startedAt: mark.startedAt, endedAt, seen: false, steps: [], log,
+    id: mark.id, kind: mark.kind, by: mark.by, outcome: end.outcome, text: stored(end.text), startedAt: mark.startedAt, endedAt, seen: false, steps: [], log, ...(mark.request ? { request: mark.request } : {}),
   });
   const name = inst.displayName || inst.id;
   const word = chainWord(mark.kind);
@@ -4013,7 +4113,7 @@ export function settleCutWork(): void {
       const waitBeside = (...before: Array<string | undefined>) => (backup && before.includes(backup.id) ? waited?.id : undefined);
       const marks: CutMark[] = [
         ...(noted ? [{ ...note, id: note.work!, kind: note.op, by: note.by ?? 'person', before: [note.before, waitBeside(note.before), chainLater ? undefined : chain?.id] }] : []),
-        ...(chain ? [{ id: chain.id, kind: chain.kind, by: cutWorkBy(botId, chain.id), startedAt: chain.startedAt, before: [ofChain ? note?.before : chainLater ? note?.work : undefined, chainEnd?.before, waitBeside(ofChain || chainLater ? note?.before : undefined, chainEnd?.before)], chain: true as const }] : []),
+        ...(chain ? [{ id: chain.id, kind: chain.kind, by: cutWorkBy(botId, chain.id), startedAt: chain.startedAt, before: [ofChain ? note?.before : chainLater ? note?.work : undefined, chainEnd?.before, waitBeside(ofChain || chainLater ? note?.before : undefined, chainEnd?.before)], chain: true as const, request: chain.request }] : []),
         ...(waited ? [{ ...waited, before: [], wait: true as const }] : []),
         ...(backup ? [{ ...backup, kind: 'backup', by: 'person' as const, before: [backup.before] }] : []),
       ];
@@ -4334,11 +4434,14 @@ async function withLoggedBotOp(
   }
 }
 
-/** Runs the work of a chain under the bot's lock; the save of its end removes the record. */
+/** Runs the work of a chain under the bot's lock and reads docker once more at its end; the save of its end removes the record. */
 export async function runChain(botId: string, rec: ChainRecord, by: WorkBy, fn: () => Promise<LaneResult>): Promise<LaneResult> {
   const rule = chainRules.get(rec.kind);
   if (!rule) throw new Error(`There is no rule for a work of the kind '${rec.kind}', so it was not begun`);
-  return withLoggedBotOp(botId, rec.kind, fn, { by, chain: { id: rec.id, startedAt: rec.startedAt, chainText: (outcome, name, reason) => rule.text(outcome, name, reason) } });
+  const chain: ChainRun = {
+    id: rec.id, startedAt: rec.startedAt, chainText: (outcome, name, reason) => rule.text(outcome, name, reason), ...(rec.request ? { request: rec.request } : {}),
+  };
+  return withLoggedBotOp(botId, rec.kind, () => thenRead(botId, (async () => fn())()), { by, opId: rec.id, chain });
 }
 
 const IMAGE_FETCH = 'Getting the image';
@@ -5294,27 +5397,47 @@ export async function buildReasonsOf(botId: string): Promise<BuildReason[]> {
   return buildReasons(buildFactsOf(stores, mode));
 }
 
-/** The facts of docker and of the deployed files that a save is judged by, beside the stores as they are; 'silent' when docker did not say whether the app runs. */
-export async function deployedFacts(stores: BotStores): Promise<NeedFacts | 'silent'> {
-  const { instance } = stores;
+/** Whether a start in this mode has a compose file to deploy; without one it builds first. */
+function startDeploys({ id: botId, sanitizedName: appName }: InstanceConfig, mode: DeploymentMode): boolean {
+  try {
+    return startBuildReason(botId, appName, mode) === null;
+  } catch {
+    // A file that cannot be read is there.
+    return true;
+  }
+}
+
+/** Whether the next start of this bot builds it first, because there is nothing to deploy. */
+export async function nextStartBuilds(instance: InstanceConfig): Promise<boolean> {
+  return !startDeploys(instance, await getDeploymentMode());
+}
+
+/** What docker says of a bot before a save: the running container of its app, and whether an image that the manager built for the deployed compose file is gone. */
+export interface DockerFacts { app: string | null; imageGone: boolean }
+
+/** 'silent' when docker did not say whether the app runs. */
+export async function dockerFactsOf(instance: InstanceConfig): Promise<DockerFacts | 'silent'> {
   const { id: botId, sanitizedName: appName } = instance;
   const app = await runningAppContainerId(botId, appName);
   if (app === undefined) return 'silent';
   const mode = await getDeploymentMode();
-  const composePath = startedComposePath(botId, appName, mode);
-  let deployed = true;
-  try {
-    deployed = startBuildReason(botId, appName, mode) === null;
-  } catch { /* a file that cannot be read is there */ }
-  const imageGone = deployed && await builtImageMissing(instance, composePath);
+  return { app, imageGone: startDeploys(instance, mode) && await builtImageMissing(instance, startedComposePath(botId, appName, mode)) };
+}
+
+/** What a save is judged by, beside the stores as they are. Nothing is asked of docker. */
+export function needFactsOf(stores: BotStores, { app, imageGone }: DockerFacts, mode: DeploymentMode): NeedFacts {
+  const { instance } = stores;
+  const { id: botId, sanitizedName: appName } = instance;
+  const deployed = startDeploys(instance, mode);
   const facts = buildFactsOf(stores, mode);
   const service = appServiceName(botId, appName);
-  const split = deployedServiceSplit(botId, composePath);
+  const split = deployedServiceSplit(botId, startedComposePath(botId, appName, mode));
+  const held = heldEnvKeys(instance);
   return {
-    name: instance.displayName, state: instance.maintenance?.state ?? 'running', held: instance.maintenance?.held, app, deployed, imageGone,
+    name: instance.displayName, state: instance.maintenance?.state ?? 'running', held: instance.maintenance?.held, app, deployed, imageGone: deployed && imageGone,
     appBuilt: !!service && isBuiltImage(instance, split?.compose.services?.[service]?.image),
     versionRecorded: instance.sourceType === 'docker-image' || (!('notCompared' in facts) && !!facts.built) || !!instance.lastBuiltCommit,
-    marked: instance.pendingApply === true, apart: settingsApart(botId).length > 0,
+    marked: isMarked(instance), apart: apartIn(stores).apart.some(key => !held.includes(key)),
     earlier: { reasons: buildReasons(facts), files: filesWait(instance, app), siteGoes: siteGoes(facts) },
   };
 }
@@ -5328,11 +5451,14 @@ function refuseUndelivered(report: DeliveryReport): void {
 function setPendingApply(botId: string, pending: boolean): void {
   const registry = loadRegistry();
   const instance = recordToUpdate(registry, botId, false);
-  if (!instance || (instance.pendingApply === true) === pending) return;
+  if (!instance) return;
+  if (!pending) unmarked.delete(botId);
+  if ((instance.pendingApply === true) === pending) return;
   if (pending) instance.pendingApply = true;
   else delete instance.pendingApply;
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
+  unmarked.delete(botId);
 }
 
 /**
@@ -5417,17 +5543,18 @@ function saveStartEnd(botId: string, files: Delivery, app: AppSeen, container: s
     const registry = loadRegistry();
     const instance = recordToUpdate(registry, botId, false);
     if (!instance) return end;
-    const marked = instance.pendingApply === true;
-    end = endWith(marked);
+    end = endWith(isMarked(instance));
+    if (!end.mark) unmarked.delete(botId);
     const seen = !failed && app === 'another' && files.all && container ? container : null;
     const recorded = seen !== null && (files.print !== null || instance.filesInUse !== undefined);
-    if (!recorded && end.mark === marked) return end;
+    if (!recorded && end.mark === (instance.pendingApply === true)) return end;
     if (seen !== null && files.print !== null) instance.filesInUse = { container: seen, print: files.print };
     else if (recorded) delete instance.filesInUse;
     if (end.mark) instance.pendingApply = true;
     else delete instance.pendingApply;
     instance.updatedAt = new Date().toISOString();
     saveRegistry(registry);
+    unmarked.delete(botId);
     return end;
   } catch (err) {
     return { ...end, refused: { err } };
@@ -6639,7 +6766,7 @@ async function orderRunning(botId: string, op: 'start' | 'restart'): Promise<{ e
   const ran = order.ran === true;
   if (order.settled) {
     const now = getBot(botId);
-    return { ran, end: orderSettledEnd(name, { ran, runs: order.runs ?? null, took: now?.maintenance?.hook === 'confirmed', stays: order.stays, waits: now?.pendingApply === true, warning: order.warning }) };
+    return { ran, end: orderSettledEnd(name, { ran, runs: order.runs ?? null, took: now?.maintenance?.hook === 'confirmed', stays: order.stays, waits: isMarked(now), warning: order.warning }) };
   }
   const why = cleanNow(botId, order.why ?? order.text);
   return { ran, end: orderUnsettledEnd(op, name, { error: order.text, why, runs: await appContainerRunning(botId, before?.sanitizedName) }) };
@@ -6719,7 +6846,7 @@ async function startBotImpl(botId: string, opts: StartOptions = {}): Promise<Lan
       // on a running instance. Only on a concrete answer: an unanswered
       // probe is evidence of nothing, and compose could not act on it either.
       if (appId === undefined) return { success: false, error: 'Docker could not confirm whether the bot is running; retry in a moment' };
-      if (instance.pendingApply !== true && !opts.updateLane) return { success: false, error: 'Bot is already running' };
+      if (!isMarked(instance) && !opts.updateLane) return { success: false, error: 'Bot is already running' };
       applyInPlace = {
         projectIds: await runningProjectContainerIds(instance.sanitizedName),
         webUiReady: instance.webUiReady,
@@ -7349,7 +7476,7 @@ function leftToBuild(botId: string, mode: DeploymentMode): { entries: LeftEntry[
   // The Env screen lists what the env store has, so it cannot remove a setting that is on the record alone.
   list('removed', apart.filter(key => !(key in stores.vars)), names => `${names.join(', ')}, removed only in part (add them on the Env screen and save, then remove them there)`);
   // Without the mark nobody was told of a change that a build could hold.
-  const noRecord = !('notCompared' in facts) && !facts.built && stores.instance.pendingApply === true;
+  const noRecord = !('notCompared' in facts) && !facts.built && isMarked(stores.instance);
   return { entries, unread: noRecord ? [...facts.unread, NO_BUILD_RECORD] : facts.unread, databaseLeft: !('notCompared' in facts) && leavesDatabase(facts) };
 }
 
@@ -8437,7 +8564,11 @@ function deployedBindMode(instance: InstanceConfig): DeploymentMode | null {
  * recovery path.
  */
 export async function modeMismatchRefusal(instance: InstanceConfig, emit?: EmitFn): Promise<string | null> {
-  const current = await getDeploymentMode();
+  return modeMismatchIn(instance, await getDeploymentMode(), emit);
+}
+
+/** modeMismatchRefusal for a deployment mode that is known. */
+export function modeMismatchIn(instance: InstanceConfig, current: DeploymentMode, emit?: EmitFn): string | null {
   const deployed = deployedBindMode(instance);
   if (!deployed || deployed === current) return null;
 

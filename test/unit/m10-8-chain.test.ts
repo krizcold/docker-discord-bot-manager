@@ -249,8 +249,8 @@ afterAll(() => {
   disk.removeCut();
 });
 
-it('M10-8 60. the program has no kind of chain yet', () => {
-  expect(kindsOfTheProgram).toEqual([]);
+it('M10-8 60. the kinds of chain that the program has', () => {
+  expect(kindsOfTheProgram).toEqual(['changes']);
 });
 
 describe('M10-8 60. a chain from its opening to its end', () => {
@@ -323,6 +323,19 @@ describe("M10-8 60. a chain's work", () => {
     const warning = `the old copy at ${TOKEN} stays`;
     expect(await run(rec, async () => ({ success: true, warning }))).toEqual({ success: true, warning });
     expectEnded('good', `${GOOD} The old copy at *** stays.`);
+  }, LONG);
+
+  it('has the id of the chain on the frames of its lines, and docker is read once more at its end', async () => {
+    const rec = record();
+    expect(open(rec)).toBeNull();
+    const before = containerManager.getReconcileRead('b1')?.statusCheckedAt ?? '';
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await run(rec, async () => {
+      expect(containerManager.getBotLogCollector('b1').opId).toBe(X);
+      expect(containerManager.getReconcileRead('b1')?.statusCheckedAt ?? '').toBe(before);
+      return { success: true };
+    });
+    expect(containerManager.getReconcileRead('b1')!.statusCheckedAt! > before).toBe(true);
   }, LONG);
 
   it('of a kind without a rule does not begin: it throws, nothing is written, and its record stands', async () => {

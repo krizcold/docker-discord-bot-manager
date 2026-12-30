@@ -14,7 +14,7 @@ import { getEnvPath, getDataDir } from '../git/repoManager';
 import { APP_CAPABILITIES } from '../config/appCapabilities';
 import { writePrivateFile } from '../config/fileModes';
 import { frontingGateway } from '../templates/pcsProcessing';
-import { storeFileState, preserveCorruptCopy, makeFolder, writeFileAtomic } from '../config/storeFile';
+import { storeFileState, preserveCorruptCopy, makeFolder, snapshotFile, writeFileAtomic } from '../config/storeFile';
 
 /**
  * Why secret writes are refused, or null when the key material is healthy.
@@ -235,13 +235,18 @@ function refuseCorrupt(botId: string, corrupt: boolean): void {
   throw new Error(`The env store for bot ${botId} exists but cannot be read; refusing to overwrite it. Repair or replace storage.json (a copy of the damaged file is kept beside it as storage.json.corrupt-<time> when it could be read), or delete storage.json to deliberately start with an empty store and re-enter the values.`);
 }
 
+const storagePathOf = (botId: string): string => path.join(getEnvPath(botId), 'storage.json');
+
+/** Whether the bot has an env store on the disk, empty or not. */
+export const hasEnvStore = (botId: string): boolean => fs.existsSync(storagePathOf(botId));
+
 /**
  * Save env storage for a bot. Atomic: post the two-store strip this file is
  * the only source of secrets, so a kill mid-save must not leave it truncated
  * (the same hazard the registry save guards against).
  */
 function saveEnvStorage(botId: string, storage: EnvStorage): void {
-  writeFileAtomic(path.join(getEnvPath(botId), 'storage.json'), JSON.stringify(storage, null, 2), 0o600);
+  writeFileAtomic(storagePathOf(botId), JSON.stringify(storage, null, 2), 0o600);
 }
 
 /**
@@ -281,6 +286,12 @@ export function setEnvVars(botId: string, vars: Record<string, string>): void {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
 
+  putVars(storage, vars);
+  saveEnvStorage(botId, storage);
+  console.log(`[EnvManager] Saved ${Object.keys(vars).length} env vars for bot ${botId}`);
+}
+
+function putVars(storage: EnvStorage, vars: Record<string, string>): void {
   for (const [key, raw] of Object.entries(vars)) {
     // The API is a first-class surface and JSON bodies carry types: a scalar
     // coerces, a structured value refuses loudly - the writer must never
@@ -298,9 +309,21 @@ export function setEnvVars(botId: string, vars: Record<string, string>): void {
       delete storage.encrypted[key];
     }
   }
+}
 
+/** Changes and removes settings in one write. Answers the call that puts the store back as it was, byte for byte, or removes it when there was none. */
+export function changeEnvVars(botId: string, set: Record<string, string>, removed: string[]): () => void {
+  const { storage, corrupt } = loadEnvStorage(botId);
+  refuseCorrupt(botId, corrupt);
+  const putBack = snapshotFile(storagePathOf(botId), bytes => writeFileAtomic(storagePathOf(botId), bytes, 0o600));
+  putVars(storage, set);
+  for (const key of removed) {
+    delete storage.vars[key];
+    delete storage.encrypted[key];
+  }
   saveEnvStorage(botId, storage);
-  console.log(`[EnvManager] Saved ${Object.keys(vars).length} env vars for bot ${botId}`);
+  console.log(`[EnvManager] Saved ${Object.keys(set).length} env vars for bot ${botId} and removed ${removed.length}`);
+  return putBack;
 }
 
 /**

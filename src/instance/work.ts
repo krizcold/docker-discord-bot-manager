@@ -50,15 +50,15 @@ function asSentence(warning: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
 
-/** `chainText`: the sentence of a chain's outcome, from the rule of its kind. */
+/** `chainText`: the sentence of a chain's outcome, from the rule of its kind, for a result without a text of its own. */
 export function endOfWork(kind: string, name: string, result: WorkResult, chainText?: ChainRule['text']): WorkEnd {
   const outcome: WorkOutcome = result.unsure ? 'unsure' : result.success ? 'good' : 'bad';
   const warned = (text: string) => (result.warning ? `${text} ${asSentence(result.warning)}` : text);
+  if (result.text) return { outcome, text: outcome === 'bad' ? result.text : warned(result.text) };
   if (chainText) {
     const text = chainText(outcome, name, outcome === 'bad' || result.error ? reasonOf(kind, result.error) : undefined);
     return { outcome, text: outcome === 'bad' ? text : warned(text) };
   }
-  if (result.text) return { outcome, text: outcome === 'bad' ? result.text : warned(result.text) };
   if (outcome === 'unsure' && UNSURE[kind]) return { outcome, text: UNSURE[kind](name) };
   const change = kind === 'start' && result.applied;
   const applied = result.notApplied?.length ? `Not every waiting change was applied to ${name}.` : `The waiting change was applied to ${name}.`;

@@ -88,7 +88,7 @@ export const ACTIONS = {
 // How a bot is
 
 const WORK: Record<string, string | undefined> = {
-  start: 'starting', stop: 'stopping', restart: 'restarting', build: 'building', update: 'updating', delete: 'being removed', restore: 'restoring', backup: 'backing up',
+  start: 'starting', stop: 'stopping', restart: 'restarting', build: 'building', update: 'updating', delete: 'being removed', restore: 'restoring', backup: 'backing up', changes: 'saving',
 };
 export const workWord = (op: string) => WORK[op] ?? 'busy with its data';
 export const workNow = (op: string) => `${workWord(op)}${WORK[op] ? ' now' : ''}`;

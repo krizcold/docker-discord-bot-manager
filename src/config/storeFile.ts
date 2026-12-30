@@ -235,6 +235,21 @@ export function writeFileAtomic(filePath: string, data: string | Buffer, mode?: 
 }
 
 /**
+ * Reads a file and answers the call that puts it back as it is now: `write` with its bytes, or no file when there is
+ * none. That call throws only while the file is as it found it.
+ */
+export function snapshotFile(filePath: string, write: (bytes: Buffer) => void): () => void {
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(filePath);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err;
+    return () => fs.rmSync(filePath, { force: true });
+  }
+  return () => write(bytes);
+}
+
+/**
  * Replace a file whole (tmp plus rename) and keep the replaced file's owner,
  * so a root manager never takes a file away from the account that reads it.
  * The tmp file gets the owner and mode before the rename, so no moment leaves

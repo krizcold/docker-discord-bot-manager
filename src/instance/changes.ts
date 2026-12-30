@@ -6,13 +6,14 @@ import { getDeploymentMode } from '../casaos/detector';
 import { findAppCapabilities, managerEnvKeys } from '../config/appCapabilities';
 import * as configFileManager from '../config/configFileManager';
 import * as containerManager from '../docker/containerManager';
-import type { BotStores } from '../docker/containerManager';
-import { repoConfigDefaults, valueProblems } from '../env/envList';
+import type { BotStores, ChangesToStore, DockerFacts, StoreEnd } from '../docker/containerManager';
+import { valueProblems, withDefaultHashes } from '../env/envList';
 import * as envManager from '../env/manager';
+import { urlPassword } from '../config/secretText';
 import * as sourceManager from '../source/sourceManager';
 import type { DeploymentMode, InstanceConfig } from '../types';
 import { beingWorkedOn, chainRefusal } from './chain';
-import { AfterFacts, buildReasons, needsOf, planOf, SaveNeeds, SaveQuestion, siteGoes } from './changeNeeds';
+import { AfterFacts, buildReasons, NeedFacts, needsOf, planOf, SaveNeeds, SaveQuestion, siteGoes, VersionInPlace } from './changeNeeds';
 import { devSiteMissing, devSitePlace, NO_WEB_PAGES } from './devSite';
 
 /** `was`: the hash of the stored text that the form showed (storedHash of GET /:id/config), null for a file that is not stored. A file without `body` keeps its text. */
@@ -30,6 +31,8 @@ export interface BotChanges {
   source?: string;
   /** The questions the person said yes to. */
   accept?: SaveQuestion[];
+  /** A mark that the window makes up for its request; the work of the save has it, on its chain and on its outcome. */
+  request?: string;
 }
 
 /** The body of a request with these changes is over 2 MB, or cut or damaged. */
@@ -40,8 +43,8 @@ export const CHANGES_BODY = {
 
 const NOTHING_SAVED = 'Nothing was saved.';
 
-export interface Refusal { status: number; body: { success: false; error: string; problems?: Array<{ key: string; text: string }> } }
-class RefusedChanges extends Error {
+export interface Refusal { status: number; body: { success: false; error: string; problems?: Array<{ key: string; text: string }>; asks?: SaveNeeds['asks'] } }
+export class RefusedChanges extends Error {
   constructor(readonly refusal: Refusal) { super(refusal.body.error); }
 }
 
@@ -76,6 +79,7 @@ const FIELDS: Record<keyof BotChanges, [Check, string]> = {
   devSite: [oneOf('on', 'off', 'none'), 'on, off or none'],
   source: [isText, 'the id of a source'],
   accept: [listWith(oneOf('version', 'unsaved')), 'a list of version and unsaved'],
+  request: [value => typeof value === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(value), '8 to 64 letters, digits or hyphens'],
 };
 const REMOVED_FILE_FIELDS: Record<string, [Check, string]> = { path: [isText, 'a text'], was: [isHash, 'a hash or null'] };
 const FILE_FIELDS: Record<string, [Check, string]> = {
@@ -93,7 +97,7 @@ function checkFields(value: Record<string, unknown>, fields: Record<string, [Che
   }
 }
 
-function readChanges(given: unknown): BotChanges {
+export function readChanges(given: unknown): BotChanges {
   if (!isObject(given)) refuse(400, 'The changes have to be one JSON object');
   checkFields(given, FIELDS, '');
   for (const file of (given.files as Array<Record<string, unknown>> | undefined) ?? []) checkFields(file, FILE_FIELDS, ' of an entry in files', ['path', 'was']);
@@ -114,15 +118,21 @@ function checkNames({ settings = {}, removed = [] }: BotChanges, sourceUrl: stri
     if (name.includes('=')) no(name, 'a name has no = in it');
     if (/[\s\0]/.test(name)) no(name, 'a name has no space, line end or NUL character in it');
     if (managers.has(name)) no(name, 'only the manager writes it');
+    if (name === '__proto__') no(name, 'the env store cannot hold this name');
   }
   const both = removed.find(name => has(settings, name));
   if (both !== undefined) no(both, 'the request changes it and removes it');
 }
 
-function checkValues(settings: Record<string, string>, sourceUrl: string | null): void {
-  const withNul = Object.keys(settings).filter(key => settings[key].includes('\0')).map(key => ({ key, text: `${key} has a NUL character in its value.` }));
-  const wrong = valueProblems(findAppCapabilities(sourceUrl)?.wizardFields ?? [], settings).filter(p => !withNul.some(n => n.key === p.key));
-  const problems = [...withNul, ...wrong];
+/** Half of a character of two UTF-16 units, which UTF-8 cannot hold: the stored text would be another one. */
+const HALF = /\p{Surrogate}/u;
+
+function checkValues({ settings = {}, files = [] }: BotChanges, sourceUrl: string | null): void {
+  const unfit = Object.entries(settings).flatMap(([key, value]) => (value.includes('\0') ? [{ key, text: `${key} has a NUL character in its value.` }]
+    : HALF.test(value) ? [{ key, text: `${key} has half of a character in its value.` }] : []));
+  const wrong = valueProblems(findAppCapabilities(sourceUrl)?.wizardFields ?? [], settings).filter(p => !unfit.some(n => n.key === p.key));
+  const texts = files.filter(f => f.body !== undefined && HALF.test(f.body)).map(f => ({ key: f.path, text: `The text of the settings file ${f.path} has half of a character in it.` }));
+  const problems = [...unfit, ...wrong, ...texts];
   if (problems.length > 0) refuse(400, problems.map(p => p.text).join(' '), problems);
 }
 
@@ -149,7 +159,13 @@ function checkFiles({ files = [], removedFiles = [] }: BotChanges, stores: BotSt
   if (seen.size === 0) return;
   if (!stores.filesRead) refuse(409, 'The store of the settings files cannot be read (a copy of the damaged file is kept beside it as configFiles.json.corrupt-<time> when it could be read); repair or replace configFiles.json first');
   const stored = new Map(stores.files.map(f => [f.path, configFileManager.textHash(f.body)]));
-  for (const file of [...files, ...removedFiles]) if (file.was !== (stored.get(file.path) ?? null)) refuse(409, `The settings file ${file.path} was changed elsewhere since you opened it`);
+  // A save that was stored in part is sent again as it was, so a file that is as the request wants it passes.
+  const stands = (p: string, body?: string) => body !== undefined && !stores.unreadable.includes(p) && stored.get(p) === configFileManager.textHash(body);
+  const elsewhere = [...files.filter(f => !stands(f.path, f.body)), ...removedFiles.filter(f => stored.has(f.path))].find(f => f.was !== (stored.get(f.path) ?? null));
+  if (elsewhere) refuse(409, `The settings file ${elsewhere.path} was changed elsewhere since you opened it`);
+  const lost = files.filter(f => f.body === '' && stores.unreadable.includes(f.path))
+    .map(f => ({ key: f.path, text: `The stored text of the settings file ${f.path} cannot be read, so an empty text does not replace it. Send its text again, or remove the file.` }));
+  if (lost.length > 0) refuse(400, lost.map(p => p.text).join(' '), lost);
   const empty = files.find(f => f.body === undefined && !stored.has(f.path));
   if (empty) refuse(400, `The settings file ${empty.path} is not stored yet, so it needs a text`);
 }
@@ -163,11 +179,11 @@ function checkSource(source: string, bot: InstanceConfig): void {
   if (found.sourceType === 'docker-image') refuse(409, 'The source is a ready image, and this bot is built from a git repository');
 }
 
-async function checkDevSite(choice: NonNullable<BotChanges['devSite']>, after: BotStores): Promise<void> {
+function checkDevSite(choice: NonNullable<BotChanges['devSite']>, after: BotStores, modeOf: () => DeploymentMode): void {
   const spec = after.instance.sourceType === 'docker-image' ? undefined : findAppCapabilities(after.instance.sourceUrl)?.devSite;
   if (!spec) refuse(400, 'This bot has no dev site');
   if (choice !== 'on') return;
-  const place = devSitePlace(await getDeploymentMode());
+  const place = devSitePlace(modeOf());
   if (place === 'casaos') refuse(409, 'The dev site cannot be turned on: the manager serves no dev site on CasaOS');
   if (place === 'no-web-pages') refuse(409, `The dev site cannot be turned on: ${NO_WEB_PAGES}`);
   const missing = devSiteMissing(spec, { ...after.instance.envVars, ...after.vars });
@@ -176,45 +192,48 @@ async function checkDevSite(choice: NonNullable<BotChanges['devSite']>, after: B
 
 // ─── The stores afterwards ───
 
-function changedSettings({ settings = {}, removed = [] }: BotChanges, { instance, vars }: BotStores): { set: Record<string, string>; removed: string[] } {
+/** The settings of the request that these stores do not have as it wants them. */
+function changedSettings({ settings = {}, removed = [] }: BotChanges, stores: BotStores): { set: Record<string, string>; removed: string[] } {
+  const { instance, vars, lost } = stores;
   const record = instance.envVars ?? {};
-  const storeOnly = containerManager.storeOnlyKey(instance);
-  const held = containerManager.migrateEnvUnchanged(instance.id, settings);
+  const storeOnly = containerManager.storeOnlyKey(stores);
+  const held = [...containerManager.migrateEnvUnchanged(instance.id, settings), ...containerManager.heldEnvKeys(instance).filter(key => settings[key] === vars[key])];
   const differs = ([key, value]: [string, string]) => !held.includes(key)
     && (vars[key] !== value || (key !== storeOnly && !envManager.isSensitive(key, value) && record[key] !== value));
-  const stored = envManager.getEnvVarsWithStatus(instance.id).undecryptable;
   return {
     set: Object.fromEntries(Object.entries(settings).filter(differs)),
-    removed: [...new Set(removed)].filter(key => has(vars, key) || stored.includes(key) || has(record, key)),
+    removed: [...new Set(removed)].filter(key => has(vars, key) || lost.includes(key) || has(record, key)),
   };
 }
 
-function filesAfter({ files = [], removedFiles = [] }: BotChanges, stores: BotStores): Pick<BotStores, 'files' | 'unreadable' | 'hasFilesStore'> {
+/** What the request sends of its files, each without a stored hash of the repository's own text with that of `source`, the bot's source after the save. */
+const sentFiles = ({ files = [] }: BotChanges, source: InstanceConfig, stores: BotStores): configFileManager.ConfigFileChange[] =>
+  withDefaultHashes(files.map(({ was: _was, ...change }): configFileManager.ConfigFileChange => change), source.sourceType === 'docker-image' ? null : source.sourceId, stores.files);
+
+function filesAfter(changes: BotChanges, stores: BotStores, source: InstanceConfig): Pick<BotStores, 'files' | 'unreadable' | 'hasFilesStore'> {
+  const { files = [], removedFiles = [] } = changes;
   if (files.length === 0 && removedFiles.length === 0) return stores;
-  const { instance } = stores;
   const stored = new Map(stores.files.map(f => [f.path, f]));
-  const added = files.some(f => !stored.has(f.path)) && instance.sourceType !== 'docker-image' && instance.sourceId
-    ? repoConfigDefaults(sourceManager.getSourceRepoPath(instance.sourceId), sourceManager.getSource(instance.sourceId)?.url)
-    : new Map<string, string>();
   for (const { path: p } of removedFiles) stored.delete(p);
-  for (const { was: _was, ...change } of files) {
-    const known = stored.get(change.path);
-    stored.set(change.path, { ...(known ?? { body: '', defaultHash: added.get(change.path) }), ...change });
-  }
+  for (const change of sentFiles(changes, source, stores)) stored.set(change.path, { ...(stored.get(change.path) ?? { body: '' }), ...change });
   const rewritten = files.filter(f => f.body !== undefined).map(f => f.path);
   return { files: [...stored.values()], unreadable: stores.unreadable.filter(p => stored.has(p) && !rewritten.includes(p)), hasFilesStore: true };
 }
 
-/** The stores as a save of these changes leaves them, a setting that stood apart brought in line with the env store. */
+/** The settings that the record alone has because the bot has no env store: no save took them away, so the next one gives them to the new store. */
+const onlyOnRecord = ({ instance }: BotStores): Record<string, string> => (envManager.hasEnvStore(instance.id) ? {} : { ...instance.envVars });
+
+/** The stores as a save of these changes leaves them, a setting that stood apart brought in line with the env store; one that an open migration holds stays as it is. */
 function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores; settings: boolean } {
   const { set, removed } = changedSettings(changes, stores);
-  const vars = Object.fromEntries(Object.entries({ ...stores.vars, ...set }).filter(([key]) => !removed.includes(key)));
-  const storeOnly = containerManager.storeOnlyKey(stores.instance);
+  const vars = Object.fromEntries(Object.entries({ ...onlyOnRecord(stores), ...stores.vars, ...set }).filter(([key]) => !removed.includes(key)));
+  const storeOnly = containerManager.storeOnlyKey(stores);
   const instance: InstanceConfig = { ...stores.instance };
   const lost = stores.lost.filter(key => !has(set, key) && !removed.includes(key));
+  const left = [...lost, ...containerManager.heldEnvKeys(stores.instance).filter(key => !has(set, key) && !removed.includes(key))];
   instance.envVars = {
-    ...Object.fromEntries(Object.entries(stores.instance.envVars ?? {}).filter(([key]) => lost.includes(key))),
-    ...Object.fromEntries(Object.entries(vars).filter(([key, value]) => !envManager.isSensitive(key, value) && (key !== storeOnly || has(set, key)))),
+    ...Object.fromEntries(Object.entries(stores.instance.envVars ?? {}).filter(([key]) => left.includes(key))),
+    ...Object.fromEntries(Object.entries(vars).filter(([key, value]) => !left.includes(key) && !envManager.isSensitive(key, value) && (key !== storeOnly || has(set, key)))),
   };
   if (changes.webAuth) instance.webAuth = changes.webAuth;
   if (changes.devSite === 'on') delete instance.devSiteChoice;
@@ -222,13 +241,21 @@ function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores
   if (changes.source !== undefined && changes.source !== instance.sourceId) {
     instance.sourceId = changes.source;
     instance.sourceUrl = sourceManager.getSource(changes.source)?.url ?? null;
+    instance.lastBuiltCommit = null;
   }
-  return { after: { ...stores, ...filesAfter(changes, stores), instance, vars, lost }, settings: Object.keys(set).length > 0 || removed.length > 0 };
+  return { after: { ...stores, ...filesAfter(changes, stores, instance), instance, vars, lost }, settings: Object.keys(set).length > 0 || removed.length > 0 };
 }
 
-const filesPrint = ({ files, unreadable, filesRead }: BotStores): string | null => {
-  const on = files.filter(f => f.enabled !== false);
-  return filesRead && !on.some(f => unreadable.includes(f.path)) ? configFileManager.fingerprintOf(on) : null;
+const filesOn = ({ files }: BotStores) => files.filter(f => f.enabled !== false);
+/** The settings files that are on and whose stored text no longer decrypts. While there is one, no start and no build delivers any file. */
+export const filesLost = (stores: BotStores): string[] => filesOn(stores).map(f => f.path).filter(p => stores.unreadable.includes(p));
+export const lostFilesText = (name: string, lost: string[]): string =>
+  `The stored text of ${listOf(lost)} no longer decrypts. Until every such file has its text again, is turned off or is removed, a start leaves out all settings files of ${name} and a build fails.`;
+const filesPrint = (stores: BotStores): string | null => (stores.filesRead && filesLost(stores).length === 0 ? configFileManager.fingerprintOf(filesOn(stores)) : null);
+/** Whether a save changes what the files that are on hold while one of them does not decrypt: nothing can be compared then, and the running app does not have the change. */
+const lostFilesChange = (stores: BotStores, after: BotStores): boolean => {
+  const texts = (of: BotStores) => JSON.stringify(filesOn(of).map(f => [f.path, f.body]).sort());
+  return filesLost(after).length > 0 && texts(stores) !== texts(after);
 };
 const filesText = ({ files }: BotStores): string => JSON.stringify(files.map(f => [f.path, f.body, f.readOnly ?? null, f.enabled !== false]).sort());
 
@@ -243,7 +270,7 @@ function afterFacts(changes: BotChanges, stores: BotStores, after: BotStores, se
   return {
     changed: settings || newSource || (was.webAuth ?? 'auto') !== (now.webAuth ?? 'auto') || (was.devSiteChoice ?? null) !== (now.devSiteChoice ?? null) || filesText(stores) !== filesText(after),
     settings, reasons,
-    files: containerManager.filesWait(now, app, filesPrint(after)),
+    files: containerManager.filesWait(now, app, filesPrint(after)) || (app !== null && lostFilesChange(stores, after)),
     siteGoes: siteGoes(facts),
     siteOn: changes.devSite === 'on',
     accept: changes.accept ?? [],
@@ -252,35 +279,53 @@ function afterFacts(changes: BotChanges, stores: BotStores, after: BotStores, se
 
 // ─── What a save would need ───
 
-async function neededBy(botId: string, given: unknown): Promise<SaveNeeds> {
-  const changes = readChanges(given);
+/** What docker and the deployment mode answered while the changes were judged. */
+export interface Answers { mode?: DeploymentMode; docker?: DockerFacts | 'silent'; version?: VersionInPlace | null }
+/** Thrown for an answer that is not there yet. */
+class Unanswered extends Error {
+  constructor(readonly ask: () => Promise<Answers>) { super('an answer is missing'); }
+}
+
+/** The changes against one reading of the stores. `begins`: a save of them is a work; `marks`: it leaves the bot with "Not applied". */
+export interface Judged { changes: BotChanges; stores: BotStores; after: BotStores; facts: NeedFacts; needs: SaveNeeds; begins: boolean; marks: boolean }
+
+/** Every check of a save, without a pause. `own`: the chain of the save itself, which holds the bot's lock. */
+function judge(botId: string, changes: BotChanges, answers: Answers, own?: string): Judged {
+  const refuseAs = (status: number, error: string): never => { throw new RefusedChanges({ status, body: { success: false, error } }); };
+  if (!own && containerManager.isShuttingDown()) refuseAs(503, containerManager.SHUTDOWN_REFUSAL);
   const bot = containerManager.getBot(botId);
   if (!bot) {
     const { status, error } = containerManager.noBot();
-    throw new RefusedChanges({ status, body: { success: false, error } });
+    return refuseAs(status, error);
   }
-  const op = containerManager.isBotBusy(botId);
+  const op = own ? null : containerManager.isBotBusy(botId);
   if (op) refuse(409, beingWorkedOn(bot.displayName, op));
-  const open = chainRefusal(bot);
+  const open = chainRefusal(bot, own);
   if (open) refuse(409, open);
+  const modeOf = (): DeploymentMode => {
+    if (!answers.mode) throw new Unanswered(async () => ({ mode: await getDeploymentMode() }));
+    return answers.mode;
+  };
   const sourceUrl = (changes.source !== undefined && sourceManager.getSource(changes.source)?.url) || bot.sourceUrl;
   checkNames(changes, sourceUrl);
-  checkValues(changes.settings ?? {}, sourceUrl);
+  checkValues(changes, sourceUrl);
   checkStores(botId, changes);
   checkOpenOperations(botId, changes);
   const stores = containerManager.storesOf(botId)!;
   checkFiles(changes, stores);
   if (changes.source !== undefined) checkSource(changes.source, bot);
   const { after, settings } = storesAfter(changes, stores);
-  if (changes.devSite) await checkDevSite(changes.devSite, after);
+  if (changes.devSite) checkDevSite(changes.devSite, after, modeOf);
 
   const silent = (): never => refuse(503, "Docker did not answer, so the manager can't tell how to use the changes");
-  const facts = await containerManager.deployedFacts(stores);
-  if (facts === 'silent') return silent();
-  const now = afterFacts(changes, stores, after, settings, facts.app, await getDeploymentMode());
+  const { docker, version } = answers;
+  if (!docker) throw new Unanswered(async () => ({ docker: await containerManager.dockerFactsOf(bot) }));
+  if (docker === 'silent') return silent();
+  const facts = containerManager.needFactsOf(stores, docker, modeOf());
+  const now = afterFacts(changes, stores, after, settings, facts.app, modeOf());
   const plan = planOf(facts, now);
-  const version = plan.asksVersion ? await containerManager.versionToKeep(after.instance) : undefined;
-  if (version === null) return silent();
+  if (plan.asksVersion && version === undefined) throw new Unanswered(async () => ({ version: await containerManager.versionToKeep(after.instance) }));
+  if (plan.asksVersion && version === null) return silent();
 
   if (plan.need !== 'none' && plan.starts) refuseWith(containerManager.startPreflightRefusal(botId));
   // The start of a bot that was never built builds it.
@@ -288,18 +333,142 @@ async function neededBy(botId: string, given: unknown): Promise<SaveNeeds> {
     refuseWith(containerManager.buildPreflightRefusal(botId));
     const noSource = containerManager.sourceRefusal(after.instance);
     if (noSource) refuse(409, sourceManager.sourceRegistryFault() ?? noSource.error);
-    const mode = await containerManager.modeMismatchRefusal(bot);
+    const mode = containerManager.modeMismatchIn(bot, modeOf());
     if (mode) refuse(409, mode);
   }
-  return needsOf(facts, now, version);
+  const needs = needsOf(facts, now, version ?? undefined);
+  const stored = now.changed || facts.apart;
+  const underOff = facts.app !== null && facts.state === 'off';
+  const lost = filesLost(after);
+  if (lost.length > 0 && (needs.need !== 'none' || (now.changed && (facts.app === null || underOff)))) needs.text += ` ${lostFilesText(facts.name, lost)}`;
+  return {
+    changes, stores, after, facts, needs,
+    begins: stored || needs.need !== 'none' || needs.waits,
+    marks: underOff ? stored : facts.app !== null && needs.need !== 'none',
+  };
+}
+
+/** Judges the changes and hands them to `act` in the same turn, after every answer that the judging needs has come. */
+export async function inTurn<T>(botId: string, changes: BotChanges, answers: Answers, own: string | undefined, act: (judged: Judged) => T | Promise<T>): Promise<T> {
+  for (;;) {
+    let judged: Judged;
+    try {
+      judged = judge(botId, changes, answers, own);
+    } catch (err) {
+      if (!(err instanceof Unanswered)) throw err;
+      Object.assign(answers, await err.ask());
+      continue;
+    }
+    return act(judged);
+  }
+}
+
+/** A question that the request does not answer refuses the save. */
+export function refuseUnasked({ needs: { asks } }: Judged): void {
+  if (asks.length > 0) throw new RefusedChanges({ status: 409, body: { success: false, asks, error: `${asks.map(a => a.text).join(' ')} ${NOTHING_SAVED}` } });
 }
 
 /** What a save of these changes would need, or why it would be refused, by the checks of the save itself. Nothing is stored or changed. */
 export async function checkChanges(botId: string, given: unknown): Promise<{ status: number; body: { success: true } & SaveNeeds } | Refusal> {
   try {
-    return { status: 200, body: { success: true, ...await neededBy(botId, given) } };
+    // The mark names the work of a save, and a check has none.
+    const sent = isObject(given) ? { ...given } : given;
+    if (isObject(sent)) delete sent.request;
+    return await inTurn(botId, readChanges(sent), {}, undefined, ({ needs }) => ({ status: 200, body: { success: true as const, ...needs } }));
   } catch (err) {
     if (err instanceof RefusedChanges) return err.refusal;
     throw err;
   }
+}
+
+// ─── What a save stores ───
+
+/** The typed values that no text may show: secrets, passwords inside addresses and the texts of files. A plain value can be an ordinary word. */
+export function secretsOf({ settings = {}, files = [] }: BotChanges): string[] {
+  const values = Object.entries(settings).flatMap(([key, value]) => [envManager.isSensitive(key, value) ? value : null, urlPassword(value)]);
+  return [...values, ...files.map(f => f.body)].filter((text): text is string => !!text);
+}
+
+const RECORD_FIELDS = ['envVars', 'webAuth', 'devSiteChoice', 'sourceId', 'sourceUrl', 'lastBuiltCommit'] as const;
+
+/** What each store gets. */
+export function toStore({ changes, stores, after, marks }: Pick<Judged, 'changes' | 'stores' | 'after' | 'marks'>): ChangesToStore {
+  const { set: sent, removed } = changedSettings(changes, stores);
+  const set = { ...Object.fromEntries(Object.entries(onlyOnRecord(stores)).filter(([key]) => !removed.includes(key))), ...sent };
+  const left = [...after.lost, ...containerManager.heldEnvKeys(stores.instance)];
+  const recordAlone = Object.keys(stores.instance.envVars ?? {}).filter(key => !has(after.vars, key) && !left.includes(key));
+  return {
+    composeKeys: [...new Set([...removed, ...recordAlone])],
+    ...(filesText(stores) === filesText(after) ? {} : { files: { changed: sentFiles(changes, after.instance, stores), removed: (changes.removedFiles ?? []).map(f => f.path) } }),
+    ...(Object.keys(set).length > 0 || removed.length > 0 ? { env: { set, removed } } : {}),
+    record: (inst) => {
+      const from = after.instance;
+      for (const field of RECORD_FIELDS) {
+        if (from[field] === undefined) delete inst[field];
+        else Object.assign(inst, { [field]: from[field] });
+      }
+    },
+    mark: marks,
+  };
+}
+
+/** The changes of a request by their names, as the answer of a save lists them; no value of a setting and no text of a file. */
+export interface NamedChanges { settings: string[]; removed: string[]; files: string[]; webAuth?: BotChanges['webAuth']; devSite?: BotChanges['devSite']; source?: string }
+
+export function namesOf({ settings = {}, removed = [], files = [], removedFiles = [], webAuth, devSite, source }: BotChanges): NamedChanges {
+  return {
+    settings: Object.keys(settings), removed: [...new Set(removed)], files: [...files, ...removedFiles].map(f => f.path),
+    ...(webAuth ? { webAuth } : {}), ...(devSite ? { devSite } : {}), ...(source === undefined ? {} : { source }),
+  };
+}
+
+/** The changes of the request that stand in these stores, and those that do not. A plain setting stands when the record has it too, since the bot gets that copy. */
+function standing(changes: BotChanges, stores: BotStores): { saved: BotChanges; notSaved: BotChanges } {
+  const { settings = {}, removed = [], files = [], removedFiles = [], webAuth, devSite, source } = changes;
+  const { instance } = stores;
+  const missing = changedSettings(changes, stores);
+  const fileStands = ({ path: p, body, readOnly, enabled }: FileChange) => {
+    const f = stores.files.find(stored => stored.path === p);
+    return !!f && (body === undefined || (f.body === body && !stores.unreadable.includes(p))) && (readOnly === undefined || f.readOnly === readOnly) && (enabled === undefined || (f.enabled !== false) === enabled);
+  };
+  const siteChoice = instance.devSiteChoice ?? 'on';
+  const part = (stands: boolean): BotChanges => ({
+    settings: Object.fromEntries(Object.entries(settings).filter(([key]) => has(missing.set, key) !== stands)),
+    removed: removed.filter(key => missing.removed.includes(key) !== stands),
+    files: files.filter(f => fileStands(f) === stands),
+    removedFiles: removedFiles.filter(({ path: p }) => stores.files.some(f => f.path === p) !== stands),
+    ...(webAuth && ((instance.webAuth ?? 'auto') === webAuth) === stands ? { webAuth } : {}),
+    ...(devSite && (siteChoice === devSite) === stands ? { devSite } : {}),
+    ...(source !== undefined && (instance.sourceId === source) === stands ? { source } : {}),
+  });
+  return { saved: part(true), notSaved: part(false) };
+}
+
+const told = ({ settings = {}, removed = [], files = [], removedFiles = [], webAuth, devSite, source }: BotChanges): string[] => [
+  ...Object.keys(settings), ...removed.map(key => `the removal of ${key}`), ...files.map(f => f.path), ...removedFiles.map(f => `the removal of ${f.path}`),
+  ...(webAuth ? ['who can open the web page'] : []), ...(devSite ? ['the choice for the dev site'] : []), ...(source === undefined ? [] : ['the source of the code']),
+];
+
+/** What a save says of which a store refused its write: from what each store has now. `saved` and `notSaved` are absent when every store is as before. */
+export function refusedSave({ changes, stores, after }: Judged, { files, env, record, why = 'unknown error' }: StoreEnd): { error: string; saved?: NamedChanges; notSaved?: NamedChanges } {
+  const reason = why.replace(/\.+$/, '');
+  if (files === 'before' && env === 'before' && record === 'before') return { error: `Nothing was saved: ${reason}.` };
+  const { files: texts, unreadable, hasFilesStore } = files === 'new' ? after : stores;
+  const { vars, lost } = env === 'new' ? after : stores;
+  const { saved, notSaved } = standing(changes, { ...stores, files: texts, unreadable, hasFilesStore, vars, lost, instance: record === 'new' ? after.instance : stores.instance });
+  const names = { saved: namesOf(saved), notSaved: namesOf(notSaved) };
+  const [yes, no] = [told(saved), told(notSaved)];
+  if (no.length === 0) return { error: `Your changes are saved, but the save could not be finished: ${reason}. Save again.`, ...names };
+  const onlyShown = env === 'new' ? [...names.notSaved.settings, ...names.notSaved.removed] : [];
+  const earlier = onlyShown.length > 0 ? ` The settings show the change of ${listOf(onlyShown)} already, but ${stores.instance.displayName} still gets what it had before.` : '';
+  const what = yes.length > 0 ? `Only a part of your changes is saved. Saved: ${listOf(yes)}. Not saved: ${listOf(no)}.` : `Your changes are not saved whole. Not saved: ${listOf(no)}.`;
+  return { error: `${what}${earlier} The reason: ${reason}. Save again.`, ...names };
+}
+
+/** Brings the record in line with the env store after a save that was cut, as the next save would. Null when the env store does not read. */
+export function inLine(botId: string, mark: boolean): ChangesToStore | null {
+  const stores = containerManager.storesOf(botId);
+  if (!stores?.envRead) return null;
+  const { after } = storesAfter({}, stores);
+  return toStore({ changes: {}, stores, after, marks: mark });
 }

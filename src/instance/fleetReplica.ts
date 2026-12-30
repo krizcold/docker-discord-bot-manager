@@ -1492,7 +1492,7 @@ function retireFleetDbEnvPins(botId: string, rejoin = false, recorded: string[] 
         envManager.deleteEnvVar(botId, key);
         containerManager.removeBotEnvVars(botId, [key]);
       }
-      for (const file of containerManager.removeEnvKeyFromDeployedCompose(botId, key)) {
+      for (const file of containerManager.removeEnvKeyFromDeployedCompose(botId, [key])) {
         unedited.add(file);
         uneditedKeys.add(key);
       }

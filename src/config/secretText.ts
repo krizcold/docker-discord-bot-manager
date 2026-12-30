@@ -16,7 +16,7 @@ export function redactSecrets(text: string, secrets: Array<string | null | undef
   for (const secret of secrets) {
     if (!secret || secret.length < MIN_SECRET_LENGTH) continue;
     forms.add(secret);
-    forms.add(encodeURIComponent(secret));
+    try { forms.add(encodeURIComponent(secret)); } catch { /* a typed text with half a character has no such form */ }
     try { forms.add(decodeURIComponent(secret)); } catch { /* not URI-encoded */ }
   }
   for (const form of [...forms].sort((a, b) => b.length - a.length)) {

@@ -11,7 +11,7 @@ import { fsWriteBody, largeJsonBody } from '../fsWriteBody';
 import { pipeContainerLogs } from '../logStream';
 import * as dockerClient from '../../docker/dockerClient';
 import * as envManager from '../../env/manager';
-import { buildBotEnvList, buildBotConfigList, repoConfigDefaults, requiredEnvView, RequiredEnvView } from '../../env/envList';
+import { buildBotEnvList, buildBotConfigList, requiredEnvView, RequiredEnvView, withDefaultHashes } from '../../env/envList';
 import * as configFileManager from '../../config/configFileManager';
 import { findManifest, sanitizeSeedRows } from '../../config/installManifests';
 import { parseConfig } from '../../config/configSerializer';
@@ -53,6 +53,7 @@ import { dataPlace } from '../../instance/dataPlace';
 import { findAppCapabilities, managerEnvKeys } from '../../config/appCapabilities';
 import { devSitePlace } from '../../instance/devSite';
 import { CHANGES_BODY, checkChanges } from '../../instance/changes';
+import { saveChanges } from '../../instance/changeChain';
 import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
 import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';
@@ -1377,7 +1378,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       } catch (err) {
         pendingUnrecorded = err instanceof Error ? err.message : String(err);
       }
-      const notApplied = containerManager.getBot(req.params.id)?.pendingApply === true;
+      const notApplied = containerManager.isMarked(containerManager.getBot(req.params.id));
 
       const validation = envManager.hasRequiredEnvVars(req.params.id, bot.tokenVarName);
       broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
@@ -1438,7 +1439,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           pendingUnrecorded = err instanceof Error ? err.message : String(err);
         }
       }
-      const notApplied = containerManager.getBot(req.params.id)?.pendingApply === true;
+      const notApplied = containerManager.isMarked(containerManager.getBot(req.params.id));
       const validation = envManager.hasRequiredEnvVars(req.params.id, bot.tokenVarName);
       broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
       if (unedited.length > 0) {
@@ -1579,13 +1580,8 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         return;
       }
 
-      const offered = new Map(configFileManager.getConfigFiles(req.params.id).map(f => [f.path, f.defaultHash]));
-      const unknown = (f: configFileManager.BotConfigFile) => !!f && typeof f.path === 'string' && !f.defaultHash && !offered.get(f.path.trim());
-      const defaults = files.some(unknown) && bot.sourceType !== 'docker-image' && bot.sourceId
-        ? repoConfigDefaults(sourceManager.getSourceRepoPath(bot.sourceId), sourceManager.getSource(bot.sourceId)?.url)
-        : new Map<string, string>();
       const textsBefore = configFileManager.filesFingerprint(req.params.id);
-      configFileManager.setConfigFiles(req.params.id, files.map(f => (unknown(f) ? { ...f, defaultHash: defaults.get(f.path.trim()) } : f)));
+      configFileManager.setConfigFiles(req.params.id, withDefaultHashes(files, bot.sourceType === 'docker-image' ? null : bot.sourceId, configFileManager.getConfigFiles(req.params.id)));
       const { files: after, undecryptable } = configFileManager.getConfigFilesWithStatus(req.params.id);
       let built: string[] | null = null;
       try { built = configFileManager.getBuiltMounts(req.params.id); } catch { /* unreadable: mounts unknown */ }
@@ -1605,6 +1601,19 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         ...(waits ? { notApplied: true } : {}),
         ...(warning ? { warning } : {}),
       });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /**
+   * POST /api/bots/:id/changes - Stores every change of a save (BotChanges) in one work, or none of them. Answers after the
+   * last store: { opId, need, starts, saved, missing }, or 409 with `asks` until each question is in `accept`.
+   */
+  router.post('/:id/changes', largeJsonBody(CHANGES_BODY), async (req: Request, res: Response) => {
+    try {
+      const { status, body } = await saveChanges(req.params.id, req.body);
+      res.status(status).json(body);
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

@@ -738,6 +738,8 @@ export interface LastWork {
   log: boolean;
   /** The manager still waits for the bot to say that it is online; never on a good one. */
   waits?: true;
+  /** The mark that the window gave its request, so that it knows its own work when the answer was lost. */
+  request?: string;
 }
 
 /** The work whose bot is waited for. It stands beside lastWork, which a backup that ends meanwhile replaces. */
@@ -766,6 +768,8 @@ export interface ChainRecord {
   commit?: string;
   /** A start of the manager handed it to its rule, which it does once. */
   resumed?: true;
+  /** The mark of the request that began it; its outcome has the same. */
+  request?: string;
 }
 
 /** The outcome of a work that ended after its bot was deleted. */

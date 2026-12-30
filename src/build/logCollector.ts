@@ -37,6 +37,7 @@ const STEP_LABELS: Record<string, string> = {
   stop: 'Stopping',
   start: 'Starting',
   online: 'Waiting until it is online',
+  save: 'Saving',
   back: 'Going back to the version before',
 };
 export const stepLabel = (id: string): string => STEP_LABELS[id] ?? id;

@@ -1503,6 +1503,8 @@ export interface BotChanges {
   devSite?: 'on' | 'off' | 'none';
   source?: string;
   accept?: Array<'version' | 'unsaved'>;
+  /** 8 to 64 letters, digits or hyphens: the mark by which a window finds the work of its save on `chain` and `lastWork`. */
+  request?: string;
 }
 
 export interface ChangesNeed {
@@ -1527,6 +1529,40 @@ export async function checkChanges(client: Client, botId: string, changes: BotCh
   const r = await call(client, 'POST', `/api/bots/${botId}/changes/check`, changes);
   if (r.ok !== true) return r;
   return { ok: true, value: r.value as ChangesNeed };
+}
+
+/** Changes by their names alone. */
+export interface NamedChanges {
+  settings: string[];
+  removed: string[];
+  files: string[];
+  webAuth?: 'auto' | 'managed' | 'public';
+  devSite?: 'on' | 'off' | 'none';
+  source?: string;
+}
+
+export interface ChangesSaved {
+  success?: boolean;
+  error?: string;
+  problems?: Array<{ key: string; text: string }>;
+  /** The questions that need a yes in `accept`; nothing was saved. */
+  asks?: Array<{ kind: 'version' | 'unsaved'; text: string }>;
+  /** The id of the work; absent when there was nothing to do. */
+  opId?: string;
+  need?: 'none' | 'start' | 'restart' | 'build';
+  starts?: boolean;
+  saved?: NamedChanges;
+  /** Beside `saved` when only a part could be stored. */
+  notSaved?: NamedChanges;
+  /** The token of the bot when it has none. */
+  missing?: string[];
+}
+
+/** POST /api/bots/:id/changes: stores all of these changes in one work, or none. Answers after the last store. */
+export async function saveChanges(client: Client, botId: string, changes: BotChanges): Promise<Outcome<ChangesSaved>> {
+  const r = await call(client, 'POST', `/api/bots/${botId}/changes`, changes);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as ChangesSaved };
 }
 
 export interface VaultGroupEntry {

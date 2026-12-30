@@ -155,16 +155,20 @@ export function laneBadges(bot: Bot, when: When): Badge[] {
   return [{ text: `${verb} unfinished`, title: `The last ${verb} (started ${started}) ${lane.ended ? 'ended before the manager could confirm that the bot runs' : 'did not finish before the manager last restarted'}.${back}`, danger: true }];
 }
 
+/** What an operation is called in a sentence, where its own name does not say it. */
+const OP_NOUN: Record<string, string> = { changes: 'save of changes' };
+const opNoun = (op: string) => OP_NOUN[op] ?? op;
+
 export function cutOpText(cut: NonNullable<Bot['cutOp']>, when: When): string {
   if (cut.unknown) return "The manager could not read its record of running operations, so whether a manager restart cut an operation on this bot can't be confirmed. Check the bot's state and its logs.";
-  return `A ${cut.op} started ${when(Date.parse(cut.startedAt ?? ''))} was running when the manager restarted, so its outcome can't be confirmed. Check the bot's state and its logs.`;
+  return `A ${opNoun(cut.op ?? 'operation')} started ${when(Date.parse(cut.startedAt ?? ''))} was running when the manager restarted, so its outcome can't be confirmed. Check the bot's state and its logs.`;
 }
 
 // The cut badge: an interrupted lane's badge already names a cut update, restart or build.
 export function cutOpBadges(bot: Bot, when: When): Badge[] {
   const cut = bot.cutOp;
   if (!cut || bot.activeOp || (bot.lane?.interrupted && !cut.unknown && bot.lane.op === cut.op)) return [];
-  const op = cut.unknown ? '' : cut.op ?? 'operation';
+  const op = cut.unknown ? '' : opNoun(cut.op ?? 'operation');
   return [{
     text: cut.unknown ? 'Last operation unknown' : `${op.charAt(0).toUpperCase()}${op.slice(1)} cut by restart`,
     title: `${cutOpText(cut, when)} Open Build logs (G) and press X to dismiss this note; starting a new operation on the bot also clears it.`,

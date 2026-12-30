@@ -9,6 +9,7 @@ import * as path from 'path';
 import { detectBotType } from '../detection';
 import { DetectionResult } from '../types';
 import * as configFileManager from '../config/configFileManager';
+import * as sourceManager from '../source/sourceManager';
 import { applyTemplateModifiers } from '../config/templateModifiers';
 import { findManifest, manifestDeclaredConfigFiles, sanitizeSeedRows } from '../config/installManifests';
 import {
@@ -528,6 +529,21 @@ export function repoConfigDefaults(repoPath: string | null, sourceUrl = ''): Map
     out.set(cf.inContainerPath, configFileManager.textHash(manifest ? sanitizeSeedRows(manifest, body) : body));
   }
   return out;
+}
+
+/**
+ * Gives each file that comes without a defaultHash, and has none in `stored`, the hash of the repository's own text.
+ * `sourceId`: null for a bot from a ready image.
+ */
+export function withDefaultHashes<T extends { path: string; defaultHash?: string }>(files: T[], sourceId: string | null, stored: configFileManager.BotConfigFile[] = []): T[] {
+  const offered = new Map(stored.map(f => [f.path, f.defaultHash]));
+  const unknown = (f: T) => !!f && typeof f.path === 'string' && !f.defaultHash && !offered.get(f.path.trim());
+  if (!sourceId || !files.some(unknown)) return files;
+  const defaults = repoConfigDefaults(sourceManager.getSourceRepoPath(sourceId), sourceManager.getSource(sourceId)?.url);
+  return files.map((f) => {
+    const defaultHash = unknown(f) ? defaults.get(f.path.trim()) : undefined;
+    return defaultHash ? { ...f, defaultHash } : f;
+  });
 }
 
 /**

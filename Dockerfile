@@ -67,5 +67,5 @@ ENV MANAGER_SOCKET=/run/dbm/manager.sock
 ARG BUILD_COMMIT=
 ENV MANAGER_BUILD_COMMIT=$BUILD_COMMIT
 
-# Start the application
-CMD ["npm", "start"]
+# Start the application. The test is part of the command, since a file of a damaged image can be empty too.
+CMD ["sh", "-c", "if [ ! -s dist/index.js ]; then echo \"[Init] The manager's files in this image are missing or empty: the image is damaged, which a hard stop of the machine while the image was built or pulled can do. Run ./update.sh (on Windows ./update.ps1) in the manager's folder on the host: it builds a whole image, or says how to replace one that was pulled.\" >&2; exit 1; fi; exec npm start"]

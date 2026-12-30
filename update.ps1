@@ -13,6 +13,7 @@ $compose = if ((Test-Path .env) -and (Select-String -Path .env -Pattern '^AUTHEL
 if (-not (Test-Path $compose)) { throw "$compose not found - run this from the cloned repo root." }
 Write-Host "==> Updating via $compose"
 
+$runAgain = ''
 # The standalone stack needs HOST_DATA_DIR; recover it from the running manager if unset.
 # PS 5.1: native stderr redirected under EAP=Stop becomes a terminating NativeCommandError,
 # so relax EAP around the 2>$null calls whose failure must stay non-fatal.
@@ -25,6 +26,7 @@ if ($compose -eq 'docker-compose.standalone.yml' -and -not $env:HOST_DATA_DIR) {
   $hd = $envLines | Where-Object { $_ -like 'HOST_DATA_DIR=*' } | Select-Object -First 1
   if ($hd) { $env:HOST_DATA_DIR = $hd.Substring('HOST_DATA_DIR='.Length) }
   else { throw 'Set $env:HOST_DATA_DIR first (e.g. $env:HOST_DATA_DIR = "C:/dbm/data"), then re-run.' }
+  $runAgain = "`$env:HOST_DATA_DIR = '$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($env:HOST_DATA_DIR))'; .\update.ps1"
 }
 
 # Keep the locally-written admin hash; otherwise the tracked-file change blocks the pull.
@@ -37,13 +39,56 @@ Write-Host "==> Pulling latest code..."
 git -c safe.directory='*' pull --ff-only
 if ($LASTEXITCODE -ne 0) { throw "git pull failed (exit $LASTEXITCODE) - resolve the errors above and re-run." }
 
-Write-Host "==> Rebuilding..."
-$prevBuildCommit = $env:BUILD_COMMIT
-$env:BUILD_COMMIT = (git -c safe.directory='*' rev-parse HEAD)
-docker compose -f $compose build
+Write-Host "==> Preparing the manager's image (a build can take a few minutes) ..."
+function Invoke-ManagerBuild([string[]]$Flags = @()) {
+  $prevBuildCommit = $env:BUILD_COMMIT
+  $env:BUILD_COMMIT = (git -c safe.directory='*' rev-parse HEAD)
+  docker compose -f $compose build @Flags
+  if ($null -eq $prevBuildCommit) { Remove-Item Env:BUILD_COMMIT -ErrorAction SilentlyContinue } else { $env:BUILD_COMMIT = $prevBuildCommit }
+}
+Invoke-ManagerBuild
 $composeExit = $LASTEXITCODE
-if ($null -eq $prevBuildCommit) { Remove-Item Env:BUILD_COMMIT -ErrorAction SilentlyContinue } else { $env:BUILD_COMMIT = $prevBuildCommit }
 if ($composeExit -ne 0) { throw "docker compose build failed (exit $composeExit) - see the errors above." }
+
+# The check of the built image and its sentences are the texts of image-check.sh.
+$checkFile = if (Test-Path image-check.sh) { [IO.File]::ReadAllText("$PSScriptRoot/image-check.sh") -replace "`r", '' } else { '' }
+function Get-ImageText([string]$Name) {
+  if ($checkFile -cnotmatch "(?ms)^$Name=(['`"])(.+?)\1$") { throw 'image-check.sh is missing or damaged, so the manager''s image was not checked. Nothing was recreated or started, so this run changed nothing about a manager that was running. Put the file back with:  git checkout -- image-check.sh  and re-run.' }
+  return $Matches[2]
+}
+# built when the manager's service has a build section, pulled when it has none, or nothing when compose does not say.
+function Get-ImageOrigin {
+  $config = docker compose -f $compose config --format json
+  if ($LASTEXITCODE -ne 0) { return }
+  try { $service = ($config -join "`n" | ConvertFrom-Json).services.discordbotmanagerapp } catch { return }
+  if (-not $service) { return }
+  if ($service.build) { return 'built' }
+  return 'pulled'
+}
+# whole or damaged, or nothing when the check gave no verdict.
+function Get-ImageVerdict {
+  $said = "$(docker run --rm --network none --entrypoint sh $image -c $check)".Trim()
+  if ($said -ceq 'damaged' -or ($said -ceq 'whole' -and $LASTEXITCODE -eq 0)) { return $said }
+}
+$check = Get-ImageText 'IMAGE_CHECK'
+$image = "$(docker compose -f $compose config --images discordbotmanagerapp)".Trim()
+if ($LASTEXITCODE -ne 0) { $image = '' }
+$origin = Get-ImageOrigin
+$verdict = if ($image -and $origin) { Get-ImageVerdict }
+if ($verdict -ceq 'damaged') {
+  if ($origin -cne 'built') {
+    # Not in the throw: Windows PowerShell breaks the long lines of an error, and a command broken in two cannot be pasted.
+    Write-Host "$(Get-ImageText 'IMAGE_PULLED')`n  docker image rm $image`n  docker pull $image`n$(Get-ImageText 'IMAGE_IN_USE')"
+    if ($runAgain) { Write-Host "$(Get-ImageText 'IMAGE_DATA_DIR')`n  $runAgain" }
+    throw (Get-ImageText 'IMAGE_KEPT')
+  }
+  Write-Host "==> $(Get-ImageText 'IMAGE_DAMAGED')"
+  Invoke-ManagerBuild '--no-cache'
+  if ($LASTEXITCODE -ne 0) { throw "$(Get-ImageText 'IMAGE_REBUILD_FAILED') $(Get-ImageText 'IMAGE_KEPT')" }
+  $verdict = Get-ImageVerdict
+  if ($verdict -ceq 'damaged') { throw "$(Get-ImageText 'IMAGE_STILL_DAMAGED') $(Get-ImageText 'IMAGE_KEPT')" }
+}
+if ($verdict -cne 'whole') { throw "$(Get-ImageText 'IMAGE_UNCHECKED') $(Get-ImageText 'IMAGE_KEPT')" }
 
 # A recreate cuts short any database restore, dump, rescue or operation the manager is running. The running
 # container's own dbm asks it, so the probe speaks that image's transport; a manager that is not running has

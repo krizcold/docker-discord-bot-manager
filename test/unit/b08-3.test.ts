@@ -125,6 +125,8 @@ vi.mock('child_process', async (importOriginal) => {
     if (args[0] === 'inspect' && ids().includes(args[1])) return ok(`${h.stack[ids().indexOf(args[1])]} ${h.made}`);
     if (args[0] === 'inspect' && args[1] === 'authelia') return ok(h.authelia);
     if (args[0] === 'inspect') return ok(h.runningImage || h.imageIds['dbm-manager']);
+    if (args[0] === 'compose' && args.includes('--images')) return ok('dbm-manager\n');
+    if (args[0] === 'run' && args[1] === '--rm') return ok('whole\n');
     if (args[0] === 'run') return ok('id');
     return ok('');
   };
@@ -198,7 +200,7 @@ async function update(mod: Awaited<ReturnType<typeof load>>) {
   return { lines, err: err as Error | null, outcome: outcome as { state: string; message: string } | null };
 }
 
-const launched = () => h.calls.some((c) => c[1] === 'run');
+const launched = () => h.calls.some((c) => c[1] === 'run' && c[2] === '-d');
 
 describe('the version answer says what it could check', () => {
   it('a failed git fetch answers checked:false with the reason', async () => {
@@ -231,7 +233,7 @@ describe('the version answer says what it could check', () => {
   it('a manager service with no build section answers supported:false', async () => {
     h.build = false;
     const mod = await load();
-    expect(await mod.updateBlocker()).toContain('pulled image (dbm-manager)');
+    expect(await mod.updateBlocker()).toBe('The manager service in docker-compose.remote.yml runs a pulled image (ghcr.io/x/dbm:latest) with no build section, so a self-update cannot rebuild it.');
     const v = await mod.getManagerVersion();
     expect(v.supported).toBe(false);
   });
@@ -383,7 +385,7 @@ describe('NM159 "stack not applied" follows the .env that compose reads', () => 
       vi.stubEnv('HOST_DATA_DIR', '/srv/data');
       h.newHead = B;
       await update(await load());
-      const run = h.calls.find((c) => c[1] === 'run') as string[];
+      const run = h.calls.find((c) => c[1] === 'run' && c[2] === '-d') as string[];
       expect(run.filter((a) => a.startsWith('HOST_DATA_DIR='))).toEqual(given ? ['HOST_DATA_DIR=/srv/data'] : []);
     });
   }
@@ -424,10 +426,10 @@ describe("NM159 an update that would start the manager on another data folder", 
     });
   }
 
-  it("is refused when compose's answer cannot be read, since the folder is then unknown", async () => {
+  it("is refused when compose's answer cannot be read", async () => {
     h.configText = 'not json';
     const { err } = await press('HOST_DATA_DIR=/srv/data\n', '/srv/data');
-    expect(err?.message).toContain("can't confirm that the update keeps its data folder /srv/data");
+    expect(err?.message).toContain('The stack was not rebuilt or recreated: could not read the compose file docker-compose.remote.yml: ');
     expect(builds()).toEqual([]);
     expect(launched()).toBe(false);
   });
@@ -458,7 +460,7 @@ describe('NM159 an Authelia that started before its settings files changed', () 
     expect((await (await load()).getManagerVersion()).stackPending).toBe(false);
     settings('2026-02-01T00:00:01Z');
     await update(await load());
-    expect(h.calls.find((c) => c[1] === 'run')?.at(-1)).toContain('restart authelia');
+    expect(h.calls.find((c) => c[1] === 'run' && c[2] === '-d')?.at(-1)).toContain('restart authelia');
   });
 
   it('one that started after them is up to date', async () => {
@@ -525,7 +527,7 @@ describe('the recreate helper', () => {
     const orig = h.calls;
     // The helper starts running once launched.
     const realPush = orig.push.bind(orig);
-    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run') h.helper = 'running'; return realPush(...items); };
+    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run' && c[2] === '-d') h.helper = 'running'; return realPush(...items); };
     const { err, outcome } = await update(mod);
     expect(err).toBeNull();
     expect(outcome?.state).toBe('pending');
@@ -543,7 +545,7 @@ describe('the recreate helper', () => {
     };
     const mod = await load();
     const realPush = h.calls.push.bind(h.calls);
-    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run') h.helper = 'running'; return realPush(...items); };
+    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run' && c[2] === '-d') h.helper = 'running'; return realPush(...items); };
     const { outcome } = await update(mod);
     expect(outcome?.state).toBe('pending');
     expect(outcome?.message).toContain('The recreate is still running (Container dbm-caddy Recreated)');
@@ -846,7 +848,7 @@ describe('a recreate still running at the deadline is judged when its helper exi
     h.newHead = B;
     const mod = await load();
     const realPush = h.calls.push.bind(h.calls);
-    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run') h.helper = 'running'; return realPush(...items); };
+    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run' && c[2] === '-d') h.helper = 'running'; return realPush(...items); };
     const { outcome } = await update(mod);
     expect(outcome?.state).toBe('pending');
     return mod;
@@ -958,7 +960,7 @@ describe('NM80 a success message says when the helper removed a stale network en
     h.newHead = B;
     const mod = await load();
     const realPush = h.calls.push.bind(h.calls);
-    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run') h.helper = 'running'; return realPush(...items); };
+    h.calls.push = (...items: string[][]) => { for (const c of items) if (c[1] === 'run' && c[2] === '-d') h.helper = 'running'; return realPush(...items); };
     const { outcome } = await update(mod);
     expect(outcome?.state).toBe('pending');
     h.helper = 'exited';

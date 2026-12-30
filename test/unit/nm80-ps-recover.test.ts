@@ -24,6 +24,12 @@ if (a[0] === 'compose' && read('refusal')) {
   const n = Number(read('ups') || 0) + 1;
   fs.writeFileSync(path.join(F, 'ups'), String(n));
   process.exitCode = Number((read('upcodes') || '').split('\\n')[n - 1]) || 0;
+} else if (a[0] === 'compose' && a.includes('--images')) {
+  process.stdout.write('manager-image');
+} else if (a[0] === 'compose' && last === 'json') {
+  process.stdout.write('{"services":{"discordbotmanagerapp":{"build":{"context":"."}}}}');
+} else if (a[0] === 'run') {
+  process.stdout.write('whole');
 } else if (a[0] === 'compose' && a.includes('--services')) {
   process.stdout.write(read('services') || '');
 } else if (a[0] === 'compose' && a.includes('ps')) {
@@ -158,7 +164,7 @@ describe.skipIf(!hasPowershell)('NM159 update.ps1 and an Authelia that started b
   const RESTART = 'compose -f docker-compose.remote.yml restart authelia';
   const update = (started: string, changedAt: string, services = 'discordbotmanagerapp\ncaddy\nauthelia\n') => {
     fs.writeFileSync(path.join(bin, 'git.cmd'), '@echo abc\r\n@exit /b 0\r\n');
-    for (const f of ['update.ps1', 'docker-compose.remote.yml']) fs.copyFileSync(path.join(root, f), path.join(tmp, f));
+    for (const f of ['update.ps1', 'image-check.sh', 'docker-compose.remote.yml']) fs.copyFileSync(path.join(root, f), path.join(tmp, f));
     fs.writeFileSync(path.join(tmp, '.env'), 'AUTHELIA_HOST=auth.dbot.example.com\n');
     fs.mkdirSync(path.join(tmp, 'authelia'));
     for (const [f, at] of [['configuration.yml', '2026-01-01T00:00:00Z'], ['users_database.yml', changedAt]]) {
@@ -201,7 +207,7 @@ describe.skipIf(!hasPowershell)('NM104 a compose file that compose refuses for a
   it('update.ps1 stops at the build with the text, and the stack was not touched', () => {
     fs.writeFileSync(path.join(fake, 'refusal'), REFUSAL);
     fs.writeFileSync(path.join(bin, 'git.cmd'), '@echo abc\r\n@exit /b 0\r\n');
-    for (const f of ['update.ps1', 'docker-compose.remote.yml']) fs.copyFileSync(path.join(root, f), path.join(tmp, f));
+    for (const f of ['update.ps1', 'image-check.sh', 'docker-compose.remote.yml']) fs.copyFileSync(path.join(root, f), path.join(tmp, f));
     fs.writeFileSync(path.join(tmp, '.env'), 'AUTHELIA_HOST=auth.dbot.example.com\n');
     const r = powershell(path.join(tmp, 'update.ps1'));
     expect(r.status).not.toBe(0);

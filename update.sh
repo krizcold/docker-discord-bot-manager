@@ -17,11 +17,13 @@ if [ -f .env ] && grep -q '^AUTHELIA_HOST=' .env; then COMPOSE="docker-compose.r
 [ -f "$COMPOSE" ] || die "$COMPOSE not found - run this from the cloned repo root."
 info "Updating via $COMPOSE"
 
+run_again=""
 # setup.sh writes HOST_DATA_DIR into .env, which compose reads. A stack started by hand has it only in the
 # shell, and sudo strips it: recover it from the manager container so `sudo ./update.sh` just works.
 if [ "$COMPOSE" = "docker-compose.standalone.yml" ] && [ -z "${HOST_DATA_DIR:-}" ] && ! grep -q '^HOST_DATA_DIR=.' .env 2>/dev/null; then
   HOST_DATA_DIR="$(docker inspect discordbotmanagerapp --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HOST_DATA_DIR=//p' | head -n1)"
   [ -n "$HOST_DATA_DIR" ] && export HOST_DATA_DIR || die "HOST_DATA_DIR is not set and there is no manager container to read it from. Re-run as:  sudo HOST_DATA_DIR=/your/data/dir ./update.sh"
+  run_again="sudo HOST_DATA_DIR='$(printf '%s' "$HOST_DATA_DIR" | sed "s/'/'\\\\''/g")' ./update.sh"
 fi
 
 # Keep the locally-written admin hash; otherwise the tracked-file change blocks the pull.
@@ -41,8 +43,11 @@ lane_check() {
   [ -z "$answer" ] || die "The stack was not recreated: $answer, and a recreate would cut it short. Re-run once it ends."
 }
 
-info "Rebuilding (the first build can take a few minutes)..."
-BUILD_COMMIT="$(git -c safe.directory='*' rev-parse HEAD)" docker compose -f "$COMPOSE" build || die "docker compose build failed."
+info "Preparing the manager's image (a build can take a few minutes) ..."
+commit="$(git -c safe.directory='*' rev-parse HEAD)"
+BUILD_COMMIT="$commit" docker compose -f "$COMPOSE" build || die "docker compose build failed."
+. ./image-check.sh
+BUILD_COMMIT="$commit" whole_image "$COMPOSE" again "$run_again" || die "image-check.sh is missing or damaged, so the manager's image was not checked. Nothing was recreated or started, so this run changed nothing about a manager that was running. Put the file back with:  git checkout -- image-check.sh  and re-run."
 
 lane_check
 info "Recreating..."

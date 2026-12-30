@@ -36,7 +36,7 @@ compose)
   rm) : > "$FAKE/$p"; grep -vx discordbotmanagerapp "$FAKE/running" > "$FAKE/r2"; mv "$FAKE/r2" "$FAKE/running";;
   restart) exit "$(cat "$FAKE/restart-exit")";;
   up) [ "$(cat "$FAKE/up-exit")" = 0 ] || exit 1; env | grep zq7 >> "$FAKE/log"; echo discordbotmanagerapp > "$FAKE/$p"; [ $p = ${WEB} ] && printf 'caddy\\nauthelia\\n' >> "$FAKE/$p"; cat "$FAKE/$p" > "$FAKE/running";;
-  config) [ $p = ${WEB} ] && echo authelia;;
+  config) case "$*" in *--images*) echo manager-image;; config) printf 'services:\\n  discordbotmanagerapp:\\n    build:\\n      context: .\\n';; *) [ $p = ${WEB} ] && echo authelia;; esac;;
   esac;;
 ps) if [ "$2" = -a ]; then cat "$FAKE/\${4##*=}"; else cat "$FAKE/running"; fi;;
 network) if [ "$2" = ls ]; then cat "$FAKE/nets"; else cat "$FAKE/members"; fi;;
@@ -56,6 +56,7 @@ exec)
 logs) cat "$FAKE/caddy-log";;
 run)
   case "$*" in
+  *'--entrypoint sh manager-image'*) echo whole;;
   *argon2*) env | grep zq7 >> "$FAKE/log"; cat >> "$FAKE/hashed"; [ -e "$FAKE/no-hash" ] || echo '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$new'$(grep -c '' "$FAKE/hashed");;
   *) printf 'Random Value: %064d\\n' 7;;
   esac;;
@@ -104,6 +105,7 @@ beforeEach(() => {
   expect(setup.split('[ -S /var/run/docker.sock ]')).toHaveLength(2);
   fs.writeFileSync(path.join(clone, 'setup.sh'), setup.replace('[ -S /var/run/docker.sock ]', 'true'));
   fs.copyFileSync(UPDATE, path.join(clone, 'update.sh'));
+  fs.copyFileSync(path.join(root, 'image-check.sh'), path.join(clone, 'image-check.sh'));
   for (const f of ['log', 'running', 'nets', 'members', 'manager-dir', 'lane', 'caddy-log', 'ufw-refuses', 'hashed', 'dns', WEB, LOCAL]) set(f, '');
   for (const f of ['up-exit', 'restart-exit', 'build-exit', 'dbm-exit', 'cert-exit']) set(f, '0');
   set('ufw-status', 'Status: active\n');

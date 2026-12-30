@@ -664,12 +664,21 @@ fi
 export HOST_DATA_DIR TZ="$TZ_VAL"
 if [ "$WEB" -eq 1 ]; then export AUTHELIA_HOST COOKIE_DOMAIN ACME_EMAIL BOT_DOMAIN_BASE ACCESS_POLICY; fi
 BUILD_COMMIT="$(git -c safe.directory='*' rev-parse HEAD 2>/dev/null || true)"; export BUILD_COMMIT
+if [ -n "$web_containers$local_containers" ]; then
+  install=again; left_as="The present stack was left as it is."
+else
+  install=first; left_as="The manager was not started."
+fi
 if [ -n "$other_containers" ]; then
-  info "Preparing the new stack while the present one keeps running (this can take a few minutes) ..."
-  docker compose -f "$COMPOSE_FILE" build || die "docker compose build failed. The present stack was left as it is."
-  if [ "$WEB" -eq 1 ]; then
-    docker compose -f "$COMPOSE_FILE" pull -q caddy authelia || die "Could not download Caddy and Authelia. The present stack was left as it is."
-  fi
+  info "Preparing the new stack. The present one is not touched until the new one is ready."
+else
+  info "Preparing the manager's image (a build can take a few minutes) ..."
+fi
+docker compose -f "$COMPOSE_FILE" build || die "docker compose build failed. $left_as"
+. ./image-check.sh
+whole_image "$COMPOSE_FILE" "$install" || die "image-check.sh is missing or damaged, so the manager's image was not checked. $left_as Put the file back with:  git checkout -- image-check.sh  and re-run."
+if [ -n "$other_containers" ] && [ "$WEB" -eq 1 ]; then
+  docker compose -f "$COMPOSE_FILE" pull -q caddy authelia || die "Could not download Caddy and Authelia. The present stack was left as it is."
 fi
 
 # ── Changes ───────────────────────────────────────────────────────────────────
@@ -725,7 +734,7 @@ fi
 write_env
 
 # ── Deploy ────────────────────────────────────────────────────────────────────
-info "Starting the stack (the first build can take a few minutes) ..."
+info "Starting the stack ..."
 deploy_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 docker compose -f "$COMPOSE_FILE" up -d || die "docker compose up failed, so the manager may not be running. Fix the error above and re-run this script."
 

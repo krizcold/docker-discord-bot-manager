@@ -61,6 +61,9 @@ vi.mock('child_process', async (importOriginal) => {
     }
     if (args[0] === 'inspect' && args[1] === 'authelia') return h.autheliaErr ? { status: 1, stdout: '', stderr: h.autheliaErr } : ok(h.authelia);
     if (args[0] === 'inspect') return ok('sha256:new');
+    if (args[0] === 'compose' && args.includes('--images')) return ok('dbm-manager\n');
+    if (args[0] === 'compose' && args.includes('json')) return ok(JSON.stringify({ services: { manager: { build: { context: '.' } } } }));
+    if (args[0] === 'run' && args[1] === '--rm') return ok('whole\n');
     if (args[0] === 'run') { h.script = args[args.length - 1]; return ok('id'); }
     return ok('');
   };
@@ -218,7 +221,7 @@ describe.skipIf(process.platform === 'win32')('update.sh', () => {
     const { spawnSync: realSpawnSync } = await vi.importActual<typeof import('child_process')>('child_process');
     const repo = path.join(tmp, 'clone');
     fs.mkdirSync(path.join(repo, 'authelia'), { recursive: true });
-    fs.copyFileSync(path.join(root, 'update.sh'), path.join(repo, 'update.sh'));
+    for (const f of ['update.sh', 'image-check.sh']) fs.copyFileSync(path.join(root, f), path.join(repo, f));
     fs.writeFileSync(path.join(repo, 'docker-compose.remote.yml'), 'services: {}\n');
     fs.writeFileSync(path.join(repo, '.env'), 'AUTHELIA_HOST=x\n');
     fs.writeFileSync(path.join(repo, 'authelia', 'configuration.yml'), 'a: 1\n');
@@ -226,7 +229,7 @@ describe.skipIf(process.platform === 'win32')('update.sh', () => {
     for (const f of ['configuration.yml', 'users_database.yml']) fs.utimesSync(path.join(repo, 'authelia', f), new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
     const log = path.join(tmp, 'sh-calls');
     fs.writeFileSync(log, '');
-    fs.writeFileSync(path.join(h.bin, 'docker'), `#!/bin/sh\necho "docker $*" >> '${log}'\ncase "$*" in *--services*) printf 'manager\\nauthelia\\n';; *StartedAt*authelia) echo 2026-02-01T00:00:00.123456789Z;; esac\nexit 0\n`);
+    fs.writeFileSync(path.join(h.bin, 'docker'), `#!/bin/sh\necho "docker $*" >> '${log}'\ncase "$*" in *--images*) echo manager-image;; *' config') printf 'services:\\n  discordbotmanagerapp:\\n    build:\\n      context: .\\n';; 'run --rm '*) echo whole;; *--services*) printf 'manager\\nauthelia\\n';; *StartedAt*authelia) echo 2026-02-01T00:00:00.123456789Z;; esac\nexit 0\n`);
     fs.writeFileSync(path.join(h.bin, 'git'), `#!/bin/sh\ncase "$*" in *pull*) ${changeConfig ? "echo 'a: 2' > authelia/configuration.yml" : ':'};; *rev-parse*) echo abc;; esac\nexit 0\n`);
     fs.chmodSync(path.join(h.bin, 'git'), 0o755);
     const r = realSpawnSync('bash', [path.join(repo, 'update.sh')], { cwd: repo, env: { ...process.env, PATH: h.bin + ':' + process.env.PATH }, encoding: 'utf-8' });

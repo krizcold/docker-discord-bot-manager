@@ -53,6 +53,9 @@ vi.mock('child_process', async (importOriginal) => {
     if (args[0] === 'image') return ok('sha256:new');
     if (args[0] === 'inspect' && args[1] === 'dbm-self-update') return ok('exited 0');
     if (args[0] === 'inspect') return ok('sha256:new');
+    if (args[0] === 'compose' && args.includes('--images')) return ok('dbm-manager\n');
+    if (args[0] === 'compose' && args.includes('json')) return ok(JSON.stringify({ services: { manager: { build: { context: '.' } } } }));
+    if (args[0] === 'run' && args[1] === '--rm') return ok('whole\n');
     if (args[0] === 'run') { h.script = args[args.length - 1]; return ok('id'); }
     return ok('');
   };

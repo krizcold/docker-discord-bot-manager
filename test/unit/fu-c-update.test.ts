@@ -48,6 +48,8 @@ vi.mock('child_process', async (importOriginal) => {
     if (args[0] === 'inspect' && args[1] === 'dbm-self-update') return ok('exited 0');
     if (args[0] === 'inspect' && args[1] === 'c0') return ok('manager h1 sha256:m dbm-manager true');
     if (args[0] === 'inspect') return ok('sha256:m');
+    if (args[0] === 'compose' && args.includes('--images')) return ok('dbm-manager\n');
+    if (args[0] === 'run' && args[1] === '--rm') return ok('whole\n');
     if (args[0] === 'run') return ok('id');
     return ok('');
   };
@@ -121,7 +123,7 @@ describe('FU-8c the update runs git off the event loop', () => {
     const err = await update(await load());
     expect(err).toBeNull();
     expect(h.syncGit).toEqual([]);
-    expect(h.calls.some((c) => c[1] === 'run')).toBe(true);
+    expect(h.calls.some((c) => c[1] === 'run' && c[2] === '-d')).toBe(true);
     const revParse = h.asyncGit.filter((g) => g.args.includes('rev-parse'));
     expect(revParse.length).toBe(2);
     for (const g of revParse) expect(g.opts?.timeout).toBeGreaterThan(0);

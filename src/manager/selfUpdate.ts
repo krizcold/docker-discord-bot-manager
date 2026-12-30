@@ -25,6 +25,7 @@ import { LOG_CAP_RUN_ARGS } from '../templates/logCaps';
 import { redactSecrets } from '../config/secretText';
 import { writeFileAtomic } from '../config/storeFile';
 import { databaseLaneBlocker } from '../instance/fleetBackup';
+import { IMAGE_DAMAGED, IMAGE_KEPT, IMAGE_REBUILD_FAILED, IMAGE_STILL_DAMAGED, IMAGE_UNCHECKED, imageCheckArgs, imageVerdict } from './imageCheck';
 
 const REPO = '/repo';
 // Regenerated on every process start; lets the UI tell "server restarted" apart
@@ -91,6 +92,7 @@ export function updateRunning(): boolean {
 
 const HELPER = 'dbm-self-update';
 const DOCKER_READ_MS = 10000;
+const IMAGE_CHECK_MS = 5 * 60 * 1000;
 
 /** status 'missing' only when docker confirms the helper does not exist; '' when inspect failed otherwise. */
 async function helperState(): Promise<{ status: string; exitCode: number }> {
@@ -279,16 +281,31 @@ function composeEnv(composeFile: string): NodeJS.ProcessEnv {
   return env;
 }
 
-/** The refusal of an update that would start the manager on another data folder than its own, or null; config is what `compose config --format json` printed. */
-function dataDirMoved(self: SelfInfo, config: string): string | null {
+interface OwnService { build?: unknown; image?: string; environment?: Record<string, unknown> }
+
+/** The manager's own service as the compose file stands now. Throws the reason when the file cannot be read, with the values of .env hidden. */
+async function readOwnService(self: SelfInfo): Promise<OwnService | undefined> {
+  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv(self.composeFile) });
+  try {
+    if (r.status !== 0) throw new Error(r.stderr.trim() || 'docker compose config failed');
+    return JSON.parse(r.stdout).services?.[self.service];
+  } catch (err) {
+    throw new Error(hideEnvValues(String(err instanceof Error ? err.message : err), self.composeFile));
+  }
+}
+
+/** Why a self-update cannot build this service, or null when it has a build section. */
+function noBuildSection(self: SelfInfo, service: OwnService | undefined): string | null {
+  if (!service) return `${self.composeFile} has no ${self.service} service, so a self-update cannot rebuild it.`;
+  if (service.build) return null;
+  return `The ${self.service} service in ${self.composeFile} runs a pulled image (${service.image}) with no build section, so a self-update cannot rebuild it.`;
+}
+
+/** The refusal of an update that would start the manager on another data folder than its own, or null. */
+function dataDirMoved(self: SelfInfo, service: OwnService | undefined): string | null {
   const own = process.env.HOST_DATA_DIR;
   if (!own) return null;
-  let next: unknown;
-  try {
-    next = JSON.parse(config).services?.[self.service]?.environment?.HOST_DATA_DIR;
-  } catch {
-    return `The stack was not rebuilt or recreated: the output of docker compose config for ${self.composeFile} could not be read, so the manager can't confirm that the update keeps its data folder ${own}.`;
-  }
+  const next = service?.environment?.HOST_DATA_DIR;
   if (typeof next !== 'string') return null;
   // compose config prints each $ of a value as $$.
   const given = next.replace(/\$\$/g, () => '$');
@@ -440,16 +457,11 @@ export async function updateBlocker(): Promise<string | null> {
   if (!isGitRepo()) return 'Self-update needs the repo mounted at /repo (rebuild from docker-compose).';
   const self = await inspectSelf();
   if (!self) return 'Could not read this container\'s compose labels (is it compose-managed?).';
-  const r = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv(self.composeFile) });
-  let build: unknown;
   try {
-    if (r.status !== 0) throw new Error((r.stderr || '').trim() || 'docker compose config failed');
-    build = JSON.parse(r.stdout || '').services?.[self.service]?.build;
+    return noBuildSection(self, await readOwnService(self));
   } catch (err) {
-    return `Could not read the compose file ${self.composeFile}: ${hideEnvValues(String(err instanceof Error ? err.message : err), self.composeFile)}`;
+    return `Could not read the compose file ${self.composeFile}: ${(err as Error).message}`;
   }
-  if (!build) return `The ${self.service} service in ${self.composeFile} runs a pulled image (${self.image}) with no build section, so a self-update cannot rebuild it.`;
-  return null;
 }
 
 interface StackContainer { id: string; hash: string; imageId: string; imageRef: string; running: string; composeVersion: string }
@@ -705,7 +717,8 @@ async function settleFetch(emit: Emit): Promise<void> {
  * when nothing needed applying, when the recreate applied without replacing this
  * process, or when the recreate is still running at the deadline; on a real restart
  * this process is replaced before the promise settles, and the next process judges
- * the recorded target against its build stamp. REJECTS on pull/build failure, a
+ * the recorded target against its build stamp. REJECTS on pull/build failure, an
+ * image whose files are not whole or could not be checked, a
  * recreate that could not launch, or a recreate that did not take effect.
  * onRestarting(target) fires once the recreate has been launched.
  */
@@ -742,6 +755,33 @@ function noopOutcome(newHead: string, self: SelfInfo): UpdateOutcome {
   return { state: 'noop', message: `[Update] Already up to date: HEAD ${newHead.slice(0, 7)}, every service in the stack runs its current image, and the manager found no config change to apply.` };
 }
 
+/** Resolves only when the files of the image just built are whole; a damaged one is built once more without the cache. */
+async function requireWholeImage(self: SelfInfo, rebuild: () => Promise<void>, emit: Emit): Promise<void> {
+  // The compose file as it stands now names the image that was built; the running container can come from another one.
+  const named = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--images', self.service], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv(self.composeFile) });
+  const image = named.status === 0 ? named.stdout.trim() : '';
+  if (!image) {
+    emit(`[Update] The name of the image just built could not be read: ${hideEnvValues(named.stderr.trim(), self.composeFile) || 'docker compose gave none'}`, 'warning');
+    throw new Error(`${IMAGE_UNCHECKED} ${IMAGE_KEPT}`);
+  }
+  const check = async () => {
+    const r = await dockerCall(imageCheckArgs(image), { timeout: IMAGE_CHECK_MS });
+    const verdict = imageVerdict(r);
+    // With no output of docker's own, stderr is node's "Command failed:" and the whole check text.
+    const reason = r.stderr.startsWith('Command failed:') ? '' : r.stderr.trim();
+    if (!verdict) emit(reason || '[Update] The check of the image just built gave no usable answer.', 'warning');
+    return verdict;
+  };
+  let verdict = await check();
+  if (verdict === 'damaged') {
+    emit(`[Update] ${IMAGE_DAMAGED}`, 'warning');
+    try { await rebuild(); } catch (err) { throw new Error(`${IMAGE_REBUILD_FAILED} (${err instanceof Error ? err.message : err}) ${IMAGE_KEPT}`); }
+    verdict = await check();
+    if (verdict === 'damaged') throw new Error(`${IMAGE_STILL_DAMAGED} ${IMAGE_KEPT}`);
+  }
+  if (verdict !== 'whole') throw new Error(`${IMAGE_UNCHECKED} ${IMAGE_KEPT}`);
+}
+
 type Recreate = { composeFile: string; imageId: string };
 
 async function doManagerUpdate(
@@ -763,15 +803,18 @@ async function doManagerUpdate(
   const oldHead = await gitAsync(['rev-parse', 'HEAD']);
   await streamProc('git', ['-c', 'safe.directory=*', '-C', REPO, 'pull', '--ff-only'], emit);
   const newHead = await gitAsync(['rev-parse', 'HEAD']);
-  const loads = await dockerCall(['compose', '-p', self.project, '-f', self.composeFile, 'config', '--format', 'json'], { cwd: REPO, timeout: DOCKER_READ_MS, env: composeEnv(self.composeFile) });
-  if (loads.status !== 0) {
-    throw new Error(`The stack was not rebuilt or recreated: could not read the compose file ${self.composeFile}: ${hideEnvValues(loads.stderr.trim(), self.composeFile) || 'docker compose config failed'}`);
-  }
-  const moved = dataDirMoved(self, loads.stdout);
+  const pulled = await readOwnService(self).catch((err: Error) => {
+    throw new Error(`The stack was not rebuilt or recreated: could not read the compose file ${self.composeFile}: ${err.message}`);
+  });
+  const unbuildable = noBuildSection(self, pulled);
+  if (unbuildable) throw new Error(`The stack was not rebuilt or recreated: ${unbuildable}`);
+  const moved = dataDirMoved(self, pulled);
   if (moved) throw new Error(moved);
 
   emit('[Update] Rebuilding the stack images...', 'info');
-  await streamProc('docker', ['compose', '-p', self.project, '-f', self.composeFile, 'build', '--build-arg', `BUILD_COMMIT=${newHead}`], emit, { cwd: REPO, env: { ...composeEnv(self.composeFile), DOCKER_BUILDKIT: '1' } });
+  const build = (...flags: string[]) => streamProc('docker', ['compose', '-p', self.project, '-f', self.composeFile, 'build', ...flags, '--build-arg', `BUILD_COMMIT=${newHead}`], emit, { cwd: REPO, env: { ...composeEnv(self.composeFile), DOCKER_BUILDKIT: '1' } });
+  await build();
+  await requireWholeImage(self, () => build('--no-cache'), emit);
 
   // When HEAD did not move and every service already runs its current image and
   // config, `compose up -d` is a no-op: the process would survive and a blind

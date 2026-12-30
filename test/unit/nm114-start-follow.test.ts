@@ -183,13 +183,13 @@ describe('NM118 an Apply whose end comes after minutes', () => {
   it('that fails after minutes names the manager\'s reason', async () => {
     const { m, seen, run } = begin('apply');
     await vi.advanceTimersByTimeAsync(10 + 5 * MINUTE);
-    m.frame(line('[Start] The apply failed; the previous build keeps running and the new one stays unapplied', 'warning'));
+    m.frame(line("[Start] The apply failed; the bot's containers were left as they were, and the change still waits", 'warning'));
     m.frame(failed('start', 'Error: Build failed: npm ci exited 1'));
     m.endLog();
     m.event('bot:start-failed', { error: 'Error: Build failed: npm ci exited 1' });
     await vi.advanceTimersByTimeAsync(10);
     expect(run().progress).toEqual({
-      lines: ['Warning: [Start] The apply failed; the previous build keeps running and the new one stays unapplied'],
+      lines: ["Warning: [Start] The apply failed; the bot's containers were left as they were, and the change still waits"],
       end: { ok: false, text: 'The apply failed: Error: Build failed: npm ci exited 1' },
     });
     expect(seen.result).toEqual({ ok: false, text: 'Could not apply the pending change to mybot: Error: Build failed: npm ci exited 1' });

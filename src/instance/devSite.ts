@@ -36,8 +36,9 @@ export interface DevSiteRoute {
   proof: string;
 }
 
-/** The route the manager may write for a bot, or null when anything the site needs is missing. */
-export function devSiteRoute(spec: DevSiteSpec, bot: { sanitizedName: string; updateToken?: string }, env: Record<string, string>): DevSiteRoute | null {
+/** The route the manager may write for a bot, or null when the site was turned off for it or anything the site needs is missing. */
+export function devSiteRoute(spec: DevSiteSpec, bot: { sanitizedName: string; updateToken?: string; devSiteChoice?: 'off' | 'none' | null }, env: Record<string, string>): DevSiteRoute | null {
+  if (bot.devSiteChoice) return null;
   const token = bot.updateToken ?? '';
   if (!process.env.BOT_DOMAIN_BASE || !token.trim() || devSiteMissing(spec, env).length > 0) return null;
   return { host: devSiteHostName(bot.sanitizedName), port: spec.port, proof: devGateProof(token) };

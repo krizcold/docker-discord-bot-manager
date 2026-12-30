@@ -21,7 +21,7 @@ import {
   DetectionResult, FleetDbHandover, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry, UpdateOutcome,
-  WorkStepState, BackupRunning, ChainRecord, DatabaseUp, FailedWork, GoneWork, LastWork, OnlineWait, WorkBy,
+  WorkStepState, BackupRunning, ChainRecord, DatabaseUp, FailedWork, FilesInUse, GoneWork, LastWork, OnlineWait, WorkBy,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
@@ -82,6 +82,7 @@ import {
   setDeclaredBindModes,
   casaosBotDir,
   outsideConfigBinds,
+  restoresRepoText,
   otherConfigReaders,
   fixDockerBotOwnership,
   getAppServiceName,
@@ -491,6 +492,7 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): ServedRecord 
   delete out.ranBeside;
   out.chain = inst.chain && chainOpen(inst) ? inst.chain : null;
   out.devSiteChoice = inst.devSiteChoice ?? null;
+  delete out.filesInUse;
   if (out.fleetDb?.replication) {
     out.fleetDb = { ...out.fleetDb, replication: { ...out.fleetDb.replication, password: '' } };
   }
@@ -649,13 +651,15 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
  * `applied`, `unsure`, `text`, `refused`, `online` and `stays` tell the outcome of a work and never leave this file
  * (withoutInnerFields): a start applied a waiting change, docker gave no answer that confirms the end, the text the work made
  * of its end, why a stop had nothing to do, so that the outcome before it stands, that an update or a chain started the
- * bot and its report is to be waited for, and the warning without the bot's reason why it stays in maintenance.
+ * bot and its report is to be waited for, and the warning without the bot's reason why it stays in maintenance. So do
+ * `stopped`, the stop inside a restart failed and nothing was started, and `filesUnseen`, docker did not show an app
+ * that has the settings files the start had to deliver: it gave no answer, none runs, or a file was not delivered.
  */
-export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running'; online?: true; stays?: { besides?: string } };
+export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running'; online?: true; stays?: { besides?: string }; stopped?: false; filesUnseen?: true };
 
 function withoutInnerFields<T extends LaneResult>(result: T): T {
-  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result || 'online' in result || 'stays' in result)) return result;
-  const { applied, unsure, text, refused, online, stays, ...answer } = result;
+  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result || 'online' in result || 'stays' in result || 'stopped' in result || 'filesUnseen' in result)) return result;
+  const { applied, unsure, text, refused, online, stays, stopped, filesUnseen, ...answer } = result;
   return answer as T;
 }
 /** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed after a docker build had run or files of the bot may have been written. */
@@ -663,8 +667,9 @@ export type BuildResult = LaneResult & { commit?: string; unfetched?: true; comp
 /**
  * `requireFetch`: a source that cannot be fetched fails the build; without it the build takes the newest commit fetched before.
  * `commit`: builds this commit of the clone and fetches nothing; the clone is back on its branch when the build returns.
+ * `forStart`: the same operation starts the bot next, so the build leaves it to that start to end the mark "Not applied".
  */
-export interface BuildOptions { requireFetch?: boolean; commit?: string }
+export interface BuildOptions { requireFetch?: boolean; commit?: string; forStart?: boolean }
 
 // A transient status with no live op was left by an op whose closing write was
 // refused, or one that died with the manager while the boot reset could not
@@ -2812,7 +2817,7 @@ export function updateInstanceWebAuth(botId: string, mode: 'auto' | 'managed' | 
   return instance;
 }
 
-/** Keeps the operator's choice for the bot's dev site on the record; null removes it. No start and no build reads it. */
+/** Keeps the operator's choice for the bot's dev site on the record; null removes it. The next start or build uses it. */
 export function updateInstanceDevSiteChoice(botId: string, choice: 'off' | 'none' | null): InstanceConfig | null {
   const registry = loadRegistry();
   const instance = recordToUpdate(registry, botId, false);
@@ -5070,6 +5075,115 @@ export async function markPendingApplyIfRunning(botId: string): Promise<void> {
   if (appId !== null) setPendingApply(botId, true);
 }
 
+/**
+ * Whether the settings files that are on have texts which this container of the app did not start with; true for a stale
+ * record whatever the texts are. False when no app runs (null), and for files that cannot be delivered, which the start names.
+ */
+function filesWait(instance: InstanceConfig, container: string | null): boolean {
+  if (container === null) return false;
+  if (instance.filesInUse?.stale) return true;
+  const print = configFileManager.filesFingerprint(instance.id);
+  return print !== null && (instance.filesInUse?.container !== container || instance.filesInUse.print !== print);
+}
+
+/** What a save of a settings file left: the running app does not have the text, docker did not say whether the app runs, why the mark could not be saved. */
+export interface FilesMark { waits: boolean; unanswered?: true; unsaved?: string }
+
+/** After a save of the settings files: marks the bot when its running app does not have their texts. `changed`: the save changed one; without that only a stale record can wait. */
+export async function markFilesWaiting(botId: string, changed: boolean): Promise<FilesMark> {
+  if (!changed && !getBot(botId)?.filesInUse?.stale) return { waits: false };
+  const container = await runningAppContainerId(botId, resolveAppName(botId));
+  // An unanswered probe marks too, as in markPendingApplyIfRunning.
+  const unanswered = container === undefined ? { unanswered: true as const } : {};
+  try {
+    const instance = getBot(botId);
+    if (!instance || !(container === undefined ? instance.filesInUse?.stale || configFileManager.filesFingerprint(botId) !== null : filesWait(instance, container))) return { waits: false };
+    setPendingApply(botId, true);
+    return { waits: true, ...unanswered };
+  } catch (err) {
+    return { waits: false, ...unanswered, unsaved: errorText(err) };
+  }
+}
+
+/** The settings files a start wrote: the fingerprint of the list it read, null for none, and whether each reached the place the container reads it from. */
+interface Delivery { print: string | null; all: boolean }
+
+/** What a start did on its way, also when it fails after that. `files`: absent until the settings files are written. */
+interface StartRun { notApplied: string[]; files?: Delivery }
+
+/**
+ * Docker's word at the end of a start on the app's container. 'another': not the one from before, or none ran before.
+ * 'same', 'same-in-use': the one from before; the record says that it started with the texts of this start only for the
+ * second, which a stale record never does. 'none': no app runs. 'silent': no answer, now or before the start. 'unasked':
+ * no settings file is on, and the bot has no record of one.
+ */
+export type AppSeen = 'another' | 'same' | 'same-in-use' | 'none' | 'silent' | 'unasked';
+
+/** Whether the end of a start looks for the app: not for a bot without a record of settings files that has none on. */
+function looksForApp(record: FilesInUse | undefined, files: Delivery, stored: string | null): boolean {
+  return record !== undefined || files.print !== null || !files.all || stored !== null;
+}
+
+/** `delivered`, `all`: as Delivery has them. `stored`: the fingerprint of the files stored now. `left`: the start left something else out. `marked`: a mark stands; a build for a start leaves it, so this holds for one from before the order. */
+export interface StartEnd { app: AppSeen; delivered: string | null; stored: string | null; all: boolean; left: boolean; marked: boolean }
+
+/** Whether "Not applied" stands after a start. `waits`: a text waits, or may, that the start did not name as left out. `unseen`: the start warns with FILES_UNSEEN. */
+export function endOfStart({ app, delivered, stored, all, left, marked }: StartEnd): { mark: boolean; waits: boolean; unseen: boolean } {
+  const waits = app !== 'none' && (app === 'same' || stored !== delivered);
+  const stays = marked && (app === 'none' || app === 'silent');
+  return { mark: stays || waits || left || !all, waits, unseen: app === 'silent' };
+}
+
+/** Saves the end of a start in one write: the mark, and after a start that succeeded, delivered every file and saw another container, the record: valid with the files it started with, absent when none is on. `failed`: such a start clears no mark. */
+function saveStartEnd(botId: string, files: Delivery, app: AppSeen, container: string | null | undefined, left: boolean, failed = false): ReturnType<typeof endOfStart> & { refused?: { err: unknown } } {
+  const endWith = (marked: boolean) => endOfStart({ app, delivered: files.print, stored: configFileManager.filesFingerprint(botId), all: files.all, left: left || (failed && marked), marked });
+  let end = endWith(false);
+  try {
+    const registry = loadRegistry();
+    const instance = recordToUpdate(registry, botId, false);
+    if (!instance) return end;
+    const marked = instance.pendingApply === true;
+    end = endWith(marked);
+    const seen = !failed && app === 'another' && files.all && container ? container : null;
+    const recorded = seen !== null && (files.print !== null || instance.filesInUse !== undefined);
+    if (!recorded && end.mark === marked) return end;
+    if (seen !== null && files.print !== null) instance.filesInUse = { container: seen, print: files.print };
+    else if (recorded) delete instance.filesInUse;
+    if (end.mark) instance.pendingApply = true;
+    else delete instance.pendingApply;
+    instance.updatedAt = new Date().toISOString();
+    saveRegistry(registry);
+    return end;
+  } catch (err) {
+    return { ...end, refused: { err } };
+  }
+}
+
+/**
+ * Called before the settings files of a start or a build are written to the host: makes the record stale unless `stands`
+ * keeps it. While a valid one stands the host holds its texts, since docker can start that container again by itself. Why
+ * it could not be saved, or null.
+ */
+function staleFilesInUse(botId: string, stands: (record: FilesInUse | undefined) => boolean): string | null {
+  try {
+    const registry = loadRegistry();
+    const instance = recordToUpdate(registry, botId, false);
+    if (!instance || instance.filesInUse?.stale || stands(instance.filesInUse)) return null;
+    instance.filesInUse = { stale: true, ...(instance.filesInUse ? { container: instance.filesInUse.container } : {}) };
+    instance.updatedAt = new Date().toISOString();
+    saveRegistry(registry);
+    return null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+/** The same for a build, which ends when the record cannot be saved. The texts do not count: it can put the repository's template over a delivered file before it writes the stored text back. `writes`: it writes a settings file, or the template over one. */
+function staleFilesInUseForBuild(instance: InstanceConfig, writes: boolean): void {
+  const refused = writes || instance.filesInUse ? staleFilesInUse(instance.id, () => false) : null;
+  if (refused) throw new Error(`The settings files were not written, because the manager could not record that they change: ${refused}`);
+}
+
 /** Bot -> manager readiness ping: the bot's web UI is serving. Gates the Open button. */
 export function setWebUiReady(botId: string, ready: boolean): void {
   const registry = loadRegistry();
@@ -5816,7 +5930,7 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
       compose.services[targetName] = service;
     }
 
-    // Only a build adds the dev site; a start takes it away when a value it needs is gone, and writes it whole again otherwise.
+    // Only a build adds the dev site; a start takes it away when it was turned off or a value it needs is gone, and writes it whole again otherwise.
     const site = findAppCapabilities(instance.sourceUrl)?.devSite;
     if (site) {
       const host = devSiteHost(compose);
@@ -6278,23 +6392,48 @@ function startRefusal(botId: string, { migrateLane, ordered }: { migrateLane?: b
   return (migrateLane ? null : migrateRefusal(botId, 'start')) ?? sharerRefusal(botId, { closingStart: true }) ?? keptSharerRefusal(botId, 'Start') ?? databaseHoldRefusal(botId, 'Start') ?? deleteLaneRefusal(botId, 'Start');
 }
 
+/** `replaced`: replaceApp has just removed the app, so this start does not do it again. */
+interface StartOptions { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void; commit?: string; replaced?: true }
+
+const FILES_UNSEEN = "can't confirm that the changed settings files are in use: docker did not answer";
+const FILES_UNRECORDED = 'It could not be recorded that the changed settings files wait, so Apply may not be offered';
+const LEFT_UNRECORDED = 'The changes listed as not applied could not be recorded as pending, so this instance may not offer to apply them';
+const WAIT_UNRECORDED = 'It could not be recorded whether a change still waits, so Apply may be offered or missing wrongly';
+
+/** Whether the deployed compose names an image the manager built for this bot. */
+function deploysBuild(instance: InstanceConfig): boolean {
+  const split = deployedServiceSplit(instance.id, resolveComposePath(instance.id, instance.sanitizedName));
+  return split?.apps.some(k => isBuiltImage(instance, split.compose.services[k]?.image)) ?? false;
+}
+
+/** The first line of a start on a running bot. It names a build only for a bot that has one, and not when a settings file waits: the record does not say what else does. */
+function applyLine(instance: InstanceConfig, container: string, update: boolean): string {
+  if (!update && filesWait(instance, container)) return '[Start] Applying the changed settings files, and anything else that waits, to the running project; the app reads them when it starts again';
+  return deploysBuild(instance)
+    ? '[Start] Applying the last build to the running project; the containers of the services the manager built are recreated, and any other container of the app whose definition changed'
+    : '[Start] Applying the saved settings, and the image that the compose file names, to the running project; the containers whose definition or image changed are recreated';
+}
+
 /**
  * `updateLane`: the start of an Update, which applies the deployed compose even when no build is marked pending and leaves the lane to the Update.
  * `cleared`: the start of a lane that ends itself; called when the start has cleared its record, and a refusal is left to that lane to tell.
  * `commit`: what the start builds when the image is gone, in place of the source's newest commit.
  */
-async function startBotImpl(botId: string, opts: { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void; commit?: string } = {}): Promise<LaneResult> {
+async function startBotImpl(botId: string, opts: StartOptions = {}): Promise<LaneResult> {
   const instance = getBot(botId);
   if (!instance) return { success: false, error: noBotText() };
   const preflight = startRefusal(botId, { migrateLane: opts.migrateLane });
   if (preflight) return preflight;
   let statusBefore = instance.status;
   let applyInPlace: { projectIds: string[] | undefined; webUiReady?: boolean; lastStartAt?: number } | null = null;
+  const lookForApp = () => runningAppContainerId(botId, instance.sanitizedName);
+  let appBefore: string | null | undefined;
   if (instance.status === 'running') {
     // Reconcile against live container state: an externally-stopped bot
     // (docker kill, OOM) leaves the registry claiming running, and Start
     // would refuse forever while the container sits Exited.
-    const appId = await runningAppContainerId(botId, instance.sanitizedName);
+    const appId = await lookForApp();
+    appBefore = appId;
     if (appId !== null) {
       // A build that finished while the project ran left its compose and
       // image unapplied; compose up on the live project applies them and
@@ -6308,20 +6447,49 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
         webUiReady: instance.webUiReady,
         lastStartAt: instance.lastStartAt,
       };
-      logCollectors.get(botId).addLog('[Start] Applying the last build to the running project; the containers of the services the manager built are recreated, and any other container of the app whose definition changed', 'info');
+      logCollectors.get(botId).addLog(applyLine(instance, appId, opts.updateLane === true), 'info');
     } else {
       console.warn(`[ContainerManager] ${botId} marked running but no container is up; correcting to stopped`);
       recordStatusAfterDockerStep(botId, 'stopped');
       statusBefore = 'stopped';
     }
+  } else {
+    appBefore = await lookForApp();
   }
 
   listSteps(botId, ['start']);
   const op = activeOps.get(botId);
   const stillReadOnly = op === 'start' || op === 'restart' ? await oweWritableDatabase(instance) : null;
   const sourceType = instance.sourceType || 'git';
-  const result = sourceType === 'docker-image' ? await startDockerImageBot(instance, statusBefore) : await startGitBot(instance, statusBefore, opts.commit);
-  if (applyInPlace) result.applied = true;
+  const run: StartRun = { notApplied: [] };
+  let result = sourceType === 'docker-image' ? await startDockerImageBot(instance, statusBefore, run) : await startGitBot(instance, statusBefore, run, opts.commit);
+  const files = run.files ?? { print: null, all: false };
+  const filesRecord = () => (getBot(botId) ?? instance).filesInUse;
+  const asked = !!run.files && looksForApp(filesRecord(), files, configFileManager.filesFingerprint(botId));
+  let appAfter = asked ? await lookForApp() : null;
+  const appSeen = (): AppSeen => {
+    if (!asked) return 'unasked';
+    if (appAfter === null) return 'none';
+    if (appAfter === undefined || appBefore === undefined) return 'silent';
+    if (appAfter !== appBefore) return 'another';
+    const record = filesRecord();
+    return record && !record.stale && record.container === appAfter && record.print === files.print ? 'same-in-use' : 'same';
+  };
+  // The start inside a restart for the files saves how it ended itself.
+  let ended = false;
+  let textLeft = false;
+  if (result.success && (files.print !== null || filesRecord()?.stale) && appSeen() === 'same' && !opts.replaced) {
+    const restarted = await restartForFiles(botId, op, opts);
+    if ('unrecorded' in restarted) result = filesNotApplied(botId, result, restarted.unrecorded);
+    else if (restarted.success) return applyInPlace && !restarted.filesUnseen ? { ...restarted, applied: true } : restarted;
+    else {
+      result = restarted;
+      ended = !('stopped' in restarted);
+      textLeft = true;
+      appAfter = await lookForApp();
+    }
+  }
+  if (applyInPlace && !result.success) result.applied = true;
   if (stillReadOnly && result.success) result.warning = joinTexts(result.warning, stillReadOnly);
   // Any successful start deploys the current compose and image, whichever way
   // the project was reached (Restart, Stop then Start, Update).
@@ -6335,12 +6503,22 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
         console.error(`[ContainerManager] ${botId}: the mark that a lane stopped the bot could not be removed after the start; the maintenance check removes it at its next pass: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    try {
-      setPendingApply(botId, !!result.notApplied);
-    } catch (err) {
-      const unsaved = unsavedBy(result.notApplied
-        ? 'The changes listed as not applied could not be recorded as pending, so this instance may not offer to apply them'
-        : 'The deployed build is applied, but that could not be recorded', err);
+    const app = appSeen();
+    const end = saveStartEnd(botId, files, app, appAfter, !!result.notApplied);
+    if (!files.all || app === 'same' || app === 'none' || app === 'silent') result.filesUnseen = true;
+    else if (applyInPlace) result.applied = true;
+    if (end.unseen) {
+      logCollectors.get(botId).addLog(`[Start] Warning: ${FILES_UNSEEN}`, 'warning');
+      result.warning = joinTexts(result.warning, FILES_UNSEEN);
+    }
+    if (end.refused) {
+      const unsaved = unsavedBy(end.waits
+        ? FILES_UNRECORDED
+        : result.notApplied
+          ? LEFT_UNRECORDED
+          : end.unseen || app === 'none' || !deploysBuild(instance)
+            ? WAIT_UNRECORDED
+            : 'The deployed build is applied, but that could not be recorded', end.refused.err);
       logCollectors.get(botId).addLog(`[Start] ${unsaved.text}`, 'warning');
       result.warning = joinTexts(result.warning, unsaved);
     }
@@ -6381,6 +6559,15 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
     }
     await removeUnnamedImages(botId);
   }
+  const appLeft = result.success ? null : asked ? appAfter : applyInPlace ? await lookForApp() : null;
+  if (!result.success && !ended && asked && appLeft !== null) {
+    const end = saveStartEnd(botId, files, appSeen(), appLeft, textLeft || run.notApplied.length > 0, true);
+    if (end.refused) {
+      const left = run.notApplied.length > 0 ? `. Not applied: ${run.notApplied.join('; ')}` : '';
+      const unsaved = end.waits || textLeft ? FILES_UNRECORDED : left ? LEFT_UNRECORDED : WAIT_UNRECORDED;
+      logCollectors.get(botId).addLog(`[Start] ${unsaved}: ${errorText(end.refused.err)}${left}`, 'warning');
+    }
+  }
   if (!applyInPlace) return result;
 
   // The lane stamps 'starting' before compose up, which gates the Open button
@@ -6396,20 +6583,44 @@ async function startBotImpl(botId: string, opts: { migrateLane?: boolean; update
     if (await projectAfter() === 'same') restoreWebUiReadiness(botId, applyInPlace);
     return result;
   }
-  const appId = await runningAppContainerId(botId, instance.sanitizedName);
-  if (typeof appId === 'string') {
+  if (typeof appLeft === 'string') {
     recordStatusAfterDockerStep(botId, 'running', (await getContainerIdsForBot(botId, instance.sanitizedName)) ?? undefined);
     const project = await projectAfter();
     logCollectors.get(botId).addLog(project === 'same'
-      ? '[Start] The apply failed; the previous build keeps running and the new one stays unapplied'
+      ? "[Start] The apply failed; the bot's containers were left as they were, and the change still waits"
       : project === 'changed'
         ? '[Start] The apply failed after recreating some of the project; it keeps running, and Start applies whatever is still pending'
         : '[Start] The apply failed; the project keeps running, and docker could not say whether any of its containers were recreated first', 'warning');
     if (project === 'same') restoreWebUiReadiness(botId, applyInPlace);
-  } else if (appId === undefined) {
-    logCollectors.get(botId).addLog('[Start] The apply failed, and docker could not say whether the previous build still runs', 'warning');
+  } else if (appLeft === undefined) {
+    logCollectors.get(botId).addLog("[Start] The apply failed, and docker could not say whether the bot's containers still run", 'warning');
   }
   return result;
+}
+
+/**
+ * The restart of an app that docker left as it was while the text of a settings file waits. Under a Start its lane is written
+ * first, so that a manager that stops in between brings the bot back; another operation has a record of its own for that.
+ */
+async function restartForFiles(botId: string, op: string | undefined, opts: StartOptions): Promise<LaneResult | { unrecorded: string }> {
+  logCollectors.get(botId).addLog('[Start] The container of the bot was left as it was, and it reads its settings files when it starts; restarting it for the changed ones', 'info');
+  const told = (result: LaneResult): LaneResult => (result.success || !result.unsure || result.text ? result
+    : { ...result, text: `Can't confirm whether ${getBot(botId)?.displayName || botId} still runs: docker did not answer while it was stopped to use its changed settings files.` });
+  if (op !== 'start') return told(await replaceApp(botId, opts));
+  try {
+    writeLane(botId, newLane('restart', true, worksOf(botId).find(w => w.kind === 'start') ?? null));
+  } catch (err) {
+    return { unrecorded: errorText(err) };
+  }
+  return told(await endingLane(botId, cleared => replaceApp(botId, { ...opts, cleared })));
+}
+
+/** The result of a start whose restart for the settings files could not be recorded, so that nothing was stopped. */
+function filesNotApplied(botId: string, result: LaneResult, why: string): LaneResult {
+  const left = 'the changed settings files (the bot has to restart to use them)';
+  const text = `The bot is running, but these changes were not applied: ${left}. That restart did not begin, because the manager could not record it: ${why}. Apply or Restart to retry`;
+  logCollectors.get(botId).addLog(`[Warning] ${text}`, 'warning');
+  return { ...result, warning: joinTexts(result.warning, { text, why }), notApplied: [...(result.notApplied ?? []), left] };
 }
 
 /** Records the restart that ends a read-only setting the database's configuration does not hold; the start makes it. What could not be recorded, or null. */
@@ -6666,7 +6877,7 @@ function recordCompanionBestEffort(botId: string, c: dbPin.Companion, patch: Com
   }
 }
 
-async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, commit?: string): Promise<LaneResult> {
+async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, run: StartRun, commit?: string): Promise<LaneResult> {
   const botId = instance.id;
   const log = logCollectors.get(botId);
 
@@ -6676,7 +6887,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, co
   };
   let startUnrecorded: string | null = null;
   let unrecorded: string | null = null;
-  const notApplied: string[] = [];
+  const { notApplied } = run;
   const syncedPorts = new Set<string>();
 
   try {
@@ -6698,7 +6909,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, co
         return { success: false, error: MIGRATE_GATE.needsBuild };
       }
       emit(`[Build] ${noCompose ?? 'The bot image is missing'}, running build first...`, 'info');
-      const buildResult = await buildBotImpl(botId, { commit });
+      const buildResult = await buildBotImpl(botId, { commit, forStart: true });
       if (!buildResult.success) {
         throw new Error(`Build failed: ${buildResult.error || 'unknown error'}`);
       }
@@ -6720,7 +6931,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, co
       // Re-apply edited config files so config changes made while stopped take
       // effect on start (mirrors the env re-sync above). Binds already exist from
       // the build, so this only rewrites the bind-mounted host files.
-      await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied);
+      run.files = await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied, instance.filesInUse !== undefined);
 
       log.step('start');
       emit(`[Start] Starting containers (${appName})...`, 'info');
@@ -6763,7 +6974,7 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, co
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
 
       // Re-apply edited config files so changes made while stopped take effect.
-      reapplyConfigFilesDocker(botId, botDir, composePath, emit, notApplied);
+      run.files = reapplyConfigFilesDocker(botId, botDir, composePath, emit, notApplied, instance.filesInUse !== undefined);
 
       // Re-assert ownership of manager-delivered files (written root) to the bot's
       // PUID:GID before the container starts; mirrors casaos fixPostDeployOwnership.
@@ -6801,21 +7012,21 @@ async function startGitBot(instance: InstanceConfig, statusBefore: BotStatus, co
  * loudly instead of rewriting real host configs to '': the previously
  * delivered files stay in place as the last-known-good config, so the start
  * can proceed. The build lanes, which author the host files fresh, refuse
- * instead (getConfigFilesStrict).
+ * instead (getConfigFilesStrict). Null: files that are on cannot be delivered.
  */
-function reapplyableConfigFiles(botId: string, emit: EmitFn, notApplied: string[]): configFileManager.BotConfigFile[] {
+function reapplyableConfigFiles(botId: string, emit: EmitFn, notApplied: string[]): configFileManager.BotConfigFile[] | null {
   const { files, undecryptable, corrupt } = configFileManager.getConfigFilesWithStatus(botId);
   if (corrupt) {
     emit('[Config] The config-file store cannot be read (a copy of the damaged file is kept beside it as configFiles.json.corrupt-<time> when it could be read); keeping the previously delivered config files', 'warning');
     notApplied.push('config files (the config-file store cannot be read)');
-    return [];
+    return null;
   }
   const enabled = files.filter(c => c.enabled !== false);
   const blocking = enabled.filter(f => undecryptable.includes(f.path));
   if (blocking.length > 0) {
     emit(`[Config] Stored config file bodies no longer decrypt (${blocking.map(f => f.path).join(', ')}); keeping the previously delivered config files`, 'warning');
     notApplied.push(`config files (${blocking.map(f => f.path).join(', ')} no longer decrypt)`);
-    return [];
+    return null;
   }
   return enabled;
 }
@@ -6826,6 +7037,9 @@ function noteUndelivered(report: DeliveryReport, emit: EmitFn, notApplied: strin
   emit(`[Config] Warning: ${report.failed.length} config file(s) not re-applied: ${report.failed.join(', ')}`, 'warning');
   notApplied.push(`config files (${report.failed.length} not delivered: ${report.failed.join(', ')})`);
 }
+
+/** Whether every file of the report is in the place the container reads it from. */
+const allDelivered = (report: DeliveryReport): boolean => report.failed.length === 0 && report.unbound.length === 0;
 
 /** A start never edits the compose: a mount added, removed or flipped since the last build waits for Update. */
 function noteMountsChanged(botId: string, notApplied: string[]): void {
@@ -6870,39 +7084,63 @@ function redeliverableFiles(composeContent: string, files: configFileManager.Bot
   return marked;
 }
 
-async function reapplyConfigFilesCasaOS(botId: string, appName: string, composePath: string, emit: EmitFn, notApplied: string[]): Promise<void> {
+/** Whether the files of this fingerprint, null for none, may be written (staleFilesInUse); a start that may not goes on with the ones on the host. */
+function mayRedeliver(botId: string, print: string | null, emit: EmitFn, notApplied: string[]): boolean {
+  const refused = staleFilesInUse(botId, record => (record?.print ?? null) === print);
+  if (refused === null) return true;
+  emit(`[Config] Kept the settings files delivered before: the manager could not record that they change (${refused})`, 'warning');
+  notApplied.push(`config files (not written, because the manager could not record that they change: ${refused})`);
+  return false;
+}
+
+/** Writes the stored settings files again. `hadFiles`: the bot had a record of settings files when the start began. */
+async function reapplyConfigFilesCasaOS(botId: string, appName: string, composePath: string, emit: EmitFn, notApplied: string[], hadFiles: boolean): Promise<Delivery> {
   noteMountsChanged(botId, notApplied);
   const cfgFiles = reapplyableConfigFiles(botId, emit, notApplied);
-  if (cfgFiles.length === 0) return;
+  if (!cfgFiles) return { print: null, all: false };
+  const print = configFileManager.fingerprintOf(cfgFiles);
+  if ((print !== null || hadFiles) && !mayRedeliver(botId, print, emit, notApplied)) return { print: null, all: false };
+  if (print === null) return { print, all: true };
   const report = newDeliveryReport();
+  let threw = false;
   try {
     const compose = fs.readFileSync(composePath, 'utf-8');
     const files = redeliverableFiles(compose, cfgFiles, casaosBotDir(appName), casaosBotDir(appName), emit);
     await redeliverConfigFiles(compose, appName, files, (msg) => emit(msg, 'info'), report, configFileManager.getDeliveredOverrides(botId));
   } catch (err) {
+    threw = true;
     emit(`[Config] Warning: could not re-apply config files: ${err}`, 'warning');
     notApplied.push(`config files (${err})`);
   }
   noteUndelivered(report, emit, notApplied);
   recordDeliveredOverrides(botId, report, false, emit);
+  return { print, all: !threw && allDelivered(report) };
 }
 
-function reapplyConfigFilesDocker(botId: string, botDir: string, composePath: string, emit: EmitFn, notApplied: string[]): void {
+/** As reapplyConfigFilesCasaOS. */
+function reapplyConfigFilesDocker(botId: string, botDir: string, composePath: string, emit: EmitFn, notApplied: string[], hadFiles: boolean): Delivery {
   noteMountsChanged(botId, notApplied);
   const cfgFiles = reapplyableConfigFiles(botId, emit, notApplied);
-  if (cfgFiles.length === 0 || !fs.existsSync(composePath)) return;
+  if (!cfgFiles) return { print: null, all: false };
+  const print = configFileManager.fingerprintOf(cfgFiles);
+  if (print !== null && !fs.existsSync(composePath)) return { print, all: false };
+  if ((print !== null || hadFiles) && !mayRedeliver(botId, print, emit, notApplied)) return { print: null, all: false };
+  if (print === null) return { print, all: true };
   const report = newDeliveryReport();
+  let threw = false;
   try {
     const compose = fs.readFileSync(composePath, 'utf-8');
     const hostBotDir = hostBotDirFor(botId);
     const files = redeliverableFiles(compose, cfgFiles, hostBotDir, botDir, emit);
     redeliverDockerConfigFiles(compose, botDir, hostBotDir, files, report, configFileManager.getDeliveredOverrides(botId), (msg) => emit(msg, 'info'));
   } catch (err) {
+    threw = true;
     emit(`[Config] Warning: could not re-apply config files: ${err}`, 'warning');
     notApplied.push(`config files (${err})`);
   }
   noteUndelivered(report, emit, notApplied);
   recordDeliveredOverrides(botId, report, false, emit);
+  return { print, all: !threw && allDelivered(report) };
 }
 
 // A compose written before the log caps existed gets them on its next start; the file is rewritten only when a cap
@@ -6921,7 +7159,7 @@ function capComposeFileLogs(composePath: string): void {
   }
 }
 
-async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotStatus): Promise<LaneResult> {
+async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotStatus, run: StartRun): Promise<LaneResult> {
   const botId = instance.id;
   const log = logCollectors.get(botId);
 
@@ -6935,7 +7173,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
   }
   let startUnrecorded: string | null = null;
   let unrecorded: string | null = null;
-  const notApplied: string[] = [];
+  const { notApplied } = run;
   const syncedPorts = new Set<string>();
 
   try {
@@ -6948,7 +7186,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
     const noCompose = startBuildReason(botId, appName, deploymentMode);
     if (noCompose) {
       emit(`[Build] ${noCompose}, running build first...`, 'info');
-      const buildResult = await buildBotImpl(botId);
+      const buildResult = await buildBotImpl(botId, { forStart: true });
       if (!buildResult.success) {
         return { success: false, error: `Build failed: ${buildResult.error || 'unknown error'}` };
       }
@@ -6973,7 +7211,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       startUnrecorded = recordStatusAfterDockerStep(botId, 'starting');
 
       // Re-apply edited config files so config changes take effect on start.
-      await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied);
+      run.files = await reapplyConfigFilesCasaOS(botId, appName, composePath, emit, notApplied, instance.filesInUse !== undefined);
 
       await upProjectKeepingDatabase(botId, composePath, appName, true, emit, syncedPorts);
 
@@ -6992,7 +7230,7 @@ async function startDockerImageBot(instance: InstanceConfig, statusBefore: BotSt
       const dotenvErr = writeDockerEnvFile(botDir, buildEffectiveEnv(latestInstance));
       if (dotenvErr) notApplied.push(`the .env file (could not be written: ${dotenvErr}; compose read the .env already there, if any)`);
 
-      reapplyConfigFilesDocker(botId, botDir, composePath, emit, notApplied);
+      run.files = reapplyConfigFilesDocker(botId, botDir, composePath, emit, notApplied, instance.filesInUse !== undefined);
 
       // Re-assert ownership of manager-delivered files (written root) to the bot's
       // PUID:GID before the container starts; mirrors casaos fixPostDeployOwnership.
@@ -7099,7 +7337,7 @@ export async function buildForStartInOp(botId: string, op: string): Promise<Lane
     const line = `[Build] ${why}, running build first...`;
     console.log(`[Start ${botId}] ${line}`);
     log.addLog(line, 'info');
-    const built = await buildBotImpl(botId);
+    const built = await buildBotImpl(botId, { forStart: true });
     log.closeStep(built.success ? 'done' : 'failed');
     return built.success ? { success: true } : { success: false, error: `Build failed: ${built.error || 'unknown error'}` };
   } catch (err) {
@@ -7346,23 +7584,31 @@ export async function restartBot(botId: string, opts: ResumeOption & OpIdOption 
         return laneRecordRefusal('restart', err);
       }
     }
-    const log = logCollectors.get(botId);
-    const emit: EmitFn = (msg, type = 'info', key) => {
-      console.log(`[Restart ${botId}] ${msg}`);
-      log.addLog(msg, type, key);
-    };
-    return thenRead(botId, endingLane(botId, async cleared => {
-      log.step('stop');
-      const bot = getBot(botId);
-      const before = bot && await runningAppContainerId(botId, bot.sanitizedName);
-      const stopResult = await stopBotImpl(botId, emit, { keep: 'companions' });
-      if (!stopResult.success && stopResult.error !== NOT_RUNNING) return stopResult;
-      log.closeStep(stopResult.success ? 'done' : 'not-needed', 'stop');
-      const started = await startBotImpl(botId, { cleared });
-      if (!started.success || !before || await runningAppContainerId(botId, bot.sanitizedName) !== before) return started;
-      return { ...started, ...notReplacedEnd(bot.displayName || botId) };
+    return thenRead(botId, endingLane(botId, cleared => {
+      logCollectors.get(botId).step('stop');
+      return replaceApp(botId, { cleared });
     }));
   }, opts);
+}
+
+/**
+ * The stop and the start inside a Restart, for the holder of the bot's lock: the app's containers go, and the databases the
+ * manager wrote keep running. `stopped` is false in the result when the stop failed, so that nothing was started.
+ */
+async function replaceApp(botId: string, opts: StartOptions = {}): Promise<LaneResult> {
+  const log = logCollectors.get(botId);
+  const emit: EmitFn = (msg, type = 'info', key) => {
+    console.log(`[Restart ${botId}] ${msg}`);
+    log.addLog(msg, type, key);
+  };
+  const bot = getBot(botId);
+  const before = bot && await runningAppContainerId(botId, bot.sanitizedName);
+  const stopResult = await stopBotImpl(botId, emit, { keep: 'companions' });
+  if (!stopResult.success && stopResult.error !== NOT_RUNNING) return { ...stopResult, stopped: false };
+  log.closeStep(stopResult.success ? 'done' : 'not-needed', 'stop');
+  const started = await startBotImpl(botId, { ...opts, replaced: true });
+  if (!started.success || !before || await runningAppContainerId(botId, bot.sanitizedName) !== before) return started;
+  return { ...started, ...notReplacedEnd(bot.displayName || botId) };
 }
 
 // ─── Pull & Rebuild (Instance Update) ───
@@ -7479,7 +7725,7 @@ async function runUpdate(botId: string, instance: InstanceConfig, lane: Instance
   if (owed) emit('[Update] An earlier operation left this bot without the start it was owed; it is started again after this build', 'warning');
 
   const refusal = cut ? updatePreflightRefusal(botId) ?? sourceRefusal(instance) : null;
-  const build: BuildResult = refusal ?? await updateBuild(botId, { requireFetch: !cut });
+  const build: BuildResult = refusal ?? await updateBuild(botId, { requireFetch: !cut, forStart: wasRunning });
   const to = build.commit;
 
   if (!build.success) {
@@ -7619,7 +7865,7 @@ async function goBack(botId: string, appName: string, lane: BackLane, clockMoved
   emit(`[Update] The new version did not come online; the version from before, ${lane.from.slice(0, 7)}, is built again`, 'warning');
   const instance = getBot(botId);
   const refusal = updatePreflightRefusal(botId) ?? (instance && sourceRefusal(instance));
-  const build: BuildResult = refusal ?? await updateBuild(botId, { commit: lane.from });
+  const build: BuildResult = refusal ?? await updateBuild(botId, { commit: lane.from, forStart: true });
   if (!build.success) {
     const place = await versionInPlace(botId, appName);
     const fromInPlace = 'commit' in place && place.commit === lane.from;
@@ -7873,7 +8119,7 @@ export async function buildBot(botId: string, opts: BuildOptions & ResumeOption 
  * refused it, the reconciler flipped it back, Start refused it as already
  * running, and only an Update issued after the flip applied anything.
  */
-async function stampBuildOutcome({ id: botId, sanitizedName: appName, status: statusBefore }: InstanceConfig, emit: EmitFn): Promise<Unsaved[]> {
+async function stampBuildOutcome({ id: botId, sanitizedName: appName, status: statusBefore }: InstanceConfig, emit: EmitFn, forStart: boolean): Promise<Unsaved[]> {
   const unrecorded: Unsaved[] = [];
   const stamp = (status: BotStatus, ids?: string[]) => {
     const why = recordStatusAfterDockerStep(botId, status, ids);
@@ -7892,14 +8138,14 @@ async function stampBuildOutcome({ id: botId, sanitizedName: appName, status: st
   // Ids are refreshed only from an answer; an unanswered listing keeps them.
   const ids = running ? (await getContainerIdsForBot(botId, appName)) ?? undefined : undefined;
   if (running) emit('[Build] The running project was not recreated; Start (applies in place) or Restart applies this build', 'warning');
-  // Nothing runs that the next Start would not deploy whole.
-  saveBesideBuild(unrecorded, 'whether the build waits for Apply', () => setPendingApply(botId, running));
+  // Nothing runs that the next Start would not deploy whole; a start in this same operation ends the mark itself.
+  if (running || !forStart) saveBesideBuild(unrecorded, 'whether the build waits for Apply', () => setPendingApply(botId, running));
   return stamp(running ? 'running' : 'stopped', ids);
 }
 
 /** `instance`: the record the build started from. `before`: what it could not save on its way. */
-async function finishBuild(instance: InstanceConfig, emit: EmitFn, before: Unsaved[]): Promise<LaneResult> {
-  const unrecorded = [...before, ...await stampBuildOutcome(instance, emit)];
+async function finishBuild(instance: InstanceConfig, emit: EmitFn, before: Unsaved[], run: BuildRun): Promise<LaneResult> {
+  const unrecorded = [...before, ...await stampBuildOutcome(instance, emit, run.forStart)];
   emit(`[Success] Build completed for ${instance.displayName}`, 'success');
   if (unrecorded.length === 0) return { success: true };
   const warning = `The build completed, but its outcome could not be recorded: ${unrecorded.reduce(joinTexts, '')}`;
@@ -7908,10 +8154,10 @@ async function finishBuild(instance: InstanceConfig, emit: EmitFn, before: Unsav
 }
 
 /** One run of a build: the caller's options (`at`: the commit to build in place of the newest one), the commit once it is pinned, and the database it added when it did. */
-interface BuildRun { requireFetch: boolean; at?: string; commit: string | null; unfetched?: true; composeChanged?: true; pulled?: true; buildRan?: true; minted?: MintedDatabase }
+interface BuildRun { requireFetch: boolean; forStart: boolean; at?: string; commit: string | null; unfetched?: true; composeChanged?: true; pulled?: true; buildRan?: true; minted?: MintedDatabase }
 
 async function buildBotImpl(botId: string, opts: BuildOptions = {}): Promise<BuildResult> {
-  const run: BuildRun = { requireFetch: opts.requireFetch === true, ...(opts.commit ? { at: opts.commit } : {}), commit: null };
+  const run: BuildRun = { requireFetch: opts.requireFetch === true, forStart: opts.forStart === true, ...(opts.commit ? { at: opts.commit } : {}), commit: null };
   const result = await runBuild(botId, run);
   return { ...result, ...(run.commit ? { commit: run.commit } : {}), ...(run.unfetched ? { unfetched: true } : {}), ...(run.composeChanged ? { composeChanged: true } : {}), ...(!result.success && run.pulled ? { pulled: true } : {}), ...(!result.success && run.buildRan ? { buildRan: true } : {}) };
 }
@@ -8066,6 +8312,7 @@ async function buildDockerImageInstance(
 
   // Config files: deliver/bind user-supplied config files (mode-aware).
   const configFiles = configFileManager.getConfigFilesStrict(botId).filter(c => c.enabled !== false);
+  staleFilesInUseForBuild(instance, configFiles.length > 0);
   const delivery = newDeliveryReport();
   if (isCasaOS) {
     if (configFiles.length > 0) {
@@ -8114,7 +8361,7 @@ async function buildDockerImageInstance(
   writeBotManagerMarker(instance, appName, isCasaOS);
 
   await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit, () => recordBuiltMounts(botId, configFiles, emit));
-  return finishBuild(instance, emit, unrecorded);
+  return finishBuild(instance, emit, unrecorded, run);
 }
 
 // Safe defaults for build args a Dockerfile commonly declares WITHOUT a default
@@ -8716,6 +8963,9 @@ async function buildGitInstanceHeld(
   const storedFiles = configFileManager.getConfigFilesStrict(botId);
   const configFiles = storedFiles.filter(c => c.enabled !== false);
   const botFolder = isCasaOS ? casaosBotDir(appName) : hostBotDirFor(botId);
+  // Overrides an earlier build wrote: one disabled or removed since gets the repo template back.
+  const restore = configFileManager.getDeliveredOverrides(botId);
+  staleFilesInUseForBuild(instance, configFiles.length > 0 || restoresRepoText(composeContent, repoPath, restore, botFolder, isCasaOS ? botFolder : getBotDir(botId)));
   const outsideBinds = outsideConfigBinds(composeContent, configFiles.map(c => c.path), botFolder, isCasaOS ? botFolder : getBotDir(botId));
   const files = configFiles.map(c => ({ ...c, repoText: configFileManager.isRepoText(c), leftToRepo: leftToRepoBind(c, outsideBinds) }));
   const leftToRepo = files.filter(c => c.leftToRepo);
@@ -8726,8 +8976,6 @@ async function buildGitInstanceHeld(
   }
   let bindOnlyConfigs: typeof ownFiles = [];
   const delivery = newDeliveryReport();
-  // Overrides an earlier build wrote: one disabled or removed since gets the repo template back.
-  const restore = configFileManager.getDeliveredOverrides(botId);
   if (isCasaOS) {
     emit('[PCS] Creating volume directories...', 'info');
     const filePaths = [...storedFiles.map(c => c.path), ...(detection.configFiles || []).map(c => c.inContainerPath)];
@@ -8803,7 +9051,7 @@ async function buildGitInstanceHeld(
     if (recordCommit) saveBesideBuild(unrecorded, 'the built commit', () => updateLastBuiltCommit(botId, recordCommit));
   }
 
-  const built = await finishBuild(instance, emit, unrecorded);
+  const built = await finishBuild(instance, emit, unrecorded, run);
   if (!envFileNotWritten) return built;
   const notWritten = `The build completed, but these changes were not applied: ${envFileNotWritten}`;
   emit(`[Warning] ${notWritten}`, 'warning');

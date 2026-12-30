@@ -484,7 +484,7 @@ function dataNotes(bot: Bot, times: Times): string[] {
 const updateFailed = ({ lastUpdate: last }: Bot) => !!last && last.result !== 'updated';
 /** The dev site's next address, when a build would change the one it has. */
 function siteMoves({ devSite: site, devSiteChoice }: Bot): string | null {
-  if (!site || site.place !== 'served' || site.unread || devSiteChoice === 'none' || site.missing.length || !site.url || !site.next) return null;
+  if (!site || site.place !== 'served' || site.unread || devSiteChoice || site.missing.length || !site.url || !site.next) return null;
   return site.url === site.next ? null : site.next;
 }
 

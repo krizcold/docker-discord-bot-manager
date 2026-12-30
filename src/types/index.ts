@@ -418,6 +418,12 @@ export interface FleetRestoreNotice {
   pushUndone?: number;
 }
 
+/**
+ * What is known of the settings files a bot's app runs with. With `print`, the fingerprint of the files the app container
+ * started with, which the host holds while this stands; stale: the app may hold other texts than the host or the store.
+ */
+export type FilesInUse = { container: string; print: string; stale?: undefined } | { stale: true; container?: string; print?: undefined };
+
 export interface InstanceConfig {
   id: string;
   sourceId: string | null;             // FK to SourceMeta.id (null for docker-image)
@@ -480,7 +486,8 @@ export interface InstanceConfig {
   hasBeenStarted?: boolean;
   webUiReady?: boolean;                // true once the bot's web UI pinged back reachable after its last (re)start
   lastStartAt?: number;                // epoch ms of the last (re)start; drives the Open-button grace fallback
-  pendingApply?: boolean;              // a build finished while the project ran; Start (in place) or Restart applies it
+  pendingApply?: boolean;              // a build or a saved change is not in use by the running bot yet; Start (in place) or Restart applies it
+  filesInUse?: FilesInUse;             // what is known of the settings files the app runs with; absent while no start has delivered one; in no browser copy
   lane?: InstanceLane | null;          // a lane in flight, cut short, or ended with a start owed; null in a browser copy once cleared
   lastUpdate?: UpdateOutcome;          // how the last Update ended
   lastWork?: LastWork | null;          // how the last work ended, whatever its kind; null in a browser copy

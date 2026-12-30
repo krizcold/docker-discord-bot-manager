@@ -2556,6 +2556,24 @@ function bindConfigFile(
 }
 
 /**
+ * Whether a build puts the repository's text at a bind of the bot's folder where one was delivered before and another text,
+ * or none, is now; `restore` as prepareDockerBotFiles takes it.
+ */
+export function restoresRepoText(composeContent: string, repoPath: string, restore: Record<string, string>, botFolder: string, localBotDir: string): boolean {
+  const { mounts, prefix } = readMounts(composeContent, botFolder);
+  return mounts.some(({ source }) => {
+    if (!ownFile(source, prefix)) return false;
+    const target = hostSrcToLocal(source, prefix, localBotDir);
+    const delivered = restore[target] ?? restore[source];
+    if (!delivered) return false;
+    const inRepo = path.join(repoPath, source.slice(prefix.length));
+    const repoSrc = fs.existsSync(inRepo) ? inRepo : findConfigTemplate(inRepo);
+    if (!repoSrc) return false;
+    return fs.existsSync(target) ? fileHash(target) === delivered && fileHash(repoSrc) !== delivered : true;
+  });
+}
+
+/**
  * Docker-mode equivalent of createVolumeDirectories + applyUserConfigOverrides +
  * addConfigFileBinds + writeConfigFiles, using Node fs against the bot's own data
  * dir (no /DATA). Expects a compose whose relative binds were

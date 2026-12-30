@@ -45,7 +45,7 @@ vi.mock('../../src/casaos/detector', async (importOriginal) => ({
 vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/docker/dockerClient')>()),
   pullImage: async () => { if (h.pullFails) throw new Error('pull failed'); },
-  composeUp: async () => { if (h.upFails) throw new Error('compose up timed out'); },
+  composeUp: async () => { if (h.upFails) throw new Error('compose up timed out'); h.ps = 'c1\n'; },
   composeDown: async () => { if (h.downFails) throw new Error('compose down timed out'); },
   verifyComposeProjectRunning: async () => ({ allRunning: true, problems: [] }),
   listBotContainers: async () => (h.ps ? [{ id: h.ps.trim(), name: 'bot1', state: 'running', labels: { 'com.docker.compose.project': 'bot1', 'smdb.bot-id': 'b1' } }] : []),
@@ -58,11 +58,16 @@ vi.mock('../../src/templates/pcsProcessing', async (importOriginal) => ({
   redeliverDockerConfigFiles: () => { if (h.cfgFails) throw new Error('disk full'); },
   fixDockerBotOwnership: () => {},
 }));
-vi.mock('../../src/config/configFileManager', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../src/config/configFileManager')>()),
-  getConfigFilesWithStatus: () => ({ files: [{ path: 'a.json', content: '{}' }], undecryptable: [], corrupt: h.cfgCorrupt }),
-  getBuiltMounts: () => ['a.json:default'],
-}));
+vi.mock('../../src/config/configFileManager', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/config/configFileManager')>();
+  const files = [{ path: 'a.json', body: '{}' }];
+  return {
+    ...real,
+    getConfigFilesWithStatus: () => ({ files, undecryptable: [], corrupt: h.cfgCorrupt }),
+    filesFingerprint: () => (h.cfgCorrupt ? null : real.fingerprintOf(files)),
+    getBuiltMounts: () => ['a.json:default'],
+  };
+});
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 
 import * as fs from 'fs';

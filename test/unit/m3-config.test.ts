@@ -193,6 +193,20 @@ describe('m3 config editor: fields and save', () => {
     v.unmount();
   });
 
+  const UNANSWERED = "Can't confirm whether the bot runs with the old settings files: docker did not answer. If it runs, Apply or Restart it to use the new ones.";
+  it.each([
+    [{ notApplied: true }, 'Config files of mybot saved. The running bot still uses the old ones until you Apply or Restart it.'],
+    [{ warning: 'Saved, but could not record that the running bot needs Apply or Restart to apply it: ENOSPC' }, 'Config files of mybot saved. Saved, but could not record that the running bot needs Apply or Restart to apply it: ENOSPC'],
+    [{ notApplied: true, warning: UNANSWERED }, `Config files of mybot saved. ${UNANSWERED}`],
+    [{ notApplied: true, needsUpdate: true }, 'Config files of mybot saved. Press Build, then Start'],
+  ])('M10-14: the notice for a running bot (%j)', async (over, notice) => {
+    const v = await openConfig(base().on('PUT', CONFIG, savedAnswer(over)));
+    await v.press(...TO_SAVE, ENTER);
+    await v.until(notice);
+    expect(flat(v.frame())).not.toContain('Press Start');
+    v.unmount();
+  });
+
   it('the path, Writable and on/off change what is sent; a changed repo default is sent', async () => {
     const f = base([{ ...SAVED, defaultHash: 'h-saved' }, { ...TEMPLATE, defaultHash: 'h-template' }, GATEWAY]).on('PUT', CONFIG, savedAnswer({ needsUpdate: true }));
     const v = await openConfig(f);

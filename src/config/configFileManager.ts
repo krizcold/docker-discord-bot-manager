@@ -10,7 +10,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { getEnvPath } from '../git/repoManager';
-import { encrypt, decryptOrNull } from '../env/manager';
+import { encrypt, decryptOrNull, fingerprint } from '../env/manager';
 import { storeFileState, preserveCorruptCopy, makeFolder, writeFileAtomic } from './storeFile';
 
 export interface BotConfigFile {
@@ -100,6 +100,20 @@ export function getConfigFilesWithStatus(botId: string): { files: BotConfigFile[
     return { path: f.path, body: body ?? '', ...writableChoice(f), enabled: f.enabled !== false, ...offeredHash(f.defaultHash) };
   });
   return { files, undecryptable, corrupt };
+}
+
+/** The fingerprint of the paths and texts of these files; null for none. */
+export function fingerprintOf(files: BotConfigFile[]): string | null {
+  if (files.length === 0) return null;
+  return fingerprint(JSON.stringify(files.map(f => [f.path, f.body]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))));
+}
+
+/** The fingerprint of the stored files that are on; null when none is, or when the store or one of them does not read, so that none can be delivered. */
+export function filesFingerprint(botId: string): string | null {
+  const { files, undecryptable, corrupt } = getConfigFilesWithStatus(botId);
+  const on = files.filter(f => f.enabled !== false);
+  if (corrupt || on.some(f => undecryptable.includes(f.path))) return null;
+  return fingerprintOf(on);
 }
 
 /**

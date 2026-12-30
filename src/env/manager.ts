@@ -128,6 +128,11 @@ export function isSensitive(key: string, value?: string | null): boolean {
   return SENSITIVE_VARS.some(s => upperKey.includes(s)) || hasCredentialUrl(value);
 }
 
+/** A fingerprint of a text that may hold a secret: a plain hash of a short one could be guessed from the disk. */
+export function fingerprint(text: string): string {
+  return crypto.createHmac('sha256', DERIVED_KEY).update(text).digest('hex');
+}
+
 /**
  * Encrypt a value: AES-256-GCM under the scrypt-derived key,
  * "v2:<iv>:<authTag>:<ciphertext>" hex fields.

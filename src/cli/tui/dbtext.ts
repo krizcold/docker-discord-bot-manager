@@ -175,7 +175,7 @@ export function cutOpBadges(bot: Bot, when: When): Badge[] {
 // The pending badge.
 export function pendingBadges(bot: Bot): Badge[] {
   if (!bot.pendingApply) return [];
-  return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed; the bot goes offline while its own container is replaced. Restart recreates everything.', danger: false }];
+  return [{ text: 'Not applied', title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env or a config file was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed, and restarts the bot for a changed config file; the bot goes offline while its own container is replaced. Restart recreates everything.', danger: false }];
 }
 
 /** Why a module repository of the install form is not in the bot yet. */

@@ -1582,14 +1582,27 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const defaults = files.some(unknown) && bot.sourceType !== 'docker-image' && bot.sourceId
         ? repoConfigDefaults(sourceManager.getSourceRepoPath(bot.sourceId), sourceManager.getSource(bot.sourceId)?.url)
         : new Map<string, string>();
+      const textsBefore = configFileManager.filesFingerprint(req.params.id);
       configFileManager.setConfigFiles(req.params.id, files.map(f => (unknown(f) ? { ...f, defaultHash: defaults.get(f.path.trim()) } : f)));
       const { files: after, undecryptable } = configFileManager.getConfigFilesWithStatus(req.params.id);
       let built: string[] | null = null;
       try { built = configFileManager.getBuiltMounts(req.params.id); } catch { /* unreadable: mounts unknown */ }
+      // A running bot has the texts it started with until Apply or Restart.
+      const { waits, unanswered, unsaved } = await containerManager.markFilesWaiting(req.params.id, configFileManager.filesFingerprint(req.params.id) !== textsBefore);
+      const unseen = "Can't confirm whether the bot runs with the old settings files: docker did not answer.";
+      const warning = unanswered && unsaved !== undefined
+        ? `${unseen} It could not be recorded that the new ones may wait, so Apply may not be offered: ${unsaved}. If the bot runs, Restart it to use them.`
+        : unsaved !== undefined
+          ? `Saved, but could not record that the running bot needs Apply or Restart to apply it: ${unsaved}`
+          : unanswered && waits ? `${unseen} If it runs, Apply or Restart it to use the new ones.` : undefined;
       broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(req.params.id)));
       // Start only rewrites the bodies of mounted files; a mount set unlike the last build's needs a build.
       const mountsUnknown = built === null;
-      res.json({ success: true, needsUpdate: built !== null && !configFileManager.mountsMatch(built, after, undecryptable), mountsUnknown });
+      res.json({
+        success: true, needsUpdate: built !== null && !configFileManager.mountsMatch(built, after, undecryptable), mountsUnknown,
+        ...(waits ? { notApplied: true } : {}),
+        ...(warning ? { warning } : {}),
+      });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
@@ -2570,7 +2583,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** PUT /api/bots/:id/dev-site-choice - { choice: "off" | "none" | null }: kept on the bot's record; no start and no build reads it. */
+  /** PUT /api/bots/:id/dev-site-choice - { choice: "off" | "none" | null }: kept on the bot's record; the next start or build uses it. */
   router.put('/:id/dev-site-choice', (req: Request, res: Response) => {
     try {
       if (!containerManager.getBot(req.params.id)) {

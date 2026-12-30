@@ -1480,6 +1480,8 @@ export interface ConfigSaveAnswer {
   error?: string;
   needsUpdate?: boolean;
   mountsUnknown?: boolean;
+  notApplied?: boolean;
+  warning?: string;
 }
 
 // The same route and body as `dbm config set`.

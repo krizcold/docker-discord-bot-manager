@@ -113,7 +113,7 @@ describe('m8 1a: G5 and G6, Not applied, Apply and the lane notes', () => {
     const v = await start(sc);
     await v.press('\r');
     expect(v.frame().split('\n')).toContain('Not applied');
-    expect(v.flat()).toContain("Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed; the bot goes offline while its own container is replaced.");
+    expect(v.flat()).toContain("Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed, and restarts the bot for a changed config file; the bot goes offline while its own container is replaced.");
     expect(v.frame().split('\n').slice(-3, -1).join('  ')).toMatch(/^A Apply {2}S Stop/);
     await v.press('a');
     await v.until('Applied the pending change to mybot.');
@@ -124,7 +124,7 @@ describe('m8 1a: G5 and G6, Not applied, Apply and the lane notes', () => {
   it('a pending change is a note, not a problem', () => {
     expect(botNoteBadges(bot({ pendingApply: true }) as unknown as Bot, UTC)).toEqual([{
       text: 'Not applied',
-      title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed; the bot goes offline while its own container is replaced. Restart recreates everything.',
+      title: 'The deployed project changed while this bot was running (a build finished, or a database standby was attached, or env or a config file was saved while it ran), or a start could not apply env or config changes, and is not applied yet. Apply recreates the containers of the services the manager built, and any other container of the app whose definition changed, and restarts the bot for a changed config file; the bot goes offline while its own container is replaced. Restart recreates everything.',
       danger: false,
     }]);
   });

@@ -9,7 +9,7 @@ const h = vi.hoisted(() => {
   process.env.DATA_ROOT = nodePath.join(dir, 'DATA');
   process.env.BOT_DOMAIN_BASE = 'dbot.example.com';
   process.env.BOT_PORT_BIND = '127.0.0.1';
-  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), url: '', mode: 'docker' as 'docker' | 'casaos', sent: [] as unknown[], onBuild: null as null | (() => void), running: false };
+  return { dir, repo: nodePath.join(dir, 'repo'), head: 'a'.repeat(40), url: '', mode: 'docker' as 'docker' | 'casaos', sent: [] as unknown[], onBuild: null as null | (() => void), running: false, image: 'absent' as 'absent' | 'exists' };
 });
 
 vi.mock('child_process', async (importOriginal) => {
@@ -51,7 +51,7 @@ vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({
   listPublishedHostPorts: () => new Map(),
   listProjectBotIds: async () => [],
   checkDockerConnection: async () => true,
-  imageState: async () => 'absent',
+  imageState: async () => h.image,
 }));
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: (_w: unknown, type: string, data: unknown) => { h.sent.push({ type, data }); } }));
 vi.mock('simple-git', () => {
@@ -192,6 +192,7 @@ beforeEach(() => {
   h.sent = [];
   h.onBuild = null;
   h.running = false;
+  h.image = 'absent';
   process.env.BOT_DOMAIN_BASE = 'dbot.example.com';
   answers.length = 0;
   logs = [];
@@ -376,23 +377,53 @@ describe('a start after the build', () => {
   });
 });
 
-describe('M10-9 the stored choice for the dev site is read by no build and no start', () => {
-  it.each(['off', 'none'] as const)('%s: a build writes the whole site, a start keeps it, and both write what they wrote before', async (choice) => {
+describe('M10-14 12: the stored choice for the dev site', () => {
+  it('without a choice the real start keeps the whole site', async () => {
     const id = await install(NEEDS);
     await build(id);
-    sync(id);
-    const before = fs.readFileSync(composeFile(id), 'utf-8');
-    expect((await call('put', '/:id/dev-site-choice', { params: { id }, body: { choice } })).status).toBe(200);
-    expect(bot(id).devSiteChoice).toBe(choice);
-    sync(id);
-    expect(fs.readFileSync(composeFile(id), 'utf-8')).toBe(before);
-    await build(id);
-    expect(siteLabels(app(id))).toEqual(fullSite(id));
-    expect(app(id).environment.DEV_SITE_URL).toBe(SITE_URL);
+    h.image = 'exists';
+    h.onBuild = () => { throw new Error('the start ran a build'); };
     const started = await containerManager.startBot(id);
     expect(started.success, started.error).toBe(true);
     expect(siteLabels(app(id))).toEqual(fullSite(id));
-    expect(bot(id)).toMatchObject({ devSiteUrl: SITE_URL, devSiteChoice: choice });
+    expect(app(id).environment.DEV_SITE_URL).toBe(SITE_URL);
+    expect(bot(id)).toMatchObject({ status: 'running', devSiteUrl: SITE_URL });
+  });
+
+  it.each(['off', 'none'] as const)('%s: the next start takes the site away, no build brings it back, and without the choice a build does', async (choice) => {
+    const id = await install(NEEDS);
+    const choose = async (value: unknown) => expect((await call('put', '/:id/dev-site-choice', { params: { id }, body: { choice: value } })).status).toBe(200);
+    const secretStays = () => expect(envManager.getEnvVars(id).DISCORD_CLIENT_SECRET).toBe(SECRET);
+    /** The real start; its image is here, so no build runs inside it. */
+    const start = async () => {
+      h.image = 'exists';
+      h.onBuild = () => { throw new Error('the start ran a build'); };
+      const started = await containerManager.startBot(id);
+      expect(started.success, started.error).toBe(true);
+      h.onBuild = null;
+    };
+    await build(id);
+    await choose(choice);
+    expect(siteLabels(app(id))).toEqual(fullSite(id));
+    expect(await viewOf(id)).toMatchObject({ url: SITE_URL });
+    await start();
+    expectNoSite(id);
+    expect(app(id).labels.caddy_0).toBe('mybot.dbot.example.com');
+    expect(await viewOf(id)).toEqual({ place: 'served', next: SITE_URL, returnAddress: `${SITE_URL}/auth/discord/callback`, missing: [] });
+    secretStays();
+    await build(id);
+    expectNoSite(id);
+    await start();
+    expectNoSite(id);
+    secretStays();
+    await choose(null);
+    sync(id);
+    expectNoSite(id);
+    await build(id);
+    expect(siteLabels(app(id))).toEqual(fullSite(id));
+    expect(app(id).environment.DEV_SITE_URL).toBe(SITE_URL);
+    expect(bot(id).devSiteUrl).toBe(SITE_URL);
+    secretStays();
   });
 });
 

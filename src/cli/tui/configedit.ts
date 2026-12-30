@@ -189,8 +189,12 @@ export class ConfigEditor {
       ? `Config files of ${n} saved. Press Build, then Start (Install & Run if the bot was never started), to apply: files were added, removed, turned on or off or changed mode, or an edit changed which file is mounted.`
       : res.mountsUnknown
         ? `Config files of ${n} saved. The manager has no record of the mounts the last build made, so it can't tell whether Start is enough: press Build, then Start, to be sure (Install & Run if the bot was never started).`
-        : `Config files of ${n} saved. Press Start (or Build, then Start; Install & Run if the bot was never started) to apply.`;
-    return { leave: true, notice: text, saved: true };
+        : res.warning
+          ? `Config files of ${n} saved.`
+          : res.notApplied
+            ? `Config files of ${n} saved. The running bot still uses the old ones until you Apply or Restart it.`
+            : `Config files of ${n} saved. Press Start (or Build, then Start; Install & Run if the bot was never started) to apply.`;
+    return { leave: true, notice: res.warning ? `${text} ${res.warning}` : text, saved: true };
   }
 
   /** The screen; a notice longer than the notice line is wrapped onto the last body lines instead of being cut. */

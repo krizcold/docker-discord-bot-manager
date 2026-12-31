@@ -7,7 +7,7 @@
 import * as crypto from 'crypto';
 
 /** Shorter values would match ordinary words in an error text. */
-const MIN_SECRET_LENGTH = 4;
+export const MIN_SECRET_LENGTH = 4;
 
 /** Every occurrence of each secret, raw or URI-encoded, becomes ***. */
 export function redactSecrets(text: string, secrets: Array<string | null | undefined>): string {

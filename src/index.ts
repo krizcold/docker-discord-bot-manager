@@ -73,6 +73,8 @@ async function ensureInternalNetwork(): Promise<void> {
   }
 }
 
+const CHAINS_EVERY_MS = 30_000;
+
 async function main(): Promise<void> {
   console.log('='.repeat(50));
   console.log('Discord Bot Manager - Starting up...');
@@ -115,6 +117,9 @@ async function main(): Promise<void> {
   resumeLanes();
   resumeChains();
   settleCutWork();
+
+  // A chain that could not go on now goes on at one of these calls.
+  setInterval(resumeChains, CHAINS_EVERY_MS).unref();
 
   // Resumes the state orders a restart cut, then keeps the database logins in line with each bot's state.
   startMaintenanceReconciler();

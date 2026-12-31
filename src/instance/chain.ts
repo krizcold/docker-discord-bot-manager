@@ -29,7 +29,7 @@ export function beingWorkedOn(name: string, op: string): string {
 }
 
 export function chainOpenText(rec: ChainRecord): string {
-  return `Its ${chainWord(rec.kind)} has not ended. Wait for it; when nothing works on this bot, a restart of the manager goes on with it or ends it; nothing was changed`;
+  return `Its ${chainWord(rec.kind)} has not ended. Wait for it; once nothing works on this bot or on its database, the manager goes on with it or ends it by itself within a minute, unless its disk refuses to save; nothing was changed`;
 }
 
 /** Why another work may not begin while a chain is open; null with none, or for the chain whose id is `own`. */
@@ -42,21 +42,37 @@ export function chainWaits(botId: string, rec: ChainRecord): boolean {
   return !rec.resumed && chainRules.has(rec.kind) && 'missing' in readWorkLog(botId, rec.id);
 }
 
+/** Whether a person or another operation worked on the bot while this chain waited: a work began, or a State was ordered after the chain's own last order. A rule asks it before it builds, starts, stops or orders anything. */
+export function workedSince(botId: string, rec: ChainRecord): boolean {
+  if (containerManager.chainPassed(botId, rec.id)) return true;
+  const ordered = containerManager.getBot(botId)?.maintenance?.orderedAt;
+  return !!ordered && Date.parse(ordered) > Date.parse(rec.orderedAt ?? rec.startedAt);
+}
+
+/** The chains whose hand-over the disk refused, once that is in the log, until they are handed over. */
+const toldWaiting = new Set<string>();
+
 /**
- * Hands each cut chain to its rule. Runs at the manager's start between resumeLanes and settleCutWork: `resumed` is saved
- * first, so no chain is handed over twice, and every bot's lock is taken before this returns. The chain of a busy bot
- * waits for the next start.
+ * Hands each cut chain to its rule. Runs at the manager's start between resumeLanes and settleCutWork, and every 30 s after
+ * it: `resumed` is saved first, so no chain is handed over twice, and every bot's lock is taken before this returns. The
+ * chain of a busy bot waits for the next call; one that runs holds its bot's lock.
  */
 export function resumeChains(): void {
+  if (containerManager.isShuttingDown()) return;
   const cut = (containerManager.listedBots() ?? []).filter(bot => bot.chain && chainWaits(bot.id, bot.chain) && !containerManager.isBotBusy(bot.id));
   if (cut.length === 0) return;
   try {
     containerManager.markChainsResumed(cut.map(bot => bot.id));
   } catch (err) {
-    console.error(`[Init] It could not be recorded that the cut works of several steps go on, so none does: ${errText(err)}`);
+    for (const { id, chain } of cut) {
+      if (toldWaiting.has(chain!.id)) continue;
+      toldWaiting.add(chain!.id);
+      console.error(`[Error] ${id}: it could not be recorded that its ${chainWord(chain!.kind)} goes on, so it waits; the manager tries again every 30 seconds: ${errText(err)}`);
+    }
     return;
   }
   for (const { id, chain } of cut) {
+    toldWaiting.delete(chain!.id);
     const rec: ChainRecord = { ...chain!, resumed: true };
     containerManager.runChain(id, rec, containerManager.cutWorkBy(id, rec.id), () => chainRules.get(rec.kind)!.resume(id, rec))
       .catch(err => console.error(`[Init] ${id}: the ${chainWord(rec.kind)} that a restart of the manager cut was taken up and failed: ${errText(err)}`));

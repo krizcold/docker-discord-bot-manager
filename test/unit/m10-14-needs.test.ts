@@ -1374,12 +1374,12 @@ describe('the table of fix5.md: each fact that tells what only a build brings in
     expect(await containerManager.buildReasonsOf('b1')).toEqual([]);
   }, LONG);
 
-  it('a file that the compose binds from outside and whose text does not decrypt: whether its mount changes cannot be told', async () => {
+  it('a file that the compose binds from outside and whose text does not decrypt: whether its mount changes cannot be told, and a save that needs a build for it is refused', async () => {
     await running({ compose: `${APP}    volumes:\n      - /etc/shared/settings.json:${P}:ro\n`, files: [file({ defaultHash: configFileManager.textHash('A') })] });
     const store = JSON.parse(fs.readFileSync(inEnv('configFiles.json'), 'utf-8'));
     store.files[0].body = 'v2:00:00:00';
     fs.writeFileSync(inEnv('configFiles.json'), JSON.stringify(store));
-    await needs({}, BUILD('unbuilt'));
+    expect(await check({})).toMatchObject({ status: 409, body: { success: false, error: expect.stringContaining(`the stored text of ${P} no longer decrypts`) } });
     expect(await containerManager.buildReasonsOf('b1')).toEqual(['unbuilt']);
     const r = await containerManager.restartBot('b1');
     expect(r.warning).toContain(cannot(MOUNTS, `the stored text of ${P} no longer decrypts`));

@@ -770,6 +770,10 @@ export interface ChainRecord {
   resumed?: true;
   /** The mark of the request that began it; its outcome has the same. */
   request?: string;
+  /** The time of the last order of a State that the chain itself gives, saved before that order. */
+  orderedAt?: string;
+  /** Another work than a backup began on the bot while the chain waited. */
+  passed?: true;
 }
 
 /** The outcome of a work that ended after its bot was deleted. */

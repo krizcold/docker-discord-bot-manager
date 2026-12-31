@@ -55,6 +55,7 @@ vi.mock('../../src/source/sourceManager', async (importOriginal) => {
     ...real,
     getSource, getAllSources: () => Object.keys(h.sources).map(getSource), sourceHoldsCommit: async () => true,
     isSourceCloned: () => true, getSourceRepoPath: () => h.repo, readSourceHead: async () => h.head, fetchSourceHeld, fetchSource: (id: string) => real.withSourceLock(id, fetchSourceHeld),
+    resetSourceTo: async () => {}, restoreCheckout: async () => {},
   };
 });
 // The rows of the real app and the number row of the sheet's sentence "from 1 to 9".
@@ -84,7 +85,7 @@ import { fake } from './nm72-fake';
 import { buildBench } from './nm86-bot';
 import { cutBench } from './nm86-cut';
 
-const { stored, reset, writeBot, runningBot, builtImages, botCompose } = buildBench(h);
+const { stored, reset, writeBot, runningBot, builtImages, botCompose, online } = buildBench(h);
 const cut = cutBench(h);
 
 const LONG = 60_000;
@@ -221,12 +222,15 @@ async function refused(status: number, changes: unknown, text: string | RegExp, 
 /** `saved` and `notSaved` with a list in each place where the answer may leave an empty one out. */
 const lists = (saved: any) => ({ settings: [], removed: [], files: [], ...saved });
 
-/** The save is stored and its work ended well: the answer, and the outcome under the answer's id. */
+/** The save is stored and its work ended well, with an "online" of the bot when it is waited for: the answer, and the outcome under the answer's id. */
 async function saved(changes: unknown): Promise<{ body: any; work: any }> {
   const r = await send(changes);
   expect([r.status, r.body]).toEqual([200, expect.objectContaining({ success: true, opId: expect.stringMatching(UUID) })]);
+  if (stored().lastWork.waits) await online();
   const work = stored().lastWork;
-  expect(work).toMatchObject({ id: r.body.opId, kind: 'changes', by: 'person', outcome: 'good', steps: [{ id: 'save', label: 'Saving', state: 'done' }] });
+  expect(work).toMatchObject({ id: r.body.opId, kind: 'changes', by: 'person', outcome: 'good' });
+  expect(work.steps[0]).toMatchObject({ id: 'save', label: 'Saving', state: 'done' });
+  expect(work.steps.filter((s: any) => s.state !== 'done')).toEqual([]);
   expect(stored()).not.toHaveProperty('chain');
   return { body: r.body, work };
 }
@@ -359,7 +363,7 @@ describe('M10-14C a save that is stored', () => {
     expect(env).toMatchObject({ LOG_LEVEL: 'debug', API_KEY: SECRET });
     expect(env).not.toHaveProperty('DISCORD_TOKEN');
     expect([fileText(P), fileText(NEW)]).toEqual([NEW_TEXT, NEW_TEXT]);
-    expect(stored()).toMatchObject({ webAuth: 'public', devSiteChoice: 'none', sourceId: 'src2', sourceUrl: h.sources.src2.url, lastBuiltCommit: null, envVars: { LOG_LEVEL: 'debug' } });
+    expect(stored()).toMatchObject({ webAuth: 'public', devSiteChoice: 'none', sourceId: 'src2', sourceUrl: h.sources.src2.url, lastBuiltCommit: h.head, envVars: { LOG_LEVEL: 'debug' } });
   }, LONG);
 
   it('`saved` has only what was sent, a removed file by its path', async () => {
@@ -373,7 +377,7 @@ describe('M10-14C a save that is stored', () => {
     await running();
     await saved({ settings: { LOG_LEVEL: 'debug', DISCORD_TOKEN: SECRET }, files: [changedFile], webAuth: 'public' });
     const first = (event: string) => events.indexOf(event);
-    const stores = ['write instances.json at save', 'write configFiles.json', 'write storage.json', 'write instances.json at saved'].map(first);
+    const stores = ['write instances.json at save', 'write configFiles.json', 'write storage.json', 'write instances.json at build'].map(first);
     expect(stores).not.toContain(-1);
     expect([...stores].sort((a, b) => a - b)).toEqual(stores);
     expect(events.filter(e => e === 'answer')).toHaveLength(1);
@@ -409,24 +413,26 @@ describe('M10-14C a save that is stored', () => {
     servers.local.once('request', (got: http.IncomingMessage) => got.on('end', () => req.destroy()));
     req.end(body);
     await gone;
-    await vi.waitFor(() => expect(stored().lastWork).toMatchObject({ kind: 'changes', outcome: 'good' }), { timeout: 15_000, interval: 10 });
+    await vi.waitFor(() => expect(stored().lastWork).toMatchObject({ kind: 'changes', waits: true }), { timeout: 15_000, interval: 10 });
+    await online();
+    expect(stored().lastWork).toMatchObject({ kind: 'changes', outcome: 'good' });
     expect(plainOf()).toEqual(['debug', 'debug']);
     expect(fileText(P)).toBe(NEW_TEXT);
   }, LONG);
 });
 
 describe('M10-14C when a work begins, and how it ends', () => {
-  const RESTART = 'Your changes are saved. B1 uses them after its next restart.';
+  const USED = 'Your changes are saved and B1 was restarted with them. It is online.';
   const NEXT_START = 'Your changes are saved. B1 uses them from its next start.';
   const off = async () => { await running(); patchRecord({ maintenance: maintenance('off', { state: 'yes' }) }); };
 
   it.each<[string, () => Promise<void>, unknown, string, boolean, string, boolean]>([
-    ['a running bot, a plain value', running, PLAIN, 'start', true, RESTART, true],
-    ['a running bot from a ready image, the text of a file', () => running('ready image'), { files: [changedFile] }, 'restart', true, RESTART, true],
-    ['a running bot, a change that needs a build', running, WEB, 'build', true, 'Your changes are saved. B1 uses them only after it is built again and restarted.', true],
+    ['a running bot, a plain value', running, PLAIN, 'start', true, USED, false],
+    ['a running bot from a ready image, the text of a file', () => running('ready image'), { files: [changedFile] }, 'restart', true, "Your changes are saved and B1 was restarted with them. The manager can't see whether it answers in Discord.", false],
+    ['a running bot, a change that needs a build', running, WEB, 'build', true, USED, false],
     ['a running bot, a change that it has no use for', running, { devSite: 'none' }, 'none', true, 'Your changes are saved. B1 needs no restart for them.', false],
     ['a stopped bot, a plain value', stopped, PLAIN, 'none', false, NEXT_START, false],
-    ['a stopped bot, a change that needs a build', stopped, WEB, 'build', false, 'Your changes are saved. B1 uses them only after it is built again and started.', false],
+    ['a stopped bot, a change that needs a build', stopped, WEB, 'build', false, 'Your changes are saved and B1 was built with them. It uses them from its next start.', false],
     ['a bot that was never built', neverBuilt, PLAIN, 'none', false, NEXT_START, false],
     ['an app that runs while the State is Off', off, PLAIN, 'none', false, 'Your changes are saved. B1 is Off, so it was not restarted. It uses them from its next start.', true],
   ])('%s: the need of the check, a work under the id of the answer, its text and the mark "Not applied"', async (_what, prepare, changes, need, starts, text, marked) => {
@@ -438,11 +444,20 @@ describe('M10-14C when a work begins, and how it ends', () => {
     expect(body).toMatchObject({ need: checked.need, starts: checked.starts });
     expect(work.text).toBe(text);
     expect(await listed()).toMatchObject({ pendingApply: marked, chain: null, lastWork: { id: body.opId, text } });
-    expect(fake.containers).toEqual(containers);
+    if (starts && need !== 'none') for (const [name, container] of Object.entries(fake.containers)) expect(container.created).toBeGreaterThan(containers[name].created);
+    else expect(fake.containers).toEqual(containers);
   }, LONG);
 
+  /** The save of these changes is stored, and its start fails, so that they wait. */
+  const waiting = async (changes: unknown) => {
+    fake.upFail = /./;
+    expect((await send(changes)).status).toBe(200);
+    fake.upFail = null;
+    expect(stored().pendingApply).toBe(true);
+  };
+
   it.each<[string, () => Promise<void>, string, () => void]>([
-    ['a running bot whose saved change waits', async () => { await running(); await saved(PLAIN); }, 'start', () => {}],
+    ['a running bot whose saved change waits', async () => { await running(); await waiting(PLAIN); }, 'start', () => {}],
     ['a stopped bot whose earlier change needs a build', async () => { await stopped(); containerManager.updateInstanceWebAuth('b1', 'public'); }, 'build', () => {}],
     ['a stopped bot with a setting that is saved only in part', async () => { await stopped(); envManager.setEnvVars('b1', { LOG_LEVEL: 'debug' }); expect(plainOf()).toEqual(['debug', 'info']); }, 'none', () => expect(plainOf()).toEqual(['debug', 'debug'])],
   ])('an empty request, %s: a work begins', async (_what, prepare, need, after) => {
@@ -877,7 +892,7 @@ describe('M10-14C ruling 2: the mark of the request', () => {
     expect((await listed()).lastWork).toMatchObject({ kind: 'changes', outcome: 'bad', request: TWO });
   }, LONG);
 
-  it.each<[string, string, boolean]>([['before the first store', 'save', false], ['after the last store', 'saved', false], ['a second time, inside the run after the first cut', 'saved', true]])('a save that the stop of the manager cuts %s: its outcome has the mark', async (_when, step, again) => {
+  it.each<[string, string, boolean]>([['before the first store', 'save', false], ['after the last store', 'start', false], ['a second time, inside the run after the first cut', 'start', true]])('a save that the stop of the manager cuts %s: its outcome has the mark', async (_when, step, again) => {
     await running();
     afterWrite = (name, b1) => { if (name === 'instances.json' && b1?.chain?.step === step) cut.takeCut(); };
     const r = await send({ ...PLAIN, request: ONE });
@@ -887,7 +902,10 @@ describe('M10-14C ruling 2: the mark of the request', () => {
     if (again) patchRecord({ chain: { ...stored().chain, resumed: true } });
     await cut.boot();
     await cut.idle();
-    expect(await listed()).toMatchObject({ chain: null, lastWork: { id: r.body.opId, kind: 'changes', by: 'person', outcome: step === 'save' || again ? 'unsure' : 'good', request: ONE } });
+    const goesOn = step !== 'save' && !again;
+    expect(!!stored().lastWork.waits).toBe(goesOn);
+    if (goesOn) await online();
+    expect(await listed()).toMatchObject({ chain: null, lastWork: { id: r.body.opId, kind: 'changes', by: 'person', outcome: goesOn ? 'good' : 'unsure', request: ONE } });
   }, LONG);
 
   it.each(['12345678', 'a'.repeat(64), 'AZ-az-09'])('%s is a mark', async (mark) => {
@@ -958,7 +976,9 @@ describe('M10-14C 86: a large and a damaged body', () => {
 
   it.each([['of a form', 'application/x-www-form-urlencoded'], ['of plain text', 'text/plain'], ['missing', null]])('the content type is %s: JSON is stored, and anything else is refused as damaged while a change waits', async (_what, type) => {
     await running();
+    fake.upFail = /./;
     const r = await sendRaw(JSON.stringify(PLAIN), URL, type);
+    fake.upFail = null;
     expect([r.status, lists(r.body.saved)]).toEqual([200, lists({ settings: ['LOG_LEVEL'] })]);
     expect(plainOf()).toEqual(['debug', 'debug']);
     expect(stored().pendingApply).toBe(true);

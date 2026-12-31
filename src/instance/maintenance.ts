@@ -28,9 +28,15 @@ export type OrderResult = { settled: boolean; text: string };
  * What the holder of the lock gets beside the result of its order. `why`: the reason of an order that did not settle.
  * `warning`: what the starts of this pass warned of. `ran`: the app ran when the order began, so the order started
  * nothing. `runs`: what docker said of the app when the order ended, null when it did not answer. `stays`: the bot took the
- * order, and it stays in maintenance or can't confirm that it left.
+ * order, and it stays in maintenance or can't confirm that it left. `start`: the result of the start inside an order that was
+ * given with `app`.
  */
-export type OrderEnd = { why?: string; warning?: string; ran: boolean; runs: boolean | null; stays?: string };
+export type OrderEnd = { why?: string; warning?: string; ran: boolean; runs: boolean | null; stays?: string; start?: containerManager.LaneResult };
+/**
+ * How the holder of the lock wants its order run. `app` 'start': the order starts a bot that is down, from Maintenance too.
+ * `commit`: what the builds of the order build. `at`: the time the record gets as orderedAt.
+ */
+export interface OrderInOp { app?: 'start'; commit?: string; at?: string }
 export type Admission = { accepted: true } | { accepted: false; status: number; error: string };
 export type MaintenanceProof =
   | { ok: true; state: 'maintenance' | 'off'; enforcement: 'database' | 'hook' | 'stopped'; botConfirmed: boolean; held?: MaintenanceHeld }
@@ -478,6 +484,8 @@ interface Outcome {
   loginNotManaged?: boolean;
   fence?: FenceFound;
   startFail?: string;
+  /** The result of this pass's bot start. */
+  start?: containerManager.LaneResult;
   stopFail?: string;
   dbUpAloneFail?: string;
   /** The warnings of this pass's bot start other than its write fence read, as a Start shows them. */
@@ -730,8 +738,8 @@ const refuse = (status: number, error: string): CoreResult => ({ refused: true, 
 const startsTheBot = (inOp: string | undefined): boolean => inOp === 'start' || inOp === 'restart';
 
 /** Makes the database's container again, which ends a read-only setting that is not saved. What refuses the order, or null. */
-async function restartReadOnly(botId: string, target: dbLogin.DbTarget, inOp: string, readOnly: boolean): Promise<string | null> {
-  const built = await containerManager.buildForStartInOp(botId, inOp);
+async function restartReadOnly(botId: string, target: dbLogin.DbTarget, inOp: string, readOnly: boolean, commit?: string): Promise<string | null> {
+  const built = await containerManager.buildForStartInOp(botId, inOp, { commit });
   if (built && !built.success) return `${readOnly ? "The bot's database is READ-ONLY until its container restarts" : "A restart of the bot's database is owed"}, and the manager could not write the compose file that restart needs (${built.error}), so Running was refused.`;
   try {
     containerManager.markRestartOwed(botId, 'fleetDb', READ_ONLY_REASON);
@@ -749,7 +757,8 @@ async function restartReadOnly(botId: string, target: dbLogin.DbTarget, inOp: st
  * a cut order again in full; 'retry' (later passes) runs its remaining steps but never a start of the bot or its database.
  * Both take the order from the record read under the lock, and do nothing once it is settled.
  */
-async function runCore(botId: string, ordered: BotRunState, orderedMessage: string, mode: Mode, onAdmit: () => void = () => {}, inOp?: string): Promise<CoreResult> {
+async function runCore(botId: string, ordered: BotRunState, orderedMessage: string, mode: Mode, onAdmit: () => void = () => {}, inOp?: string, { app: withApp, commit, at }: OrderInOp = {}): Promise<CoreResult> {
+  const starts = startsTheBot(inOp) || withApp === 'start';
   const inst = containerManager.getBot(botId);
   if (!inst) return { refused: true, ...containerManager.noBot(inOp !== undefined) };
   const before = inst.maintenance ?? null;
@@ -791,15 +800,15 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     const fence = await dbLogin.readWriteFence(target);
     // A restart owed for it stands for the pg_hba lines too, which this read does not show.
     const owed = fence.ok && !fence.on && !!inst.fleetDb!.restartOwed?.split(' and ').includes(READ_ONLY_REASON);
-    if (startsTheBot(inOp) && (owed || (fence.ok && fence.on && fence.persisted === false))) {
-      const left = await restartReadOnly(botId, target, inOp!, fence.ok && fence.on);
+    if (starts && (owed || (fence.ok && fence.on && fence.persisted === false))) {
+      const left = await restartReadOnly(botId, target, inOp!, fence.ok && fence.on, commit);
       if (left) return refuse(409, left);
       databaseRestarted = true;
     } else if (fence.ok && fence.on) return refuse(409, R13_FENCE(fence));
   }
 
   const fromOff = startsFromOff(current);
-  const laneStopped = inOp ? startsTheBot(inOp) : inst.laneStoppedAt !== undefined;
+  const laneStopped = inOp ? starts : inst.laneStoppedAt !== undefined;
   const planned = orderPlan({ kind, to, fromOff, app, savedByBot: current.savedByBot, hooks, saveOrder, laneStopped });
   if ('refusal' in planned && mode === 'order') return refuse(409, planned.refusal === 'R7' ? R7 : planned.refusal === 'R9' ? R9 : R10);
   const fullPlan = 'steps' in planned ? planned.steps : [];
@@ -819,7 +828,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   if (mode === 'order') {
     const prior = before ? (current.settled ? { state: current.state, message: current.message } : current.prior) : undefined;
     rec = {
-      state: to, message, orderedAt: new Date().toISOString(), settled: false,
+      state: to, message, orderedAt: at ?? new Date().toISOString(), settled: false,
       hook: hooks ? 'unconfirmed' : 'none', login: kind === 'database' ? 'unconfirmed' : 'not-managed',
       savedByBot: current.savedByBot, ...(prior ? { prior } : {}), ...(current.noAdmin ? { noAdmin: true } : {}),
     };
@@ -919,7 +928,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     } else if (step === 'db-up') {
       dbTouched = true;
       if (await dbLogin.sidecarRunning(target!.container) !== true) {
-        const built = startsTheBot(inOp) ? await containerManager.buildForStartInOp(botId, inOp!) : null;
+        const built = starts ? await containerManager.buildForStartInOp(botId, inOp!, { commit }) : null;
         const up = built && !built.success ? built : await containerManager.startFleetDbSidecar(botId);
         if (!up.success) { o.dbFail = `the database did not start (${up.error})`; o.dbNotUp = true; continue; }
         await readFenceAfterStart(o, botId);
@@ -1042,7 +1051,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
       else await readFenceAfterStart(o, botId);
     } else if (step === 'start') {
       if (o.dbFail) continue;
-      const r = await containerManager.startBotInOp(botId, inOp ?? OP);
+      const r = await containerManager.startBotInOp(botId, inOp ?? OP, { commit });
+      o.start = r;
       if (r.success || r.error === 'Bot is already running') o.started = true;
       else o.startFail = r.error || 'no reason given';
       if (r.success) addBotStartWarning(o, r);
@@ -1050,7 +1060,7 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   }
   if (mode === 'retry' && stopped && fullPlan.includes('db-up-alone') && await dbLogin.sidecarRunning(target!.container) !== true) o.dbDownAfterStop = true;
 
-  const endOf = (why?: string): OrderEnd => ({ why, warning: startWarningsOf(o) || undefined, ran: app, runs: o.app, stays: staysText(o.hook, kind === 'database' && !o.loginNotManaged) });
+  const endOf = (why?: string): OrderEnd => ({ why, warning: startWarningsOf(o) || undefined, ran: app, runs: o.app, stays: staysText(o.hook, kind === 'database' && !o.loginNotManaged), ...(withApp && o.start ? { start: o.start } : {}) });
   const notify = (r: MaintenanceRecord) => mode !== 'retry' || r.settled || (r.lastError ?? null) !== (current.lastError ?? null);
   const unsaved = (text: string): CoreResult => {
     const changed = mode !== 'retry' || unsavedText.get(botId) !== text;
@@ -1102,13 +1112,14 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     }
     return unsaved(text + NOT_RECORDED(notRecorded!));
   }
-  const runs = o.started && await containerManager.appContainerRunning(botId, inst.sanitizedName) === true;
+  if (o.started) o.app = await containerManager.appContainerRunning(botId, inst.sanitizedName);
+  const runs = o.started && o.app === true;
   return unsaved(`${NAME[to]} is not confirmed.${runs ? ' The bot was started and runs.' : ''}${NOT_RECORDED(notRecorded)}`);
 }
 
-async function runLockedCore(botId: string, to: BotRunState, message: string, mode: Mode, onAdmit?: () => void, inOp?: string): Promise<CoreResult> {
+async function runLockedCore(botId: string, to: BotRunState, message: string, mode: Mode, onAdmit?: () => void, inOp?: string, opts?: OrderInOp): Promise<CoreResult> {
   try {
-    return await runCore(botId, to, message, mode, onAdmit, inOp);
+    return await runCore(botId, to, message, mode, onAdmit, inOp, opts);
   } catch (err) {
     const text = unexpectedText(errText(err));
     try {
@@ -1131,10 +1142,10 @@ export async function runMaintenanceOrder(botId: string, to: BotRunState, messag
   return core.refused ? { settled: false, text: core.error } : core.result;
 }
 
-/** An order run by the holder of the bot's op lock under `op`: a lane (Migrate's Running after done), a Start or a Restart. */
-export async function runOrderInOp(botId: string, to: BotRunState, message: string, op: string): Promise<(OrderResult & Partial<OrderEnd>) | { refused: true; error: string }> {
+/** An order run by the holder of the bot's op lock under `op`: a lane (Migrate's Running after done), a Start, a Restart or a chain. */
+export async function runOrderInOp(botId: string, to: BotRunState, message: string, op: string, opts?: OrderInOp): Promise<(OrderResult & Partial<OrderEnd>) | { refused: true; error: string }> {
   if (containerManager.isBotBusy(botId) !== op) return { refused: true, error: `the order must run under the '${op}' operation, which is not held` };
-  const core = await runLockedCore(botId, to, message, 'order', undefined, op);
+  const core = await runLockedCore(botId, to, message, 'order', undefined, op, opts);
   return core.refused ? { refused: true, error: core.error } : { ...core.result, ...core.end };
 }
 

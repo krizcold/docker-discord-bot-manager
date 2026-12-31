@@ -57,7 +57,7 @@ const WORD = 'trial run';
 const LONG = 60_000;
 const NOT_SAVED = ' (this result is not saved, and a restart of the manager drops it)';
 const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
-const openText = (word: string) => `Its ${word} has not ended. Wait for it; when nothing works on this bot, a restart of the manager goes on with it or ends it; nothing was changed`;
+const openText = (word: string) => `Its ${word} has not ended. Wait for it; once nothing works on this bot or on its database, the manager goes on with it or ends it by itself within a minute, unless its disk refuses to save; nothing was changed`;
 const CLOSED = 'the record was closed while this ran';
 
 const noteFile = path.join(h.dir, 'active-ops.json');
@@ -563,13 +563,18 @@ describe("M10-8 68. the save of a chain's end refused, then another work or anot
     expect(toldAlone()).toEqual([alone(text)]);
   }, LONG);
 
-  it('neither the log file nor the end of a chain could be saved, then a start of the bot: the log tells the real end, which the memory held', async () => {
+  it('neither the log file nor the end of a chain could be saved, then a start of the bot: its first save stores the real end, which the memory held, and takes the chain away', async () => {
     seedStopped();
     const { m, rec } = await unsavedEnd(badly);
     fs.rmSync(logFile(rec.id));
-    await start(m);
+    watchWrites();
+    const told = await start(m);
+    const first = registryWrites()[0].data.instances.a;
+    expect(first.lastWork).toMatchObject({ id: rec.id, kind: KIND, outcome: 'bad', text: ENDS[1][2] });
+    expect(first).not.toHaveProperty('chain');
     expect(stored()).not.toHaveProperty('chain');
-    expect(toldAlone()).toEqual([alone(ENDS[1][2])]);
+    expect(stored().lastWork).toMatchObject(told);
+    expect(toldAlone()).toEqual([]);
   }, LONG);
 
   it("a cut chain that gave way to a cut start while the save was refused, then a start of the bot: the chain's outcome is told once", async () => {
@@ -675,7 +680,7 @@ describe("M10-8 68. the save of a chain's end refused, then another work or anot
     expect(await m.cm.startBot('a')).toMatchObject({ success: true });
     expect(stored().lastWork).toMatchObject({ kind: 'start', outcome: 'unsure' });
     expect(m.cm.markWorkSeen('a', stored().lastWork.id)).toBe(true);
-    expect(stored().chain).toEqual(rec);
+    expect(stored().chain).toEqual({ ...rec, passed: true });
     expect(await m.list()).toMatchObject({ chain: { id: rec.id } });
     await boot();
     expect(resume).toHaveBeenCalledTimes(1);

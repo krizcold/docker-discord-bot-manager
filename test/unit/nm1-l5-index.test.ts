@@ -78,6 +78,38 @@ describe('the manager entry point', () => {
     }
   });
 
+  it('M10-14 68: takes up the chains that wait every 30 s, with a timer that does not keep the process alive', async () => {
+    vi.resetModules();
+    h.boot.length = 0;
+    const timers: Array<{ run: () => void; ms?: number; unrefs: number }> = [];
+    const on = vi.spyOn(process, 'on').mockImplementation((() => process) as any);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const every = vi.spyOn(globalThis, 'setInterval').mockImplementation(((run: () => void, ms?: number) => {
+      const timer = { run, ms, unrefs: 0, unref() { timer.unrefs++; return timer; } };
+      timers.push(timer);
+      return timer;
+    }) as any);
+    try {
+      await import('../../src/index');
+      await vi.waitFor(() => expect(h.boot).toContain('reconciler'), TEST_WAIT_MS);
+      expect(h.boot.filter(b => b === 'chains')).toHaveLength(1);
+      const taken = timers.filter(({ run }) => {
+        const before = h.boot.length;
+        run();
+        return h.boot.slice(before).includes('chains');
+      });
+      expect(taken).toMatchObject([{ ms: 30_000, unrefs: 1 }]);
+      taken[0].run();
+      expect(h.boot.filter(b => b === 'chains')).toHaveLength(3);
+    } finally {
+      every.mockRestore();
+      on.mockRestore();
+      exit.mockRestore();
+      log.mockRestore();
+    }
+  });
+
   it('NM182: looks at its own stack at boot, before anybody asks for the version', async () => {
     vi.resetModules();
     h.stackLook.mockClear();

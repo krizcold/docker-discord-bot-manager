@@ -286,7 +286,7 @@ class Unanswered extends Error {
   constructor(readonly ask: () => Promise<Answers>) { super('an answer is missing'); }
 }
 
-/** The changes against one reading of the stores. `begins`: a save of them is a work; `marks`: it leaves the bot with "Not applied". */
+/** The changes against one reading of the stores. `begins`: a save of them is a work; `marks`: it sets "Not applied", which the start of the same work clears. */
 export interface Judged { changes: BotChanges; stores: BotStores; after: BotStores; facts: NeedFacts; needs: SaveNeeds; begins: boolean; marks: boolean }
 
 /** Every check of a save, without a pause. `own`: the chain of the save itself, which holds the bot's lock. */
@@ -324,12 +324,15 @@ function judge(botId: string, changes: BotChanges, answers: Answers, own?: strin
   const facts = containerManager.needFactsOf(stores, docker, modeOf());
   const now = afterFacts(changes, stores, after, settings, facts.app, modeOf());
   const plan = planOf(facts, now);
+  const lost = filesLost(after);
+  // The start of a bot that was never built builds it.
+  const builds = plan.need === 'build' || (plan.need !== 'none' && !facts.deployed);
+  if (builds && lost.length > 0) refuse(409, `${facts.name} has to be built ${facts.deployed ? 'again ' : ''}for these changes, and the stored text of ${listOf(lost)} no longer decrypts. Such a build fails until every such file has its text again, is turned off or is removed`);
   if (plan.asksVersion && version === undefined) throw new Unanswered(async () => ({ version: await containerManager.versionToKeep(after.instance) }));
   if (plan.asksVersion && version === null) return silent();
 
   if (plan.need !== 'none' && plan.starts) refuseWith(containerManager.startPreflightRefusal(botId));
-  // The start of a bot that was never built builds it.
-  if (plan.need === 'build' || (plan.need !== 'none' && !facts.deployed)) {
+  if (builds) {
     refuseWith(containerManager.buildPreflightRefusal(botId));
     const noSource = containerManager.sourceRefusal(after.instance);
     if (noSource) refuse(409, sourceManager.sourceRegistryFault() ?? noSource.error);
@@ -339,12 +342,11 @@ function judge(botId: string, changes: BotChanges, answers: Answers, own?: strin
   const needs = needsOf(facts, now, version ?? undefined);
   const stored = now.changed || facts.apart;
   const underOff = facts.app !== null && facts.state === 'off';
-  const lost = filesLost(after);
   if (lost.length > 0 && (needs.need !== 'none' || (now.changed && (facts.app === null || underOff)))) needs.text += ` ${lostFilesText(facts.name, lost)}`;
   return {
     changes, stores, after, facts, needs,
     begins: stored || needs.need !== 'none' || needs.waits,
-    marks: underOff ? stored : facts.app !== null && needs.need !== 'none',
+    marks: (needs.starts && needs.need !== 'none') || (underOff && stored),
   };
 }
 

@@ -85,7 +85,7 @@ const WORD = 'refit';
 const GOOD = 'B1 was refitted.';
 const CUT = `The ${WORD} of B1 was cut off: can't confirm how it ended.`;
 const openText = (word: string) =>
-  `Its ${word} has not ended. Wait for it; when nothing works on this bot, a restart of the manager goes on with it or ends it; nothing was changed`;
+  `Its ${word} has not ended. Wait for it; once nothing works on this bot or on its database, the manager goes on with it or ends it by itself within a minute, unless its disk refuses to save; nothing was changed`;
 
 /** What the rule was called with, and what stood when it was called. */
 interface Call { botId: string; rec: ChainRecord; onDisk: ChainRecord; busy: string | null }
@@ -538,12 +538,13 @@ describe('M10-8 65. a chain of a bot whose cut update is taken up at the same st
     });
     const { lane, lastWork: earlier } = stored();
     expect(lane).toMatchObject({ op: 'update' });
-    expect(stored().chain).toEqual(rec);
+    const passed = { ...rec, passed: true };
+    expect(stored().chain).toEqual(passed);
 
     expect(await boot()).toEqual([]);
     expect(containerManager.isBotBusy('b1')).toBe('update');
     expect(calls).toEqual([]);
-    expect(stored().chain).toEqual(rec);
+    expect(stored().chain).toEqual(passed);
     expect(stored().lastWork).toEqual(earlier);
     await idle();
     await ownerTold();
@@ -551,9 +552,9 @@ describe('M10-8 65. a chain of a bot whose cut update is taken up at the same st
     const update = stored().lastWork;
     expect(update).toMatchObject({ kind: 'update', by: 'schedule', outcome: 'good', text: `${stored().lastUpdate.text} It is online.` });
     expect(stored().lane).toBeUndefined();
-    expect(stored().chain).toEqual(rec);
+    expect(stored().chain).toEqual(passed);
     expect(calls).toEqual([]);
-    expect(await served()).toMatchObject({ chain: rec, activeOp: null, lastWork: update });
+    expect(await served()).toMatchObject({ chain: passed, activeOp: null, lastWork: update });
 
     const release = heldRule();
     expect(await boot()).toEqual([]);

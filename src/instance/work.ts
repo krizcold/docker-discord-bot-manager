@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { BuildLogEntry } from '../build/logCollector';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
-import { redactSecrets } from '../config/secretText';
+import { MIN_SECRET_LENGTH, redactSecrets } from '../config/secretText';
 import { writeFileAtomic } from '../config/storeFile';
 import type { LastWork, WorkOutcome, WorkStep, WorkStepState } from '../types';
 import { BotReport, saysMaintenance, silentReason } from './botReport';
@@ -45,7 +45,7 @@ function reasonOf(kind: string, error: string | undefined): string {
 }
 
 /** A warning as a sentence of its own. */
-function asSentence(warning: string): string {
+export function asSentence(warning: string): string {
   const text = warning.trim().replace(/^[a-z]+\b/, word => word.charAt(0).toUpperCase() + word.slice(1));
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
@@ -132,9 +132,21 @@ export const endOnlineStep = (steps: WorkStep[], state: WorkStepState, endedAt: 
 
 // ─── The cleaning ───
 
+/** What docker and the manager put in front of a line that a build prints. */
+const LINE_START = /^\s*(?:\[[^\]]*\] )?(?:#\d+ )?(?:\d+\.\d+ )?/;
+/** A line of a value from this length on is hidden wherever it stands. */
+const LONG_LINE = 16;
+/** Not between two letters or digits, so that 2026 is left in a longer number. */
+const NOT_INSIDE = '(?!(?<=[A-Za-z0-9])[A-Za-z0-9])';
+const isLong = (line: string): boolean => line.length >= LONG_LINE && !line.startsWith('-----');
+
 /** The secrets known while a work runs. A value stays known after it was replaced. */
 export class HiddenValues {
   private values = new Set<string>();
+  /** Short lines of typed texts. One with a digit, = or : is hidden wherever it stands, any other only where it ends a line of the log: it can be an ordinary word. */
+  private shortLines = new Set<string>();
+  private noWords: RegExp | null = null;
+  private longest = 0;
 
   add(values: Array<string | null | undefined>): void {
     for (const value of values) {
@@ -148,13 +160,38 @@ export class HiddenValues {
       // Docker's output is kept without empty lines, and an update's text has a blank for each line end.
       for (const form of [lines.join('\n'), lines.join(' ')]) this.values.add(form);
       // A log can show a value's lines one by one.
-      for (const line of lines) if (line.length >= 16 && !line.startsWith('-----')) this.values.add(line);
+      for (const line of lines) if (isLong(line)) this.values.add(line);
     }
+  }
+
+  /** The values of a request and the texts of its files, which are hidden line by line, short lines too. */
+  addTyped(values: string[]): void {
+    this.add(values);
+    for (const line of values.filter(value => /[\r\n]/.test(value)).flatMap(value => value.split(/[\r\n]+/)).map(part => part.trim())) {
+      if (line.length < MIN_SECRET_LENGTH || isLong(line)) continue;
+      this.shortLines.add(line);
+      this.longest = Math.max(this.longest, line.length);
+    }
+    const forms = [...this.shortLines].filter(line => /[\d=:]/.test(line)).sort((a, b) => b.length - a.length).map(line => line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (forms.length > 0) this.noWords = new RegExp(`${NOT_INSIDE}(?:${forms.join('|')})${NOT_INSIDE}`, 'g');
+  }
+
+  /** The line without a short line of a typed text that is all of it, or stands behind what docker puts first or behind a colon. */
+  private withoutShortLine(line: string): string {
+    const from = (at: number) => (this.shortLines.has(line.slice(at).trim()) ? `${line.slice(0, at)}***` : null);
+    const found = from(0) ?? from(LINE_START.exec(line)![0].length);
+    if (found !== null) return found;
+    for (let at = line.indexOf(': ', Math.max(0, line.trimEnd().length - this.longest - 2)); at >= 0; at = line.indexOf(': ', at + 1)) {
+      const cut = from(at + 2);
+      if (cut !== null) return cut;
+    }
+    return line;
   }
 
   /** The text with *** in place of each value but `shown` and of the user part of every URL. */
   clean(text: string, shown?: string): string {
-    return redactSecrets(text, [...this.values].filter(value => value !== shown)).replace(/:\/\/[^\s/?#"'<>]*@/g, '://***@');
+    const cleaned = redactSecrets(text, [...this.values].filter(value => value !== shown)).replace(/:\/\/[^\s/?#"'<>]*@/g, '://***@');
+    return this.shortLines.size === 0 ? cleaned : (this.noWords ? cleaned.replace(this.noWords, '***') : cleaned).split('\n').map(line => this.withoutShortLine(line)).join('\n');
   }
 }
 

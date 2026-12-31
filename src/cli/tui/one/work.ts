@@ -1,5 +1,5 @@
 import { offersDatabaseStop, offersStop } from '../app';
-import { ActionResult, backUpNow, Bot, botName, markWorkSeen } from '../api';
+import { ActionResult, backUpNow, Bot, BotChanges, botName, markWorkSeen } from '../api';
 import { box, question, QuestionOptions, Step, steps } from '../boxes';
 import type { Style } from '../canvas';
 import { ButtonItem, buttonRows, buttons, scrollText, wrapText } from '../controls';
@@ -14,7 +14,19 @@ import {
 /** Puts a line on the screen; `onShown` is called when the window shows it, with whether that is its whole text. */
 export type Say = (text: string, style: Style, onShown?: (whole: boolean) => void) => void;
 
-export type Kind = 'start' | 'stop' | 'stop-database' | 'restart' | 'build' | 'update' | 'backup';
+export type Kind = 'start' | 'stop' | 'stop-database' | 'restart' | 'build' | 'update' | 'backup' | 'changes';
+
+/** What the works ask of the settings: a save is sent there and followed here. */
+export interface Saves {
+  /** Puts into use what is saved and waits; `accept` holds the questions of the manager that were answered already. */
+  use: (bot: Bot, accept: BotChanges['accept']) => void;
+  /** Tries the last save again. */
+  again: (bot: Bot) => void;
+  /** Goes to the setting that the last save changed. */
+  change: (bot: Bot) => void;
+  /** What is changed and not saved, in a sentence; empty for nothing. */
+  unsaved: () => string;
+}
 
 /** A request of this window, until a list that was read after its end tells what came of it. */
 interface Asked {
@@ -38,7 +50,7 @@ interface Asking {
 }
 
 /** The operations of the manager that are a work of the bot, which ends in an outcome. */
-const WORKS = ['start', 'stop', 'restart', 'build', 'update'];
+const WORKS = ['start', 'stop', 'restart', 'build', 'update', 'changes'];
 /** A good end of these takes one line and leaves the person where they were. */
 const QUIET = ['start', 'stop', 'restart', 'build', 'backup'];
 const ONLY_STEP: Record<string, string | undefined> = { stop: 'Stopping', backup: 'Making the backup' };
@@ -53,7 +65,7 @@ const ROOMY_ROWS = 30;
 const LOG_ROWS = 3;
 
 const workOf = (kind: Kind) => (kind === 'stop-database' ? 'stop' : kind);
-const requestOf = (kind: string, name: string) => (kind === 'stop-database' ? `the stop of the database of ${name}` : `the ${kind} of ${name}`);
+const requestOf = (kind: string, name: string) => (kind === 'changes' ? `the save of the settings of ${name}` : kind === 'stop-database' ? `the stop of the database of ${name}` : `the ${kind} of ${name}`);
 
 /** Draws a text in at most `most` rows, the last one cut with its mark, and returns the rows. */
 export function para(ui: Ui, x: number, y: number, w: number, text: string, style: Style = 'text', most = 3): number {
@@ -79,7 +91,7 @@ export class Works {
   private asking: Asking | null = null;
 
   /** `lineFree` says whether the line in place has stood long enough, and calls follow() again when it has. */
-  constructor(private readonly session: Session, private readonly views: Views, private readonly say: Say, private readonly changed: () => void, private readonly fits: (text: string) => boolean, private readonly lineFree: () => boolean) {}
+  constructor(private readonly session: Session, private readonly views: Views, private readonly say: Say, private readonly changed: () => void, private readonly fits: (text: string) => boolean, private readonly lineFree: () => boolean, private readonly saves: Saves) {}
 
   /** Whether an end is told with a line. One whose text does not fit there whole, such as one with a warning, is not. */
   private isQuiet(end: End): boolean {
@@ -243,6 +255,14 @@ export class Works {
     else this.mark(bot.id, end.id);
   }
 
+  /** Closes the end that a page of its own shows; false when the window has not shown it. */
+  closeEnd(bot: Bot): boolean {
+    const end = this.end(bot);
+    if (!end || !this.read.has(end.id)) return false;
+    this.close(bot, end);
+    return true;
+  }
+
   private mark(botId: string, workId: string): void {
     if (this.closed.has(workId)) return;
     this.closed.add(workId);
@@ -253,12 +273,19 @@ export class Works {
 
   // What a person does
 
+  /** Why nothing can be sent for the bot now; null when it can. `beside`: for what goes on beside an operation. */
+  taken(bot: Bot, beside = false): string | null {
+    const block = this.session.sendBlock(bot.id);
+    if (block) return block;
+    if (!this.asked.has(bot.id) && !this.session.busy(bot.id) && (!bot.activeOp || beside)) return null;
+    return this.running(bot)?.phase === 'took' ? this.busyText(bot) : `The manager works on ${botName(bot)} now. This can be done after that.`;
+  }
+
   /** Why an action cannot be done with the bot now, by its key; null when it can. */
   why(key: string, bot: Bot): string | null {
     const name = botName(bot);
-    const block = this.session.sendBlock(bot.id);
-    if (block) return block;
-    if (this.asked.has(bot.id) || this.session.busy(bot.id) || (bot.activeOp && key !== 'b')) return this.running(bot)?.phase === 'took' ? this.busyText(bot) : `The manager works on ${name} now. This can be done after that.`;
+    const taken = this.taken(bot, key === 'b');
+    if (taken) return taken;
     const runs = bot.status === 'running';
     if (key === 's') return bot.status === 'starting' ? `${name} is starting already.` : runs && !this.paused(bot) ? `${name} is running already.` : null;
     if (key === 'x') return offersStop(bot) || offersDatabaseStop(bot, false) ? null : `${name} is stopped already.`;
@@ -282,18 +309,19 @@ export class Works {
     else this.begin(bot, key === 's' ? 'start' : 'backup');
   }
 
-  /** Asks before the person leaves the screen while the manager works; false when nothing goes on. */
-  askLeave(leave: () => void): boolean {
+  /** Asks before the person leaves the screen while the manager works; false when nothing goes on. With `quits` the program ends then, and only what is not saved is asked about. */
+  askLeave(leave: () => void, quits = false): boolean {
     const taken = this.session.list.bots.map((bot) => ({ name: botName(bot), phase: this.running(bot)?.phase })).filter((b) => b.phase);
-    if (!taken.length) return false;
+    const unsaved = this.saves.unsaved();
+    if (!unsaved && (quits || !taken.length)) return false;
     const works = taken.filter((b) => b.phase !== 'took').map((b) => b.name);
     const unknown = taken.filter((b) => b.phase === 'took').map((b) => b.name);
     const goesOn = [works.length && `The manager still works on ${namesText(works)}.`, unknown.length && `Can't confirm whether the manager still works on ${namesText(unknown)}.`].filter(Boolean).join(' ');
     this.asking = {
       name: 'leave', botId: null,
       options: () => ({
-        title: 'Leave this screen now?', yes: 'Leave', no: 'Stay here', onYes: leave,
-        text: `${goesOn} It finishes that by itself. The list that comes next cannot show how it ends; this screen shows it at its next start.`,
+        title: quits ? 'Leave the program now?' : 'Leave this screen now?', yes: 'Leave', no: 'Stay here', onYes: leave,
+        text: [unsaved, taken.length && `${goesOn} It finishes that by itself. ${quits ? 'This' : 'The list that comes next cannot show how it ends; this'} screen shows ${quits ? 'how it ended' : 'it'} at its next start.`].filter(Boolean).join('\n\n'),
       }),
     };
     return true;
@@ -307,15 +335,16 @@ export class Works {
     if (kind === 'stop' || kind === 'stop-database') return offersStop(bot) || offersDatabaseStop(bot, false);
     if (kind === 'backup') return !!bot.fleetBackup;
     if (kind === 'update' || kind === 'build') return kind === 'build' || bot.sourceType !== 'docker-image';
-    return kind === 'start' || kind === 'restart';
+    return kind === 'start' || kind === 'restart' || kind === 'changes';
   }
 
   private again(bot: Bot, kind: string): void {
     if (kind === 'stop' || kind === 'stop-database') this.askStop(bot);
+    else if (kind === 'changes') this.saves.again(bot);
     // A start of a bot that runs does nothing, so what gets it going again is a restart.
     else if ((kind === 'start' && bot.status === 'running' && !this.paused(bot)) || (kind === 'restart' && unsavedText(bot, 'Restarting'))) this.askRestart(bot);
     else if (kind === 'update' && unsavedText(bot, 'Updating')) this.askUpdate(bot);
-    else this.begin(bot, kind as Kind);
+    else this.begin(bot, kind as Exclude<Kind, 'changes'>);
   }
 
   private ask(bot: Bot, kind: Kind, options: Asking['options']): void {
@@ -323,6 +352,15 @@ export class Works {
   }
 
   private askRestart(bot: Bot): void {
+    const check = bot.pendingApply ? this.views.view(bot.id).check?.value : undefined;
+    // An empty save does nothing for a bot that counts as stopped, as one that runs while its State is Off.
+    if (check && check.need !== 'none') {
+      this.ask(bot, 'changes', (b) => ({
+        title: `Put the saved changes of ${botName(b)} into use?`, yes: 'Do it', no: 'Not now', onYes: () => this.saves.use(b, check.asks.map((a) => a.kind)),
+        text: [check.text, ...check.asks.map((a) => a.text)].filter(Boolean).join('\n\n'),
+      }));
+      return;
+    }
     this.ask(bot, 'restart', (b) => ({
       title: `Restart ${botName(b)}?`, yes: 'Restart it', no: 'Not now', onYes: () => this.begin(b, 'restart'),
       text: [`${botName(b)} is offline until it has started again.`, unsavedText(b, 'Restarting')].filter(Boolean).join('\n\n'),
@@ -346,7 +384,11 @@ export class Works {
     }));
   }
 
-  private begin(bot: Bot, kind: Kind, withDatabase = false): void {
+  start(bot: Bot): void {
+    this.begin(bot, 'start');
+  }
+
+  private begin(bot: Bot, kind: Exclude<Kind, 'changes'>, withDatabase = false): void {
     const end = this.end(bot);
     if (end) this.close(bot, end);
     const asked: Asked = { kind, before: bot.lastWork?.id ?? null };
@@ -356,6 +398,21 @@ export class Works {
       asked.over = { result: result ?? { ok: false, text: `The manager works on ${botName(bot)} already, so nothing was sent.` }, seq: this.session.reread() };
       this.changed();
     });
+  }
+
+  /** Shows a save of the bot from now on. The returned function takes how the request ended, null when the manager began nothing, and gives back the number of the first list that is read after it. */
+  saving(bot: Bot): (result: ActionResult | null) => number {
+    this.closeEnd(bot);
+    const asked: Asked = { kind: 'changes', before: bot.lastWork?.id ?? null };
+    this.asked.set(bot.id, asked);
+    this.changed();
+    return (result) => {
+      const seq = result ? this.session.reread() : this.session.listSeq;
+      if (result) asked.over = { result, seq };
+      else if (this.asked.get(bot.id) === asked) this.asked.delete(bot.id);
+      this.changed();
+      return seq;
+    };
   }
 
   private async backUp(bot: Bot): Promise<ActionResult> {
@@ -417,8 +474,11 @@ export class Works {
     const close = () => this.close(bot, end);
     const good = end.outcome === 'good';
     const again = !good && this.canAgain(bot, end.kind);
+    // A value that keeps the bot from coming online stays in place, so the way on is to change it.
+    const offline = !good && end.kind === 'changes' && end.steps.some((step) => step.id === 'online' && step.state !== 'done');
     const items: ButtonItem[] = [
       ...(again ? [{ ...ACTIONS.again, main: true, safe: true, onPress: () => this.again(bot, end.kind) }] : []),
+      ...(offline ? [{ label: ACTIONS.change.label, key: ACTIONS.change.key, onPress: () => { if (this.closeEnd(bot)) this.saves.change(bot); } }] : []),
       { label: good ? 'Done' : 'Close', key: 'esc', main: !again, safe: !again, onPress: close },
     ];
     const under = buttonRows(items, w);

@@ -17,6 +17,8 @@ export type ConfigExit = { quit: true } | { leave: true; notice?: string; saved?
 
 export interface ConfigOptions {
   flushMs?: number;
+  /** What a good save is told as, for a caller whose screen has other words for it. */
+  savedText?: (name: string, answer: ConfigSaveAnswer) => string;
 }
 
 /** The config file editor for one bot. */
@@ -29,9 +31,11 @@ export class ConfigEditor {
   confirm: { text: string; run: () => Promise<ConfigExit> } | null = null;
   readonly cfg: ConfigFileList;
   private readonly flushMs: number;
+  private readonly savedText: ConfigOptions['savedText'];
 
   constructor(private client: Client, private changed: () => void, readonly botId: string, readonly name: string, opts: ConfigOptions = {}) {
     this.flushMs = opts.flushMs ?? 10_000;
+    this.savedText = opts.savedText;
     this.cfg = new ConfigFileList(client, changed, (text) => this.say(text), 'save', this.flushMs);
   }
 
@@ -184,6 +188,7 @@ export class ConfigEditor {
       this.say(`${this.name}: ${res.error || 'Failed to save'}`);
       return undefined;
     }
+    if (this.savedText) return { leave: true, notice: this.savedText(this.name, res), saved: true };
     const n = this.name;
     const text = res.needsUpdate
       ? `Config files of ${n} saved. Press Build, then Start (Install & Run if the bot was never started), to apply: files were added, removed, turned on or off or changed mode, or an edit changed which file is mounted.`

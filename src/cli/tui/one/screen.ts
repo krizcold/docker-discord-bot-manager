@@ -9,6 +9,8 @@ import { CLICK_HOLD_MS, Ui } from '../ui';
 import { FRAME_MS, FrameWriter } from '../writer';
 import { Home, HomeHooks } from './home';
 import { Options } from './options';
+import { Settings } from './settings';
+import { Site } from './site';
 import { Views } from './view';
 import { Say, Works } from './work';
 
@@ -20,14 +22,14 @@ const NEWS_MS = 4_000;
 const HELP = {
   home: `Your bots are on the left. The one you choose is on the right, and its first line says what it needs now. A button in round brackets comes with a later version, or says why it can't be used now.
 
-0  the manager; 1  your bots
-2 3 4  the settings, the backups, the log of the bot
+0  the manager; 1  your bots; 2 3 4  settings, backups, log
 5 to 9  the other places, on their present screens
 S  start; X  stop; E  restart; U  update; B  back up now
+C  change the line; F5  save what you kept; F7 F8  add, take off
+F  fill in what is missing; D  the dev site; H  hide, not needed
 T  try again after a failure; L  another log
 V  all that needs doing; Z  one part in the whole window
-Tab, Shift+Tab, Up, Down, Left, Right  move
-Enter, Space or a click  open or press what is marked
+Tab, Shift+Tab, arrows  move; Enter, Space, a click  open, press
 F2  the options: colours, borders, spacing, pasting
 F4  pause the mouse, so that you can mark text and copy it
 Q or Esc  to the present list of your bots
@@ -45,6 +47,12 @@ Up, Down, PgUp, PgDn or the wheel  move in the log
 T  try again after a failure; Esc  close how it ended
 1  your bots
 Ctrl+C  leave the program at once; the manager finishes the work`,
+  site: `These are the two addresses of the dev site. The first one goes into the Discord application, the second one is opened in your browser.
+
+F9  try the address again
+F4  pause the mouse, so that you can mark an address and copy it
+Esc  close this
+Ctrl+C  leave the program at once`,
   needs: `This is everything that the bot needs, the most urgent first.
 
 Esc  back to the bot
@@ -75,6 +83,8 @@ export class OneScreen {
   private readonly options: Options;
   private readonly views: Views;
   private readonly works: Works;
+  private readonly settings: Settings;
+  private readonly site: Site;
   private readonly home: Home;
   /** The number of the outcome in the Session that was last shown here. */
   private heard = 0;
@@ -95,9 +105,14 @@ export class OneScreen {
       this.ui.notice(text, style, NEWS_MS, onShown);
       this.drawSoon();
     };
-    this.views = new Views(session, () => this.drawSoon(), say, () => this.works.follow());
-    this.works = new Works(session, this.views, say, () => this.drawSoon(), (text) => textCells(text) <= this.ui.columns, () => this.lineFree());
-    this.home = new Home(session, this.views, this.works, { open: (screen, botId) => this.hooks?.open(screen, botId), back: () => this.goBack() });
+    this.views = new Views(session, () => { this.follow(); this.drawSoon(); }, say, () => this.works.follow());
+    this.works = new Works(session, this.views, say, () => { this.site.follow(); this.drawSoon(); }, (text) => textCells(text) <= this.ui.columns, () => this.lineFree(), {
+      use: (bot, accept) => this.settings.use(bot, accept), again: (bot) => this.settings.again(bot), unsaved: () => this.settings.unsaved(),
+      change: (bot) => { if (!this.settings.changeAgain(bot)) this.home.toSettings(this.ui, bot); },
+    });
+    this.settings = new Settings(session, this.views, () => this.works, say, (text, style) => { this.ui.notice(text, style); this.drawSoon(); }, () => this.drawSoon(), { openForm: (bot) => this.site.openForm(bot), sent: (bot) => this.site.sent(bot) });
+    this.site = new Site(session, this.views, () => this.works, () => this.settings, say, () => this.drawSoon());
+    this.home = new Home(session, this.views, this.works, this.settings, this.site, { open: (screen, botId) => this.hooks?.open(screen, botId), back: () => this.goBack() });
     this.ui = new Ui((ui) => this.show(ui), output.columns || MIN_COLUMNS, output.rows || MIN_ROWS);
     this.options = new Options(session.client, (values) => this.apply(values), (text) => {
       this.ui.notice(text, 'warn');
@@ -121,8 +136,14 @@ export class OneScreen {
       this.hear();
       this.views.follow();
       this.works.follow();
+      this.follow();
       this.drawSoon();
     });
+  }
+
+  private follow(): void {
+    this.settings.follow();
+    this.site.follow();
   }
 
   /** Shows an outcome that came to the Session, also one of a present screen that was left. */
@@ -167,8 +188,10 @@ export class OneScreen {
     void this.options.load();
     this.hear();
     if (said) this.ui.notice(said, 'accent', NEWS_MS);
+    this.site.attach();
     this.views.show();
     this.works.follow();
+    this.follow();
     this.guard(() => this.fit());
     return () => {
       output.off('drawn', ask);
@@ -216,6 +239,7 @@ export class OneScreen {
     clearTimeout(this.turn);
     this.news = undefined;
     this.views.hide();
+    this.site.detach();
     this.hooks = null;
     this.selecting = false;
     this.terminal.input.setMouse(false);
@@ -242,6 +266,11 @@ export class OneScreen {
   /** To the present list, after a question while the manager works. */
   private goBack(): void {
     if (!this.works.askLeave(() => this.leave('back'))) this.leave('back');
+  }
+
+  /** Asks here, once this screen shows again, before a present screen ends the program with changes that are not saved; false when there are none. */
+  askQuit(): boolean {
+    return this.works.askLeave(() => this.leave('quit'), true);
   }
 
   private fit(): void {
@@ -350,6 +379,7 @@ export class OneScreen {
       { label: 'Options', key: 'f2', onPress: () => this.options.toggle() },
       { label: 'Select text', key: 'f4', onPress: () => this.select() },
     ]);
+    this.settings.drawOver(ui);
     this.works.drawOver(ui);
     if (this.helping) help(ui, 'help', { title: 'Help', text: HELP[this.home.showing], onClose: () => { this.helping = false; } });
     if (this.options.open) this.options.draw(ui);

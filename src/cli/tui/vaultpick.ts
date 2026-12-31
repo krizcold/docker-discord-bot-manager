@@ -11,10 +11,19 @@ export interface PickerView {
   keys: string;
 }
 
-/**
- * The vault picker on an env value: the entries whose key matches the row's key, or every entry with a value when
- * none does, one per key and value. Only the key and the source are shown; the value goes into the row when picked.
- */
+/** The saved values that a setting can take: those with its key, or all with a value when none has it, one per key and value. */
+export function pickable(values: VaultValue[], envKey: string): VaultValue[] {
+  const matching = values.filter((v) => v.key.toUpperCase() === envKey.toUpperCase());
+  const seen = new Set<string>();
+  return (matching.length > 0 ? matching : values.filter((v) => v.value)).filter((v) => {
+    const k = `${v.key}=${v.value}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/** The vault picker on an env value. Only the key and the source are shown; the value goes into the row when picked. */
 export class VaultPicker {
   state: 'closed' | 'reading' | 'open' = 'closed';
   entries: VaultValue[] = [];
@@ -61,14 +70,7 @@ export class VaultPicker {
       return;
     }
     this.botsError = got.botsError;
-    const matching = got.values.filter((v) => v.key.toUpperCase() === envKey.toUpperCase());
-    const seen = new Set<string>();
-    this.entries = (matching.length > 0 ? matching : got.values.filter((v) => v.value)).filter((v) => {
-      const k = `${v.key}=${v.value}`;
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
+    this.entries = pickable(got.values, envKey);
     if (this.entries.length === 0) {
       this.close();
       this.say(this.botsError ? `The values of the bots could not be read, and the vault holds no other entries to pick from: ${this.botsError}` : 'The vault holds no entries to pick from.');

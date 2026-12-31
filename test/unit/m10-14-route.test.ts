@@ -997,15 +997,23 @@ describe('M10-14C 86: a large and a damaged body', () => {
 });
 
 describe('M10-14C saveChanges of the terminal program', () => {
+  let last: Reply | null = null;
+  const client = { request: async (method: string, url: string, { body }: { body?: unknown } = {}) => (last = await request(method, url, JSON.stringify(body))) } as unknown as Client;
+  /** What the one screen puts into a request, but for the choice for the dev site: this bot has none. */
+  const asSent = (changes: api.BotChanges): api.BotChanges => ({ ...changes, request: 'the-mark-of-a-window' });
+  const save = async (changes: api.BotChanges) => {
+    const got = await api.saveChanges(client, 'b1', asSent(changes), LONG);
+    await cut.idle();
+    return got;
+  };
+
   it('a 200, a 400, a 409 with its questions and a 500 with both lists come back whole', async () => {
     await running();
-    let last: Reply | null = null;
-    const client = { request: async (method: string, url: string, { body }: { body?: unknown } = {}) => (last = await request(method, url, JSON.stringify(body))) } as unknown as Client;
     const call = async (changes: api.BotChanges, status: number) => {
-      const got = await api.saveChanges(client, 'b1', changes);
-      await cut.idle();
+      const got = await save(changes);
       expect(last!.status).toBe(status);
-      expect(got).toEqual({ ok: true, value: last!.body });
+      const { success, error, ...rest } = last!.body;
+      expect(got).toEqual(success ? { ok: true, value: last!.body } : { ok: false, status, text: error, problems: [], asks: [], ...rest });
       return last!.body;
     };
     expect(await call({ settings: { WORKERS: '0' } }, 400)).toMatchObject({ success: false, problems: [{ key: 'WORKERS' }] });
@@ -1021,5 +1029,54 @@ describe('M10-14C saveChanges of the terminal program', () => {
     expect(await call({ settings: { LOG_LEVEL: 'debug' }, files: [changedFile] }, 500)).toMatchObject({ success: false, saved: { files: [P] }, notSaved: { settings: ['LOG_LEVEL'] } });
     onWrite = null;
     expect(await call({ settings: { LOG_LEVEL: 'debug' } }, 200)).toMatchObject({ success: true, opId: expect.stringMatching(UUID) });
+    expect(await listed()).toMatchObject({ lastWork: { id: last!.body.opId, request: 'the-mark-of-a-window' } });
+  }, LONG);
+
+  it('checkChanges: what the save needs, and nothing is stored', async () => {
+    await running();
+    const before = state();
+    expect(await api.checkChanges(client, 'b1', { settings: { LOG_LEVEL: 'debug' }, removed: ['DISCORD_TOKEN'] }, LONG)).toEqual({
+      ok: true, value: { success: true, need: 'start', starts: true, because: [], version: 'kept', asks: [], waits: false, text: 'Saving restarts B1. It is offline while it restarts.' },
+    });
+    expect(state()).toEqual(before);
+  }, LONG);
+
+  it('a save that is refused for a wrong value names it, one for a name that only the manager writes says so, and nothing is stored', async () => {
+    await running();
+    const before = state();
+    expect(await save({ settings: { LOG_LEVEL: 'debug', WORKERS: '0' } })).toEqual({
+      ok: false, status: 400, text: `Workers takes a whole number from 1 to 9. ${NOTHING}`, problems: [{ key: 'WORKERS', text: 'Workers takes a whole number from 1 to 9.' }], asks: [],
+    });
+    expect(await save({ settings: { BOT_ID: 'b2' } })).toEqual({
+      ok: false, status: 400, text: `The setting BOT_ID can't be saved: only the manager writes it. ${NOTHING}`, problems: [], asks: [],
+    });
+    expect(state()).toEqual(before);
+  }, LONG);
+
+  it('a save that broke off in its store comes back as one of which the manager can not confirm what is saved', async () => {
+    await running();
+    vi.spyOn(containerManager, 'storeChanges').mockImplementationOnce(() => { throw new Error('the disk went away'); });
+    expect(await save(PLAIN)).toEqual({ ok: false, status: 500, text: "Can't confirm which of your changes are saved: the disk went away.", problems: [], asks: [], unsure: true });
+    const { chain, failedWork, activeOp, lastWork } = await listed();
+    expect([chain, failedWork ?? null, activeOp]).toEqual([null, null, null]);
+    expect(lastWork).toMatchObject({
+      kind: 'changes', outcome: 'bad', request: 'the-mark-of-a-window', text: "Can't confirm which of your last changes to B1 are saved: the disk went away. Open its settings and save again what is missing.",
+    });
+    expect(lastWork.waits).toBeUndefined();
+    expect(lastWork.steps.map((s: any) => [s.id, s.state])).toEqual([['save', 'failed']]);
+  }, LONG);
+
+  it('a save that its store refused leaves a failed work with the text of the answer and the mark', async () => {
+    await running();
+    onWrite = (name, _data, b1) => { if (name === 'instances.json' && b1?.chain && b1.chain.step !== 'save') throw new Error(NO_SPACE); };
+    const got = await save(PLAIN);
+    onWrite = null;
+    expect(got).toMatchObject({ ok: false, status: 500, problems: [], asks: [] });
+    const { chain, failedWork, activeOp, lastWork } = await listed();
+    expect([chain, failedWork ?? null, activeOp]).toEqual([null, null, null]);
+    expect(lastWork).toMatchObject({ kind: 'changes', outcome: 'bad', request: 'the-mark-of-a-window', text: (got as { text: string }).text });
+    expect(lastWork.text).toMatch(/^Nothing was saved: /);
+    expect(lastWork.waits).toBeUndefined();
+    expect(lastWork.steps.map((s: any) => [s.id, s.state])).toEqual([['save', 'failed']]);
   }, LONG);
 });

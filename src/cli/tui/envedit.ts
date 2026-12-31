@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto';
 import { Client } from '../client';
-import { BotEnv, EditorVar, EnvSaveAnswer, readBotEnv, saveBotEnv, validateDb } from './api';
+import { BotEnv, DbCheck, EditorVar, EnvSaveAnswer, Outcome, readBotEnv, saveBotEnv, validateDb } from './api';
 import { editField, Field, field, showField } from './field';
 import { matches, noticeAtBottom, WizardKey, wrap } from './install';
 import { VaultPicker } from './vaultpick';
@@ -73,6 +73,63 @@ const VALUE_COL = 3 + KEY_WIDTH;
 function listItems(value: string): Field[] {
   const items = value.split(',').map((s) => s.trim()).filter((s) => s !== '');
   return (items.length ? items : ['']).map((s) => field(s));
+}
+
+/** What a person changed of a bot's settings and has not saved. */
+export interface EnvChanges {
+  set: Record<string, string>;
+  removed: string[];
+}
+
+const listed = (value: string) => value.split(',').map((s) => s.trim()).filter(Boolean).join(',');
+
+/** Whether two values of a setting are the same one; null is a setting that is taken off. Spaces and empty entries make no other list. */
+export const sameValue = (v: EditorVar | undefined, a: string | null, b: string | null) => a === b || (!!v?.list && a !== null && b !== null && listed(a) === listed(b));
+
+/** Whether the value is the saved one. A saved secret is not known here, so any text differs from it. */
+function isStored(v: EditorVar | undefined, value: string): boolean {
+  if (!v) return false;
+  if (v.sensitive) return value === '';
+  // The list shows a default as the value of a setting that has none stored.
+  if (value !== '' && !v.isSet) return false;
+  return sameValue(v, value, v.value ?? '');
+}
+
+/** The changes once `key` has this value, or is taken off (null). A value that is as it was saved is no change. */
+export function setValue(vars: EditorVar[], changes: EnvChanges, key: string, value: string | null): EnvChanges {
+  const { [key]: _before, ...set } = changes.set;
+  const removed = changes.removed.filter((k) => k !== key);
+  const v = vars.find((x) => x.key === key);
+  if (value === null) return { set, removed: v?.isSet ? [...removed, key] : removed };
+  return { set: isStored(v, value) ? set : { ...set, [key]: value }, removed };
+}
+
+/** What changed against the saved settings: the changes of a save, null for a setting that is taken off. */
+export function listChanges(vars: EditorVar[], { set, removed }: EnvChanges): Array<{ key: string; value: string | null }> {
+  const find = (key: string) => vars.find((v) => v.key === key);
+  return [
+    ...Object.entries(set).filter(([key, value]) => !isStored(find(key), value)).map(([key, value]) => ({ key, value })),
+    ...removed.filter((key) => find(key)?.isSet).map((key) => ({ key, value: null })),
+  ];
+}
+
+/** Why a setting that takes a number cannot have this value: it is no number, or outside its range; null when it can. */
+export function numberFault(h: EditorVar, value: string): 'number' | 'range' | null {
+  const v = value.trim();
+  if (h.inputType !== 'number' || h.options?.length || h.list || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 'number';
+  const bounded = (h.min !== undefined && h.min !== null) || (h.max !== undefined && h.max !== null);
+  return bounded && ((h.step === 1 && !/^[0-9]+$/.test(v)) || (h.min != null && n < h.min) || (h.max != null && n > h.max)) ? 'range' : null;
+}
+
+/** What the test of a new Database URL leaves in doubt, in lines; null when the database answered. */
+export function databaseDoubt(r: Outcome<DbCheck>): string[] | null {
+  const check = r.ok === true ? r.value : null;
+  if (check && check.success && check.ok) return null;
+  const msg = (check && check.error) || 'connection test failed';
+  if (r.ok !== true) return ['The database connection test got no answer from the manager, so whether this URL works is unknown.'];
+  return check && check.notTested ? ['The database could not be tested:', msg] : ['Database connection test failed:', msg, ...(check && check.hint ? ['', `Hint: ${check.hint}`] : [])];
 }
 
 /** The env editor for one bot; the frame shows its view and passes it every key. */
@@ -412,20 +469,14 @@ export class EnvEditor {
       if (!key) continue;
       const h = row.hint;
       const value = row.value.text;
-      const isNumber = h?.inputType === 'number' && !h.options?.length && !row.items;
-      if (isNumber && value.trim() !== '' && !Number.isFinite(Number(value.trim()))) {
+      const fault = h && !row.items ? numberFault(h, value) : null;
+      if (fault === 'number') {
         badNumbers.push(key);
         continue;
       }
-      const bounded = isNumber && ((h!.min !== undefined && h!.min !== null) || (h!.max !== undefined && h!.max !== null));
-      if (bounded && this.shown(row) && value.trim() !== '') {
-        const v = value.trim();
-        const n = Number(v);
-        const bad = (h!.step === 1 && !/^[0-9]+$/.test(v)) || !Number.isFinite(n) || (h!.min != null && n < h!.min) || (h!.max != null && n > h!.max);
-        if (bad) {
-          outOfBounds.push(`${h!.label || h!.displayLabel || key} takes a whole number from ${h!.min}${h!.max != null ? ` to ${h!.max}` : ''}.`);
-          continue;
-        }
+      if (fault === 'range' && this.shown(row)) {
+        outOfBounds.push(`${h!.label || h!.displayLabel || key} takes a whole number from ${h!.min}${h!.max != null ? ` to ${h!.max}` : ''}.`);
+        continue;
       }
       if (row.sensitive && value === '') {
         if (row.originalKey && row.originalKey !== key && this.stored.includes(row.originalKey)) renamed[key] = row.originalKey;
@@ -458,15 +509,9 @@ export class EnvEditor {
       this.savingText = 'Testing the database URL.';
       this.say(null);
       const r = await validateDb(this.client, this.botId, dbUrl);
-      const check = r.ok === true ? r.value : null;
-      if (!(check && check.success && check.ok)) {
-        const msg = (check && check.error) || 'connection test failed';
-        const lines = r.ok !== true
-          ? ['The database connection test got no answer from the manager, so whether this URL works is unknown.', '', 'Save anyway?']
-          : check && check.notTested
-            ? ['The database could not be tested:', msg, '', 'Save anyway?']
-            : ['Database connection test failed:', msg, ...(check && check.hint ? ['', `Hint: ${check.hint}`] : []), '', 'Save anyway?'];
-        this.confirm = { lines, run: send };
+      const doubt = databaseDoubt(r);
+      if (doubt) {
+        this.confirm = { lines: [...doubt, '', 'Save anyway?'], run: send };
         this.changed();
         return undefined;
       }

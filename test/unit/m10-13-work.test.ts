@@ -224,7 +224,10 @@ walkCases({
   manager: () => { const manager = world([madeUp('community', 'Community Bot', { list: FINE })]); manager.stepMs = null; return manager; },
   steps: async (w, manager) => {
     await w.see('Discord token');
-    if (w.how === 'clicks') await w.press('Server id');
+    if (w.how === 'clicks') {
+      await w.press('Server id');
+      await w.press('Cancel');
+    }
     else {
       while (w.ui.focused !== 'settings community') await w.key('tab');
       await w.key('down');
@@ -433,10 +436,11 @@ describe('m10-13 a start or a request that the manager refuses', () => {
   });
 
   it('is not sent at all where the screen knows better', async () => {
-    const manager = world([madeUp('community', 'Community Bot', { list: FINE }), madeUp('test', 'Test Bot', { status: 'stopped', list: FINE }), madeUp('image', 'Image Bot', { list: { ...FINE, sourceType: 'docker-image', fleetBackup: null, fleetDb: null, dataPlace: 'json' } })]);
+    const [, app] = madeUp('community', '').containers;
+    const manager = world([madeUp('community', 'Community Bot', { list: FINE, containers: [app] }), madeUp('test', 'Test Bot', { status: 'stopped', list: FINE }), madeUp('image', 'Image Bot', { list: { ...FINE, sourceType: 'docker-image', fleetBackup: null, fleetDb: null, dataPlace: 'json' } })]);
     const w = await home(BIG, manager);
     const answers = async (pairs: Array<[key: string, text: string]>) => { for (const [key, text] of pairs) { await send(w, key); await w.see(text); } };
-    await answers([['s', 'Community Bot is running already.'], ['t', 'Nothing has failed that can be tried again here.'], ['l', 'The manager has no log of an earlier work on Community Bot.']]);
+    await answers([['s', 'Community Bot is running already.'], ['t', 'Nothing has failed that can be tried again here.'], ['l', 'There is no other log of Community Bot.']]);
     await send(w, '1');
     await w.key('down');
     await answers([['x', 'Test Bot is stopped already.'], ['e', 'Test Bot is not running. Start it with S.'], ['b', 'No backup can be made while its database is stopped. Start the bot first (S).']]);
@@ -972,8 +976,11 @@ describe('m10-13 how the last work ended, after it was closed', () => {
       await w.see('made to fail');
       noKeyTwice(w);
       await send(w, 'l');
-      await w.see('a line of the bot');
+      await w.see('a line of community-db-1');
+      expect(w.text()).toContain('what its part');
       expect(w.text()).not.toContain('made to fail');
+      await send(w, 'l');
+      await w.see('a line of the bot');
       await w.press('Its log');
       await w.see('made to fail');
       await w.press('Hide this');
@@ -988,7 +995,7 @@ describe('m10-13 how the last work ended, after it was closed', () => {
     manager.write('community', 'a line of the bot');
     manager.outcome('community', 'stop', 'unsure', "The stop of Community Bot was cut off: can't confirm how it ended.", { seen: true }, ['the stop was cut']);
     const w = await home([80, 24], manager);
-    for (const line of ['the stop was cut', 'made to fail', 'a line of the bot', 'the stop was cut']) {
+    for (const line of ['the stop was cut', 'made to fail', 'a line of community-db-1', 'a line of the bot', 'the stop was cut']) {
       await send(w, 'l');
       await w.see(line);
     }
@@ -1021,6 +1028,8 @@ describe('m10-13 how the last work ended, after it was closed', () => {
     await says(w, 'the last failure: its build');
     await w.see('the build broke off here');
     expect(w.text()).not.toContain('start: start');
+    await w.press('Another log');
+    await w.see('a line of community-db-1');
     await w.press('Another log');
     await w.see('a line of the bot');
     expect(w.text()).not.toContain('the build broke off here');

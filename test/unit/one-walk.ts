@@ -41,6 +41,8 @@ export class Walker {
   /** Presses the button or the line with this text: by a click on it, or by its key, or with Tab and Enter when it shows none. */
   async press(text: string): Promise<void> {
     if (this.how === 'clicks') return this.click(text);
+    // The window can still show the frame before the last one, and its texts stand on other controls by now.
+    await this.settle();
     const found = this.controlAt(text);
     const key = this.buttons().find((b) => b.label === text || `${b.label} (${keyLabel(b.key)})` === text)?.key;
     if (key) return this.key(key);

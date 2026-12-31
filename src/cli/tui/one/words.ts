@@ -1,5 +1,5 @@
 import { canBrowseFiles, offersDatabaseStop, offersStop, stopsLiveContainers } from '../app';
-import { BackupAlert, BackupEntry, BackupFamilyStatus, Bot, botName, BotBackups, BotConfig, BotEnv, EditorVar, FleetDbView, LastWorkView, OwnerDmView } from '../api';
+import { BackupAlert, BackupEntry, BackupFamilyStatus, Bot, botName, BotBackups, BotConfig, BotEnv, ChangesCheck, ConfigSaveAnswer, EditorVar, FleetDbView, LastWorkView, OwnerDmView } from '../api';
 import { Style, textCells } from '../canvas';
 import { backupTestLine, emptyBackupsText, formatBackupSize, heldLineText, keptSetDate, layoutOf, replicationLines, seedPurposeText, stateName, switchBadges, waitingRepoText } from '../dbtext';
 import { lastUpdateText, STATUS_CHECK_STALE_MS } from '../format';
@@ -69,9 +69,9 @@ export const ACTIONS = {
   add: { label: 'Add a bot', key: 'a', now: 'Now: Q, then I on the present list.' },
   backup: { label: 'Back up now', key: 'b' },
   change: { label: 'Change it', key: 'c', now: IN_MORE },
-  site: { label: 'Turn on the dev site', key: 'd', now: IN_MORE },
+  site: { label: 'Turn on the dev site', key: 'd' },
   restart: { label: 'Restart', key: 'e' },
-  fill: { label: 'Fill it in', key: 'f', now: IN_MORE },
+  fill: { label: 'Fill it in', key: 'f' },
   hide: { label: 'Not needed', key: 'h' },
   conceal: { label: 'Hide this', key: 'h' },
   file: { label: 'Get it as a file', key: 'k' },
@@ -123,30 +123,38 @@ export function leftWord(bot: Bot, now: number): Said {
 /** Whether the containers run and the manager waits until the bot says that it is online. */
 export const waitsForOnline = (bot: Bot) => !!bot.lastWork?.waits || !!bot.onlineWait;
 
-const KINDS = ['start', 'stop', 'restart', 'build', 'update', 'backup'];
-const noun = (kind: string) => (KINDS.includes(kind) ? kind : 'work');
+const KINDS = ['start', 'stop', 'restart', 'build', 'update', 'backup', 'changes'];
+const noun = (kind: string) => (kind === 'changes' ? 'save' : KINDS.includes(kind) ? kind : 'work');
+
+/** The last work as this screen tells it: of a save that broke off in its store the manager notes a failure, while its text can't confirm what is saved. */
+function lastOf({ lastWork: work }: Bot): LastWorkView | null {
+  if (work?.kind !== 'changes' || work.outcome !== 'bad' || !work.text.startsWith("Can't confirm which")) return work ?? null;
+  return { ...work, outcome: 'unsure', steps: [] };
+}
 
 /** The outcome of the last work while nobody has seen it. One that the manager began itself is told only when it did not end well. */
-export function untold({ lastWork: work }: Bot): LastWorkView | null {
+export function untold(bot: Bot): LastWorkView | null {
+  const work = lastOf(bot);
   return !work || work.waits || work.seen || (work.outcome === 'good' && work.by !== 'person') ? null : work;
 }
 
 /** The last work when it failed or its end can't be confirmed, and the bot has not come online since, which would settle it. */
 export function workTrouble(bot: Bot): LastWorkView | null {
-  const { lastWork: work } = bot;
+  const work = lastOf(bot);
   if (!work || work.waits || work.outcome === 'good') return null;
   const came = bot.status === 'running' && bot.report?.state === 'online';
-  return came && (work.kind === 'start' || work.kind === 'restart' || (work.kind === 'update' && work.outcome === 'unsure')) ? null : work;
+  return came && (work.kind === 'start' || work.kind === 'restart' || (work.kind === 'changes' && !bot.pendingApply) || (work.kind === 'update' && work.outcome === 'unsure')) ? null : work;
 }
 
-const troubleText = ({ kind, outcome }: LastWorkView) => (outcome === 'bad' ? `its last ${noun(kind)} failed` : `the manager can't confirm how its last ${noun(kind)} ended`);
+const troubleText = ({ kind, outcome }: LastWorkView) => (outcome === 'bad' && kind === 'changes' ? 'its last save of settings did not end well' : outcome === 'bad' ? `its last ${noun(kind)} failed` : `the manager can't confirm how its last ${noun(kind)} ended`);
 
 const ENDED: Record<WorkOutcome, string> = { good: 'it ended well', bad: 'it failed', unsure: "can't confirm how it ended" };
 
 /** What Activity shows in place of the bot's own log. */
-export function otherLogText({ lastWork, failedWork }: Bot, which: 'last' | 'failed', times: Times): string {
-  if (which === 'failed') return `the last failure: its ${noun(failedWork!.kind)}, ${times.minute(Date.parse(failedWork!.endedAt))}`;
-  return `the last work: its ${noun(lastWork!.kind)}, ${times.minute(Date.parse(lastWork!.endedAt))}, ${ENDED[lastWork!.outcome]}`;
+export function otherLogText(bot: Bot, which: 'last' | 'failed', times: Times): string {
+  const { kind, endedAt } = which === 'failed' ? bot.failedWork! : bot.lastWork!;
+  const of = `its ${noun(kind)}, ${times.minute(Date.parse(endedAt))}`;
+  return which === 'failed' ? `the last failure: ${of}` : `the last work: ${of}, ${ENDED[lastOf(bot)!.outcome]}`;
 }
 
 /** What Try again would do; null when nothing failed that can be done again from here. */
@@ -158,7 +166,7 @@ export function againKind(bot: Bot): string | null {
 }
 
 const DOING: Record<string, string | undefined> = {
-  start: 'Starting', stop: 'Stopping', 'stop-database': 'Stopping the database of', restart: 'Restarting', build: 'Building', update: 'Updating', backup: 'Backing up',
+  start: 'Starting', stop: 'Stopping', 'stop-database': 'Stopping the database of', restart: 'Restarting', build: 'Building', update: 'Updating', backup: 'Backing up', changes: 'Saving the settings of',
 };
 export const doingText = (kind: string, name: string) => `${DOING[kind] ?? 'Working on'} ${name}`;
 
@@ -189,9 +197,17 @@ export function untoldMove(bot: Bot, times: Times): End | null {
   return { ...end, outcome: 'good', text: `${capital(data)} was moved to ${to} on ${at}.${stay} More (9) has the whole text.` };
 }
 
+const OLD_KEY = /\b[A-Z] (Apply|Build|Config|Console|Database|Env|Restart|Start|State|Stop|Update)\b/;
+
+/** What a bot said about itself, without the sentences that name keys of the present program. */
+export function withoutKeys(text: string): string {
+  if (!OLD_KEY.test(text)) return text;
+  return [...text.split(/(?<=[.!?])\s+/).filter((s) => !OLD_KEY.test(s)), 'More (9) has the whole text.'].join(' ');
+}
+
 /** An update is told in the words of this screen, since the manager's name keys of the present one. */
 export function endTexts({ kind, outcome, text, steps, local }: End, name: string): { title: string; said: string | null } {
-  if (kind !== 'update' || local) return { title: capital(text), said: null };
+  if (kind !== 'update' || local) return { title: capital(withoutKeys(text)), said: null };
   const back = steps.some((s) => s.id === 'back' && s.state === 'done');
   // An update of a bot that does not run has no start; one whose end a cut manager stored later has no steps at all.
   const good = steps.some((s) => s.id === 'start') ? `${name} was updated.` : steps.length ? `The new version of ${name} is built. Its next start uses it.` : `The update of ${name} ended well.`;
@@ -281,7 +297,7 @@ function runsText(bot: Bot, now: number): Said {
   if (!said) return good('Running');
   if (said.state === 'online') return good('Running and online');
   if (said.state === 'starting') return warn('Started, not online yet');
-  if (said.state === 'waiting') return warn(`It runs but waits${said.detail ? `: ${said.detail.replace(/[.\s]+$/, '')}` : ''}`);
+  if (said.state === 'waiting') return warn(`It runs but waits${said.detail ? `: ${withoutKeys(said.detail).replace(/[.\s]+$/, '')}` : ''}`);
   if (said.state === 'held') return warn('It runs but gave up');
   return warn("Running; can't confirm that it is online");
 }
@@ -488,8 +504,8 @@ function siteMoves({ devSite: site, devSiteChoice }: Bot): string | null {
   return site.url === site.next ? null : site.next;
 }
 
-/** Whether the last work is the one that a restart of the manager cut: its outcome tells of it then. */
-const cutIsTold = ({ cutOp, lastWork }: Bot) => !!cutOp && !cutOp.unknown && cutOp.startedAt !== undefined && cutOp.startedAt === lastWork?.startedAt;
+/** Whether the last work is the one that a restart of the manager cut, or came after it: the manager stored the outcome of the cut one before that. */
+const cutIsTold = ({ cutOp, lastWork }: Bot) => !!cutOp && !cutOp.unknown && cutOp.startedAt !== undefined && Date.parse(lastWork?.startedAt ?? '') >= Date.parse(cutOp.startedAt);
 
 /** `hidden`: a person hid how the last work ended. */
 function failedWork(bot: Bot, now: number, hidden = false): string | null {
@@ -498,16 +514,27 @@ function failedWork(bot: Bot, now: number, hidden = false): string | null {
   if (lane?.op === 'delete') return 'removing it did not finish, and nothing else can be done with it before that.';
   const trouble = workTrouble(bot);
   if (trouble) return hidden ? null : `${troubleText(trouble)}.`;
-  if (lane && (lane.interrupted || (lane.ended && bot.status !== 'running'))) return `its last ${lane.op ?? 'work'} did not finish.`;
+  if (lane && (lane.interrupted || (lane.ended && bot.status !== 'running'))) return `its last ${noun(lane.op ?? '')} did not finish.`;
   if (cutOp?.unknown) return "the manager can't read what it did with it last, so it can't confirm how that ended.";
   if (cutIsTold(bot)) return null;
-  if (cutOp) return `the manager restarted during its last ${cutOp.op ?? 'work'}, so it can't confirm how that ended.`;
+  if (cutOp) return `the manager restarted during its last ${noun(cutOp.op ?? '')}, so it can't confirm how that ended.`;
   if (bot.status !== 'error') return null;
   return unknown(bot, now) ? "its last start or work failed or was cut off, and the manager can't confirm whether it runs." : 'it is not running, and its last start or work failed.';
 }
 
+/** What the button that puts a waiting change into use is called, by what that needs. */
+export const useLabel = (check: ChangesCheck | undefined) => (check?.need === 'build' ? 'Put it into use' : ACTIONS.restart.label);
+
+/** What the present form of the settings files saved, in the words of this screen. */
+export function filesSavedText(name: string, { needsUpdate, mountsUnknown, notApplied, warning }: ConfigSaveAnswer): string {
+  const done = `The settings files of ${name} are saved`;
+  const text = needsUpdate ? `${done}. They come into use once the bot is built again.` : mountsUnknown ? `${done}. Can't confirm that a restart is enough to use them.`
+    : warning ? `${done}, but can't confirm whether the bot runs with them.` : notApplied ? `${done}. The running bot uses them after a restart.` : `${done}. The bot uses them from its next start.`;
+  return text;
+}
+
 /** Whether the dev site can stand here and does not. False too where that can't be told: a bot that still runs with older values may have it. */
-function siteIsOff({ devSite: site, devSiteChoice, pendingApply }: Bot): boolean {
+export function siteIsOff({ devSite: site, devSiteChoice, pendingApply }: Bot): boolean {
   if (!site || site.place !== 'served' || site.unread || devSiteChoice === 'none' || pendingApply) return false;
   return site.missing.length > 0 || !site.url;
 }
@@ -528,7 +555,7 @@ export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, no
   const add = (rank: number, part: Need['part'], text: string, ...buttons: Action[]) => out.push({ rank, part, text, buttons });
   const A = ACTIONS;
   if (bot.migrate?.phase === 'waiting') add(1, 'more', `the move of its data waits for you${because(bot.migrate.text)}`);
-  if (bot.status === 'running' && bot.report?.state === 'held') add(1, 'settings', `it gave up${because(bot.report.detail)} Put that right, then restart it.`, A.restart);
+  if (bot.status === 'running' && bot.report?.state === 'held') add(1, 'settings', `it gave up${because(bot.report.detail && withoutKeys(bot.report.detail))} Put that right, then restart it.`, A.restart);
   for (const text of dataTroubles(bot, times)) add(2, 'backups', text);
   const failed = failedWork(bot, now, hidden);
   const trouble = workTrouble(bot);
@@ -580,6 +607,12 @@ export function countsText(bots: Bot[], now: number): string {
 
 export interface Row {
   key: string;
+  /** Why it cannot be changed. */
+  closed?: string;
+  /** A saved value stands behind it, which can be taken off. */
+  saved?: boolean;
+  /** It is one of the settings that most people leave alone, or their line. */
+  inner?: boolean;
   kind: 'setting' | 'fold' | 'backup' | 'info';
   name: string;
   value: string;
@@ -597,16 +630,28 @@ const NAMED: Record<string, [name: string, about: string] | undefined> = {
   DISCORD_CLIENT_SECRET: ['Discord client secret', 'people sign in to the dev site with it.'],
 };
 
-function named(v: EditorVar, tokenVarName?: string): [name: string, about: string] {
+/** What a setting is called on this screen, and what it is. */
+export function named(v: EditorVar, tokenVarName?: string): [name: string, about: string] {
   if (v.key === tokenVarName || TOKEN.test(v.key)) return ['Discord token', 'the bot signs in to Discord with it.'];
   const name = v.label || v.displayLabel || v.key;
   return NAMED[v.key] ?? [name, v.description || `the bot reads it as ${v.key}.`];
 }
 
+const PORTAL = "In the Discord developer portal, open the bot's application, then";
+const FIND: Record<string, string | undefined> = {
+  'Discord token': `${PORTAL} Bot. Discord shows a token only when it is made. If you did not keep yours, press Reset Token to get a new one.`,
+  'Discord client secret': `${PORTAL} OAuth2. Copy the value of Client Secret.`,
+  'Application id': `${PORTAL} General Information. Copy the value of Application ID.`,
+  'Server id': 'Discord shows the ids of servers while its Developer Mode is on. That switch is in the settings of Discord, under Advanced.',
+  Admins: 'Each person is one Discord user id. Discord shows the ids of users while its Developer Mode is on. That switch is in the settings of Discord, under Advanced.',
+};
+/** Where a person finds the value of a setting with this name; undefined for one that this program does not know. */
+export const findText = (name: string) => FIND[name];
+
 const EMPTY = 'not set, needed';
 
 /** Whether another setting has the value that a rule asks for. */
-const holdsIn = (vars: EditorVar[]) => (when: EditorVar['showWhen']) => !when || matches(when.equals, (vars.find((v) => v.key === when.key)?.value ?? '').trim());
+export const holdsIn = (vars: EditorVar[]) => (when: EditorVar['showWhen']) => !when || matches(when.equals, (vars.find((v) => v.key === when.key)?.value ?? '').trim());
 
 function settingValue(v: EditorVar, holds: ReturnType<typeof holdsIn>): Pick<Row, 'value' | 'style'> {
   const none = (v.requiredWhen ? holds(v.requiredWhen) : v.required) ? { value: EMPTY, style: 'warn' as const } : { value: 'not set' };
@@ -637,13 +682,22 @@ function settingNotes(env: BotEnv, config?: BotConfig): string[] {
   ].filter((text): text is string => !!text);
 }
 
+/** The keys of the needed settings that the manager names as missing, then of those whose value can't be read. */
+export function lackingKeys(env: BotEnv): { missing: string[]; lost: string[] } {
+  const lost = [...new Set([...(env.undecryptable ?? []), ...(env.vars ?? []).filter((v) => v.undecryptable).map((v) => v.key)])];
+  return { missing: (env.missing ?? []).filter((key) => !lost.includes(key)), lost };
+}
+
+const lostFiles = (config?: BotConfig) => (config?.files ?? []).filter((f) => f.bodyUndecryptable && !f.inactive && f.enabled !== false);
+export const hasLostFile = (config?: BotConfig) => lostFiles(config).length > 0;
+
 /** What the manager itself names as missing or unreadable. It starts no bot with a stored value or a settings file in use that it can't read. */
 export function lackingOf(env: BotEnv, config?: BotConfig): Lacking {
   const names = (keys: string[] = []) => keys.map((key) => named(env.vars?.find((v) => v.key === key) ?? { key }, env.tokenVarName)[0]);
-  const lost = [...new Set([...(env.undecryptable ?? []), ...(env.vars ?? []).filter((v) => v.undecryptable).map((v) => v.key)])];
-  const files = (config?.files ?? []).filter((f) => f.bodyUndecryptable && !f.inactive && f.enabled !== false).map((f) => fileName(f.path));
+  const { missing, lost } = lackingKeys(env);
+  const files = lostFiles(config).map((f) => fileName(f.path));
   const notes = settingNotes(env, config);
-  return { missing: names(env.missing?.filter((key) => !lost.includes(key))), lost: [...names(lost), ...files], ...(notes.length ? { notes } : {}) };
+  return { missing: names(missing), lost: [...names(lost), ...files], ...(notes.length ? { notes } : {}) };
 }
 
 /** The needed settings with no saved value that the manager does not name as missing: the bot's own files may give them one. */
@@ -792,13 +846,19 @@ export function nothingNeedsDoing(answers: Answers, most = Infinity): Said | nul
   return { text: `Can't confirm that nothing ${more ? 'else ' : ''}needs doing: ${all}.`, style: onlyWork ? 'accent' : 'warn' };
 }
 
-/** `config` is the answer about the settings files, the reason why there is none, or null while it is read. */
-export function settingRows(env: BotEnv, config: BotConfig | string | null, wide: boolean, open: boolean): Row[] {
+const FILLED = 'The manager fills this in itself.';
+
+/**
+ * `config` is the answer about the settings files, the reason why there is none, or null while it is read. `changed` holds the plain values that
+ * were changed and are not saved: which settings are shown goes by them.
+ */
+export function settingRows(env: BotEnv, config: BotConfig | string | null, wide: boolean, open: boolean, changed: Record<string, string> = {}): Row[] {
   const vars = env.vars ?? [];
-  const holds = holdsIn(vars);
+  const holds = holdsIn(vars.map((v) => (v.key in changed ? { ...v, value: changed[v.key] } : v)));
   const row = (v: EditorVar, inner = ''): Row => {
     const [name, about] = named(v, env.tokenVarName);
-    return { key: v.key, kind: 'setting', name: inner + name, ...settingValue(v, holds), about: `${name}: ${v.inactive ? sentence(v.inactive) : about}` };
+    const closed = v.inactive ? sentence(v.inactive) : v.autoWired ? FILLED : undefined;
+    return { key: v.key, kind: 'setting', name: inner + name, ...settingValue(v, holds), about: `${name}: ${closed ?? about}`, ...(closed ? { closed } : {}), saved: !!v.isSet, inner: inner !== '' };
   };
   const shown = vars.filter((v) => holds(v.showWhen));
   const more = shown.filter((v) => v.advanced);
@@ -811,10 +871,10 @@ export function settingRows(env: BotEnv, config: BotConfig | string | null, wide
       const name = fileName(f.path);
       const lines = (f.body ?? '').replace(/\n$/, '').split('\n').length;
       const value = f.bodyUndecryptable ? "a settings file that can't be read any more" : f.inactive ? 'a settings file, not used here' : f.enabled === false ? 'a settings file, turned off' : `a settings file${wide ? `, ${plural(lines, 'line')}` : ''}`;
-      out.push({ key: `file ${f.path}`, kind: 'setting', name, value, about: `${name}: ${f.inactive ? sentence(f.inactive) : `the bot reads it at ${f.path}.`}`, ...(f.bodyUndecryptable ? { style: 'warn' } : {}) });
+      out.push({ key: `file ${f.path}`, kind: 'setting', name, value, about: `${name}: ${f.inactive ? sentence(f.inactive) : `the bot reads it at ${f.path}.`}`, ...(f.inactive ? { closed: sentence(f.inactive) } : {}), ...(f.bodyUndecryptable ? { style: 'warn' } : {}) });
     }
   }
-  if (more.length) out.push({ key: 'more', kind: 'fold', name: `${open ? '-' : '+'} More settings`, value: `${more.length} of them`, about: 'More settings: what most people leave alone.' });
+  if (more.length) out.push({ key: 'more', kind: 'fold', name: `${open ? '-' : '+'} More settings`, value: `${more.length} of them`, about: 'More settings: what most people leave alone.', inner: true });
   if (open) out.push(...more.map((v) => row(v, '  ')));
   return out;
 }

@@ -2,7 +2,9 @@ import { randomUUID } from 'crypto';
 import { LOG_BOOT_ID, LogCollector } from '../../src/build/logCollector';
 import type { Client, CliResponse } from '../../src/cli/client';
 import { TERMINAL_OPTIONS } from '../../src/manager/terminalOptions';
-import type { LastWorkView } from '../../src/cli/tui/api';
+import type { BotChanges, ChangesCheck, LastWorkView, NamedChanges } from '../../src/cli/tui/api';
+import { findAppCapabilities } from '../../src/config/appCapabilities';
+import { devSiteMissing } from '../../src/instance/devSite';
 import type { GoneWork, WorkOutcome, WorkStep } from '../../src/types';
 import { type Frame, listBody, ok, refused } from './m1-fake';
 
@@ -27,6 +29,12 @@ export interface MadeUpBot {
   /** Further fields of the answers about its settings and about its settings files. */
   envAnswer: Record<string, unknown>;
   filesAnswer: Record<string, unknown>;
+  /** Its image names no commit, so a build can't keep the version. */
+  noCommit?: boolean;
+  /** The highest number that the checks of a save take for a setting, where that is another one than its row says. */
+  serverMax?: Record<string, number>;
+  /** What the save that runs now does. */
+  plan?: ChangesCheck & { ran: boolean; site: 'came' | 'went' | null; request?: string };
 }
 
 /**
@@ -34,8 +42,15 @@ export interface MadeUpBot {
  * breaks, a call that is never answered, an answer that is no JSON, or an operation that is taken on and fails at a step.
  * With 'lost' the manager does what it is asked and its answer does not arrive. A stop and a backup have the one step of their name.
  * An update that fails at "online" goes back when it had a newer version to build; one that fails at "back" fails there too.
+ * A StoreFailure is for a save alone; a plain refusal of one leaves no work behind, as before the real manager opens it.
  */
-export type Failure = { error: string; status?: number } | 'no answer' | 'lost' | 'hangs' | 'unreadable' | { error: string; atStep: string };
+export type Failure = { error: string; status?: number } | 'no answer' | 'lost' | 'hangs' | 'unreadable' | { error: string; atStep: string } | StoreFailure;
+
+/**
+ * A save whose store breaks off, so that the manager can't confirm what is saved, or refuses its write. `stored`: the keys of the settings that are
+ * saved before it breaks off. `env`: the env store was written and could not be put back when the bot's record refused.
+ */
+export type StoreFailure = { store: 'breaks off'; error: string; stored?: string[] } | { store: 'refuses'; error: string; env?: 'new' };
 
 export interface Request { method: string; path: string; body: unknown }
 
@@ -126,6 +141,19 @@ function* update(w: Work): Run {
   return notOnline;
 }
 
+/** The use of the saved changes: sheets/M10-14.md, section 6. */
+function* changes(w: Work): Run {
+  const { need, starts, ran } = w.bot.plan!;
+  const label = { start: ran ? 'Restarting' : 'Starting' };
+  w.log.steps(['save', ...(need === 'build' ? ['fetch', 'build'] : []), ...(starts ? ['start'] : [])], 'waiting', { save: 'Saving', ...label });
+  yield* work(w, 'save');
+  const error = need === 'build' ? yield* building(w) : undefined;
+  if (error !== undefined || !starts) return error;
+  w.log.step('start', label.start);
+  yield;
+  return failsAt(w, 'start');
+}
+
 const TITLES: Record<string, [good: string, bad: string]> = {
   start: ['was started.', 'could not be started'], restart: ['was restarted.', 'could not be restarted'], build: ['was built. Its next start uses the new build.', 'could not be built'],
 };
@@ -133,6 +161,8 @@ const UPDATED = 'Updated to 9f8e7d6 on 2026-12-28 10:00 UTC.';
 /** An update of a stopped bot. */
 const BUILT = 'Built 9f8e7d6. The bot is stopped, as it was before. The new version starts with the next Start.';
 const WAITS = 'The manager waits until it says that it is online, 10 minutes at most.';
+/** As listOf of src/instance/changes.ts. */
+const listOf = (items: string[]) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`);
 /** One entry of a kept log: src/instance/work.ts. */
 const kept = (message: string) => ({ message, type: 'info', timestamp: Date.UTC(2026, 11, 28, 10) });
 
@@ -142,6 +172,8 @@ const OPERATIONS: Record<string, Operation | undefined> = {
   restart: { run: restart, done: 'bot:restarted', failed: 'bot:restart-failed' },
   build: { run: build, done: 'bot:built', failed: 'bot:build-failed' },
   update: { run: update, done: 'bot:rebuilt', failed: 'bot:pull-failed' },
+  // No event tells how it ended: the list does.
+  changes: { run: changes, done: 'bot:updated', failed: 'bot:updated' },
 };
 
 const newWork = (bot: MadeUpBot, op: string, opId: string, log: LogCollector, failure: Work['failure']): Work => {
@@ -159,6 +191,9 @@ function checkFailure(bot: MadeUpBot, op: string, failure: { error: string; atSt
   const steps = trial.log.getSteps();
   if (!steps.some((s) => s.id === failure.atStep && s.state === 'failed')) throw new Error(`the ${op} of ${bot.displayName} has no step "${failure.atStep}": ${steps.map((s) => s.id).join(', ')}`);
 }
+
+/** An app that runs while the State is Off counts as one that does not run. */
+const isStateOff = ({ list }: MadeUpBot) => (list.maintenance as { state?: string } | null)?.state === 'off';
 
 const shown = ({ id, displayName, status, pendingApply, updateAvailable, list }: MadeUpBot) => ({ id, displayName, status, pendingApply, updateAvailable, ...list });
 
@@ -190,7 +225,7 @@ export const madeUp = (id: string, displayName: string, over: Partial<MadeUpBot>
   filesAnswer: {},
   ...over,
   list: {
-    lastBuiltCommit: '1a2b3c4d5e6f', hasBeenStarted: true, publicUrl: `https://${id}-bot.example.com`, webUiReady: true, botSettings: true, fleetDb: {}, maintenance: null, cutOp: null, lane: null, behindBy: 0,
+    sourceUrl: 'https://example.com/somebody/modular-discord-bot', devSiteChoice: null, lastBuiltCommit: '1a2b3c4d5e6f', hasBeenStarted: true, publicUrl: `https://${id}-bot.example.com`, webUiReady: true, botSettings: true, fleetDb: {}, maintenance: null, cutOp: null, lane: null, behindBy: 0,
     migrate: null, keptOp: null, fenceStuck: null, maintenanceDrift: null, databaseUp: over.status !== 'stopped',
     databaseUsers: [], lastWork: null, failedWork: null, backupRunning: null, onlineWait: null, chain: null,
     fleetBackup: { enabled: true, hour: 4, scoped: true, restoreError: null, main: family(over.status === 'stopped' ? { paused: true } : {}), copy: null },
@@ -205,6 +240,8 @@ export const madeUpBots = (): MadeUpBot[] => [
 ];
 
 interface LogLine { log: string; timestamp: string }
+/** The fields that readChanges of src/instance/changes.ts knows. */
+const FIELDS = ['settings', 'removed', 'files', 'removedFiles', 'webAuth', 'devSite', 'source', 'accept', 'request'];
 const STREAM = /^\/api\/bots\/([^/]+)\/containers\/([^/]+)\/logs\/stream\?lines=(\d+)$/;
 
 /** A manager that remembers what it is told. Its answers and its frames have the form of src/webui/routes. */
@@ -222,6 +259,12 @@ export class OneManager {
   listFails: string | null = null;
   version: Record<string, unknown> = { supported: true, bootId: 'boot-1', currentCommit: '7c8d9e0', stamped: true, checked: true, updateAvailable: false, updateInProgress: false, lastUpdate: null };
   secrets: string[] = [];
+  /** The values of GET /api/vault/all-values. */
+  savedValues: Array<{ key: string; value: string; source: string }> = [];
+  /** What the test of a Database URL answers. */
+  database: Record<string, unknown> = { ok: true };
+  /** What the try of a dev site sees; a site that is off is refused. */
+  siteTry: 'login' | 'unsure' = 'login';
   /** How long a bot takes to say that it is online after a start or a restart; null leaves it to online(). */
   onlineMs: number | null = 10;
   goneWork: GoneWork[] = [];
@@ -311,6 +354,7 @@ export class OneManager {
     if (failure === 'no answer') throw new Error(SILENCE);
     if (failure === 'hangs') return new Promise(() => {});
     if (failure === 'unreadable') return ok('<html>');
+    if (failure && failure !== 'lost' && 'store' in failure) return JSON.parse(JSON.stringify(this.saveChanges(this.bot(path.split('/')[3]), body as BotChanges, null, failure)));
     if (failure && failure !== 'lost' && !('atStep' in failure)) return refused(failure.status ?? 500, { success: false, error: failure.error });
     if (failure === 'lost') {
       void this.answer(method, path, body, null);
@@ -344,7 +388,8 @@ export class OneManager {
     const [, logOf, which] = /^\/api\/bots\/([^/]+)\/work-log\?which=(last|failed)$/.exec(path) ?? [];
     if (method === 'GET' && logOf) return this.workLog(logOf, which);
     if (method === 'POST' && path.endsWith('/fleet-backups/now')) return this.backUp(this.bot(path.split('/')[3]), failure);
-    const [, id, what] = /^\/api\/bots\/([^/]+)\/([^/]+)$/.exec(path) ?? [];
+    if (path === '/api/vault/all-values' && method === 'GET') return ok({ success: true, values: this.savedValues });
+    const [, id, what] = /^\/api\/bots\/([^/]+)\/([^/]+|changes\/check|dev-site\/try)$/.exec(path) ?? [];
     const bot = this.bots.find((b) => b.id === id);
     if (!what) return refused(404, { success: false, error: 'Not found' });
     if (!bot) return refused(404, { success: false, error: 'Bot not found' });
@@ -355,6 +400,19 @@ export class OneManager {
     if (method === 'GET' && what === 'config') return ok({ success: true, files: bot.files, storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.filesAnswer });
     if (method === 'GET' && what === 'fleet-backups') return ok({ success: true, backups: bot.backups });
     if (method === 'GET' && what === 'containers') return ok({ success: true, containers: bot.containers, appName: id });
+    if (what === 'validate-db' && method === 'POST') return ok({ success: true, ...this.database });
+    if (what === 'dev-site-choice' && method === 'PUT') {
+      bot.list.devSiteChoice = (body as { choice: string | null }).choice;
+      return ok({ success: true, devSiteChoice: bot.list.devSiteChoice });
+    }
+    if (what === 'config' && method === 'PUT') {
+      bot.files = (body as { files: MadeUpBot['files'] }).files.map((file) => ({ ...bot.files.find((x) => x.path === file.path), ...file }));
+      if (bot.status === 'running') bot.pendingApply = true;
+      return ok({ success: true, needsUpdate: false, mountsUnknown: false, ...(bot.pendingApply ? { notApplied: true } : {}) });
+    }
+    if (what === 'changes/check' && method === 'POST') return this.refusal(bot, body as BotChanges) ?? ok({ success: true, ...this.plan(bot, body as BotChanges) });
+    if (what === 'changes' && method === 'POST') return this.saveChanges(bot, body as BotChanges, failure);
+    if (what === 'dev-site/try' && method === 'GET') return this.trySite(bot);
     if (what === 'env' && method === 'PUT') return this.saveEnv(bot, body as { vars: Record<string, string>; removed?: string[] });
     if (what === 'web-auth' && method === 'PUT') {
       const { mode } = body as { mode?: string };
@@ -392,6 +450,154 @@ export class OneManager {
     return ok({ success: true, removed, valid: true, missing: [], ...(bot.pendingApply ? { notApplied: true } : {}) });
   }
 
+  // The routes of sheets/M10-14.md, sections 2, 3, 5 and 8.
+
+  private valueOf(bot: MadeUpBot, key: string): string | undefined {
+    const v = bot.vars.find((x) => x.key === key);
+    return v ? (v.isSet ? (this.typed.get(`${bot.id} ${key}`) ?? (v.value as string)) || 'a stored secret' : undefined) : bot.env[key];
+  }
+
+  /** The secrets that a save stored, which no answer gives. */
+  readonly typed = new Map<string, string>();
+  /** The plain settings that only the env store has: the settings show them, and the bot still gets what it had before. */
+  private readonly apart = new Set<string>();
+
+  private storeValues(bot: MadeUpBot, { settings = {}, removed = [], devSite }: BotChanges): void {
+    for (const [key, value] of [...Object.entries(settings), ...removed.map((k) => [k, null] as const)]) {
+      const v = bot.vars.find((x) => x.key === key);
+      if (!v && value === null) delete bot.env[key];
+      else if (!v) bot.env[key] = value!;
+      else Object.assign(v, { isSet: value !== null, value: v.sensitive ? '' : value ?? '', undecryptable: undefined });
+      if (v?.sensitive && value !== null) this.typed.set(`${bot.id} ${key}`, value);
+      if (value) bot.missing = bot.missing.filter((k) => k !== key);
+    }
+    if (devSite) bot.list.devSiteChoice = devSite === 'on' ? null : devSite;
+    const site = bot.list.devSite as { missing: string[] } | undefined;
+    if (site) site.missing = devSiteMissing(findAppCapabilities(bot.list.sourceUrl as string)!.devSite!, Object.fromEntries(['DISCORD_CLIENT_SECRET', 'DEVS', 'CLIENT_ID'].map((key) => [key, this.valueOf(bot, key) ?? ''])));
+  }
+
+  /** What the checks before the first store refuse, but for the questions. */
+  private refusal(bot: MadeUpBot, body: BotChanges): CliResponse | null {
+    const unknown = Object.keys(body).find((field) => !FIELDS.includes(field));
+    if (unknown) return refused(400, { success: false, error: `The manager does not know the field ${unknown}. Nothing was saved.` });
+    const { settings = {} } = body;
+    const running = this.work.get(bot.id);
+    if (running) return refused(409, { success: false, error: `${bot.displayName} is being worked on (${running.op === 'changes' ? 'use of the saved changes' : running.op}). Nothing was saved.` });
+    const problems = Object.entries(settings).flatMap(([key, value]) => {
+      const v = bot.vars.find((x) => x.key === key);
+      const max = bot.serverMax?.[key] ?? v?.max;
+      return v?.inputType === 'number' && !(Number(value) >= Number(v.min ?? 0) && Number(value) <= Number(max ?? Infinity)) ? [{ key, text: `${String(v.displayLabel)} takes a whole number from ${String(v.min)} to ${String(max)}.` }] : [];
+    });
+    return problems.length ? refused(400, { success: false, error: `${problems.map((p) => p.text).join(' ')} Nothing was saved.`, problems }) : null;
+  }
+
+  private plan(bot: MadeUpBot, body: BotChanges): ChangesCheck {
+    const name = bot.displayName;
+    const isOff = bot.status === 'running' && isStateOff(bot);
+    const ran = bot.status === 'running' && !isOff;
+    const site = bot.list.devSite as { url?: string; place?: string } | undefined;
+    const sent = Object.keys(body.settings ?? {}).length + (body.removed ?? []).length > 0 || !!body.devSite;
+    const on = body.devSite === 'on';
+    const after = (key: string) => (body.removed?.includes(key) ? undefined : body.settings?.[key] ?? this.valueOf(bot, key));
+    const spec = findAppCapabilities(bot.list.sourceUrl as string)?.devSite;
+    const choice = body.devSite ? on : !bot.list.devSiteChoice;
+    const comes = !!site && site.place === 'served' && !site.url && choice && !devSiteMissing(spec!, Object.fromEntries(spec!.needs.map((n) => [n.key, after(n.key) ?? '']))).length;
+    const build = bot.needsBuild || comes;
+    const starts = (ran && (sent || bot.pendingApply)) || (!ran && on);
+    const need = build && (starts || sent) ? 'build' : starts ? 'start' : 'none';
+    const text = !sent && !starts ? 'Nothing changed.' : !ran && starts ? (build ? `Saving builds ${name} again and starts it.` : `Saving starts ${name}.`)
+      : isOff ? (build ? `${name} is Off. Saving builds it again and does not restart it. It uses the changes from its next start.` : `${name} is Off, so saving does not restart it. It uses the changes from its next start.`)
+      : !ran ? (build ? `${name} does not run. Saving builds it again, and it uses the changes from its next start.` : `${name} does not run. It uses the changes from its next start.`)
+      : build ? `Saving builds ${name} again and then restarts it. It stays online while it is built and is offline while it restarts.` : `Saving restarts ${name}. It is offline while it restarts.`;
+    const held = (bot.list.maintenance as { held?: { state: string } } | null)?.held?.state === 'no';
+    const asks: ChangesCheck['asks'] = [
+      ...(build && bot.noCommit ? [{ kind: 'version' as const, text: `The manager can't tell which version ${name} has. Saving these changes builds the newest one, so ${name} is updated too. Go on?` }] : []),
+      ...(ran && starts && held ? [{ kind: 'unsaved' as const, text: `${name} has changes it could not save yet (2 servers, 1 file). Restarting it now loses them. Go on?` }] : []),
+    ];
+    return { need, starts, because: comes ? ['site'] : [], version: bot.noCommit && build ? 'newest' : 'kept', asks, waits: bot.pendingApply && sent, text: bot.pendingApply && sent && need !== 'none' ? `${text} Something that was saved or built before comes into use too.` : text };
+  }
+
+  /**
+   * The two answers with HTTP 500 out of a work that was opened already: src/instance/changeChain.ts, beginSave and store. The work of a store that broke off
+   * has ended when the answer comes; that of one that refused still reads docker then.
+   */
+  private storeFails(bot: MadeUpBot, changes: BotChanges, failure: StoreFailure): CliResponse {
+    const { error } = failure;
+    const { settings = {}, removed = [], devSite } = changes;
+    const broke = failure.store === 'breaks off';
+    const isPart = failure.store === 'refuses' && failure.env === 'new';
+    // The bot gets a plain setting from its record, so one that only the env store has is not saved.
+    const stands = (key: string, value?: string) => bot.vars.some((v) => v.key === key && v.sensitive) || (!this.apart.has(`${bot.id} ${key}`) && this.valueOf(bot, key) === value);
+    const isChosen = (bot.list.devSiteChoice ?? 'on') === devSite;
+    const part = (saved: boolean): NamedChanges => ({
+      settings: Object.keys(settings).filter((key) => stands(key, settings[key]) === saved), removed: removed.filter((key) => stands(key) === saved), files: [], ...(devSite && isChosen === saved ? { devSite } : {}),
+    });
+    const [saved, notSaved] = [part(true), part(false)];
+    if (isPart) {
+      this.storeValues(bot, { settings, removed });
+      for (const key of [...notSaved.settings, ...notSaved.removed]) this.apart.add(`${bot.id} ${key}`);
+      if (bot.plan!.starts) bot.pendingApply = true;
+    }
+    if (failure.store === 'breaks off') this.storeValues(bot, { settings: Object.fromEntries((failure.stored ?? []).map((key) => [key, settings[key]])) });
+    const told = (names: NamedChanges) => [...names.settings, ...names.removed.map((key) => `the removal of ${key}`), ...(names.devSite ? ['the choice for the dev site'] : [])];
+    const [yes, no, onlyShown] = [told(saved), told(notSaved), [...notSaved.settings, ...notSaved.removed]];
+    const what = yes.length ? `Only a part of your changes is saved. Saved: ${listOf(yes)}. Not saved: ${listOf(no)}.` : `Your changes are not saved whole. Not saved: ${listOf(no)}.`;
+    const earlier = onlyShown.length ? ` The settings show the change of ${listOf(onlyShown)} already, but ${bot.displayName} still gets what it had before.` : '';
+    const refusal = !isPart ? `Nothing was saved: ${error}.` : !no.length ? `Your changes are saved, but the save could not be finished: ${error}. Save again.` : `${what}${earlier} The reason: ${error}. Save again.`;
+    const text = broke ? `Can't confirm which of your last changes to ${bot.displayName} are saved: ${error}. Open its settings and save again what is missing.` : refusal;
+
+    this.cutWait(bot, 'changes');
+    const log = this.log(bot.id);
+    const w = newWork(bot, 'changes', randomUUID(), log, null);
+    log.beginOp('changes', w.opId);
+    log.step('save');
+    this.work.set(bot.id, w);
+    this.openChain(w);
+    const end = () => {
+      this.work.delete(bot.id);
+      bot.list.chain = null;
+      log.endOp('failed', text, bot.status);
+      // The real manager names a failed work apart only when its log has lines, and this one has none.
+      const { failedWork } = bot.list;
+      this.outcome(bot.id, 'changes', 'bad', text, { id: w.opId, startedAt: w.startedAt, steps: log.getSteps(), ...this.markOf(bot) });
+      bot.list.failedWork = failedWork;
+      for (const tell of [...this.windows]) tell({ type: 'bot:updated', data: shown(bot) });
+    };
+    if (broke) end();
+    else void this.hold(bot.id).then(end);
+    return refused(500, { success: false, error: broke ? `Can't confirm which of your changes are saved: ${error}.` : refusal, ...(isPart ? { saved, notSaved } : {}) });
+  }
+
+  private saveChanges(bot: MadeUpBot, body: BotChanges, failure: Work['failure'], store?: StoreFailure): CliResponse {
+    const no = this.refusal(bot, body);
+    if (no) return no;
+    const { accept = [], request, ...changes } = body;
+    const plan = this.plan(bot, changes);
+    const asks = plan.asks.filter((a) => !accept.includes(a.kind));
+    if (asks.length) return refused(409, { success: false, error: asks[0].text, asks });
+    const saved: NamedChanges = { settings: Object.keys(changes.settings ?? {}), removed: changes.removed ?? [], files: [], ...(changes.devSite ? { devSite: changes.devSite } : {}) };
+    if (!Object.keys(changes).length && plan.need === 'none') return ok({ success: true, need: 'none', saved });
+    const hadSite = !!(bot.list.devSite as { url?: string } | undefined)?.url;
+    bot.plan = { ...plan, ran: bot.status === 'running' && !isStateOff(bot), site: plan.because.includes('site') ? 'came' : hadSite && changes.devSite && changes.devSite !== 'on' ? 'went' : null, ...(request ? { request } : {}) };
+    if (store) return this.storeFails(bot, changes, store);
+    if (failure) checkFailure(bot, 'changes', failure);
+    this.storeValues(bot, changes);
+    for (const entry of [...this.apart]) if (entry.startsWith(`${bot.id} `)) this.apart.delete(entry);
+    if (plan.starts) bot.pendingApply = true;
+    const { opId } = this.begin(bot, 'changes', failure).body as { opId: string };
+    return ok({ success: true, opId, need: plan.need, starts: plan.starts, saved, missing: bot.missing });
+  }
+
+  private trySite(bot: MadeUpBot): CliResponse {
+    const site = bot.list.devSite as { url?: string; missing: string[] };
+    const name = bot.displayName;
+    if (!site.url || bot.list.devSiteChoice) return refused(409, { success: false, error: `The dev site of ${name} is off, so there is no address to try.`, missing: site.missing });
+    return ok({
+      success: true, state: this.siteTry, text: this.siteTry === 'login' ? `The address ${site.url} answers and asks for the server's login. What ${name} shows behind the login was not tried.`
+        : `Can't confirm that the dev site of ${name} opens: the server has no valid certificate for its address yet.`,
+    });
+  }
+
   private begin(bot: MadeUpBot, op: string, failure: Work['failure']): CliResponse {
     const running = this.work.get(bot.id);
     if (running) return refused(409, { success: false, error: `Operation '${running.op}' already in progress` });
@@ -400,9 +606,20 @@ export class OneManager {
     const log = this.log(bot.id);
     const opId = randomUUID();
     log.beginOp(op, opId);
-    this.work.set(bot.id, newWork(bot, op, opId, log, failure));
+    const w = newWork(bot, op, opId, log, failure);
+    this.work.set(bot.id, w);
+    if (op === 'changes') this.openChain(w);
     this.advance(bot.id);
     return ok({ success: true, message: `The ${op} began`, opId });
+  }
+
+  private openChain({ bot, op, opId, startedAt }: Work): void {
+    bot.list.chain = { id: opId, kind: op, step: 'save', startedAt, before: { state: (bot.list.maintenance as { state?: string } | null)?.state ?? 'running', ran: bot.plan!.ran }, ...this.markOf(bot) };
+  }
+
+  /** The mark that the request of the save gave, for its chain and its outcome. */
+  private markOf(bot: MadeUpBot): Pick<LastWorkView, 'request'> {
+    return bot.plan?.request ? { request: bot.plan.request } : {};
   }
 
   private waits(bot: MadeUpBot): boolean {
@@ -518,27 +735,35 @@ export class OneManager {
   private end(w: Work, error?: string): void {
     const { bot, op, opId, log } = w;
     this.work.delete(bot.id);
+    if (op === 'changes') bot.list.chain = null;
     if (error === undefined) {
       if (op === 'start' || op === 'restart') bot.status = 'running';
       if (op === 'update') bot.updateAvailable = false;
       // A running bot goes on with its old build until a start or a restart.
       bot.pendingApply = op === 'build' && bot.status === 'running';
+      const site = bot.list.devSite as { url?: string; next?: string; missing: string[] } | undefined;
+      if (op === 'changes' && bot.plan!.starts) {
+        bot.status = 'running';
+        if (site && (bot.list.devSiteChoice || site.missing.length)) delete site.url;
+        else if (site && bot.plan!.need === 'build') site.url = site.next;
+      }
     }
     delete bot.list.status;
-    if (error !== undefined && (op === 'start' || op === 'restart') && w.failure?.atStep === 'start') {
+    if (error !== undefined && (op === 'start' || op === 'restart' || op === 'changes') && w.failure?.atStep === 'start') {
       bot.status = 'stopped';
       bot.list.status = 'error';
     }
     log.endOp(error === undefined ? 'done' : 'failed', error, bot.status);
     this.store(w, error);
     const { done, failed } = OPERATIONS[op]!;
-    for (const tell of [...this.windows]) tell(error === undefined ? { type: done, data: { ...shown(bot), opId } } : { type: failed, data: { id: bot.id, opId, error } });
+    for (const tell of [...this.windows]) tell(op === 'changes' ? { type: done, data: shown(bot) } : error === undefined ? { type: done, data: { ...shown(bot), opId } } : { type: failed, data: { id: bot.id, opId, error } });
   }
 
-  private store({ bot, op, log, startedAt }: Work, error?: string): void {
+  private store({ bot, op, opId, log, startedAt }: Work, error?: string): void {
     const name = bot.displayName;
     const steps = log.getSteps();
     const lines = log.getLogs().map((l) => l.message);
+    if (op === 'changes') return this.storeChanges(bot, { id: opId, startedAt, steps, ...this.markOf(bot) }, lines, error);
     if (op === 'update') {
       const text = error === undefined ? (bot.status === 'running' ? UPDATED : BUILT) : `The update to 9f8e7d6 failed: ${error} Push a fix, then press Update.`;
       const back = steps.some((s) => s.id === 'back' && s.state === 'done');
@@ -556,15 +781,50 @@ export class OneManager {
       this.outcome(bot.id, op, error === undefined ? 'good' : 'bad', error === undefined ? `${name} ${good}` : `${name} ${bad}: ${error}`, { startedAt, steps }, error === undefined ? lines : [...lines, error]);
       return;
     }
-    const work = this.outcome(bot.id, op, 'unsure', `${name} ${good} ${WAITS}`, { startedAt, waits: true, steps: [...steps, { id: 'online', label: 'Waiting until it is online', state: 'working' }] }, lines);
+    this.waitForOnline(bot, op, `${name} ${good}`, { startedAt, steps }, lines);
+  }
+
+  /** The outcomes of sheets/M10-14.md, section 7. */
+  private storeChanges(bot: MadeUpBot, work: Pick<LastWorkView, 'id' | 'startedAt' | 'steps' | 'request'>, lines: string[], error?: string): void {
+    const { need, starts, ran, site: became } = bot.plan!;
+    const { steps } = work;
+    const [name, SAVED] = [bot.displayName, 'Your changes are saved'];
+    if (error !== undefined) {
+      const failed = steps.some((s) => s.id === 'build' && s.state === 'failed') ? `The build failed: ${error}` : `The start failed: ${error}`;
+      const text = this.dockerSilent ? `${SAVED}. Can't confirm whether ${name} runs: docker did not answer. ${failed}` : bot.status === 'running' ? `${SAVED}, but ${name} still runs with the old ones. ${failed}`
+        : `${SAVED}, but ${name} is not running. ${failed}`;
+      this.outcome(bot.id, 'changes', this.dockerSilent ? 'unsure' : 'bad', text, work, [...lines, error]);
+      return;
+    }
+    if (!starts) {
+      const off = isStateOff(bot) && bot.status === 'running';
+      const text = need === 'build' ? `${SAVED} and ${name} was built with them. ${off ? 'It is Off, so it was not restarted. ' : ''}It uses them` : off ? `${SAVED}. ${name} is Off, so it was not restarted. It uses them` : `${SAVED}. ${name} uses them`;
+      this.outcome(bot.id, 'changes', 'good', `${text} from its next start.`, work, lines);
+      return;
+    }
+    const site = bot.list.devSite as { url?: string } | undefined;
+    const text = `${SAVED} and ${name} was ${ran ? 'restarted' : 'started'} with them.${became === 'came' && site?.url ? ` The address of its dev site is ${site.url}.` : became === 'went' ? ' Its dev site is off.' : ''}`;
+    this.waitForOnline(bot, 'changes', text, work, lines);
+  }
+
+  /** Whether docker says nothing when a save has failed. */
+  dockerSilent = false;
+
+  private waitForOnline(bot: MadeUpBot, op: string, text: string, began: Pick<LastWorkView, 'startedAt' | 'steps' | 'request'> & { id?: string }, lines: string[]): void {
+    const work = this.outcome(bot.id, op, 'unsure', `${text} ${WAITS}`, { ...began, waits: true, steps: [...began.steps, { id: 'online', label: 'Waiting until it is online', state: 'working' }] }, lines);
     bot.list.onlineWait = { id: work.id, since: Date.now(), until: Date.now() + 600_000 };
     if (this.onlineMs !== null) setTimeout(() => { if ((bot.list.lastWork as LastWorkView).id === work.id && this.waits(bot)) this.online(bot.id); }, this.onlineMs);
   }
 
   /** The route of a container's log: the last lines, then each new one; docker logs of a container that is down ends after them. */
-  private containerLog(id: string, tail: number, onFrame: (frame: Frame) => void, signal?: AbortSignal): Promise<'end'> {
+  private containerLog(id: string, container: string, tail: number, onFrame: (frame: Frame) => void, signal?: AbortSignal): Promise<'end'> {
     const take = (line: LogLine) => onFrame({ event: 'log', data: { ...line } });
     onFrame({ event: 'connected', data: { message: 'Connected' } });
+    if (!this.bot(id).containers.find((c) => c.name === container)!.app) {
+      take({ log: `a line of ${container}`, timestamp: '2026-12-28T09:00:00.000000000Z' });
+      onFrame({ event: 'end', data: { code: 0 } });
+      return Promise.resolve('end');
+    }
     for (const line of (this.written.get(id) ?? []).slice(-tail)) take(line);
     if (this.bot(id).status !== 'running') {
       onFrame({ event: 'end', data: { code: 0 } });
@@ -586,7 +846,7 @@ export class OneManager {
     if (asked) {
       const [, botId, container, tail] = asked;
       const known = this.bots.find((b) => b.id === botId)?.containers.some((c) => c.name === container);
-      return known ? this.containerLog(botId, Number(tail), onFrame, signal) : Promise.reject(new Error(`SSE ${path} returned 404`));
+      return known ? this.containerLog(botId, container, Number(tail), onFrame, signal) : Promise.reject(new Error(`SSE ${path} returned 404`));
     }
     const id = /^\/api\/bots\/([^/]+)\/build-logs$/.exec(path)?.[1];
     const bot = this.bots.find((b) => b.id === id);

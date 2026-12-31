@@ -1,0 +1,78 @@
+import { expect } from 'vitest';
+import { madeUp, type MadeUpBot, OneManager } from './one-manager';
+import { type Size, tick } from './one-terminal';
+import { type How, startWalker, Walker } from './one-walk';
+import { pollUntil } from './wait';
+
+export const BIG: Size = [120, 50];
+export const SMALL: Size = [80, 24];
+/** Without a dev site, so that the first line of a bot names what the case is about. */
+export const FINE = { devSite: undefined };
+export const SECRET = 'a-secret-that-nobody-may-see-0123456789';
+
+export const community = (over: Partial<MadeUpBot> = {}) => madeUp('community', 'Community Bot', { ...over, list: { ...FINE, ...over.list } });
+
+export function world(bots: MadeUpBot[] = [community()]): OneManager {
+  return new OneManager({ bots, options: { borders: 'ascii' } });
+}
+
+/** The program on the first bot, with its settings read. */
+export async function home(size: Size, manager: OneManager, how: How = 'keys'): Promise<Walker> {
+  const w = await startWalker(how, size, manager);
+  await pollUntil(() => w.program.session.list.readAt !== null);
+  while (w.program.session.one!.chosen !== manager.bots[0].id) await send(w, '\x1b[A');
+  await tick(350);
+  await w.see('Discord token');
+  return w;
+}
+
+/** Writes a key also where the frame does not show it. */
+export async function send(w: Walker, bytes: string): Promise<void> {
+  w.program.terminal.input.write(bytes);
+  await tick(60);
+  await w.settle();
+}
+
+/** The whole window as one line without borders, so that a sentence is found over the ends of its rows. */
+export const flat = (w: Walker) => w.program.terminal.lines().map((l) => (l.includes('||') ? l.slice(l.indexOf('||') + 2) : l).split('|').reduce((a, b) => (b.trim().length > a.trim().length ? b : a), '')).join(' ').replace(/\s+/g, ' ');
+export const says = (w: Walker, text: string) => w.program.until(() => flat(w).includes(text)).catch(() => { throw new Error(`never said "${text}":\n${w.text()}`); }).then(() => w.settle());
+
+export const noKeyTwice = (w: Walker) => {
+  const keys = w.buttons().map((b) => b.key);
+  expect(keys, w.text()).toEqual([...new Set(keys)]);
+  expect(w.ui.problems).toEqual([]);
+};
+
+/** Presses a button that saves, once it has these words: what it does to the bot stands on it only after the manager has told that. */
+export const pressSave = (w: Walker, label: string) => w.see(label).then(() => w.press(label));
+
+/** The marks of the saves that were sent, in order. */
+export const marks = (manager: OneManager) => savesOf(manager).map((body) => body.request);
+const savesOf = (manager: OneManager) => manager.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/changes')).map((r) => r.body as { request?: string });
+/** The bodies of the saves that were sent, in order, without their marks. */
+export const saves = (manager: OneManager): unknown[] => savesOf(manager).map(({ request: _request, ...body }) => body);
+
+/** Opens the line of a setting: by a click on it, or with the arrows and its key. */
+export async function openRow(w: Walker, name: string): Promise<void> {
+  if (w.how === 'clicks') return w.press(name);
+  await chooseRow(w, name);
+  await w.key('c');
+}
+
+export async function chooseRow(w: Walker, name: string): Promise<void> {
+  await send(w, '2');
+  await send(w, '\x1b[H');
+  for (let i = 0; !w.text().includes(`> ${name}`); i++) {
+    if (i > 20) throw new Error(`no line ${name}:\n${w.text()}`);
+    await w.key('down');
+  }
+}
+
+/** Empties the field in focus and pastes. */
+export async function enter(w: Walker, text: string): Promise<void> {
+  await send(w, '\x15');
+  await w.paste(text);
+}
+
+/** Whether the secret was never written to the window. */
+export const neverShown = (w: Walker, secret: string) => expect(w.program.terminal.log.join('')).not.toContain(secret);

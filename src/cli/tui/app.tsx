@@ -28,6 +28,7 @@ import { CredentialsSection } from './settingscreds';
 import { KeyFilesSection } from './settingskeyfiles';
 import { ReposSection } from './settingsrepos';
 import type { PresentScreen } from './one/places';
+import { filesSavedText } from './one/words';
 import { STOP_DATABASE_TICK } from '../../instance/stopTexts';
 import { SourcesExit, SourcesOptions, SourcesScreen, SourceUpdatesScreen } from './sources';
 import { VaultExit, VaultOptions, VaultScreen } from './vaultscreen';
@@ -483,6 +484,16 @@ export function createApp(ink: InkApi) {
       setState({ ...state, notice: undefined, ...entering.current, ...next });
     };
 
+    /** Ends the program, or goes back to the one screen, which asks first, when changes are kept there. */
+    const quit = () => {
+      if (stateRef.current.place === undefined || !session.one?.askQuit()) {
+        exit();
+        return;
+      }
+      setScroll(0);
+      setState({ screen: 'one', index: 0 });
+    };
+
     const openShell = (container: string) => {
       if (leaving.current) return;
       if (!onShell) {
@@ -567,7 +578,7 @@ export function createApp(ink: InkApi) {
         return;
       }
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       wizard.current = null;
@@ -579,7 +590,7 @@ export function createApp(ink: InkApi) {
     const afterEditor = (out: EditorExit) => {
       if (!out) return;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       editor.current = null;
@@ -595,7 +606,7 @@ export function createApp(ink: InkApi) {
         return;
       }
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       configEd.current = null;
@@ -608,7 +619,7 @@ export function createApp(ink: InkApi) {
       if (!out) return;
       vault.current?.close();
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       vault.current = null;
@@ -638,7 +649,7 @@ export function createApp(ink: InkApi) {
       stateScreen.current?.close();
       stateScreen.current = null;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       setScroll(0);
@@ -684,7 +695,7 @@ export function createApp(ink: InkApi) {
     const afterDelete = (out: DeleteExit) => {
       if (!out) return;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       const d = deleteScreen.current;
@@ -717,7 +728,7 @@ export function createApp(ink: InkApi) {
     const afterWebAuth = (out: WebAuthExit) => {
       if (!out) return;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       if (out.shared) session.notice = out.notice ?? null;
@@ -738,7 +749,7 @@ export function createApp(ink: InkApi) {
       managerScreen.current?.close();
       managerScreen.current = null;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       setScroll(0);
@@ -764,7 +775,7 @@ export function createApp(ink: InkApi) {
     const afterSources = (out: SourcesExit, to: 'list' | 'bot') => {
       if (!out) return;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       setScroll(0);
@@ -794,7 +805,7 @@ export function createApp(ink: InkApi) {
       settingsScreen.current?.close();
       settingsScreen.current = null;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       setScroll(0);
@@ -806,7 +817,7 @@ export function createApp(ink: InkApi) {
       filesScreen.current?.close();
       filesScreen.current = null;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       setScroll(0);
@@ -831,7 +842,7 @@ export function createApp(ink: InkApi) {
       database.current?.close();
       database.current = null;
       if ('quit' in out) {
-        exit();
+        quit();
         return;
       }
       setScroll(0);
@@ -953,7 +964,7 @@ export function createApp(ink: InkApi) {
         return;
       }
       if (k === 'q') {
-        exit();
+        quit();
         return;
       }
       if (k === 'h' && canHandOff && (state.screen === 'list' || state.screen === 'bot')) {
@@ -1072,11 +1083,7 @@ export function createApp(ink: InkApi) {
         }
       } else if (k === 'c') {
         if (bot.status === 'running') go({ notice: 'Stop the bot to edit config files.' });
-        else if (canEditEnv(bot, session.busy(bot.id))) {
-          configEd.current = new ConfigEditor(session.client, () => session.changed(), bot.id, botName(bot), configOptions);
-          void configEd.current.open();
-          go({ screen: 'config' });
-        }
+        else if (canEditEnv(bot, session.busy(bot.id))) openConfig(bot);
       }
       else if (session.busy(bot.id)) return;
       else if (k === 'a') {
@@ -1105,6 +1112,12 @@ export function createApp(ink: InkApi) {
       onInputRef.current(input, key);
     }, []));
 
+    const openConfig = (b: Bot, more: ConfigOptions = {}) => {
+      configEd.current = new ConfigEditor(session.client, () => session.changed(), b.id, botName(b), { ...configOptions, ...more });
+      void configEd.current.open();
+      go({ screen: 'config' });
+    };
+
     const openPlace = (place: PresentScreen, botId?: string) => {
       const b = session.bot(botId);
       entering.current = { place, botId };
@@ -1113,6 +1126,7 @@ export function createApp(ink: InkApi) {
       else if (b && place === 'webauth') openWebAuth(b);
       else if (b && place === 'sourceupdates') openUpdates(b);
       else if (b && place === 'settings') openSettings(b);
+      else if (b && place === 'config') openConfig(b, { savedText: filesSavedText });
       else if (b) go({ screen: 'bot' });
       entering.current = {};
     };

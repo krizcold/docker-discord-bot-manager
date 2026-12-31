@@ -53,7 +53,7 @@ const HOME_80 = `
  Bot manager                     3 bots: 2 running, 1 stopped, 1 update waiting
 +- Your bots (1) ----------++- Community Bot ----------------------------------+
 |> Community Bot           || Needs doing: its dev site is off.                |
-|  running                 || ( Turn on the dev site (D) ) ( Not needed (H) )  |
+|  running                 || [ Turn on the dev site (D) ] [ Not needed (H) ]  |
 |                          || Running and online, version 1a2b3c4, up to date  |
 |  Test Bot                || 2 Overview 5 Updates 6 Web pages! 7 Modules      |
 |  stopped                 || 8 Files 9 More                                   |
@@ -72,7 +72,7 @@ const HOME_80 = `
 +--------------------------++--------------------------------------------------+
 
  Bot: Community Bot  [ Back up now (B) ] [ Restart (E) ] [ Stop (X) ]
- Setting: Discord token  ( Change it (C) )
+ Setting: Discord token  [ Change it (C) ] [ Take it off (F8) ]
 [ Help (F1) ] [ Quit (Q) ] [ Options (F2) ] [ Select text (F4) ]`.slice(1);
 
 const empty = (rows: string[], w: number, height: number, left: number) => {
@@ -104,7 +104,7 @@ describe('m10-11 the layout', () => {
       await w.see('9 more of 2026-12-27');
       const rows = right(w).map((l) => l.trim()).filter(Boolean);
       const at = (text: string) => rows.findIndex((l) => l.startsWith(text));
-      expect(rows[0]).toBe('Needs doing: its dev site is off.  ( Turn on the dev site (D) ) ( Not needed (H) )'.slice(0, size[0] === 120 ? 100 : 33));
+      expect(rows[0]).toBe('Needs doing: its dev site is off.  [ Turn on the dev site (D) ] [ Not needed (H) ]'.slice(0, size[0] === 120 ? 100 : 33));
       expect(rows.some((l) => l.startsWith('Running and online, version 1a2b3c4, up to date'))).toBe(true);
       const names = size[0] === 120 ? '[Overview (2)]  Updates (5)   Web pages (6)!  Modules (7)   Files (8)   More (9)' : '2 Overview 5 Updates 6 Web pages! 7 Modules 8 Files 9 More';
       const order = [at(names), at('- Settings (2) - what the bot is given'), at('- Backups (3) - the newest first'), at('- Activity (4) - what the bot is doing, the newest at the end')];
@@ -197,7 +197,7 @@ describe('m10-11 what the parts show', () => {
     bot.vars[0] = { ...bot.vars[0], isSet: false };
     bot.missing = ['DISCORD_TOKEN'];
     const w = await home(BIG, manager);
-    await w.see('Needs doing: its Discord token is missing.  ( Fill it in (F) ) [ And 1 more (V) ]');
+    await w.see('Needs doing: its Discord token is missing.  [ Fill it in (F) ] [ And 1 more (V) ]');
     expect(w.text()).toContain('not set, needed');
     expect(w.text()).toContain('- Settings (2) ! - ');
   });
@@ -857,7 +857,7 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
     ['lastWork bad', work({ kind: 'update', outcome: 'bad' }), 'its last update failed.'],
     ['lastWork unsure', work({ kind: 'stop', outcome: 'unsure' }), "the manager can't confirm how its last stop ended."],
     ['lastWork of a kind that is not known', work({ kind: 'refit', outcome: 'bad' }), 'its last work failed.'],
-    ['cutOp of an older work than lastWork', { ...work({ kind: 'backup' }), cutOp: { op: 'start', startedAt: '2026-12-27T08:00:00Z' } }, "the manager restarted during its last start, so it can't confirm how that ended."],
+    ['cutOp of a newer work than lastWork', { ...work({ kind: 'backup' }), cutOp: { op: 'start', startedAt: '2026-12-27T10:00:00Z' } }, "the manager restarted during its last start, so it can't confirm how that ended."],
   );
   FACTS.push(
     ['lastWork.waits', work({ outcome: 'unsure', waits: true }), 'it has not said since its last work that it is online'],
@@ -921,7 +921,9 @@ describe('m10-11 every marker that the manager sends with a bot', () => {
       // The bot came online since, which settles how these ended.
       work({ outcome: 'bad' }), work({ kind: 'restart', outcome: 'unsure' }), work({ kind: 'update', outcome: 'unsure' }),
       // The outcome of the cut work tells of it.
-      { ...work({ outcome: 'unsure' }), cutOp: { op: 'start', startedAt: AT } }, { databaseUp: null, fleetDb: null },
+      { ...work({ outcome: 'unsure' }), cutOp: { op: 'start', startedAt: AT } },
+      // The manager stored that outcome at its start, so a backup that ended after it does not bring the cut work back.
+      { ...work({ kind: 'backup' }), cutOp: { op: 'start', startedAt: '2026-12-27T08:00:00Z' } }, { databaseUp: null, fleetDb: null },
       { webUiReady: false, publicUrl: undefined }, { devSite: { place: 'served', missing: [], url: 'https://a', next: 'https://a' } }, { keptSets: [{ id: 'x', by: 'restore', db: { noStart: true } }] },
     ];
     for (const list of fine) expect(judge(list), JSON.stringify(list)).toEqual({ needs: [], said: GREEN });
@@ -1058,7 +1060,7 @@ describe('m10-11 what a later version does', () => {
     const manager = world();
     const w = await home(BIG, manager);
     await w.see('+ 9 more of 2026-12-27');
-    for (const [part, label, key] of [['2', 'Change it', 'c'], ['2', 'Turn on the dev site', 'd'], ['2', 'Not needed', 'h'], ['2', 'Add a bot', 'a']] as const) {
+    for (const [part, label, key] of [['3', 'Change it', 'c'], ['2', 'Add a bot', 'a']] as const) {
       await w.key(part);
       const frames: string[] = [];
       for (const how of ['clicks', 'keys'] as How[]) {
@@ -1078,7 +1080,7 @@ describe('m10-11 what a later version does', () => {
     await w.key('down');
     await w.press('Restore it');
     await w.see(`Restore it: ${LATER}`);
-    for (const key of ['f', 'k', 'm']) {
+    for (const key of ['k', 'm']) {
       w.program.terminal.input.write('\t');
       await w.gone(LATER);
       w.program.terminal.input.write(key);
@@ -1087,11 +1089,12 @@ describe('m10-11 what a later version does', () => {
     expect([...new Set(manager.requests.map((r) => r.method))]).toEqual(['GET']);
   });
 
-  it('answers in words to a click on a setting and to Enter on it', async () => {
+  it('answers in words to a click on the line that says when backups are made', async () => {
     const w = await home(SMALL, world(), 'clicks');
-    await w.click('Server id');
+    await w.click('+ Backups');
+    await w.click('When backups are made');
     await w.see(`Change it: ${LATER}`);
-    expect(w.text()).toContain('Setting: Server id');
+    expect(w.text()).toContain('Backup: When backups are made');
     await w.key('tab');
     await w.gone(LATER);
   });

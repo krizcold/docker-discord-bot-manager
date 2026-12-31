@@ -11,6 +11,8 @@ export interface Bot {
   displayName?: string;
   status?: string;
   sourceType?: string;
+  /** The address of its code; null for a bot from a finished image. */
+  sourceUrl?: string | null;
   activeOp?: string | null;
   /** Served by the list (containerManager getReconcileRead): when the manager last read the bot's containers; null before the first check, and after an operation whose own check docker did not answer. */
   statusCheckedAt?: string | null;
@@ -362,11 +364,13 @@ export async function listBots(client: Client): Promise<Bot[]> {
 /** The manager's BOT_PORT_BIND now, as GET /api/bots reports it. */
 export interface PortBind { bind: string; loopback: boolean }
 
+const LIST_READ_MS = 30_000;
+
 /** GET /api/bots: the bots, how the works of removed bots ended, the deployment mode when the manager could decide it, and BOT_PORT_BIND. */
-export async function readBotList(client: Client): Promise<{ bots: Bot[]; goneWork: GoneWork[]; deploymentMode: string | null; portBind: PortBind | null; timeZone: string | null }> {
+export async function readBotList(client: Client, limitMs = LIST_READ_MS): Promise<{ bots: Bot[]; goneWork: GoneWork[]; deploymentMode: string | null; portBind: PortBind | null; timeZone: string | null }> {
   let res: CliResponse;
   try {
-    res = await client.request('GET', '/api/bots');
+    res = await withinLimit(client.request('GET', '/api/bots'), limitMs);
   } catch (err) {
     throw new Error(why(err));
   }
@@ -1502,33 +1506,10 @@ export interface BotChanges {
   webAuth?: 'auto' | 'managed' | 'public';
   devSite?: 'on' | 'off' | 'none';
   source?: string;
+  /** The kinds of the questions that the person said yes to. */
   accept?: Array<'version' | 'unsaved'>;
   /** 8 to 64 letters, digits or hyphens: the mark by which a window finds the work of its save on `chain` and `lastWork`. */
   request?: string;
-}
-
-export interface ChangesNeed {
-  success?: boolean;
-  error?: string;
-  /** The settings with a wrong value. */
-  problems?: Array<{ key: string; text: string }>;
-  need?: 'none' | 'start' | 'restart' | 'build';
-  /** The bot is up afterwards. */
-  starts?: boolean;
-  because?: string[];
-  version?: 'kept' | 'newest';
-  commit?: string;
-  asks?: Array<{ kind: 'version' | 'unsaved'; text: string }>;
-  waits?: boolean;
-  /** The sentence beside Save. */
-  text?: string;
-}
-
-/** POST /api/bots/:id/changes/check: what a save of these changes would need. Nothing is stored. */
-export async function checkChanges(client: Client, botId: string, changes: BotChanges): Promise<Outcome<ChangesNeed>> {
-  const r = await call(client, 'POST', `/api/bots/${botId}/changes/check`, changes);
-  if (r.ok !== true) return r;
-  return { ok: true, value: r.value as ChangesNeed };
 }
 
 /** Changes by their names alone. */
@@ -1541,45 +1522,84 @@ export interface NamedChanges {
   source?: string;
 }
 
-export interface ChangesSaved {
-  success?: boolean;
-  error?: string;
-  problems?: Array<{ key: string; text: string }>;
-  /** The questions that need a yes in `accept`; nothing was saved. */
-  asks?: Array<{ kind: 'version' | 'unsaved'; text: string }>;
-  /** The id of the work; absent when there was nothing to do. */
-  opId?: string;
-  need?: 'none' | 'start' | 'restart' | 'build';
-  starts?: boolean;
+/** A refusal names each value that is wrong, or asks; one of a store that refused names what was saved all the same. */
+export interface ChangesRefusal {
+  ok: false;
+  status: number;
+  text: string;
+  problems: Array<{ key: string; text: string }>;
+  /** The questions that need a yes in `accept`. */
+  asks: ChangesCheck['asks'];
+  /** Both lists come when only a part could be stored. */
   saved?: NamedChanges;
-  /** Beside `saved` when only a part could be stored. */
   notSaved?: NamedChanges;
+  /** The manager itself can't confirm which of the changes are saved. */
+  unsure?: true;
+}
+export type ChangesAnswer<T> = { ok: true; value: T } | ChangesRefusal | { ok: null; text: string };
+
+async function postChanges<T>(client: Client, botId: string, route: string, body: BotChanges, limitMs: number): Promise<ChangesAnswer<T>> {
+  const { status, outcome } = await send(client, 'POST', `/api/bots/${botId}/${route}`, body, limitMs);
+  if (outcome.ok !== true) return { ok: null, text: outcome.text };
+  const b = outcome.value;
+  if (!failed(b)) return { ok: true, value: b as T };
+  const listed = <E>(v: unknown) => (Array.isArray(v) ? v as E[] : []);
+  const text = bodyError(b, 'the manager gave no reason');
+  return {
+    ok: false, status: status ?? 0, text, problems: listed(b.problems), asks: listed(b.asks),
+    ...(b.saved ? { saved: b.saved as NamedChanges } : {}), ...(b.notSaved ? { notSaved: b.notSaved as NamedChanges } : {}),
+    // The answer has no field for it: only its first words tell it from "Nothing was saved".
+    ...((status ?? 0) >= 500 && !b.saved && text.startsWith("Can't confirm") ? { unsure: true as const } : {}),
+  };
+}
+
+/** What a save needs: `starts` when the bot is up afterwards, `waits` when something of an earlier change comes into use too. */
+export interface ChangesCheck {
+  need: 'none' | 'start' | 'restart' | 'build';
+  starts: boolean;
+  because: string[];
+  version: 'kept' | 'newest';
+  commit?: string;
+  asks: Array<{ kind: 'version' | 'unsaved'; text: string }>;
+  waits: boolean;
+  /** The sentence beside Save. */
+  text: string;
+}
+
+/** POST /api/bots/:id/changes/check: what this save would need; it stores nothing. */
+export function checkChanges(client: Client, botId: string, body: BotChanges, limitMs: number): Promise<ChangesAnswer<ChangesCheck>> {
+  return postChanges(client, botId, 'changes/check', body, limitMs);
+}
+
+/** Without `opId` there is no work: what was sent is stored already and nothing waits. */
+export interface ChangesDone {
+  opId?: string;
+  need: ChangesCheck['need'];
+  /** Absent without `opId`, as is `missing`. */
+  starts?: boolean;
+  saved: NamedChanges;
   /** The token of the bot when it has none. */
   missing?: string[];
 }
 
-/** POST /api/bots/:id/changes: stores all of these changes in one work, or none. Answers after the last store. */
-export async function saveChanges(client: Client, botId: string, changes: BotChanges): Promise<Outcome<ChangesSaved>> {
-  const r = await call(client, 'POST', `/api/bots/${botId}/changes`, changes);
-  if (r.ok !== true) return r;
-  return { ok: true, value: r.value as ChangesSaved };
+/** POST /api/bots/:id/changes: stores every change at once, answers, and then puts them into use. An empty body uses what waits. */
+export function saveChanges(client: Client, botId: string, body: BotChanges, limitMs: number): Promise<ChangesAnswer<ChangesDone>> {
+  return postChanges(client, botId, 'changes', body, limitMs);
 }
 
-export interface DevSiteTried {
-  success?: boolean;
-  /** Why nothing was tried; a site that is off comes with `missing`, the values it lacks. */
-  error?: string;
-  missing?: string[];
+export interface DevSiteTry {
   /** `login`: the address answers and asks for the server's login. What the bot shows behind it is never known here. */
-  state?: 'login' | 'unsure';
-  text?: string;
+  state: 'login' | 'unsure';
+  text: string;
 }
 
-/** GET /api/bots/:id/dev-site/try: one try of the dev site's address, which takes up to 15 s. */
-export async function tryDevSite(client: Client, botId: string): Promise<Outcome<DevSiteTried>> {
-  const r = await call(client, 'GET', `/api/bots/${botId}/dev-site/try`);
+/** GET /api/bots/:id/dev-site/try: one try of the site's address through the server's web entrance, which takes up to 15 s; refused for a site that is off. */
+export async function tryDevSite(client: Client, botId: string, limitMs: number): Promise<Outcome<DevSiteTry>> {
+  const r = await call(client, 'GET', `/api/bots/${botId}/dev-site/try`, undefined, limitMs);
   if (r.ok !== true) return r;
-  return { ok: true, value: r.value as DevSiteTried };
+  if (!failed(r.value)) return { ok: true, value: r.value as unknown as DevSiteTry };
+  const missing = Array.isArray(r.value.missing) && r.value.missing.length ? ` It needs ${r.value.missing.join(', ')}.` : '';
+  return { ok: false, text: `${bodyError(r.value, 'the manager gave no reason')}${missing}` };
 }
 
 export interface VaultGroupEntry {
@@ -2629,4 +2649,11 @@ export function readBackupFileJob(client: Client, botId: string): Promise<Settin
 /** POST /api/bots/:id/settings/backups/restore-file: the manager starts sending the archive to the bot. */
 export function startRestoreFromFile(client: Client, botId: string, file: string): Promise<SettingsAnswer<BackupFileJob | null>> {
   return fileJobCall(client, 'POST', botId, 'backups/restore-file', { file });
+}
+
+/** PUT /api/bots/:id/dev-site-choice: only stores the choice; the next start or build uses it. */
+export async function setDevSiteChoice(client: Client, botId: string, choice: 'off' | 'none' | null, limitMs: number): Promise<Outcome<true>> {
+  const r = await call(client, 'PUT', `/api/bots/${botId}/dev-site-choice`, { choice }, limitMs);
+  if (r.ok !== true) return r;
+  return failed(r.value) ? { ok: false, text: bodyError(r.value, 'the manager gave no reason') } : { ok: true, value: true };
 }

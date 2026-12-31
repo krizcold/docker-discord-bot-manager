@@ -26,9 +26,11 @@ import { field } from '../../src/cli/tui/fields';
 import { form } from '../../src/cli/tui/form';
 import { Session } from '../../src/cli/tui/session';
 import type { Ui } from '../../src/cli/tui/ui';
+import type { FrameWriter } from '../../src/cli/tui/writer';
 import { parseDockerLogLine } from '../../src/docker/dockerClient';
 import { createBotRoutes } from '../../src/webui/routes/bots';
 import type { Frame } from './m1-fake';
+import { community, home, saves, SECRET, world } from './one-forms';
 import { type MadeUpBot, OneManager, OPTIONS_PATH } from './one-manager';
 import { endPrograms, type Size } from './one-terminal';
 import { type How, runWalk, SIZES, startWalker, type Walk, walkCases, Walker } from './one-walk';
@@ -424,6 +426,39 @@ describe('m10-10b the walk helper', () => {
       write.mockRestore();
       expect(saved).toBe(1);
       expect(w.ui.problems).toEqual([]);
+      await endPrograms();
+    }
+  });
+
+  it('presses by its key the button that the window shows, also when an answer has just moved it in a frame that the window does not show yet', async () => {
+    for (const size of SIZES) {
+      const bot = community({ missing: ['DISCORD_TOKEN'] });
+      Object.assign(bot.vars[0], { isSet: false });
+      const manager = world([bot]);
+      const { client } = manager;
+      const request = client.request.bind(client);
+      let answer: (() => void) | undefined;
+      vi.spyOn(client, 'request').mockImplementation(async (method, path, opts) => {
+        if (path.endsWith('/changes/check')) await new Promise<void>((resolve) => { answer = resolve; });
+        return request(method, path, opts);
+      });
+      const w = await home(size, manager);
+      await w.press('Fill it in');
+      await w.see('Discord token of Community Bot');
+      await w.paste(SECRET);
+      await pollUntil(() => answer);
+      await w.see('Asking the manager what saving does.');
+      const { output } = (w.program.session.one as unknown as { terminal: { output: FrameWriter } }).terminal;
+      output.setHold(true);
+      answer!();
+      await pollUntil(() => w.ui.canvas.plainRows().some((row) => row.includes('Save and restart')));
+      expect(w.text()).not.toContain('Save and restart');
+      const pressed = w.press('Keep for later');
+      output.setHold(false);
+      await pressed;
+      expect(saves(manager)).toEqual([]);
+      await w.see('Kept: Discord token.');
+      expect(saves(manager)).toEqual([]);
       await endPrograms();
     }
   });

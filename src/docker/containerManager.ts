@@ -159,6 +159,8 @@ export function setContainerBroadcast(fn: BroadcastFn): void {
 // Registries handed out by a load that could not read instances.json: they
 // look empty, so a save built on one would erase every bot.
 const brokenRegistryLoads = new WeakSet<InstanceRegistry>();
+/** The loads that found no file. */
+const absentRegistryLoads = new WeakSet<InstanceRegistry>();
 let warnedBrokenRegistry = false;
 
 /**
@@ -168,7 +170,11 @@ let warnedBrokenRegistry = false;
  */
 function loadRegistry(): InstanceRegistry {
   const state = storeFileState(REGISTRY_FILE);
-  if (state.kind === 'absent') return { instances: {} };
+  if (state.kind === 'absent') {
+    const none: InstanceRegistry = { instances: {} };
+    absentRegistryLoads.add(none);
+    return none;
+  }
   try {
     if (state.kind === 'broken') throw new Error(state.error);
     const content = fs.readFileSync(REGISTRY_FILE, 'utf-8');
@@ -497,6 +503,7 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): ServedRecord 
   out.backupRunning = backup ? { id: backup.id, startedAt: backup.startedAt } : null;
   delete out.ranBeside;
   out.chain = inst.chain && chainOpen(inst) ? inst.chain : null;
+  out.adding = inst.adding ? { vars: inst.adding.vars, files: inst.adding.files, source: inst.adding.source } : null;
   out.devSiteChoice = inst.devSiteChoice ?? null;
   delete out.filesInUse;
   if (out.fleetDb?.replication) {
@@ -767,10 +774,174 @@ export function readEnvsFromComposeFile(composePath: string, sourceUrl: string |
 
 // ─── Instance Creation ───
 
+/** What an add stores with the new bot. `source`: the id of the source that its form names. */
+export interface NewBotAdd {
+  form: string;
+  source: string;
+  files: configFileManager.BotConfigFile[];
+  repos: ModuleRepoEntry[];
+  chain: ChainRecord;
+  /** Called in the turn of the save. */
+  begin(bot: InstanceConfig): void;
+  /** Called before the throw when a store refused, so that there is no bot. */
+  refused(left: LeftOfAdd): void;
+}
+
+/** What a refused add left on the disk: nothing; what the next start of the manager removes; what stays for good, since there is no list of bots; what stays until that list reads again; or why it can't be told. */
+export type LeftOfAdd = 'nothing' | 'until the next start' | 'for good' | 'until the list reads' | { unchecked: string };
+
+/** Thrown when a bot has the form's id already. */
+export class AddedAlready extends Error {
+  constructor(readonly botId: string) { super('This form has added a bot already'); }
+}
+
+/** In the folder of a new bot until its record is saved. */
+const addMarkOf = (botId: string): string => path.join(getBotDir(botId), '.adding');
+
+function refuseUsedForm(registry: InstanceRegistry, add: NewBotAdd | undefined): void {
+  const bot = add && Object.values(registry.instances).find(b => b.addForm === add.form);
+  if (bot) throw new AddedAlready(bot.id);
+}
+
 /**
- * Create a new bot instance from a source.
+ * Stores a new bot without a pause: the mark, the settings files, the values, then the record. When one is refused, the
+ * bot's folder is removed and the error is thrown on. `folder`: made also for a bot without values.
  */
-export async function createInstance(request: CreateInstanceRequest): Promise<InstanceConfig> {
+function storeNewBot(registry: InstanceRegistry, instance: InstanceConfig, folder: string, vars: Record<string, string>, add?: NewBotAdd & { vars: string[] }): void {
+  const { id } = instance;
+  if (absentRegistryLoads.has(registry)) unmarkBeforeFirstSave();
+  try {
+    makeFolder(getBotDir(id));
+    writeFileAtomic(addMarkOf(id), '');
+    makeFolder(folder);
+    if (add && add.files.length > 0) configFileManager.setConfigFiles(id, add.files);
+    if (Object.keys(vars).length > 0) envManager.setEnvVars(id, vars);
+    if (add) {
+      if (add.repos.length > 0) instance.firstRepos = firstRepoEntries(add.repos);
+      instance.addForm = add.form;
+      instance.adding = { vars: add.vars, files: configFileManager.getConfigFilesStrict(id).map(f => f.path), source: add.source };
+      instance.chain = add.chain;
+    }
+    registry.instances[id] = instance;
+    saveRegistry(registry);
+  } catch (err) {
+    const kept = removeNewFolder(id);
+    if (kept) console.error(`[Error] ${id}: it was not added, and the folder made for it could not be removed: ${kept}`);
+    add?.refused(leftOfAdd(id));
+    throw err;
+  }
+  removeAddMark(id);
+  add?.begin(instance);
+}
+
+/** Removes the folder of a bot that has no record, the mark after the stores, so that the next start of the manager removes what stays. Answers why it could not be removed. */
+function removeNewFolder(botId: string): string | null {
+  try {
+    for (const dir of [getEnvPath(botId), getDataPath(botId), getBotDir(botId)]) fs.rmSync(dir, { recursive: true, force: true });
+    return null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+function leftOfAdd(botId: string): LeftOfAdd {
+  const mark = storeFileState(addMarkOf(botId));
+  if (mark.kind === 'broken') return { unchecked: mark.error };
+  if (mark.kind === 'absent') return 'nothing';
+  const registry = loadRegistry();
+  if (brokenRegistryLoads.has(registry)) return 'until the list reads';
+  return absentRegistryLoads.has(registry) ? 'for good' : 'until the next start';
+}
+
+/** Answers why the mark could not be removed. */
+function takeAddMark(botId: string): string | null {
+  try {
+    fs.rmSync(addMarkOf(botId), { force: true });
+    return null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+function removeAddMark(botId: string): void {
+  const kept = takeAddMark(botId);
+  if (kept) console.error(`[Error] ${botId}: the mark of its add could not be removed from its folder; the next start of the manager tries again: ${kept}`);
+}
+
+const ADD_STORES = ['storage.json', 'configFiles.json'].flatMap(name => [name, `${name}.tmp`]);
+
+/** Whether a folder holds nothing but what an add writes before it saves the bot, or why that could not be read. */
+function holdsOnlyAnAdd(botId: string): boolean | { unread: string } {
+  try {
+    return fs.readdirSync(getBotDir(botId), { withFileTypes: true }).every((entry) => {
+      if (entry.name === path.basename(addMarkOf(botId))) return entry.isFile();
+      if (!entry.isDirectory()) return false;
+      if (entry.name === 'data') return fs.readdirSync(getDataPath(botId)).length === 0;
+      return entry.name === 'env' && fs.readdirSync(getEnvPath(botId), { withFileTypes: true }).every(file => file.isFile() && ADD_STORES.includes(file.name));
+    });
+  } catch (err) {
+    return { unread: errorText(err) };
+  }
+}
+
+/** Without a registry file every bot looks like a cut add: the marks go, so that no later start removes such a folder. */
+function unmarkFolders(root: string, folders: string[]): void {
+  if (folders.length === 0) return;
+  const unmarked: string[] = [];
+  for (const id of folders) {
+    if (pathState(addMarkOf(id)) === 'absent') continue;
+    const kept = takeAddMark(id);
+    if (kept) console.error(`[Error] ${id}: there is no instances.json, and the mark .adding could not be removed from the folder ${getBotDir(id)}, so a start of the manager after a bot was added can take it for a cut add and remove it: ${kept}`);
+    else unmarked.push(id);
+  }
+  console.warn(`[Init] There is no instances.json, but ${root} holds folders, so the manager can't tell a bot's folder from one that a cut add left, and it removed none${unmarked.length > 0 ? `. It took the mark .adding off these, so no later start removes them: ${unmarked.join(', ')}` : ''}`);
+}
+
+/** The save that makes the registry file would turn a marked folder of a lost bot into a cut add, so the marks go first. */
+function unmarkBeforeFirstSave(): void {
+  const root = path.dirname(getBotDir('any'));
+  if (fs.existsSync(root)) unmarkFolders(root, fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name));
+}
+
+/** What the log says of a folder whose removal failed. */
+function afterFailedRemoval(botId: string): string {
+  const mark = storeFileState(addMarkOf(botId));
+  if (mark.kind === 'present') return 'the next start of the manager tries again';
+  if (mark.kind === 'broken') return `can't confirm whether the next start of the manager tries again: ${mark.error}`;
+  return 'its mark is gone, so an empty or partly removed folder stayed that no later start removes';
+}
+
+/** Boot pass: removes the folders of adds whose bot was never saved, and the mark in the folder of a bot. */
+export function removeCutAdds(): void {
+  const registry = loadRegistry();
+  const root = path.dirname(getBotDir('any'));
+  if (brokenRegistryLoads.has(registry) || !fs.existsSync(root)) return;
+  const folders = fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+  if (absentRegistryLoads.has(registry)) {
+    unmarkFolders(root, folders);
+    return;
+  }
+  for (const id of folders) {
+    if (pathState(addMarkOf(id)) !== 'exists') continue;
+    if (registry.instances[id]) {
+      removeAddMark(id);
+      continue;
+    }
+    const only = holdsOnlyAnAdd(id);
+    if (only !== true) {
+      console.warn(`[Init] The folder ${getBotDir(id)} has the mark of an add that did not end and no bot in the list, but it ${only ? `could not be read (${only.unread})` : 'holds more than an add writes'}, so it was left as it is`);
+      continue;
+    }
+    const kept = removeNewFolder(id);
+    if (kept) console.error(`[Error] ${id}: the folder of an add that did not end could not be removed (${kept}); ${afterFailedRemoval(id)}`);
+    else console.log(`[Init] ${id}: removed the folder of an add whose bot was never saved`);
+  }
+}
+
+/**
+ * Create a new bot instance from a source. `add`: what the form of an add brings beside the values.
+ */
+export async function createInstance(request: CreateInstanceRequest, add?: NewBotAdd): Promise<InstanceConfig> {
   refuseBrokenRegistry(loadRegistry());
   const sourceFault = sourceManager.sourceRegistryFault();
   if (sourceFault) throw new Error(sourceFault);
@@ -786,7 +957,7 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
       displayName: request.displayName || source.composeName || source.imageRef.split('/').pop()!.split(':')[0],
       imageRef: source.imageRef,
       envVars: request.envVars,
-    });
+    }, add);
   }
 
   // Derive names. A reserved or already-used name is auto-uniquified
@@ -796,6 +967,7 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
   const foreignProjects = await foreignDockerProjects(Object.keys(loadRegistry().instances));
   const registry = loadRegistry();
   refuseBrokenRegistry(registry);
+  refuseUsedForm(registry, add);
   const existing = Object.values(registry.instances);
   const displayName = makeUniqueName(request.displayName || defaultName, existing, undefined, {
     foreignProjects,
@@ -807,12 +979,6 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
   const now = new Date().toISOString();
   const updateToken = uuidv4();
 
-  // Create instance directory
-  const botDir = getBotDir(instanceId);
-  const envPath = getEnvPath(instanceId);
-  makeFolder(botDir);
-  makeFolder(envPath);
-
   // Detect bot type from source repo
   const repoPath = sourceManager.getSourceRepoPath(request.sourceId);
   let detection = null;
@@ -823,12 +989,6 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
 
   const mode = findAppCapabilities(source.url)?.companionDb?.env.mode;
   const envVars = { ...(mode ? { [mode.key]: mode.value } : {}), ...request.envVars };
-
-  // Create-time env goes through the store so sensitive values land encrypted;
-  // the record keeps only the non-sensitive keys.
-  if (Object.keys(envVars).length > 0) {
-    envManager.setEnvVars(instanceId, envVars);
-  }
 
   const instance: InstanceConfig = {
     id: instanceId,
@@ -853,8 +1013,9 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
     updatedAt: now,
   };
 
-  registry.instances[instanceId] = instance;
-  saveRegistry(registry);
+  // Create-time env goes through the store so sensitive values land encrypted;
+  // the record keeps only the non-sensitive keys.
+  storeNewBot(registry, instance, getEnvPath(instanceId), envVars, add && { ...add, vars: Object.keys(request.envVars ?? {}) });
 
   console.log(`[ContainerManager] Instance ${instanceId} created ("${displayName}" -> ${names.sanitizedName})`);
   return instance;
@@ -863,11 +1024,12 @@ export async function createInstance(request: CreateInstanceRequest): Promise<In
 /**
  * Create a new bot instance from a Docker image (no source needed).
  */
-export async function createDockerImageInstance(request: CreateDockerImageInstanceRequest): Promise<InstanceConfig> {
+export async function createDockerImageInstance(request: CreateDockerImageInstanceRequest, add?: NewBotAdd): Promise<InstanceConfig> {
   refuseBrokenRegistry(loadRegistry());
   const foreignProjects = await foreignDockerProjects(Object.keys(loadRegistry().instances));
   const registry = loadRegistry();
   refuseBrokenRegistry(registry);
+  refuseUsedForm(registry, add);
 
   // Auto-uniquify a reserved or already-used name ("Bot" -> "Bot 2").
   const existing = Object.values(registry.instances);
@@ -879,17 +1041,6 @@ export async function createDockerImageInstance(request: CreateDockerImageInstan
   const instanceId = uuidv4();
   const now = new Date().toISOString();
   const updateToken = uuidv4();
-
-  // Create instance directory
-  const botDir = getBotDir(instanceId);
-  const dataPath = getDataPath(instanceId);
-  makeFolder(botDir);
-  makeFolder(dataPath);
-
-  // Same create-time routing as the git lane: store first, filtered record.
-  if (request.envVars && Object.keys(request.envVars).length > 0) {
-    envManager.setEnvVars(instanceId, request.envVars);
-  }
 
   const instance: InstanceConfig = {
     id: instanceId,
@@ -909,8 +1060,9 @@ export async function createDockerImageInstance(request: CreateDockerImageInstan
     updatedAt: now,
   };
 
-  registry.instances[instanceId] = instance;
-  saveRegistry(registry);
+  // Same create-time routing as the git lane: store first, filtered record.
+  const envVars = request.envVars ?? {};
+  storeNewBot(registry, instance, getDataPath(instanceId), envVars, add && { ...add, vars: Object.keys(envVars) });
 
   console.log(`[ContainerManager] Docker-image instance ${instanceId} created (${request.imageRef})`);
   return instance;
@@ -937,12 +1089,15 @@ export function updateInstanceAutoUpdate(botId: string, autoUpdate: boolean, aut
   return instance;
 }
 
+const firstRepoEntries = (repos: ModuleRepoEntry[]): FirstRepo[] =>
+  repos.map(r => ({ id: uuidv4(), name: r.name, url: r.url, branch: r.branch, ...(r.githubToken ? { token: r.githubToken } : {}) }));
+
 /** Keeps the module repositories of the install form on the record until the bot has them; a second call replaces the first one's. */
 export function setFirstRepos(botId: string, repos: ModuleRepoEntry[]): InstanceConfig | null {
   const registry = loadRegistry();
   const instance = recordToUpdate(registry, botId, false);
   if (!instance) return null;
-  instance.firstRepos = repos.map(r => ({ id: uuidv4(), name: r.name, url: r.url, branch: r.branch, ...(r.githubToken ? { token: r.githubToken } : {}) }));
+  instance.firstRepos = firstRepoEntries(repos);
   instance.updatedAt = new Date().toISOString();
   saveRegistry(registry);
   return instance;
@@ -3811,12 +3966,17 @@ function tellRemovedChain(inst: InstanceConfig, chain: ChainRecord, held: LastWo
   if (text) tellAlone(inst.id, text);
 }
 
+/** Whether this outcome ends the add of the bot: it was started with everything that is stored, whatever kind of work did it. */
+const endsAdd = (inst: InstanceConfig, { outcome, waits, steps }: LastWork): boolean =>
+  outcome === 'good' && !waits && steps.some(s => (s.id === 'start' || s.id === 'ready') && s.state === 'done') && !isMarked(inst);
+
 /** `next`: a chain that opens in the place of one that ended. Throws when the registry cannot be written; the outcome that stood before then still stands, with its files. */
 function saveLastWork(botId: string, work: LastWork, failed?: FailedWork, next?: ChainRecord): void {
   const registry = loadRegistry();
   const inst = recordToUpdate(registry, botId, true);
   if (!inst) return;
   inst.lastWork = work;
+  if (inst.adding && endsAdd(inst, work)) delete inst.adding;
   const beside = [...worksOf(botId).map(w => w.id), onlineWaits.get(botId)?.work.id].filter((id): id is string => !!id && id !== work.id);
   if (beside.length > 0) inst.ranBeside = beside;
   else delete inst.ranBeside;
@@ -4752,6 +4912,8 @@ async function listDeleteRemnants(
     pushPathRemnant(botDir, `directory ${botDir}`, remnants);
   } else {
     pushPathRemnant(path.join(botDir, 'docker-compose.yml'), `compose file in ${botDir}`, remnants);
+    // With the mark and no record, the next start of the manager would take the kept settings for a cut add and remove them.
+    pushPathRemnant(addMarkOf(instance.id), `the mark of its add in ${botDir}`, remnants);
     if (!keepEnv) {
       for (const p of botEnvCopies(instance.id)) pushPathRemnant(p, `env ${p}`, remnants);
     }
@@ -5067,7 +5229,7 @@ async function deleteBotImpl(botId: string, keepData: boolean, keepEnv: boolean,
   } else {
     // Keep the data but remove compose (recreated on reinstall), and the env
     // copies too unless they are kept.
-    const doomed = [path.join(botDir, 'docker-compose.yml'), ...(keepEnv ? [] : botEnvCopies(botId))];
+    const doomed = [path.join(botDir, 'docker-compose.yml'), addMarkOf(botId), ...(keepEnv ? [] : botEnvCopies(botId))];
     for (const p of doomed) removePathTracked(p, p, failures);
   }
 
@@ -7940,6 +8102,21 @@ export async function stopBotInOp(botId: string, op: string): Promise<LaneResult
   const lane = getBot(botId)?.lane;
   const result = await stopBotImpl(botId);
   return withoutInnerFields(result.success ? withWarning(result, clearFinishedLane(botId, lane)) : result);
+}
+
+/**
+ * The stop and the start inside a Restart (replaceApp) for a caller that already holds this instance's op lock under op;
+ * refuses when it does not, and before it stops anything when the start would be refused. `commit`: as startBotInOp. Under
+ * the lock of a chain the result keeps its inner fields.
+ */
+export async function replaceAppInOp(botId: string, op: string, { commit }: { commit?: string } = {}): Promise<LaneResult> {
+  if (activeOps.get(botId) !== op) return { success: false, error: `the restart must run under the '${op}' operation, which is not held` };
+  const refusal = startRefusal(botId);
+  if (refusal) return refusal;
+  endOnlineWait(botId, 'stop');
+  logCollectors.get(botId).step('stop');
+  const result = await replaceApp(botId, { commit });
+  return chainRules.has(op) ? result : withoutInnerFields(result);
 }
 
 export const STOP_UNSEEN = 'Docker did not say whether the bot runs, so nothing was stopped';

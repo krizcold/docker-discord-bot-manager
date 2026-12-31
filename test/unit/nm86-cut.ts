@@ -49,6 +49,7 @@ export function cutBench(h: { dir: string }) {
     containerManager.resetTransientStatuses();
     await containerManager.syncContainerStates();
     sourceManager.removeLeftGitLocks();
+    containerManager.removeCutAdds();
     containerManager.resumeLanes();
     resumeChains();
     containerManager.settleCutWork();

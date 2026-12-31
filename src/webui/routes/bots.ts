@@ -55,6 +55,7 @@ import { devSitePlace } from '../../instance/devSite';
 import { tryDevSite } from '../../instance/devSiteTry';
 import { CHANGES_BODY, checkChanges } from '../../instance/changes';
 import { saveChanges } from '../../instance/changeChain';
+import '../../instance/addBot';
 import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
 import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';

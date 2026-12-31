@@ -8,7 +8,7 @@
 import { execSync } from 'child_process';
 import { startServer } from './webui/server';
 import { checkDockerAtStart } from './docker/startCheck';
-import { syncContainerStates, resetTransientStatuses, resumeLanes, settleCutWork, beginShutdown, loadOpRecords } from './docker/containerManager';
+import { syncContainerStates, resetTransientStatuses, resumeLanes, settleCutWork, beginShutdown, loadOpRecords, removeCutAdds } from './docker/containerManager';
 import { removeLeftGitLocks, seedDefaultSources } from './source/sourceManager';
 import { startSourceUpdater, stopSourceUpdater } from './source/sourceUpdater';
 import { startInstanceUpdater, stopInstanceUpdater } from './instance/instanceUpdater';
@@ -109,6 +109,7 @@ async function main(): Promise<void> {
   await bootPass('Container state sync', syncContainerStates);
   await bootPass('Replica seed park', parkInterruptedReplicaSeeds);
   await bootPass('Git lock removal', removeLeftGitLocks);
+  await bootPass('Cut add removal', removeCutAdds);
 
   console.log('[Init] Opening the hook port and the local socket...');
   const { wss } = startServer();

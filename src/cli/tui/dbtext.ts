@@ -161,7 +161,8 @@ const opNoun = (op: string) => OP_NOUN[op] ?? op;
 
 export function cutOpText(cut: NonNullable<Bot['cutOp']>, when: When): string {
   if (cut.unknown) return "The manager could not read its record of running operations, so whether a manager restart cut an operation on this bot can't be confirmed. Check the bot's state and its logs.";
-  return `A ${opNoun(cut.op ?? 'operation')} started ${when(Date.parse(cut.startedAt ?? ''))} was running when the manager restarted, so its outcome can't be confirmed. Check the bot's state and its logs.`;
+  const noun = opNoun(cut.op ?? 'operation');
+  return `${/^[aeiou]/.test(noun) ? 'An' : 'A'} ${noun} started ${when(Date.parse(cut.startedAt ?? ''))} was running when the manager restarted, so its outcome can't be confirmed. Check the bot's state and its logs.`;
 }
 
 // The cut badge: an interrupted lane's badge already names a cut update, restart or build.

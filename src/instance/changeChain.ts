@@ -101,7 +101,7 @@ function endOf(use: Use): LaneResult {
 }
 
 /** An error as the end of a sentence behind "Your changes are saved": cleaned, on one line, and without the words of a refusal that nothing was changed. */
-function reasonOf(botId: string, err: unknown): string {
+export function reasonOf(botId: string, err: unknown): string {
   return containerManager.cleanNow(botId, err instanceof Error ? err.message : String(err ?? 'unknown error'))
     .replace(/^Error: /, '').replace(/(?:,? so|,? and|[;,.])? nothing was (?:changed|saved|written)(?=[.;:,]|$)/gi, '')
     .replace(/\s*[\r\n]+\s*/g, ' ').trim().replace(/\.+$/, '');
@@ -209,21 +209,21 @@ async function store(botId: string, rec: ChainRecord, changes: BotChanges, answe
 const stateNow = (botId: string) => containerManager.getBot(botId)?.maintenance?.state ?? 'running';
 
 /** The app's container: null for none, undefined when docker did not answer. */
-async function appOf(botId: string): Promise<string | null | undefined> {
+export async function appOf(botId: string): Promise<string | null | undefined> {
   const bot = containerManager.getBot(botId);
   return bot ? containerManager.runningAppContainer(bot) : undefined;
 }
 
 /** A sentence of a start that cannot confirm something, as the reason alone. */
-const doubtOf = (sentence: string): string => sentence.replace(/^can't confirm .*?: /, '').replace(/\.+$/, '');
+export const doubtOf = (sentence: string): string => sentence.replace(/^can't confirm .*?: /, '').replace(/\.+$/, '');
 
 /** The warning of a start without the sentences that the outcome tells itself. */
-function warningBeside(warning: string | undefined, told: string[]): string | undefined {
+export function warningBeside(warning: string | undefined, told: string[]): string | undefined {
   return told.reduce((text, sentence) => text.split(sentence).join(''), warning ?? '').split('; ').map(part => part.trim()).filter(Boolean).join('; ') || undefined;
 }
 
 /** Why a start did not see an app with the settings files it had to deliver; null when a file that it left out is the reason. */
-function unseenWhy({ filesUnseen, notApplied }: LaneResult): string | null {
+export function unseenWhy({ filesUnseen, notApplied }: LaneResult): string | null {
   if (!filesUnseen) return null;
   if (filesUnseen === 'silent') return 'docker did not answer';
   if (filesUnseen === 'none') return 'docker showed no running container of it when the start ended';
@@ -328,7 +328,7 @@ async function endCutSave(botId: string, rec: ChainRecord): Promise<LaneResult> 
 }
 
 /** Whether the version in place is another one than the chain builds, so that somebody built since. A version that docker does not name decides nothing. */
-async function anotherVersion(botId: string, { commit }: ChainRecord): Promise<boolean> {
+export async function anotherVersion(botId: string, { commit }: ChainRecord): Promise<boolean> {
   const bot = containerManager.getBot(botId);
   if (!commit || !bot) return false;
   const place = await containerManager.versionInPlace(botId, bot.sanitizedName);

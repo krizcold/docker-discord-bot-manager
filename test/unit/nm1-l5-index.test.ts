@@ -8,6 +8,7 @@ vi.mock('../../src/webui/server', () => ({ startServer: () => { h.boot.push('ser
 vi.mock('../../src/docker/dockerClient', () => ({ checkDockerConnection: async () => true }));
 vi.mock('../../src/docker/containerManager', () => ({
   syncContainerStates: async () => {}, resetTransientStatuses: () => { h.boot.push('mark'); }, resumeLanes: () => { h.boot.push('resume'); }, settleCutWork: () => { h.boot.push('settle'); }, beginShutdown: () => {}, loadOpRecords: () => {},
+  removeCutAdds: () => { h.boot.push('adds'); },
 }));
 vi.mock('../../src/source/sourceManager', () => ({
   seedDefaultSources: async () => {},
@@ -46,7 +47,7 @@ describe('the manager entry point', () => {
       await import('../../src/index');
       await vi.waitFor(() => expect(h.started).toBe(1), TEST_WAIT_MS);
       // NM86: a cut lane is run again before the reconciler or a request can reach its bot, on clones no lock blocks.
-      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'chains', 'settle', 'reconciler']);
+      expect(h.boot).toEqual(['mark', 'locks', 'adds', 'server','resume', 'chains', 'settle', 'reconciler']);
       expect(h.stopped).toBe(0);
       handlers.SIGTERM();
       expect(h.stopped).toBe(1);
@@ -138,7 +139,7 @@ describe('the manager entry point', () => {
       await import('../../src/index');
       await vi.waitFor(() => expect(h.boot).toContain('reconciler'), TEST_WAIT_MS);
       expect(warn.mock.calls).toEqual([['[Init] Git lock removal did not complete: sources.json holds an empty entry']]);
-      expect(h.boot).toEqual(['mark', 'locks', 'server', 'resume', 'chains', 'settle', 'reconciler']);
+      expect(h.boot).toEqual(['mark', 'locks', 'adds', 'server','resume', 'chains', 'settle', 'reconciler']);
     } finally {
       h.locksError = '';
       on.mockRestore();

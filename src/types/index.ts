@@ -496,6 +496,8 @@ export interface InstanceConfig {
   backupRunning?: BackupRunning | null; // a Back up now that runs; null in a browser copy
   onlineWait?: OnlineWait;             // the ended work whose bot has not said yet that it is online; a browser copy has the wait of this process instead
   chain?: ChainRecord | null;          // an open work of several steps (instance/chain.ts); absent = none; null in a browser copy
+  addForm?: string;                    // the id of the form that added the bot; kept for good
+  adding?: AddingRecord | null;        // stands from the add until a start of everything the form stored ended well; null in a browser copy
   skipCommit?: string;                 // the last commit whose Update did not end updated; the auto-update skips it
   ownerMessage?: OwnerMessage;         // the last message an Update's end owed the owner
   maintenance?: MaintenanceRecord | null; // the operator's state order; absent = Running, settled; null in a browser copy
@@ -774,6 +776,18 @@ export interface ChainRecord {
   orderedAt?: string;
   /** Another work than a backup began on the bot while the chain waited. */
   passed?: true;
+}
+
+/** What the form that added a bot stored: names and paths, never a value. */
+export interface AddingRecord {
+  /** The names of the settings. */
+  vars: string[];
+  /** The paths of the settings files. */
+  files: string[];
+  /** The id of the source that the form named; the record of a bot from an image names none. */
+  source: string;
+  /** A form sent again began to replace the stores, and its end is not stored: their stamp before that. */
+  partly?: string;
 }
 
 /** The outcome of a work that ended after its bot was deleted. */

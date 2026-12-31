@@ -5,7 +5,7 @@ import type { DatabaseScreen } from './database';
 import type { EnvEditor } from './envedit';
 import type { DeleteScreen } from './botdelete';
 import type { FilesBusy, FilesScreen } from './files';
-import type { InstallWizard } from './install';
+import type { AddParts, InstallWizard } from './install';
 import type { ManagerFollow, ManagerReads, ManagerScreen } from './manager';
 import type { Screen } from './app';
 import type { BotSettingsScreen } from './botsettings';
@@ -70,7 +70,7 @@ export class Session {
   noticeSeq = 0;
   private noticeText: string | null = null;
   /** The open install form and editors, kept here so they outlive the remount after a hand-off. */
-  held: { install?: InstallWizard; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen; settings?: BotSettingsScreen } = {};
+  held: { install?: InstallWizard; addParts?: AddParts; env?: EnvEditor; config?: ConfigEditor; vault?: VaultScreen; database?: DatabaseScreen; state?: StateScreen; files?: FilesScreen; delete?: DeleteScreen; webAuth?: WebAuthScreen; manager?: ManagerScreen; sources?: SourcesScreen; sourceUpdates?: SourceUpdatesScreen; settings?: BotSettingsScreen } = {};
   /** The new screen with its Ui, when the program was started on it. */
   one: OneScreen | null = null;
   /** The version and deployment reads the Manager screen shows (manager.ts). */
@@ -99,6 +99,8 @@ export class Session {
   webAuthBusy = new Map<string, string>();
   /** Counts list reads that answered, so a read that started before an outcome is not taken as the one after it. */
   listSeq = 0;
+  /** The number of the last list read that ended, also when no list came. */
+  listEnded = 0;
   /** A Files screen that is opened again must send nothing while the write of the one before it runs. */
   filesBusy = new Map<string, FilesBusy>();
   /** The dump folders of removed bots, read after each successful list read. */
@@ -235,6 +237,7 @@ export class Session {
       this.list = { ...this.list, error: err instanceof Error ? err.message : String(err) };
     } finally {
       this.reading = false;
+      this.listEnded = seq;
       this.changed();
       if (this.rereadQueued) {
         this.rereadQueued = false;

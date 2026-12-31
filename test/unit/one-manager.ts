@@ -2,7 +2,8 @@ import { randomUUID } from 'crypto';
 import { LOG_BOOT_ID, LogCollector } from '../../src/build/logCollector';
 import type { Client, CliResponse } from '../../src/cli/client';
 import { TERMINAL_OPTIONS } from '../../src/manager/terminalOptions';
-import type { BotChanges, ChangesCheck, LastWorkView, NamedChanges } from '../../src/cli/tui/api';
+import type { AddForm, BotChanges, ChangesCheck, ConfigOp, EnvHint, LastWorkView, NamedChanges, SourceEnvs } from '../../src/cli/tui/api';
+import { setAt } from '../../src/cli/tui/guided';
 import { findAppCapabilities } from '../../src/config/appCapabilities';
 import { devSiteMissing } from '../../src/instance/devSite';
 import type { GoneWork, WorkOutcome, WorkStep } from '../../src/types';
@@ -53,6 +54,23 @@ export type Failure = { error: string; status?: number } | 'no answer' | 'lost' 
 export type StoreFailure = { store: 'breaks off'; error: string; stored?: string[] } | { store: 'refuses'; error: string; env?: 'new' };
 
 export interface Request { method: string; path: string; body: unknown }
+
+/** An address of code: what the manager has of it, or what it finds there when a person adds it. */
+export interface MadeUpSource {
+  id: string; url?: string; imageRef?: string; sourceType?: string; branch: string; composeName?: string | null; isCloned: boolean;
+  /** The answers of its envs route, and what a scan or a look into the image adds. */
+  envs: SourceEnvs; more?: SourceEnvs;
+}
+const hint = (key: string, over: Partial<EnvHint> = {}): EnvHint => ({ key, displayLabel: key, description: '', defaultValue: '', required: false, sensitive: false, ...over });
+export const madeUpSource = (id: string, url: string, over: Partial<MadeUpSource> = {}): MadeUpSource => ({
+  id, url, branch: 'main', isCloned: true, ...over,
+  envs: {
+    success: true, configFiles: [], interactiveSetup: null, moduleRepos: false,
+    vars: [hint('DISCORD_TOKEN', { required: true, sensitive: true }), hint('GUILD_ID', { required: true }), hint('CLIENT_ID', { required: true }), hint('LANGUAGE', { displayLabel: 'Language', defaultValue: 'English', advanced: true })],
+    ...over.envs,
+  },
+});
+export const POLL = 'https://example.com/somebody/poll-bot';
 
 interface Work { bot: MadeUpBot; op: string; opId: string; log: LogCollector; failure: { error: string; atStep: string } | null; run: Run; startedAt: string; timer?: NodeJS.Timeout }
 /** An operation: it halts where the real one waits for something, and gives back the error it fails with. */
@@ -154,6 +172,18 @@ function* changes(w: Work): Run {
   return failsAt(w, 'start');
 }
 
+/** The add of a bot: sheets/M10-16.md, sections 4 and 5. */
+function* add(w: Work): Run {
+  w.log.steps(['fetch', 'build', 'start'], w.bot.needsBuild ? 'waiting' : 'done');
+  if (w.bot.needsBuild) {
+    const error = yield* building(w);
+    if (error !== undefined) return error;
+    w.log.closeStep('done', 'build');
+  }
+  (w.bot.list.chain as { step: string }).step = 'start';
+  return yield* work(w, 'start');
+}
+
 const TITLES: Record<string, [good: string, bad: string]> = {
   start: ['was started.', 'could not be started'], restart: ['was restarted.', 'could not be restarted'], build: ['was built. Its next start uses the new build.', 'could not be built'],
 };
@@ -174,6 +204,7 @@ const OPERATIONS: Record<string, Operation | undefined> = {
   update: { run: update, done: 'bot:rebuilt', failed: 'bot:pull-failed' },
   // No event tells how it ended: the list does.
   changes: { run: changes, done: 'bot:updated', failed: 'bot:updated' },
+  add: { run: add, done: 'bot:updated', failed: 'bot:updated' },
 };
 
 const newWork = (bot: MadeUpBot, op: string, opId: string, log: LogCollector, failure: Work['failure']): Work => {
@@ -185,6 +216,7 @@ const newWork = (bot: MadeUpBot, op: string, opId: string, log: LogCollector, fa
 /** Throws when an operation does not come to the step at which it is ordered to fail. */
 function checkFailure(bot: MadeUpBot, op: string, failure: { error: string; atStep: string }): void {
   const trial = newWork({ ...bot }, op, '', new LogCollector(bot.id), failure);
+  if (op === 'add') trial.bot.list = { ...bot.list, chain: { step: '' } };
   trial.log.beginOp(op);
   while (!trial.run.next().done);
   trial.log.endOp('failed');
@@ -268,6 +300,11 @@ export class OneManager {
   /** How long a bot takes to say that it is online after a start or a restart; null leaves it to online(). */
   onlineMs: number | null = 10;
   goneWork: GoneWork[] = [];
+  /** The addresses that the manager knows, and the code that it finds at others. */
+  sources: MadeUpSource[] = [];
+  web: MadeUpSource[] = [madeUpSource('poll', POLL)];
+  /** What is kept of an earlier bot, by the name it had. */
+  earlier: Record<string, { reuse?: boolean; envs?: Array<{ key: string; value: string; sensitive?: boolean; source?: string }> }> = {};
   private readonly workLogs = new Map<string, Array<ReturnType<typeof kept>>>();
   /** What ends the stop or the backup of a bot, whose answer comes at its end. */
   private readonly held = new Map<string, () => void>();
@@ -389,6 +426,11 @@ export class OneManager {
     if (method === 'GET' && logOf) return this.workLog(logOf, which);
     if (method === 'POST' && path.endsWith('/fleet-backups/now')) return this.backUp(this.bot(path.split('/')[3]), failure);
     if (path === '/api/vault/all-values' && method === 'GET') return ok({ success: true, values: this.savedValues });
+    const own = this.sourceRoute(method, path, body);
+    if (own) return own;
+    if (path === '/api/bots/add' && method === 'POST') return this.addBot(body as AddForm, failure);
+    const again = /^\/api\/bots\/([^/]+)\/add\/again$/.exec(path)?.[1];
+    if (again && method === 'POST') return this.addAgain(again, failure);
     const [, id, what] = /^\/api\/bots\/([^/]+)\/([^/]+|changes\/check|dev-site\/try)$/.exec(path) ?? [];
     const bot = this.bots.find((b) => b.id === id);
     if (!what) return refused(404, { success: false, error: 'Not found' });
@@ -423,6 +465,140 @@ export class OneManager {
     if (what === 'stop' && method === 'POST') return this.stop(bot, (body ?? {}) as { database?: boolean; botStopped?: boolean }, failure);
     if (OPERATIONS[what] && method === 'POST') return this.begin(bot, what, failure);
     return refused(404, { success: false, error: 'Not found' });
+  }
+
+  // The routes that the form of a new bot reads: src/webui/routes/sources.ts and the end of bots.ts.
+
+  private sourceRoute(method: string, path: string, body: unknown): CliResponse | null {
+    if (path === '/api/config/serialize' && method === 'POST') {
+      const { body: text, ops } = body as { body: string; ops: ConfigOp[] };
+      const data = JSON.parse(text) as unknown;
+      for (const op of ops) setAt(data, op.path, op.value);
+      return ok({ success: true, body: JSON.stringify(data), skipped: [] });
+    }
+    const shows = ({ envs: _envs, more: _more, ...source }: MadeUpSource) => ({ sourceType: 'git', ...source });
+    if (path === '/api/sources' && method === 'GET') return ok({ success: true, sources: this.sources.map(shows) });
+    if (path === '/api/sources' && method === 'POST') {
+      const { url, branch } = body as { url: string; branch: string };
+      const known = this.sources.find((s) => s.url === url);
+      if (known) return refused(409, { success: false, error: 'A source with this URL already exists', source: shows(known) });
+      const found = this.web.find((s) => s.url === url);
+      if (!found) return refused(500, { success: false, error: `Error: repository '${url}' not found` });
+      // A branch that is not there gives the default one.
+      const source = { ...found, branch: found.branch.split(' ').includes(branch) ? branch : found.branch.split(' ')[0], isCloned: true };
+      this.sources.push(source);
+      const { isCloned: _isCloned, ...answer } = shows(source);
+      return ok({ success: true, source: answer });
+    }
+    const [, id, what] = /^\/api\/sources\/([^/?]+)\/(fetch|envs(?:\?.*)?)$/.exec(path) ?? [];
+    const source = this.sources.find((s) => s.id === id);
+    if (id && !source) return refused(404, { success: false, error: 'Source not found' });
+    if (what === 'fetch' && method === 'POST') {
+      source!.isCloned = true;
+      return ok({ success: true, hasUpdates: false });
+    }
+    if (source && method === 'GET') {
+      const { envs, more } = source;
+      return ok(what === 'envs' ? envs : { ...envs, ...more, vars: [...envs.vars ?? [], ...more?.vars ?? []] });
+    }
+    const asked = new URLSearchParams(path.split('?')[1]);
+    const name = asked.get('name') ?? '';
+    const earlier = this.earlier[name];
+    if (path.startsWith('/api/recover-envs?')) return ok({ success: true, name, envs: earlier?.envs ?? [], vaultBroken: false });
+    if (!path.startsWith('/api/validate-name?')) return null;
+    if (!/[a-z0-9]/i.test(name)) return ok({ valid: false, errors: ['The name needs at least one letter or digit'] });
+    const displayName = this.freeName(name);
+    return ok({
+      valid: true, errors: [], displayName, sanitizedName: displayName.toLowerCase().replace(/[^a-z0-9]/g, ''), adjusted: displayName !== name, conflicts: displayName === name ? [] : [`a bot is called ${name}`],
+      reuseAvailable: !!earlier?.reuse, keptSource: null, envsAvailable: !!earlier?.envs?.length, requestedName: name,
+    });
+  }
+
+  private freeName(name: string): string {
+    let free = name;
+    for (let i = 2; this.bots.some((b) => b.displayName === free); i++) free = `${name} ${i}`;
+    return free;
+  }
+
+  // The one request of sheets/M10-16.md, sections 2, 5 and 8.
+
+  private addBot(form: AddForm, failure: Work['failure']): CliResponse {
+    const old = this.bots.find((b) => b.list.addForm === form.form);
+    const none = old ? 'Nothing was changed.' : 'Nothing was added.';
+    if (old) {
+      const no = this.notAgain(old);
+      if (no) return no;
+    }
+    const source = this.sources.find((s) => s.id === form.sourceId);
+    if (!source) return refused(409, { success: false, error: `The address of the code is not in the manager's list any more. ${none}` });
+    if (!source.isCloned) return refused(409, { success: false, error: `The code is not on this machine yet; get it first. ${none}` });
+    const hints = source.envs.vars ?? [];
+    const holds = (when: EnvHint['showWhen']) => !when || when.equals === form.vars[when.key];
+    const keeps = (key: string) => !!form.keep?.includes(key) && !!old && !!this.valueOf(old, key);
+    const lost = form.keep?.find((key) => !keeps(key));
+    if (lost) return refused(409, { success: false, error: `The manager has no value for ${lost} any more; type it again. ${none}` });
+    const problems = hints.filter((v) => !v.autoWired && !v.inactive && holds(v.showWhen)).flatMap((v) => {
+      const [value, label] = [form.vars[v.key] ?? '', v.label ?? v.displayLabel ?? v.key];
+      if ((v.requiredWhen ? holds(v.requiredWhen) : v.required) && !value && !keeps(v.key)) return [{ key: v.key, text: `${label} is needed.` }];
+      const max = this.serverMax[v.key] ?? v.max ?? Infinity;
+      return v.inputType === 'number' && value && !(Number(value) >= (v.min ?? 0) && Number(value) <= max) ? [{ key: v.key, text: `${label} takes a whole number from ${v.min} to ${max}.` }] : [];
+    });
+    if (problems.length) return refused(400, { success: false, error: `${problems.map((p) => p.text).join(' ')} ${none}`, problems });
+    if (old && this.keepsPart !== null) {
+      for (const v of old.vars) if (!v.sensitive && form.vars[v.key as string] !== undefined) Object.assign(v, { value: form.vars[v.key as string], isSet: true });
+      (old.list.adding as { mixed: boolean }).mixed = true;
+      return refused(500, { success: false, error: `Only a part of what you changed was saved (${this.keepsPart}). Send the form again.` });
+    }
+    const bot = old ?? madeUp(randomUUID(), this.freeName(form.name), { status: 'stopped', needsBuild: true, env: {}, vars: [], files: [], backups: [] });
+    const name = bot.displayName;
+    const secret = (key: string) => hints.find((v) => v.key === key)?.sensitive ?? (/TOKEN|SECRET|PASSWORD/.test(key) || !!bot.vars.find((v) => v.key === key)?.sensitive);
+    for (const [key, value] of Object.entries(form.vars)) if (secret(key)) this.typed.set(`${bot.id} ${key}`, value);
+    const kept = (form.keep ?? []).filter((key) => !(key in form.vars));
+    const all = { ...form.vars, ...Object.fromEntries(kept.map((key) => [key, this.valueOf(bot, key)!])) };
+    const rows = [...hints.map((v) => v.key), ...Object.keys(all).filter((key) => !hints.some((v) => v.key === key))];
+    bot.vars = rows.map((key) => {
+      const v = hints.find((x) => x.key === key) ?? { key, displayLabel: '', description: '', required: false };
+      return { ...v, sensitive: secret(key), isSet: key in all, value: secret(key) ? '' : all[key] ?? (v as EnvHint).defaultValue ?? '' };
+    });
+    bot.files = (form.files ?? []).map((file) => ({ format: 'json', manifest: null, parsed: null, ...file }));
+    const waiting = (bot.list.firstRepos ?? []) as Array<{ url: string; branch: string; hasToken: boolean }>;
+    Object.assign(bot.list, {
+      addForm: form.form, adding: { vars: Object.keys(form.vars), files: (form.files ?? []).map((f) => f.path), mixed: false }, sourceId: source.id, sourceUrl: source.url ?? null, sourceType: source.sourceType ?? 'git',
+      firstRepos: (form.repositories ?? []).map(({ githubToken, keepToken, ...repo }, i) => ({ id: `r${i}`, ...repo, hasToken: !!githubToken || (!!keepToken && waiting.some((x) => x.url === repo.url && x.branch === repo.branch && x.hasToken)) })),
+    });
+    bot.needsBuild = true;
+    if (!old) {
+      Object.assign(bot.list, { lastBuiltCommit: undefined, hasBeenStarted: false, publicUrl: undefined, webUiReady: undefined, fleetDb: null, fleetBackup: null, devSite: undefined, databaseUp: null });
+      this.bots.push(bot);
+    }
+    return this.goOn(bot, failure, !!old, name);
+  }
+
+  /** The highest number that the checks of an add take for a setting, where that is another one than its row says. */
+  serverMax: Record<string, number> = {};
+
+  /** Why the stores keep only a part of a form that is sent again; null while they keep all of it. */
+  keepsPart: string | null = null;
+
+  private notAgain(bot: MadeUpBot): CliResponse | null {
+    const { id, displayName: name } = bot;
+    const running = this.work.get(id);
+    if (running) return refused(409, { success: false, error: `${name} is being worked on (${running.op === 'add' ? 'adding' : running.op}). Nothing was changed.`, id });
+    return bot.list.adding ? null : refused(409, { success: false, error: `${name} was added already. Change it in its settings.`, id });
+  }
+
+  private addAgain(id: string, failure: Work['failure']): CliResponse {
+    const bot = this.bots.find((b) => b.id === id);
+    if (!bot) return refused(404, { success: false, error: 'Bot not found' });
+    const no = this.notAgain(bot);
+    if (no) return no;
+    if ((bot.list.adding as { mixed: boolean }).mixed) return refused(409, { success: false, error: "Can't confirm that all of the changed form was saved. Send the form again.", id });
+    return this.goOn(bot, failure, true, bot.displayName);
+  }
+
+  private goOn(bot: MadeUpBot, failure: Work['failure'], again: boolean, name: string): CliResponse {
+    const { opId } = this.begin(bot, 'add', failure).body as { opId: string };
+    return ok({ success: true, id: bot.id, name, opId, again });
   }
 
   /** The route that removes a bot, on a manager in docker mode: a kept data folder is named. */
@@ -608,6 +784,7 @@ export class OneManager {
     log.beginOp(op, opId);
     const w = newWork(bot, op, opId, log, failure);
     this.work.set(bot.id, w);
+    if (op === 'add') bot.list.chain = { id: opId, kind: op, step: 'build', startedAt: w.startedAt, before: { state: 'running', ran: bot.status === 'running' } };
     if (op === 'changes') this.openChain(w);
     this.advance(bot.id);
     return ok({ success: true, message: `The ${op} began`, opId });
@@ -633,6 +810,7 @@ export class OneManager {
     const work: LastWorkView = { id: randomUUID(), kind, by: 'person', outcome, text, startedAt: at, endedAt: at, seen: false, steps: [], log: true, ...over };
     list.lastWork = work;
     if (outcome === 'bad') list.failedWork = { id: work.id, kind, endedAt: work.endedAt };
+    if (outcome === 'good' && ['add', 'start', 'restart', 'update'].includes(kind)) list.adding = null;
     this.workLogs.set(work.id, lines.map(kept));
     return work;
   }
@@ -735,9 +913,10 @@ export class OneManager {
   private end(w: Work, error?: string): void {
     const { bot, op, opId, log } = w;
     this.work.delete(bot.id);
-    if (op === 'changes') bot.list.chain = null;
+    if (op === 'changes' || op === 'add') bot.list.chain = null;
     if (error === undefined) {
-      if (op === 'start' || op === 'restart') bot.status = 'running';
+      if (op === 'start' || op === 'restart' || op === 'add') bot.status = 'running';
+      if (op === 'add') Object.assign(bot.list, { lastBuiltCommit: '1a2b3c4d5e6f', hasBeenStarted: true });
       if (op === 'update') bot.updateAvailable = false;
       // A running bot goes on with its old build until a start or a restart.
       bot.pendingApply = op === 'build' && bot.status === 'running';
@@ -756,7 +935,7 @@ export class OneManager {
     log.endOp(error === undefined ? 'done' : 'failed', error, bot.status);
     this.store(w, error);
     const { done, failed } = OPERATIONS[op]!;
-    for (const tell of [...this.windows]) tell(op === 'changes' ? { type: done, data: shown(bot) } : error === undefined ? { type: done, data: { ...shown(bot), opId } } : { type: failed, data: { id: bot.id, opId, error } });
+    for (const tell of [...this.windows]) tell(op === 'changes' || op === 'add' ? { type: done, data: shown(bot) } : error === undefined ? { type: done, data: { ...shown(bot), opId } } : { type: failed, data: { id: bot.id, opId, error } });
   }
 
   private store({ bot, op, opId, log, startedAt }: Work, error?: string): void {
@@ -764,6 +943,7 @@ export class OneManager {
     const steps = log.getSteps();
     const lines = log.getLogs().map((l) => l.message);
     if (op === 'changes') return this.storeChanges(bot, { id: opId, startedAt, steps, ...this.markOf(bot) }, lines, error);
+    if (op === 'add') return this.storeAdd(bot, { id: opId, startedAt, steps }, lines, error);
     if (op === 'update') {
       const text = error === undefined ? (bot.status === 'running' ? UPDATED : BUILT) : `The update to 9f8e7d6 failed: ${error} Push a fix, then press Update.`;
       const back = steps.some((s) => s.id === 'back' && s.state === 'done');
@@ -782,6 +962,15 @@ export class OneManager {
       return;
     }
     this.waitForOnline(bot, op, `${name} ${good}`, { startedAt, steps }, lines);
+  }
+
+  /** The outcomes of sheets/M10-16.md, section 8. */
+  private storeAdd(bot: MadeUpBot, work: Pick<LastWorkView, 'id' | 'startedAt' | 'steps'>, lines: string[], error?: string): void {
+    const name = bot.displayName;
+    if (error === undefined) return this.waitForOnline(bot, 'add', `${name} was added and started.`, work, lines);
+    bot.list.status = 'error';
+    const text = work.steps.some((s) => s.id === 'build' && s.state === 'done') ? `${name} was added and built, but it could not be started: ${error}` : `${name} was added, but it could not be built: ${error}`;
+    this.outcome(bot.id, 'add', 'bad', text, work, [...lines, error]);
   }
 
   /** The outcomes of sheets/M10-14.md, section 7. */

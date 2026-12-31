@@ -7,6 +7,7 @@ import { textCells } from '../canvas';
 import type { Session } from '../session';
 import { CLICK_HOLD_MS, Ui } from '../ui';
 import { FRAME_MS, FrameWriter } from '../writer';
+import { Add } from './add';
 import { Home, HomeHooks } from './home';
 import { Options } from './options';
 import { Settings } from './settings';
@@ -26,6 +27,7 @@ const HELP = {
 5 to 9  the other places, on their present screens
 S  start; X  stop; E  restart; U  update; B  back up now
 C  change the line; F5  save what you kept; F7 F8  add, take off
+A  add a bot
 F  fill in what is missing; D  the dev site; H  hide, not needed
 T  try again after a failure; L  another log
 V  all that needs doing; Z  one part in the whole window
@@ -45,6 +47,7 @@ Ctrl+C  leave the program at once`,
 
 Up, Down, PgUp, PgDn or the wheel  move in the log
 T  try again after a failure; Esc  close how it ended
+C  change what you typed for a bot that could not be added
 1  your bots
 Ctrl+C  leave the program at once; the manager finishes the work`,
   site: `These are the two addresses of the dev site. The first one goes into the Discord application, the second one is opened in your browser.
@@ -85,6 +88,7 @@ export class OneScreen {
   private readonly works: Works;
   private readonly settings: Settings;
   private readonly site: Site;
+  private readonly add: Add;
   private readonly home: Home;
   /** The number of the outcome in the Session that was last shown here. */
   private heard = 0;
@@ -107,12 +111,16 @@ export class OneScreen {
     };
     this.views = new Views(session, () => { this.follow(); this.drawSoon(); }, say, () => this.works.follow());
     this.works = new Works(session, this.views, say, () => { this.site.follow(); this.drawSoon(); }, (text) => textCells(text) <= this.ui.columns, () => this.lineFree(), {
-      use: (bot, accept) => this.settings.use(bot, accept), again: (bot) => this.settings.again(bot), unsaved: () => this.settings.unsaved(),
+      use: (bot, accept) => this.settings.use(bot, accept), again: (bot) => this.settings.again(bot), typed: (bot) => this.add.openAgain(bot),
+      unsaved: () => [this.settings.unsaved(), this.add.unsaved()].filter(Boolean).join(' '),
       change: (bot) => { if (!this.settings.changeAgain(bot)) this.home.toSettings(this.ui, bot); },
     });
     this.settings = new Settings(session, this.views, () => this.works, say, (text, style) => { this.ui.notice(text, style); this.drawSoon(); }, () => this.drawSoon(), { openForm: (bot) => this.site.openForm(bot), sent: (bot) => this.site.sent(bot) });
     this.site = new Site(session, this.views, () => this.works, () => this.settings, say, () => this.drawSoon());
-    this.home = new Home(session, this.views, this.works, this.settings, this.site, { open: (screen, botId) => this.hooks?.open(screen, botId), back: () => this.goBack() });
+    this.add = new Add(session, this.views, {
+      openParts: () => this.hooks?.open('addparts'), say, tell: (text, style) => { this.ui.notice(text, style); this.drawSoon(); }, changed: () => this.drawSoon(),
+    });
+    this.home = new Home(session, this.views, this.works, this.settings, this.site, this.add, { open: (screen, botId) => this.hooks?.open(screen, botId), back: () => this.goBack() });
     this.ui = new Ui((ui) => this.show(ui), output.columns || MIN_COLUMNS, output.rows || MIN_ROWS);
     this.options = new Options(session.client, (values) => this.apply(values), (text) => {
       this.ui.notice(text, 'warn');
@@ -144,6 +152,7 @@ export class OneScreen {
   private follow(): void {
     this.settings.follow();
     this.site.follow();
+    this.add.follow();
   }
 
   /** Shows an outcome that came to the Session, also one of a present screen that was left. */
@@ -380,6 +389,7 @@ export class OneScreen {
       { label: 'Select text', key: 'f4', onPress: () => this.select() },
     ]);
     this.settings.drawOver(ui);
+    this.add.drawOver(ui);
     this.works.drawOver(ui);
     if (this.helping) help(ui, 'help', { title: 'Help', text: HELP[this.home.showing], onClose: () => { this.helping = false; } });
     if (this.options.open) this.options.draw(ui);

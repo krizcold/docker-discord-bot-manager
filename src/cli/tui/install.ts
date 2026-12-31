@@ -4,7 +4,7 @@ import {
   addSource, ConfigFileBody, defaultBotName, EnvHint, fetchSource, installBot, InstallStep, isImageSource, listSources, NameCheck,
   newInstall, readSourceEnvs, recoverEnvs, Source, SourceEnvs, sourceName, validateName,
 } from './api';
-import { ConfigFileList } from './configfiles';
+import { ConfigFileList, FileLine, FileSource } from './configfiles';
 import { EditRequest } from './editbody';
 import { editField, Field, field, FieldKey, showField } from './field';
 import { GuidedBlock } from './guided';
@@ -49,6 +49,8 @@ interface RepoRow {
   url: Field;
   branch: Field;
   token: Field;
+  /** What the manager holds of it: a token stays only with its address and branch. */
+  saved?: { name: string; url: string; branch: string; token: boolean };
 }
 
 const REPO_PARTS: Array<{ part: 'name' | 'url' | 'branch' | 'token'; label: string }> = [
@@ -235,6 +237,180 @@ export function matches(equals: string | string[], value: string): boolean {
   return (Array.isArray(equals) ? equals : String(equals).split(',')).includes(value);
 }
 
+/** The settings files that the code of a bot offers. They start with no saved mode, on, and with the repo's mode when the route knows it. */
+export const offeredFiles = (envs: SourceEnvs): FileSource[] => (Array.isArray(envs.configFiles) ? envs.configFiles : []).map((cf) => ({
+  path: cf.inContainerPath, body: cf.rawBody || '', enabled: true, manifest: cf.manifest, format: cf.format, parsed: cf.parsed,
+  defaultHash: cf.defaultHash, ...(cf.repoReadOnly !== undefined ? { repoReadOnly: cf.repoReadOnly } : {}),
+}));
+
+/** The module repositories of a form, each with four fields; `repo:<part>:<id>` and `addrepo` are its stops. */
+export class RepoList {
+  rows: RepoRow[] = [];
+  private next = 0;
+
+  /** `saved`: the manager holds this one, with a token or without. */
+  add({ name = '', url = '', branch = 'main' } = {}, saved?: { token: boolean }): string {
+    const row: RepoRow = { id: this.next++, name: field(name), url: field(url), branch: field(branch), token: field(), ...(saved ? { saved: { name, url, branch, ...saved } } : {}) };
+    this.rows.push(row);
+    return `repo:name:${row.id}`;
+  }
+
+  entries(): Array<ModuleRepoEntry & { keepToken?: true }> {
+    return this.rows.map((r) => ({
+      name: r.name.text.trim(), url: r.url.text.trim(), branch: r.branch.text.trim() || 'main', ...(r.token.text ? { githubToken: r.token.text } : this.keeps(r) ? { keepToken: true as const } : {}),
+    }));
+  }
+
+  /** Whether anything stands here that the manager does not hold. */
+  isChanged(): boolean {
+    return this.rows.some((r) => !r.saved || !!r.token.text || r.name.text.trim() !== r.saved.name || r.url.text.trim() !== r.saved.url || r.branch.text.trim() !== r.saved.branch);
+  }
+
+  /** Whether the token that the manager holds for this address and branch stays in use. */
+  private keeps(r: RepoRow): boolean {
+    return !!r.saved?.token && !r.token.text && r.saved.url === r.url.text.trim() && r.saved.branch === (r.branch.text.trim() || 'main');
+  }
+
+  stops(): string[] {
+    return [...this.rows.flatMap((r) => REPO_PARTS.map(({ part }) => `repo:${part}:${r.id}`)), 'addrepo'];
+  }
+
+  private at(focus: string): { row: RepoRow; part: (typeof REPO_PARTS)[number]['part'] } | undefined {
+    const [kind, part, id] = focus.split(':');
+    const row = kind === 'repo' ? this.rows.find((r) => r.id === Number(id)) : undefined;
+    const known = REPO_PARTS.find((p) => p.part === part);
+    return row && known ? { row, part: known.part } : undefined;
+  }
+
+  owns(focus: string): boolean {
+    return focus === 'addrepo' || !!this.at(focus);
+  }
+
+  /** One key on a stop of this list: the stop after it, or null when the caller takes the key. */
+  key(focus: string, input: string, key: FieldKey, forwardDelete: boolean): string | null {
+    if (focus === 'addrepo') return key.return ? this.add() : focus;
+    const at = this.at(focus);
+    const c = key.ctrl ? input.toLowerCase() : '';
+    if (at && c === 'd') {
+      const place = this.stops().indexOf(`repo:name:${at.row.id}`);
+      this.rows = this.rows.filter((r) => r !== at.row);
+      return this.stops()[place];
+    }
+    if (!at || c || key.return) return null;
+    const next = editField(at.row[at.part], input, key, forwardDelete);
+    if (next) at.row[at.part] = next;
+    return focus;
+  }
+
+  lines(inner: number, add: string): FileLine[] {
+    const labelWidth = 13;
+    const width = Math.max(inner - 2 - labelWidth, 12);
+    return [
+      ...this.rows.flatMap((r) => [
+        ...REPO_PARTS.map(({ part, label }) => {
+          const shown = showField(r[part], width, part === 'token');
+          return { text: `  ${label.padEnd(labelWidth)}${shown.text}`, focus: `repo:${part}:${r.id}`, col: 2 + labelWidth + shown.col };
+        }),
+        { text: this.keeps(r) ? '    A token is saved and stays hidden. What you type takes its place.' : '    The token is for a private repository; leave it empty for a public one.' },
+      ]),
+      { text: add, focus: 'addrepo' },
+    ];
+  }
+}
+
+/** The part of a list of lines that is in view, with the line of the focus marked. */
+function shownLines(all: Line[], focus: string, room: number): Pick<WizardView, 'body' | 'highlight' | 'cursor'> {
+  const at = Math.max(all.findIndex((l) => l.focus?.split('|').includes(focus)), 0);
+  const first = Math.max(0, Math.min(at - Math.floor(room / 2), all.length - room));
+  const { col } = all[at];
+  const line = at - first;
+  return { body: all.slice(first, first + room).map((l) => l.text), ...(col !== undefined ? { cursor: { line, col } } : { highlight: line }) };
+}
+
+export type AddPart = 'files' | 'collections';
+
+const PART_TEXT: Record<AddPart, { title: string; about: string; add: string }> = {
+  files: { title: 'Settings files of the new bot', about: "Files that the bot reads, filled with what its code has. Each one is delivered into the bot's container and persists across updates.", add: '  Add a settings file' },
+  collections: { title: 'Module collections of the new bot', about: "The bot's admins can install modules only from these addresses and the official one.", add: '  Add a module collection' },
+};
+const KEPT_COPIES = 'A data folder kept under this name may hold edited copies of these files, so they start off and the kept copies stay. Turn a file on only after moving its kept copy away: a build keeps a file it did not deliver and stops, naming it.';
+
+const LOST_TEXT = "The saved text of this file can't be read any more, and this form can't keep it. Enter the text again, or remove the file.";
+
+/** The settings files and the module collections of the form that adds a bot on the new screen, which opens each of them as a screen of its own. */
+export class AddParts {
+  readonly files: ConfigFileList;
+  readonly repos = new RepoList();
+  private part: AddPart = 'files';
+  private focus = 'done';
+  private notice: string | null = null;
+
+  constructor(client: Client, private readonly changed: () => void, flushMs?: number) {
+    this.files = new ConfigFileList(client, changed, (text) => { this.notice = text; this.changed(); }, 'add the bot', flushMs, LOST_TEXT);
+  }
+
+  open(part: AddPart): void {
+    this.part = part;
+    this.notice = null;
+    [this.focus] = this.stops();
+  }
+
+  private stops(): string[] {
+    return [...(this.part === 'files' ? [...this.files.focusables(), 'addcf'] : this.repos.stops()), 'done'];
+  }
+
+  private go(to: string): undefined {
+    if (to !== this.focus) this.files.leave(this.focus);
+    this.focus = to;
+    this.changed();
+    return undefined;
+  }
+
+  key(input: string, key: WizardKey, forwardDelete = false): WizardExit | Promise<WizardExit> {
+    if (this.files.waiting) return undefined;
+    if (key.escape || (this.focus === 'done' && key.return)) {
+      this.files.leave(this.focus);
+      return { leave: true };
+    }
+    const before = this.stops();
+    const at = before.indexOf(this.focus);
+    const step = key.upArrow || (key.tab && key.shift) ? -1 : key.tab || key.downArrow ? 1 : 0;
+    if (step) return this.go(before[Math.min(Math.max(at + step, 0), before.length - 1)]);
+    if (this.focus === 'done') return undefined;
+    if (this.focus === 'addcf') return key.return ? this.go(this.files.add()) : undefined;
+    if (this.repos.owns(this.focus)) return this.go(this.repos.key(this.focus, input, key, forwardDelete) ?? (key.return ? before[at + 1] : this.focus));
+    /** The stop after one that is gone. */
+    const near = () => {
+      const after = this.stops();
+      return after.includes(this.focus) ? this.focus : before.slice(0, at).reverse().find((f) => after.includes(f)) ?? after[0];
+    };
+    if (!this.files.guidedFocus(this.focus) && key.ctrl && input.toLowerCase() === 'd') {
+      this.files.remove(this.focus);
+      this.focus = this.stops()[0];
+      return this.go(this.focus);
+    }
+    const out = this.files.key(this.focus, input, key, forwardDelete);
+    if (out && 'edit' in out) return out.edit.then((edit) => (edit ? { edit } : undefined));
+    return this.go(out && 'next' in out ? before[at + 1] : near());
+  }
+
+  view(inner: number, room: number): WizardView {
+    return noticeAtBottom(this.files.waiting ?? this.notice, inner, room, (space, notice) => {
+      const { title, about, add } = PART_TEXT[this.part];
+      const all: Line[] = [title, ...wrap(about, inner), ...(this.part === 'files' && this.files.files.some((f) => f.reuseOff) ? wrap(KEPT_COPIES, inner) : []), ''].map((text) => ({ text }));
+      if (this.part === 'files') all.push(...this.files.lines(inner, this.focus), { text: add, focus: 'addcf' });
+      else all.push(...this.repos.lines(inner, add));
+      all.push({ text: '' }, { text: '  Back to the form, which sends this with the bot', focus: 'done' });
+      return { ...shownLines(all, this.focus, space), keys: this.files.waiting ? 'Waiting for the manager' : this.keys(), notice };
+    });
+  }
+
+  private keys(): string {
+    const own = this.focus === 'done' ? 'Enter Back' : this.focus === 'addcf' || this.focus === 'addrepo' ? 'Enter Add' : this.repos.owns(this.focus) ? 'Ctrl+D Take it off' : this.files.keys(this.focus);
+    return [own, 'Tab Next', 'Esc Back to the form'].filter(Boolean).join('  ');
+  }
+}
+
 /** The install wizard, screen by screen; the frame shows its view and passes it every key. */
 export class InstallWizard {
   screen: InstallScreen = 'sources';
@@ -261,7 +437,7 @@ export class InstallWizard {
   readonly cfg: ConfigFileList;
   /** The app takes module repositories at its first start; without the mark the form has no such section. */
   takesRepos = false;
-  repos: RepoRow[] = [];
+  readonly repos = new RepoList();
   focus = 'name';
   scanning = false;
   private progress = newInstall();
@@ -272,7 +448,6 @@ export class InstallWizard {
   private readonly pollMs: number;
   private readonly pollTries: number;
   private readonly secret: () => string;
-  private readonly flushMs: number;
   confirm: { text: string; run: () => Promise<WizardExit> } | null = null;
   private installingSeq: number | null = null;
   readonly picker: VaultPicker;
@@ -283,7 +458,6 @@ export class InstallWizard {
     this.pollMs = opts.pollMs ?? 2500;
     this.pollTries = opts.pollTries ?? 48;
     this.secret = opts.secret ?? (() => randomBytes(32).toString('hex'));
-    this.flushMs = opts.flushMs ?? 10_000;
   }
 
   open(): void {
@@ -419,13 +593,9 @@ export class InstallWizard {
     for (const row of this.rows) {
       if (row.hint?.generate && !row.value.text.trim()) row.value = field(this.secret());
     }
-    // The wizard's cards start with no saved mode, on, and the repo's mode when the route knows it.
-    this.cfg.set((Array.isArray(envs.configFiles) ? envs.configFiles : []).map((cf) => ({
-      path: cf.inContainerPath, body: cf.rawBody || '', enabled: true, manifest: cf.manifest, format: cf.format, parsed: cf.parsed,
-      defaultHash: cf.defaultHash, ...(cf.repoReadOnly !== undefined ? { repoReadOnly: cf.repoReadOnly } : {}),
-    })));
+    this.cfg.set(offeredFiles(envs));
     this.takesRepos = envs.moduleRepos === true;
-    this.repos = [];
+    this.repos.rows = [];
     this.focus = 'name';
   }
 
@@ -479,7 +649,7 @@ export class InstallWizard {
       out.push(`v${row.id}`);
     }
     out.push(...this.cfg.focusables(), 'addcf');
-    if (this.takesRepos) out.push(...this.repos.flatMap((r) => REPO_PARTS.map(({ part }) => `repo:${part}:${r.id}`)), 'addrepo');
+    if (this.takesRepos) out.push(...this.repos.stops());
     out.push('install');
     return out;
   }
@@ -502,19 +672,6 @@ export class InstallWizard {
   private focusedRow(): EnvRow | undefined {
     const m = /^[kv](\d+)$/.exec(this.focus);
     return m ? this.rows.find((r) => r.id === Number(m[1])) : undefined;
-  }
-
-  private focusedRepo(): { row: RepoRow; part: (typeof REPO_PARTS)[number]['part'] } | undefined {
-    const [kind, part, id] = this.focus.split(':');
-    const row = kind === 'repo' ? this.repos.find((r) => r.id === Number(id)) : undefined;
-    const known = REPO_PARTS.find((p) => p.part === part);
-    return row && known ? { row, part: known.part } : undefined;
-  }
-
-  private repoEntries(): ModuleRepoEntry[] {
-    return this.repos.map((r) => ({
-      name: r.name.text.trim(), url: r.url.text.trim(), branch: r.branch.text.trim() || 'main', ...(r.token.text ? { githubToken: r.token.text } : {}),
-    }));
   }
 
   // onNameInput: the live check, run when the cursor leaves the name field.
@@ -540,25 +697,12 @@ export class InstallWizard {
     const answer = this.nameState.kind === 'answer' ? this.nameState.answer : null;
     if (answer && answer.valid === true) {
       this.reuseText = answer.reuseAvailable || answer.envsAvailable === true || answer.envsAvailable === 'unknown' ? reuseDetail(answer) : null;
-      this.setConfigReuse(!!answer.reuseAvailable);
+      this.cfg.setReuse(!!answer.reuseAvailable);
     } else {
       this.reuseText = null;
-      if (answer) this.setConfigReuse(false);
+      if (answer) this.cfg.setReuse(false);
     }
     this.changed();
-  }
-
-  // setInstallConfigReuse: over a kept data folder the template files start off.
-  private setConfigReuse(reuse: boolean): void {
-    for (const cf of this.cfg.files) {
-      if (reuse && cf.enabled && !cf.reuseOff) {
-        cf.enabled = false;
-        cf.reuseOff = true;
-      } else if (!reuse && cf.reuseOff) {
-        cf.reuseOff = false;
-        cf.enabled = true;
-      }
-    }
   }
 
   private reuseOn(): boolean {
@@ -738,17 +882,14 @@ export class InstallWizard {
       this.say(`${outOfBounds.join(' ')} Nothing was created.`);
       return undefined;
     }
-    const badRepo = moduleReposRefusal(this.repoEntries());
+    const badRepo = moduleReposRefusal(this.repos.entries());
     if (badRepo) {
       this.say(`${badRepo} Nothing was created.`);
       return undefined;
     }
     // guidedReadyToSave: every form change must be in its file, and a value the save would clear is confirmed first.
     const blocks = this.cfg.blocks();
-    for (const b of blocks) for (const sub of Object.keys(b.drafts)) b.leave(sub);
-    let ready = true;
-    for (const b of blocks) if (!(await b.flushForSave(this.flushMs))) ready = false;
-    if (!ready) {
+    if (!(await this.cfg.settle())) {
       if (seq === this.seq || this.screen === 'sources') this.say('A form change could not be written into its file (see the warning on the file). Nothing was saved.');
       return undefined;
     }
@@ -775,7 +916,7 @@ export class InstallWizard {
     this.screen = 'installing';
     this.steps = { create: 'waiting', env: 'waiting', config: 'waiting', repos: 'waiting' };
     this.say(null);
-    const result = await installBot(this.client, { sourceId: source.id, name, vars, configFiles, ...(this.takesRepos ? { repos: this.repoEntries() } : {}) }, this.progress, (step, state) => {
+    const result = await installBot(this.client, { sourceId: source.id, name, vars, configFiles, ...(this.takesRepos ? { repos: this.repos.entries() } : {}) }, this.progress, (step, state) => {
       this.steps[step] = state;
       this.changed();
     });
@@ -913,26 +1054,9 @@ export class InstallWizard {
       }
       return undefined;
     }
-    if (this.focus === 'addrepo') {
-      if (key.return) {
-        const added: RepoRow = { id: this.nextRow++, name: field(), url: field(), branch: field('main'), token: field() };
-        this.repos.push(added);
-        this.focus = `repo:name:${added.id}`;
-        this.changed();
-      }
-      return undefined;
-    }
-    const repo = this.focusedRepo();
-    if (repo && c === 'd') {
-      const at = this.focusables().indexOf(`repo:name:${repo.row.id}`);
-      this.repos = this.repos.filter((r) => r !== repo.row);
-      this.focus = this.focusables()[at];
-      this.changed();
-      return undefined;
-    }
-    if (repo && !c && !key.return) {
-      const next = editField(repo.row[repo.part], input, key, forwardDelete);
-      if (next) repo.row[repo.part] = next;
+    const inRepos = this.repos.owns(this.focus) ? this.repos.key(this.focus, input, key, forwardDelete) : null;
+    if (inRepos !== null) {
+      this.focus = inRepos;
       this.changed();
       return undefined;
     }
@@ -1188,21 +1312,12 @@ export class InstallWizard {
   }
 
   private repoLines(inner: number): Line[] {
-    const labelWidth = 13;
-    const width = Math.max(inner - 2 - labelWidth, 12);
     const text = "The bot's devs can install modules only from these repositories and the official one. You can change the list later: open the bot, K, Module repositories.";
     return [
       { text: '' },
       { text: 'Module repositories' },
       ...wrap(text, inner, '  ').map((t) => ({ text: t })),
-      ...this.repos.flatMap((r) => [
-        ...REPO_PARTS.map(({ part, label }) => {
-          const shown = showField(r[part], width, part === 'token');
-          return { text: `  ${label.padEnd(labelWidth)}${shown.text}`, focus: `repo:${part}:${r.id}`, col: 2 + labelWidth + shown.col };
-        }),
-        { text: '    The token is for a private repository; leave it empty for a public one.' },
-      ]),
-      { text: '  Add a module repository', focus: 'addrepo' },
+      ...this.repos.lines(inner, '  Add a module repository'),
     ];
   }
 
@@ -1246,18 +1361,7 @@ export class InstallWizard {
     push('');
     push('  Install', { focus: 'install' });
 
-    const at = Math.max(all.findIndex((l) => l.focus === this.focus || (l.focus?.split('|').includes(this.focus) ?? false)), 0);
-    const first = Math.max(0, Math.min(at - Math.floor(room / 2), all.length - room));
-    const shown = all.slice(first, first + room);
-    const focused = all[at];
-    const line = at - first;
-    const isText = focused.col !== undefined;
-    return {
-      body: shown.map((l) => l.text),
-      ...(isText ? { cursor: { line, col: focused.col! } } : { highlight: line }),
-      keys: this.formKeys(),
-      notice,
-    };
+    return { ...shownLines(all, this.focus, room), keys: this.formKeys(), notice };
   }
 
   private formKeys(): string {
@@ -1267,7 +1371,7 @@ export class InstallWizard {
     if (this.focus === 'install') return 'Enter Install  Up Previous  Esc Back';
     if (this.focus === 'addcf') return 'Enter Add config file  Tab Next  Esc Back';
     if (this.focus === 'addrepo') return 'Enter Add a module repository  Tab Next  Esc Back';
-    if (this.focusedRepo()) return 'Ctrl+D Remove repository  Tab Next  Esc Back';
+    if (this.repos.owns(this.focus)) return 'Ctrl+D Remove repository  Tab Next  Esc Back';
     if (this.cfg.owns(this.focus)) return [this.cfg.keys(this.focus), 'Tab Next', 'Esc Back'].filter(Boolean).join('  ');
     const choose = this.focus.startsWith('v') && row?.hint?.options?.length ? ['Left/Right Choose'] : [];
     // Ctrl+G is named on the line under a generate row, so the bar keeps to 75 columns with the vault key; the generic token row's bar, with Ctrl+R, takes a second line.

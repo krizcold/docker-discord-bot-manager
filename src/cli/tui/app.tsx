@@ -19,7 +19,7 @@ import { StateExit, StateOptions, StateScreen } from './statescreen';
 import { EditRequest } from './editbody';
 import { EditorExit, EditorOptions, EnvEditor } from './envedit';
 import { FilesExit, FilesOptions, FilesScreen } from './files';
-import { fitLines, InstallWizard, MIN_COLUMNS, noticeLines, noticeOnLine, noticeUnderBody, smallWindowLines, WizardExit, WizardOptions, wrap } from './install';
+import { AddParts, fitLines, InstallWizard, MIN_COLUMNS, noticeLines, noticeOnLine, noticeUnderBody, smallWindowLines, WizardExit, WizardOptions, wrap } from './install';
 import { ManagerExit, ManagerScreen } from './manager';
 import { Session } from './session';
 import { BotSettingsScreen, SettingsExit, SettingsOptions, startSettingsText } from './botsettings';
@@ -35,7 +35,7 @@ import { VaultExit, VaultOptions, VaultScreen } from './vaultscreen';
 
 export type InkApi = typeof Ink;
 
-export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager' | 'sources' | 'sourceupdates' | 'settings' | 'one';
+export type Screen = 'list' | 'bot' | 'confirm' | 'action' | 'containers' | 'logs' | 'buildlogs' | 'install' | 'env' | 'config' | 'vault' | 'database' | 'state' | 'code' | 'shell' | 'files' | 'delete' | 'webauth' | 'manager' | 'sources' | 'sourceupdates' | 'settings' | 'addparts' | 'one';
 
 export interface FrameState {
   screen: Screen;
@@ -587,6 +587,18 @@ export function createApp(ink: InkApi) {
       if (out.installed) void session.refresh();
     };
 
+    // The form on the new screen holds these parts, so leaving them ends nothing.
+    const afterParts = (out: WizardExit, asker: AddParts | undefined) => {
+      if (!out || held.addParts !== asker) return;
+      if ('edit' in out) {
+        handEdit(out.edit);
+        return;
+      }
+      held.addParts = undefined;
+      setScroll(0);
+      setState((s) => ({ ...s, screen: 'list', notice: undefined }));
+    };
+
     const afterEditor = (out: EditorExit) => {
       if (!out) return;
       if ('quit' in out) {
@@ -944,6 +956,13 @@ export function createApp(ink: InkApi) {
         else afterEditor(out);
         return;
       }
+      if (state.screen === 'addparts') {
+        const asker = held.addParts;
+        const out = asker ? asker.key(input, key, isForwardDelete(raw.current)) : { leave: true as const };
+        if (out instanceof Promise) void out.then((r) => afterParts(r, asker));
+        else afterParts(out, asker);
+        return;
+      }
       if (state.screen === 'install') {
         const asker = wizard.current;
         const out = asker ? asker.key(input, key, isForwardDelete(raw.current)) : { leave: true as const };
@@ -1122,6 +1141,7 @@ export function createApp(ink: InkApi) {
       const b = session.bot(botId);
       entering.current = { place, botId };
       if (place === 'manager') openManager();
+      else if (place === 'addparts') go({ screen: 'addparts' });
       else if (b && place === 'files') openFiles(b);
       else if (b && place === 'webauth') openWebAuth(b);
       else if (b && place === 'sourceupdates') openUpdates(b);
@@ -1157,6 +1177,10 @@ export function createApp(ink: InkApi) {
       if (state.screen === 'install') {
         if (wizard.current) return wizard.current.view(innerWidth(size.columns), room);
         return { body: ['Install is not open.'], keys: 'Esc Back  Q Quit', notice };
+      }
+      if (state.screen === 'addparts') {
+        if (held.addParts) return held.addParts.view(innerWidth(size.columns), room);
+        return { body: ['This part of the form is not open.'], keys: 'Esc Back', notice };
       }
       if (state.screen === 'env') {
         if (editor.current) return editor.current.view(innerWidth(size.columns), room);

@@ -5,6 +5,7 @@ import { textCells } from '../canvas';
 import { bottomRow, button, ButtonItem, buttonRows, buttons, buttonWidth, list, noticeLine, scrollText, wrapText } from '../controls';
 import type { Session } from '../session';
 import { Ui, WheelDir } from '../ui';
+import type { Add } from './add';
 import { Place, PLACES, PresentScreen } from './places';
 import { Settings } from './settings';
 import { Site } from './site';
@@ -49,7 +50,7 @@ const ADD_ONE = { label: 'Add one', key: 'f7' };
 const FREE_KEYS = ['g', 'i', 'j', 'o', 'p', 'w', 'y', 'n'];
 
 const clamp = (n: number, low: number, high: number) => Math.max(low, Math.min(high, n));
-const later = (action: Action, more: Partial<ButtonItem> = {}): ButtonItem => ({ id: `do ${action.key}`, label: action.label, key: action.key, disabled: laterText(action), onPress: () => {}, ...more });
+const later = (action: Action): ButtonItem => ({ id: `do ${action.key}`, label: action.label, key: action.key, disabled: laterText(action), onPress: () => {} });
 const widthOf = (items: ButtonItem[]) => items.reduce((n, b) => n + buttonWidth(b.label, b) + 1, -1);
 const isPress = (key: string) => key === 'enter' || key === ' ';
 
@@ -64,7 +65,7 @@ export class Home {
   /** The columns of the left side in the last draw. */
   left = 0;
 
-  constructor(private readonly session: Session, private readonly views: Views, private readonly works: Works, private readonly settings: Settings, private readonly site: Site, private readonly hooks: HomeHooks) {}
+  constructor(private readonly session: Session, private readonly views: Views, private readonly works: Works, private readonly settings: Settings, private readonly site: Site, private readonly add: Add, private readonly hooks: HomeHooks) {}
 
   /** What the screen shows, for the help about it. */
   get showing(): 'home' | 'part' | 'needs' | 'work' | 'site' {
@@ -214,6 +215,10 @@ export class Home {
       ui.focus('bots');
       return true;
     }
+    if (key === ACTIONS.add.key) {
+      this.add.open();
+      return true;
+    }
     if (!bot) {
       const { readAt, error } = this.session.list;
       ui.notice(readAt === null || error ? NOT_READ : NO_BOT, 'warn');
@@ -252,6 +257,7 @@ export class Home {
     const id = `do ${key}`;
     if (action === ACTIONS.site) return { id, label, key, onPress: () => this.site.press(bot) };
     if (action === ACTIONS.hide) return { id, label, key, onPress: () => this.site.notNeeded(bot) };
+    if (action === ACTIONS.typed) return { id: 'do typed', label, key, onPress: () => this.add.openAgain(bot) };
     if (action === ACTIONS.fill) return { id, label, key, onPress: () => this.fill(bot) };
     if (action === ACTIONS.restart && bot.pendingApply) return { id, label: useLabel(this.views.view(bot.id).check?.value), key, disabled: this.works.why(key, bot) ?? undefined, onPress: () => this.works.press(ui, key, bot) };
     if (DONE_HERE.includes(key)) return { id, label, key, disabled: this.works.why(key, bot) ?? undefined, onPress: () => this.works.press(ui, key, bot) };
@@ -310,9 +316,13 @@ export class Home {
     const rows = none ? ui.canvas.text(1, y + 1, '  none yet', 'muted') && 1 : this.botList(ui, 1, y + 1, w - 2, h - 4 - ui.canvas.gap - MANAGER_ROWS);
     this.managerEntry(ui, 1, y + 2 + rows, w - 2);
     if (none) return;
-    button(ui, 'add', 2, bottom - 1, ACTIONS.add.label, later(ACTIONS.add), w - 4);
+    button(ui, 'add', 2, bottom - 1, ACTIONS.add.label, this.addBot(), w - 4);
     const guide = wrapText(GUIDE, w - 4);
     if (rows + MANAGER_ROWS + guide.length + 4 <= h - 2) guide.forEach((row, i) => ui.canvas.text(2, bottom - 2 - guide.length + i, row, 'muted'));
+  }
+
+  private addBot(): { key: string; onPress: () => void } {
+    return { key: ACTIONS.add.key, onPress: () => this.add.open() };
   }
 
   private botList(ui: Ui, x: number, y: number, w: number, h: number): number {
@@ -407,7 +417,7 @@ export class Home {
     needed.forEach((row, i) => ui.canvas.text(x, from + 1 + i, `  ${row}`, 'text', w));
     const at = from + 1 + needed.length;
     const rows = para(ui, x, at, w, 'The form says where to find each of them, and what else that bot needs.');
-    button(ui, 'add', x, at + rows + ui.canvas.gap, ACTIONS.add.label, later(ACTIONS.add, { safe: true }), w);
+    button(ui, 'add', x, at + rows + ui.canvas.gap, ACTIONS.add.label, { ...this.addBot(), safe: true }, w);
   }
 
   private needs(bot: Bot): Need[] {

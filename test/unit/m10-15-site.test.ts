@@ -210,6 +210,36 @@ describe('m10-15 the form of the dev site', () => {
     await w.gone("can't confirm");
   });
 
+  it('lets go of a saved secret, in the open form and once it is kept, when the manager hides that setting no more', async () => {
+    for (const isKept of [false, true]) {
+      const manager = world();
+      manager.savedValues = [{ key: 'DISCORD_CLIENT_SECRET', value: SECRET, source: 'Old Bot' }];
+      const w = await home(BIG, manager);
+      await send(w, 'd');
+      await w.press('Use a saved one');
+      await w.see('from Old Bot');
+      await w.key('enter');
+      await w.see('*****');
+      if (isKept) {
+        await w.press('Keep for later');
+        await w.see('2 changes, not saved');
+      }
+      await tick(400);
+      const from = manager.requests.length;
+      Object.assign(manager.bot('community').vars[4], { sensitive: false, value: 'plain', isSet: true });
+      manager.bot('community').pendingApply = true;
+      await w.program.session.refresh();
+      await tick(400);
+      if (isKept) await send(w, '\x1b[15~');
+      await says(w, 'The saved secret for Discord client secret was taken out, since this setting is not hidden.');
+      expect(w.text()).not.toContain('****');
+      expect(saves(manager)).toEqual([]);
+      expect(JSON.stringify(manager.requests.slice(from))).not.toContain(SECRET);
+      neverShown(w, SECRET);
+      await endPrograms();
+    }
+  });
+
   it('names the start of a stopped bot on the button that saves what is kept', async () => {
     const w = await home(BIG, world([madeUp('community', 'Community Bot', { status: 'stopped' })]));
     await send(w, 'd');

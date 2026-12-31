@@ -113,8 +113,14 @@ export class Site {
         return empty ? `${empty.v.sensitive ? 'Paste' : 'Fill in'} the ${empty.label} first.` : undefined;
       },
       put: (kept) => {
-        const next = on() ? fields.reduce((all, x) => settings.change(bot.id, env!.vars ?? [], all, x.v.key, x.text(), x.hides), kept) : kept;
+        const next = on() ? fields.reduce((all, x) => settings.change(bot.id, env!.vars ?? [], all, x.v.key, x.text(), x.hides, x.picked), kept) : kept;
         return settings.choose(bot.id, next, choice, now);
+      },
+      clear: (key) => {
+        for (const x of fields) if (x.v.key === key) {
+          x.picked = false;
+          x.put('');
+        }
       },
       secretField: (ui) => (on() ? fields.find((x) => ui.focused === `value ${x.v.key}` && x.v.sensitive) ?? fields.find((x) => x.v.sensitive) ?? null : null),
       alone: () => (stored() ? { text: 'Only this choice is stored. The bot goes on as it is.', save: () => this.store(bot, choice as 'off' | 'none') } : null),

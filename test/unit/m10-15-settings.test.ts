@@ -4,7 +4,7 @@ import { databaseDoubt, listChanges, numberFault, setValue } from '../../src/cli
 import { filesSavedText, needsOf, type Row, stateLine, timesIn, useLabel, withoutKeys } from '../../src/cli/tui/one/words';
 import { BIG, chooseRow, community, enter, FINE, flat, home, marks, neverShown, noKeyTwice, openRow, pressSave, saves, says, SECRET, send, SMALL, world } from './one-forms';
 import { madeUp, OneManager } from './one-manager';
-import { endPrograms, tick } from './one-terminal';
+import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, walkCases, type Walker } from './one-walk';
 import { CHILD_TEST_MS, pollUntil } from './wait';
 
@@ -200,73 +200,219 @@ describe('m10-15 a form for each kind of setting', () => {
     expect(manager.count('GET', '/api/vault/all-values')).toBe(0);
   });
 
-  it('of a new setting offers the saved secrets, and shows a picked one nowhere before the manager says that it is stored', async () => {
+  it('of a new setting offers no saved secret, since the manager shows a value that it does not call a secret', async () => {
     for (const how of ['clicks', 'keys'] as How[]) for (const size of SIZES) {
       const manager = world();
-      manager.savedValues = [{ key: 'OTHER', value: `other-${SECRET}`, source: 'Old Bot' }, { key: 'TONGUE', value: SECRET, source: 'Second Bot' }];
+      manager.savedValues = [{ key: 'TONGUE', value: SECRET, source: 'Old Bot' }];
       const w = await home(size, manager, how);
       await chooseRow(w, 'Language');
       await send(w, '\x1b[18~');
+      const none = async () => {
+        await send(w, '\x1bOR');
+        await tick(100);
+        expect(w.text()).not.toMatch(/F3|saved one/);
+        expect(manager.count('GET', '/api/vault/all-values')).toBe(0);
+      };
+      await none();
       await w.paste('TONGUE');
       await send(w, '\t');
+      await none();
+      await w.paste('German');
       await send(w, '\t');
       await w.key(' ');
       await w.see('[x] Show the value');
+      await w.see('[German ');
       noKeyTwice(w);
-      await w.press('Use a saved one');
-      await w.see('from Second Bot');
-      expect(w.text()).not.toContain('from Old Bot');
-      await (how === 'clicks' ? w.press('from Second Bot') : w.key('enter'));
-      await w.see('A saved one stays hidden until it is stored.');
-      expect(w.text()).not.toContain('Show the value');
-      noKeyTwice(w);
+      await w.press('Help');
+      await w.see('empty the field');
+      expect(w.text()).not.toMatch(/F3|saved one/);
+      await w.press('Close');
+      await w.gone('empty the field');
       await w.press('Keep for later');
       await w.see('added, not saved');
-      const openHidden = async (name: string) => {
-        await openRow(w, name);
-        await w.see(`${name} of Community Bot`);
-        await w.see('*****');
-      };
-      await openHidden('TONGUE');
-      await w.press('Cancel');
-      // Another window stores a plain value of that name, so the manager lists it, and not as a secret.
-      manager.bot('community').env.TONGUE = 'plain';
-      manager.bot('community').pendingApply = true;
-      await w.program.session.refresh();
-      await w.see('changed, not saved');
-      await chooseRow(w, 'Tongue');
-      await says(w, ' Now: plai');
-      await openHidden('Tongue');
-      manager.failNext('POST /api/bots/community/changes', 'no answer');
-      await pressSave(w, 'Save and restart');
-      await says(w, "Can't confirm whether the changes");
-      await w.press('Close');
-      await openHidden('Tongue');
-      neverShown(w, SECRET);
-      await pressSave(w, 'Save and restart');
-      await says(w, USED);
-      expect(saves(manager).at(-1)).toEqual({ settings: { TONGUE: SECRET } });
+      await openRow(w, 'TONGUE');
+      await w.see('TONGUE of Community Bot');
+      await none();
       await endPrograms();
     }
   });
 
-  it('of a new setting shows what is typed after a picked secret was emptied', async () => {
-    const manager = world();
-    manager.savedValues = [{ key: 'TONGUE', value: SECRET, source: 'Old Bot' }];
-    const w = await home(SMALL, manager);
-    await send(w, '\x1b[18~');
-    await w.paste('TONGUE');
-    await send(w, '\t');
+  /** The first change of a secret setting is a picked secret, which is kept; then another window stores a plain value, and the manager calls the setting no secret any more. */
+  const TOOK = 'The saved secret was taken out, since this setting is not hidden.';
+  const pickedThenPlain = async (size: Size, how: How, lost = false) => {
+    const manager = world([community({ vars: [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('SESSION', 'Session', { sensitive: true })] })]);
+    manager.savedValues = [{ key: 'OTHER', value: `other-${SECRET}`, source: 'Old Bot' }, { key: 'SESSION', value: SECRET, source: 'Second Bot' }];
+    const w = await home(size, manager, how);
+    const openHidden = async () => {
+      await openRow(w, 'Session');
+      await w.see('Session of Community Bot');
+      await w.see('*****');
+    };
+    await openRow(w, 'Session');
+    await w.press('Use a saved one');
+    await w.see('from Second Bot');
+    expect(w.text()).not.toContain('from Old Bot');
+    await (how === 'clicks' ? w.press('from Second Bot') : w.key('enter'));
+    noKeyTwice(w);
+    await w.press('Keep for later');
+    await w.see('changed, not saved');
+    await openHidden();
+    await w.press('Cancel');
+    if (lost) {
+      manager.failNext('POST /api/bots/community/changes', 'no answer');
+      await pressSave(w, 'Save 1 change and restart');
+      await says(w, "Can't confirm whether the changes");
+      await w.press('Close');
+      await openHidden();
+      await w.press('Cancel');
+    }
+    const sentSince = await turnPlain(w, manager);
+    await chooseRow(w, 'Session');
+    await says(w, lost ? "Session: can't confirm" : ' Now: plai');
+    return { manager, w, sentSince };
+  };
+  /** Another window stores a plain value, and the manager calls the setting no secret any more. Gives back what tells the bodies of every request since then, those that only ask included. */
+  const turnPlain = async (w: Walker, manager: OneManager) => {
+    // What was asked while the setting was a secret is out by then.
+    await tick(400);
+    const from = manager.requests.length;
+    Object.assign(manager.bot('community').vars[1], { sensitive: false, value: 'plain', isSet: true });
+    manager.bot('community').pendingApply = true;
+    await w.program.session.refresh();
+    await tick(400);
+    await w.settle();
+    return () => JSON.stringify(manager.requests.slice(from));
+  };
+
+  it('takes a picked secret out when its form is opened again after the manager calls the setting no secret any more, sends nothing of it and says so', async () => {
+    for (const lost of [false, true]) for (const how of ['clicks', 'keys'] as How[]) for (const size of SIZES) {
+      const { manager, w, sentSince } = await pickedThenPlain(size, how, lost);
+      const saved = saves(manager).length;
+      // The line has one row, which ends before that behind a longer text.
+      if (size[1] === BIG[1] && !lost) await says(w, ' Now: plain. The saved secret is not sent');
+      await openRow(w, 'Session');
+      await says(w, lost ? `${TOOK} Can't confirm whether it was saved before.` : TOOK);
+      await w.see('[plain ');
+      expect(w.text()).not.toContain('****');
+      await w.press('Cancel');
+      await w.gone('Session of Community Bot');
+      await w.gone('changed, not saved');
+      expect(w.text()).not.toContain('Save 1 change');
+      expect(saves(manager)).toHaveLength(saved);
+      expect(sentSince()).not.toContain(SECRET);
+      neverShown(w, SECRET);
+      await endPrograms();
+    }
+  });
+
+  it('takes it out when the kept changes are saved from the home, and sends the others with the next press', async () => {
+    const manager = world([community({ vars: [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('SESSION', 'Session', { sensitive: true })] })]);
+    manager.savedValues = [{ key: 'SESSION', value: SECRET, source: 'Old Bot' }];
+    const w = await home(BIG, manager);
+    await openRow(w, 'Language');
+    await enter(w, 'German');
+    await w.press('Keep for later');
+    await openRow(w, 'Session');
     await w.press('Use a saved one');
     await w.see('from Old Bot');
     await w.key('enter');
+    await w.press('Keep for later');
+    await w.see('2 changes, not saved');
+    const sentSince = await turnPlain(w, manager);
+    await send(w, '\x1b[15~');
+    await says(w, 'The saved secret for Session was taken out, since this setting is not hidden.');
+    expect(saves(manager)).toEqual([]);
+    await pressSave(w, 'Save 1 change and restart');
+    await says(w, USED);
+    expect(saves(manager)).toEqual([{ settings: { LANGUAGE: 'German' } }]);
+    expect(sentSince()).not.toContain(SECRET);
+  });
+
+  it('takes it out of what is kept when the form of another setting is saved, which stays open', async () => {
+    for (const label of ['Save and restart', 'Keep for later']) {
+      const { manager, w, sentSince } = await pickedThenPlain(BIG, 'keys');
+      await openRow(w, 'Language');
+      await enter(w, 'German');
+      await pressSave(w, label);
+      await w.see('The saved secret for Session was taken out, since this setting is not');
+      expect(saves(manager)).toEqual([]);
+      await w.see('[German ');
+      await pressSave(w, 'Save and restart');
+      await says(w, USED);
+      expect(saves(manager)).toEqual([{ settings: { LANGUAGE: 'German' } }]);
+      expect(sentSince()).not.toContain(SECRET);
+      await endPrograms();
+    }
+  });
+
+  it('takes it out of a form that is open when the setting turns plain, and out of a save that a question holds back', async () => {
+    for (const asked of [false, true]) {
+      const manager = world([community({ vars: [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('SESSION', 'Session', { sensitive: true })] })]);
+      manager.savedValues = [{ key: 'SESSION', value: SECRET, source: 'Old Bot' }];
+      if (asked) manager.bot('community').list.maintenance = { state: 'running', held: { state: 'no' } };
+      const w = await home(BIG, manager);
+      await openRow(w, 'Session');
+      await w.press('Use a saved one');
+      await w.see('from Old Bot');
+      await w.key('enter');
+      if (asked) {
+        await pressSave(w, 'Save and restart');
+        await w.see('Go on');
+      }
+      const saved = saves(manager).length;
+      const sentSince = await turnPlain(w, manager);
+      if (asked) await w.press('Go on');
+      await says(w, TOOK);
+      await w.see('[plain ');
+      expect(saves(manager)).toHaveLength(saved);
+      expect(sentSince()).not.toContain(SECRET);
+      neverShown(w, SECRET);
+      await endPrograms();
+    }
+  });
+
+  it('puts nothing into a setting that turned plain while the list of the saved secrets stood, and says why', async () => {
+    const manager = world([community({ vars: [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('SESSION', 'Session', { sensitive: true })] })]);
+    manager.savedValues = [{ key: 'SESSION', value: SECRET, source: 'Old Bot' }];
+    const w = await home(BIG, manager);
+    await openRow(w, 'Session');
+    await w.press('Use a saved one');
+    await w.see('from Old Bot');
+    await turnPlain(w, manager);
+    await w.key('enter');
+    await w.gone('from Old Bot');
+    await says(w, 'The saved secret for Session was not put in, since this setting is not hidden.');
+    expect(w.text()).not.toContain('****');
+    expect(JSON.stringify(manager.requests)).not.toContain(SECRET);
+  });
+
+  it('does not take out a value made with Ctrl+G in place of a picked secret', async () => {
+    const manager = world([community({ vars: [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('SESSION', 'Session', { sensitive: true, generate: true })] })]);
+    manager.savedValues = [{ key: 'SESSION', value: SECRET, source: 'Old Bot' }];
+    const w = await home(BIG, manager);
+    await openRow(w, 'Session');
+    await w.press('Use a saved one');
+    await w.see('from Old Bot');
+    await w.key('enter');
+    await w.press('Make a new one');
+    await w.press('Keep for later');
+    await turnPlain(w, manager);
+    await openRow(w, 'Session');
+    expect(flat(w)).not.toContain('was taken out');
+    await pressSave(w, 'Save and restart');
+    await says(w, USED);
+    expect(saves(manager)).toEqual([{ settings: { SESSION: expect.stringMatching(/^[0-9a-f]{64}$/) } }]);
+  });
+
+  it('shows what is typed after a picked secret was emptied in a setting that is no secret any more', async () => {
+    const { w } = await pickedThenPlain(SMALL, 'keys');
+    await openRow(w, 'Session');
+    await says(w, TOOK);
     await enter(w, 'German');
-    await send(w, '\t');
-    await w.key(' ');
-    await w.see('German');
+    await w.see('[German ');
     neverShown(w, SECRET);
     await w.press('Keep for later');
-    await w.see('added, not saved');
+    await w.see('changed, not saved');
   });
 
   it('never shows a secret that was picked, also when its kept change is opened again', async () => {
@@ -1198,7 +1344,7 @@ describe('m10-15 what is known of a kept value', () => {
   const [FIRST, SECOND, PICKED] = ['first-value-typed', 'second-value-typed', 'picked-value-saved'];
   const [WHY, WHY_NOW] = ['the first reason.', 'the second reason.'];
   type Fate = 'typed' | 'sending' | 'unsaved' | 'lost' | { refused: string };
-  type Known = { value: string | null; hidden: boolean; fate: Fate };
+  type Known = { value: string | null; hidden: boolean; picked?: true; fate: Fate };
   const settingsOf = (w: Walker) => (w.program.session.one as unknown as { settings: { keptOf: (id: string) => Map<string, Known>; mark: (bot: Bot, rows: Row[]) => Row[]; waiting: (bot: Bot) => string | null; env: (bot: Bot) => { vars?: EditorVar[] } | undefined } }).settings;
   const recordsOf = (w: Walker) => settingsOf(w).keptOf('community');
   const kindOf = (fate: Fate) => (typeof fate === 'object' ? 'refused' : fate);
@@ -1251,6 +1397,9 @@ describe('m10-15 what is known of a kept value', () => {
   /** Keeps the first value and brings it to this fate. */
   const begin = async (w: Walker, manager: OneManager, key: Key, kind: string) => {
     await keep(w, key, FIRST);
+    await bring(w, manager, key, kind);
+  };
+  const bring = async (w: Walker, manager: OneManager, key: Key, kind: string) => {
     if (kind === 'typed') return;
     if (kind === 'lost') manager.failNext('POST /api/bots/community/changes', 'no answer');
     else if (kind === 'unsure') answerNext(manager, 500, { error: "Can't confirm which of your changes are saved: the disk went away." });
@@ -1290,7 +1439,7 @@ describe('m10-15 what is known of a kept value', () => {
     { name: 'another value typed', act: (w) => keep(w, 'SESSION', SECOND), next: anew(SECOND) },
     { name: 'the same value typed again', act: (w) => keep(w, 'SESSION', FIRST), next: same },
     {
-      name: 'a saved secret picked with F3', next: anew(PICKED),
+      name: 'a saved secret picked with F3', next: () => ({ value: PICKED, hidden: true, picked: true, fate: 'typed' }),
       act: async (w) => {
         await openRow(w, 'Session');
         await w.press('Use a saved one');
@@ -1538,34 +1687,154 @@ describe('m10-15 what is known of a kept value', () => {
     expect(w.text()).not.toMatch(/refused|from 1 to 4/);
   });
 
-  it('pick, keep, a plain value from another window, empty and type, 400, Cancel, open again: the picked one stays hidden', async () => {
-    const manager = world();
-    manager.savedValues = [{ key: 'TONGUE', value: SECRET, source: 'Old Bot' }];
+  it('pick, keep, a plain value from another window, open, empty and type, 400, Cancel, open again: the picked one is gone, and was never shown', async () => {
+    const manager = place();
+    manager.savedValues = [{ key: 'SESSION', value: SECRET, source: 'Old Bot' }];
     const w = await home(BIG, manager);
-    await send(w, '\x1b[18~');
-    await w.paste('TONGUE');
-    await send(w, '\t');
+    await openRow(w, 'Session');
     await w.press('Use a saved one');
     await w.see('from Old Bot');
     await w.key('enter');
     await w.press('Keep for later');
-    await w.see('added, not saved');
-    manager.bot('community').env.TONGUE = 'plain';
+    await w.see('changed, not saved');
+    Object.assign(manager.bot('community').vars[1], { sensitive: false, value: 'plain' });
     manager.bot('community').pendingApply = true;
     await w.program.session.refresh();
-    await w.see('changed, not saved');
-    await openRow(w, 'Tongue');
-    await w.see('*****');
+    await chooseRow(w, 'Session');
+    await says(w, ' Now: plain.');
+    expect(recordsOf(w).get('SESSION')).toEqual({ value: SECRET, hidden: true, picked: true, fate: 'typed' });
+    await openRow(w, 'Session');
+    await says(w, 'The saved secret was taken out, since this setting is not hidden.');
     await enter(w, 'German');
     await w.see('[German');
-    refuses(manager, 'TONGUE', WHY);
+    refuses(manager, 'SESSION', WHY);
     await pressSave(w, 'Save and restart');
     await says(w, WHY);
     await leaveForm(w);
-    expect(recordsOf(w).get('TONGUE')).toEqual({ value: SECRET, hidden: true, fate: 'typed' });
-    await openRow(w, 'Tongue');
-    await w.see('*****');
+    expect(recordsOf(w).get('SESSION')).toBeUndefined();
+    await openRow(w, 'Session');
+    await w.see('[plain ');
+    expect(JSON.stringify(saves(manager))).not.toContain(SECRET);
     neverShown(w, SECRET);
+  });
+
+  /** Keeps a secret picked with F3 and brings it to this fate. */
+  const beginPicked = async (w: Walker, manager: OneManager, kind: string) => {
+    await openRow(w, 'Session');
+    await w.press('Use a saved one');
+    await w.see('from Old Bot');
+    await w.key('enter');
+    await w.press('Keep for later');
+    await w.gone('Session of Community Bot');
+    await bring(w, manager, 'SESSION', kind);
+  };
+
+  it('a picked secret has the fate that a typed one has, and with each of them goes with the next press once its setting is hidden no more', async () => {
+    const LOST = "Session: can't confirm whether this change was saved, since the manager";
+    const NOT_SENT = 'The saved secret is not sent, since this setting is not hidden.';
+    for (const isShown of [false, true]) for (const kind of KINDS) {
+      const manager = place();
+      const w = await home(BIG, manager);
+      await beginPicked(w, manager, kind);
+      const before: Known = { value: PICKED, hidden: true, picked: true, fate: fateOf(kind) };
+      await stands(w, 'SESSION', before);
+      neverShown(w, PICKED);
+      await tick(400);
+      const from = manager.requests.length;
+      Object.assign(manager.bot('community').vars[1], { sensitive: false, value: isShown ? PICKED : 'plain' });
+      manager.bot('community').pendingApply = true;
+      await w.program.session.refresh();
+      const bot = () => w.program.session.bot('community')!;
+      await pollUntil(() => settingsOf(w).env(bot())?.vars?.find((v) => v.key === 'SESSION')?.sensitive === false);
+      if (isShown && kind === 'typed') {
+        await stands(w, 'SESSION', null);
+        await endPrograms();
+        continue;
+      }
+      await stands(w, 'SESSION', before);
+      const [{ about }] = settingsOf(w).mark(bot(), [{ key: 'SESSION', kind: 'setting', name: 'Session', value: 'now' }]);
+      expect(about).toBe({
+        typed: `Session: changed, not saved. Now: now. ${NOT_SENT}`, refused: WHY, lost: `${LOST} did not answer. ${NOT_SENT}`, unsure: `${LOST} could not tell. ${NOT_SENT}`,
+        unsaved: isShown ? `Session: not saved, though the settings show it. ${NOT_SENT}` : `Session: changed, not saved. Now: now. ${NOT_SENT}`,
+      }[kind]);
+      const saved = saves(manager).length;
+      await send(w, '\x1b[15~');
+      await says(w, `The saved secret for Session was taken out, since this setting is not hidden.${isUnsure(kind) ? " Can't confirm whether it was saved before." : ''}`);
+      await stands(w, 'SESSION', null);
+      expect(saves(manager)).toHaveLength(saved);
+      expect(JSON.stringify(manager.requests.slice(from))).not.toContain(PICKED);
+      await endPrograms();
+    }
+  });
+
+  it('the form of a setting that shows a picked secret, of which nobody could say whether it was saved, takes it out once and saves or keeps the other changes', async () => {
+    for (const label of ['Save and restart', 'Keep for later']) for (const kind of ['lost', 'unsure']) {
+      const manager = place();
+      const w = await home(BIG, manager);
+      await beginPicked(w, manager, kind);
+      await keep(w, 'LANGUAGE', FIRST);
+      Object.assign(manager.bot('community').vars[1], { sensitive: false, value: PICKED });
+      manager.bot('community').pendingApply = true;
+      await w.program.session.refresh();
+      await pollUntil(() => settingsOf(w).env(w.program.session.bot('community')!)?.vars?.find((v) => v.key === 'SESSION')?.sensitive === false);
+      await stands(w, 'SESSION', { value: PICKED, hidden: true, picked: true, fate: 'lost' });
+      const saved = saves(manager).length;
+      await openRow(w, 'Session');
+      await says(w, "The saved secret was taken out, since this setting is not hidden. Can't confirm whether it was saved before.");
+      await w.see(`[${PICKED} `);
+      await pressSave(w, label);
+      await w.gone('Session of Community Bot');
+      if (label === 'Save and restart') await done(w);
+      else await pollUntil(() => recordsOf(w).size === 1);
+      expect(recordsOf(w).get('SESSION')).toBeUndefined();
+      expect(recordsOf(w).has('LANGUAGE')).toBe(label === 'Keep for later');
+      expect(saves(manager).slice(saved)).toEqual(label === 'Keep for later' ? [] : [{ settings: { LANGUAGE: FIRST } }]);
+      await endPrograms();
+    }
+  });
+
+  it('a picked secret goes out again after a store that refused it or an answer that was lost, and stays a picked one when it is typed after Drop it', async () => {
+    for (const kind of ['unsaved', 'lost', 'unsure']) {
+      const manager = place();
+      const w = await home(BIG, manager);
+      await beginPicked(w, manager, kind);
+      if (isUnsure(kind)) {
+        await chooseRow(w, 'Session');
+        await w.press('Drop it');
+        await stands(w, 'SESSION', null);
+        await keep(w, 'SESSION', PICKED);
+      }
+      await stands(w, 'SESSION', { value: PICKED, hidden: true, picked: true, fate: fateOf(kind) });
+      await save(w);
+      await done(w);
+      await stands(w, 'SESSION', null);
+      // An answer that the case gives itself does not reach the made-up manager.
+      expect(saves(manager)).toEqual(Array(kind === 'lost' ? 2 : 1).fill({ settings: { SESSION: PICKED } }));
+      neverShown(w, PICKED);
+      await endPrograms();
+    }
+  });
+
+  it('a picked secret whose answer is lost is settled by its own work when the step save of that is done, and by no other end of it', async () => {
+    for (const state of ['done', 'failed', null] as const) {
+      const manager = place();
+      const w = await home(BIG, manager);
+      await beginPicked(w, manager, 'typed');
+      const { request } = manager.client;
+      const spy = vi.spyOn(manager.client, 'request').mockImplementation((method, path, opts) => {
+        if (method !== 'POST' || !path.endsWith('/changes')) return request(method, path, opts);
+        spy.mockRestore();
+        manager.outcome('community', 'changes', state === 'done' ? 'good' : 'bad', 'The end of its work.', { request: (opts!.body as { request: string }).request, steps: state ? [{ id: 'save', label: 'Saving', state }] : [] });
+        return Promise.reject(new Error('connect ENOENT'));
+      });
+      await save(w);
+      await says(w, 'The end of its work.');
+      await w.press(state === 'done' ? 'Done' : 'Close');
+      await w.program.session.refresh();
+      await stands(w, 'SESSION', state === 'done' ? null : { value: PICKED, hidden: true, picked: true, fate: 'lost' });
+      neverShown(w, PICKED);
+      await endPrograms();
+    }
   });
 
   it('a value typed into a secret stays hidden when the manager lists that setting as none', async () => {
@@ -1579,6 +1848,9 @@ describe('m10-15 what is known of a kept value', () => {
     await says(w, ' Now: plain.');
     await openRow(w, 'Session');
     await w.see('*****');
+    neverShown(w, SECRET);
+    await enter(w, 'German');
+    await w.see('[German ');
     neverShown(w, SECRET);
   });
 

@@ -22,7 +22,16 @@ export interface ConfigFile {
   /** The hash of the repo text the manager offered, for the path it was offered at. */
   offered: { path: string; hash: string } | null;
   reuseOff: boolean;
+  /** Whether it came turned on. */
+  cameOn: boolean;
+  /** What a person turned it to; null while it is as the form has it. */
+  turned: boolean | null;
+  /** What it held when it came to the form. */
+  first: string;
 }
+
+/** What a person can change of a file; one that starts off over a kept folder is not changed by that, and turning it on is a change. */
+const holds = (cf: ConfigFile) => JSON.stringify([cf.path.text.trim(), cf.body, cf.turned, cf.writableTouched]);
 
 export interface FileSource {
   path: string;
@@ -98,6 +107,8 @@ export class ConfigFileList {
     private sendWord: string,
     /** How long the form's changes may take to reach the body before nano opens (the Save limit). */
     private flushMs = 10_000,
+    /** What a card says of a stored text that can't be read, where the form can't keep it. */
+    private lostText?: string,
   ) {}
 
   make(src: FileSource): ConfigFile {
@@ -116,13 +127,17 @@ export class ConfigFileList {
       template: src.fromTemplate ? { path: (src.path || '').trim(), body: src.body || '', readOnly: chosen ? src.readOnly : undefined, enabled: src.enabled !== false } : null,
       offered: src.defaultHash ? { path: (src.path || '').trim(), hash: src.defaultHash } : null,
       reuseOff: false,
+      cameOn: src.enabled !== false,
+      turned: null,
+      first: '',
     };
+    cf.first = holds(cf);
     if (src.manifest && typeof src.manifest === 'object') {
       const m = src.manifest as Manifest;
       cf.guided = new GuidedBlock(
         this.client, this.changed, m, m.format || src.format || 'json', src.parsed,
         { get: () => cf.body, set: (b) => { cf.body = b; } },
-        cf.undecryptable ? UNDECRYPTABLE_GUIDED : null,
+        cf.undecryptable ? this.lostText ?? UNDECRYPTABLE_GUIDED : null,
       );
     }
     return cf;
@@ -182,6 +197,50 @@ export class ConfigFileList {
       });
     }
     return out;
+  }
+
+  /** Whether a person changed the file, a form change that is not in its text yet included. */
+  isChanged(cf: ConfigFile): boolean {
+    return holds(cf) !== cf.first || !!cf.guided && (cf.guided.pending.length > 0 || Object.keys(cf.guided.drafts).length > 0);
+  }
+
+  /** What a person did to the files, a text for each file, in an order that does not follow the list. */
+  entered(): string[] {
+    return this.files.filter((cf) => this.isChanged(cf)).map((cf) => JSON.stringify([holds(cf), cf.writableTouched && cf.writable, cf.guided?.pending, cf.guided?.drafts])).sort();
+  }
+
+  /** Why collect() would leave a file out that a person added, emptied or has to enter again; null when it leaves out none. */
+  unfinished(): string | null {
+    for (const cf of this.files) {
+      const path = cf.path.text.trim();
+      if (!this.isChanged(cf) && !cf.undecryptable) continue;
+      if (!path) return 'A settings file has no path.';
+      if (cf.body.trim() || (!cf.enabled && !cf.undecryptable)) continue;
+      return cf.undecryptable ? `The saved text of the settings file ${path} can't be read any more. Enter it again, or remove the file.` : `The settings file ${path} has no text.`;
+    }
+    return null;
+  }
+
+  /** Over a kept data folder the files start off, since the folder may hold edited copies of them. */
+  setReuse(reuse: boolean): void {
+    for (const cf of this.files) {
+      if (reuse && cf.enabled && !cf.reuseOff) {
+        cf.enabled = false;
+        cf.reuseOff = true;
+      } else if (!reuse && cf.reuseOff) {
+        cf.reuseOff = false;
+        cf.enabled = true;
+      }
+    }
+  }
+
+  /** Writes every form change into its file; false when one could not be written. */
+  async settle(): Promise<boolean> {
+    const blocks = this.blocks();
+    for (const b of blocks) for (const sub of Object.keys(b.drafts)) b.leave(sub);
+    let ready = true;
+    for (const b of blocks) if (!(await b.flushForSave(this.flushMs))) ready = false;
+    return ready;
   }
 
   /** The files whose stored copy no longer decrypts and which now hold a body; the save asks before replacing them. */
@@ -254,6 +313,7 @@ export class ConfigFileList {
     if (key.return) return { next: true };
     if (part === 'c' && input === ' ') {
       cf.enabled = !cf.enabled;
+      cf.turned = cf.enabled === (cf.cameOn && !cf.reuseOff) ? null : cf.enabled;
       this.changed();
       return { done: true };
     }
@@ -298,7 +358,7 @@ export class ConfigFileList {
       if (focus === `w${i}`) for (const t of wrapText(writableHelp(cf), inner, '          ')) push(t);
       const n = cf.body ? cf.body.split('\n').length - (cf.body.endsWith('\n') ? 1 : 0) : 0;
       push(`      ${cf.guided ? 'Raw body' : 'Body'}    ${n} line${n === 1 ? '' : 's'}; Enter edits it in nano`.slice(0, inner), { focus: `b${i}` });
-      if (cf.undecryptable && !cf.guided) for (const t of wrapText(UNDECRYPTABLE_RAW, inner, '      ')) push(t);
+      if (cf.undecryptable && !cf.guided) for (const t of wrapText(this.lostText ?? UNDECRYPTABLE_RAW, inner, '      ')) push(t);
       if (cf.guided) {
         const prefix = `g${i}:`;
         const sub = focus.startsWith(prefix) ? focus.slice(prefix.length) : undefined;

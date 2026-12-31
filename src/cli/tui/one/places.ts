@@ -3,7 +3,7 @@ import { Bot, botName } from '../api';
 import type { Session } from '../session';
 
 /** The present screen that a place opens until this screen draws the place itself. */
-export type PresentScreen = Extract<Screen, 'manager' | 'sourceupdates' | 'webauth' | 'settings' | 'files' | 'bot' | 'config'>;
+export type PresentScreen = Extract<Screen, 'manager' | 'sourceupdates' | 'webauth' | 'settings' | 'files' | 'bot' | 'config' | 'addparts'>;
 
 export interface Place {
   id: 'overview' | 'updates' | 'web' | 'modules' | 'files' | 'more';

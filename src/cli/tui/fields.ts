@@ -21,6 +21,8 @@ export interface FieldOptions {
   placeholder?: string;
   /** The line under the field while it is not in focus; false leaves that line out. */
   hint?: string | false;
+  /** Why nothing can be pasted here; without it a paste is typed in. */
+  noPaste?: string;
   /** What Enter does; else it goes to the next control. */
   onEnter?: () => void;
   autofocus?: number;
@@ -110,7 +112,7 @@ export function field(ui: Ui, id: string, x: number, y: number, w: number, o: Fi
   const now = (): Field => ({ text, cursor: m.cursor });
   const insert = (typed: string) => put(editField(now(), typed.replace(NOT_TEXT, ''), {}) ?? now());
   const on = ui.control(id, {
-    x, y, w, h: 1, autofocus: o.autofocus, onPaste: insert,
+    x, y, w, h: 1, autofocus: o.autofocus, onPaste: (typed) => (o.noPaste ? ui.notice(o.noPaste, 'warn') : insert(typed)),
     onKey: (k) => {
       const key = EDIT_KEYS[k];
       if (k === 'enter') (o.onEnter ?? (() => ui.move(1)))();

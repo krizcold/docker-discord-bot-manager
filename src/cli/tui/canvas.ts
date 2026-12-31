@@ -190,6 +190,15 @@ export class Canvas {
     return o.title ? this.text(x + 1, y, ` ${o.title} `, o.titleStyle ?? 'title', w - 2) : 0;
   }
 
+  /** Takes over rows of another canvas of the same width, `w` cells of each. */
+  copy(from: Canvas, x: number, fromY: number, y: number, w: number, h: number): void {
+    for (let r = 0; r < h; r++) for (let c = x; c < x + w; c++) {
+      const [to, at] = [(y + r) * this.columns + c, (fromY + r) * this.columns + c];
+      this.chars[to] = from.chars[at];
+      this.codes[to] = from.codes[at];
+    }
+  }
+
   /** Each row, from a column up to another, with its style codes in the text; every run of one style ends with a reset. */
   styledRows(first = 0, end = this.columns): string[] {
     return this.eachRow((start) => {

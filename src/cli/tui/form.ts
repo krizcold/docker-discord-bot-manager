@@ -1,5 +1,5 @@
 import { Body, box, help, question } from './boxes';
-import { ButtonItem, TextRow, wrapText } from './controls';
+import { ButtonItem, buttonRows, TextRow, wrapText } from './controls';
 import { Ui } from './ui';
 
 export interface FormOptions {
@@ -7,6 +7,8 @@ export interface FormOptions {
   text?: string;
   /** The rows that the fields need. */
   h: number;
+  /** Shows a part of the fields where the window has no room for all of them; else every form has to fit. */
+  scrolls?: boolean;
   /** What saving does, such as "The bot is offline while it restarts." */
   effect?: string | TextRow;
   /** Whether anything differs from when the form opened, a text that is typed and not added yet included. */
@@ -21,21 +23,27 @@ export interface FormOptions {
   /** Further buttons, before Cancel. */
   more?: ButtonItem[];
   help: { title: string; text: string };
+  /** What is asked before a changed form closes, where that is not that all is lost. */
+  leave?: { title: string; text: string };
   /** Closes the form without saving. */
   onClose: () => void;
 }
 
 const FORM_COLUMNS = 76;
+/** The columns that a form takes, its borders included. */
+export const formColumns = (ui: Ui) => Math.min(FORM_COLUMNS, ui.columns - 2);
 const LEAVE_COLUMNS = 60;
 /** From this height on the window has room for an empty row between the fields and the sentences under them. */
 const ROOMY_ROWS = 30;
+/** The least rows of fields that scroll: one with its name and its line, between the two counts. */
+const LEAST_ROWS = 5;
 
 /**
  * Opens a form over the screen: `body` draws its fields, and one with an `autofocus` of 2 has the focus first. Forms that
  * can follow each other need different names. What the caller draws over the form comes after it.
  */
 export function form(ui: Ui, name: string, o: FormOptions, body: Body): void {
-  const w = Math.min(FORM_COLUMNS, ui.columns - 2);
+  const w = formColumns(ui);
   const effect = typeof o.effect === 'string' ? { text: o.effect } : o.effect;
   const rowsOf = ({ text, style }: TextRow): TextRow[] => wrapText(text, w - 4).map((row) => ({ text: row, style }));
   // Without a reason its row stays empty, so the box does not move when the first letter is typed.
@@ -43,18 +51,21 @@ export function form(ui: Ui, name: string, o: FormOptions, body: Body): void {
   const gap = ui.rows < ROOMY_ROWS ? 0 : ui.canvas.gap;
   for (const { key, label } of o.more ?? []) if (key?.length === 1) ui.problem(`the button "${label}" of a form has a letter as its key`);
 
-  box(ui, name, {
-    title: o.title, text: o.text, w, h: o.h + gap + under.length,
-    buttons: [
-      { id: 'form save', label: o.save ?? 'Save', key: 'f5', main: true, disabled: o.blocked, onPress: o.onSave },
-      ...(o.onKeep ? [{ id: 'form keep', label: 'Keep for later', key: 'f6', disabled: o.blocked, onPress: o.onKeep }] : []),
-      ...(o.more ?? []),
-      { id: 'form cancel', label: 'Cancel', key: 'esc', safe: true, onPress: () => { if (o.changed) m.over = 'leave'; else o.onClose(); } },
-      { id: 'form help', label: 'Help', key: 'f1', onPress: () => { m.over = 'help'; } },
-    ],
-  }, (x, y, inner) => {
-    body(x, y, inner, o.h);
-    under.forEach((row, i) => ui.canvas.text(x, y + o.h + gap + i, row.text, row.style, inner));
+  const items: ButtonItem[] = [
+    { id: 'form save', label: o.save ?? 'Save', key: 'f5', main: true, disabled: o.blocked, onPress: o.onSave },
+    ...(o.onKeep ? [{ id: 'form keep', label: 'Keep for later', key: 'f6', disabled: o.blocked, onPress: o.onKeep }] : []),
+    ...(o.more ?? []),
+    { id: 'form cancel', label: 'Cancel', key: 'esc', safe: true, onPress: () => { if (o.changed) m.over = 'leave'; else o.onClose(); } },
+    { id: 'form help', label: 'Help', key: 'f1', onPress: () => { m.over = 'help'; } },
+  ];
+  // The borders and the row over the buttons take three.
+  const room = ui.rows - 3 - buttonRows(items, w - 4) - (o.text ? wrapText(o.text, w - 4).length : 0) - gap - under.length;
+  const h = o.scrolls ? Math.min(o.h, Math.max(LEAST_ROWS, room)) : o.h;
+
+  box(ui, name, { title: o.title, text: o.text, w, h: h + gap + under.length, buttons: items }, (x, y, inner) => {
+    if (o.scrolls) ui.scroll('fields', x, y, inner, h, o.h, (at) => body(x, at, inner, o.h));
+    else body(x, y, inner, o.h);
+    under.forEach((row, i) => ui.canvas.text(x, y + h + gap + i, row.text, row.style, inner));
   });
   ui.answer((k) => {
     if (k !== 'enter') return false;
@@ -65,11 +76,13 @@ export function form(ui: Ui, name: string, o: FormOptions, body: Body): void {
   const m = ui.memory('what stands over the form', { over: '' as '' | 'leave' | 'help', frame: 0 });
   if (ui.frame - m.frame > 1) m.over = '';
   m.frame = ui.frame;
+  // What would be lost can be saved while the question stands.
+  if (m.over === 'leave' && !o.changed) m.over = '';
   const back = () => { m.over = ''; };
   if (m.over === 'help') help(ui, `help of ${name}`, { ...o.help, onClose: back });
   if (m.over === 'leave') {
     question(ui, `leave ${name}`, {
-      title: 'Leave without saving?', text: 'If you leave, what you typed is lost.', yes: 'Leave', no: 'Keep editing', w: LEAVE_COLUMNS,
+      title: o.leave?.title ?? 'Leave without saving?', text: o.leave?.text ?? 'If you leave, what you typed is lost.', yes: 'Leave', no: 'Keep editing', w: LEAVE_COLUMNS,
       onYes: () => { back(); o.onClose(); }, onNo: back,
     });
   }

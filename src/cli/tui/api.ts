@@ -2657,3 +2657,61 @@ export async function setDevSiteChoice(client: Client, botId: string, choice: 'o
   if (r.ok !== true) return r;
   return failed(r.value) ? { ok: false, text: bodyError(r.value, 'the manager gave no reason') } : { ok: true, value: true };
 }
+
+// The calls that add a bot in one request: sheets/M10-16.md, sections 2, 3, 5 and 8.
+
+export interface Bot {
+  /** The id of the form that added it. */
+  addForm?: string;
+  /** Stands until a start brought everything into use that the form stored: the names it stored, and whether the bot may hold settings of two forms. */
+  adding?: { vars: string[]; files: string[]; mixed?: boolean } | null;
+}
+
+export interface AddForm {
+  form: string;
+  sourceId: string;
+  name: string;
+  vars: Record<string, string>;
+  files?: ConfigFileBody[];
+  repositories?: Array<ModuleRepoEntry & { keepToken?: true }>;
+  /** The stored secrets that stay as they are. */
+  keep?: string[];
+}
+
+export interface Added {
+  id: string;
+  name: string;
+  opId: string;
+  /** The bot was there already. */
+  again: boolean;
+}
+
+export interface AddRefusal {
+  ok: false;
+  status: number;
+  text: string;
+  problems: Array<{ key: string; text: string }>;
+  /** The bot that the form belongs to. */
+  id?: string;
+}
+export type AddAnswer = { ok: true; value: Added } | AddRefusal | { ok: null; text: string };
+
+const ADD_MS = 60_000;
+
+async function postAdd(client: Client, path: string, body?: AddForm): Promise<AddAnswer> {
+  const { status, outcome } = await send(client, 'POST', path, body, ADD_MS);
+  if (outcome.ok !== true) return { ok: null, text: outcome.text };
+  const b = outcome.value;
+  if (!failed(b)) return typeof b.id === 'string' ? { ok: true, value: b as unknown as Added } : { ok: null, text: 'the answer named no bot' };
+  return { ok: false, status: status ?? 0, text: bodyError(b, 'the manager gave no reason'), problems: Array.isArray(b.problems) ? b.problems : [], ...(typeof b.id === 'string' ? { id: b.id } : {}) };
+}
+
+/** POST /api/bots/add: stores the whole form, answers, and then builds and starts the bot. The same form again makes no second bot. */
+export function addBot(client: Client, form: AddForm): Promise<AddAnswer> {
+  return postAdd(client, '/api/bots/add', form);
+}
+
+/** POST /api/bots/:id/add/again: goes on with an add that did not end well. */
+export function addAgain(client: Client, botId: string): Promise<AddAnswer> {
+  return postAdd(client, `/api/bots/${botId}/add/again`);
+}

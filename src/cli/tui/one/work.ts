@@ -1,5 +1,5 @@
 import { offersDatabaseStop, offersStop } from '../app';
-import { ActionResult, backUpNow, Bot, BotChanges, botName, markWorkSeen } from '../api';
+import { ActionResult, addAgain, backUpNow, Bot, BotChanges, botName, markWorkSeen } from '../api';
 import { box, question, QuestionOptions, Step, steps } from '../boxes';
 import type { Style } from '../canvas';
 import { ButtonItem, buttonRows, buttons, scrollText, wrapText } from '../controls';
@@ -8,15 +8,15 @@ import type { Session } from '../session';
 import type { Ui } from '../ui';
 import { BotView, stepsOf, Views } from './view';
 import {
-  ACTIONS, againKind, doingText, End, endTexts, itsDatabase, lineText, namesText, NO_REASON, nowText, Said, sentence, stopDatabaseText, stopText, unsavedText, untold, untoldMove, updateQuestion, waitsForOnline, workNow,
+  ACTIONS, againKind, canAddAgain, canChangeTyped, doingText, End, endTexts, itsDatabase, lineText, namesText, NO_REASON, nowText, Said, sentence, stopDatabaseText, stopText, unsavedText, untold, untoldMove, updateQuestion, waitsForOnline, workNow,
 } from './words';
 
 /** Puts a line on the screen; `onShown` is called when the window shows it, with whether that is its whole text. */
 export type Say = (text: string, style: Style, onShown?: (whole: boolean) => void) => void;
 
-export type Kind = 'start' | 'stop' | 'stop-database' | 'restart' | 'build' | 'update' | 'backup' | 'changes';
+export type Kind = 'start' | 'stop' | 'stop-database' | 'restart' | 'build' | 'update' | 'backup' | 'changes' | 'add';
 
-/** What the works ask of the settings: a save is sent there and followed here. */
+/** What the works ask of the settings and of the form that adds a bot: a save is sent there and followed here. */
 export interface Saves {
   /** Puts into use what is saved and waits; `accept` holds the questions of the manager that were answered already. */
   use: (bot: Bot, accept: BotChanges['accept']) => void;
@@ -24,6 +24,8 @@ export interface Saves {
   again: (bot: Bot) => void;
   /** Goes to the setting that the last save changed. */
   change: (bot: Bot) => void;
+  /** Opens the form that added the bot. */
+  typed: (bot: Bot) => void;
   /** What is changed and not saved, in a sentence; empty for nothing. */
   unsaved: () => string;
 }
@@ -50,12 +52,14 @@ interface Asking {
 }
 
 /** The operations of the manager that are a work of the bot, which ends in an outcome. */
-const WORKS = ['start', 'stop', 'restart', 'build', 'update', 'changes'];
+const WORKS = ['start', 'stop', 'restart', 'build', 'update', 'changes', 'add'];
 /** A good end of these takes one line and leaves the person where they were. */
 const QUIET = ['start', 'stop', 'restart', 'build', 'backup'];
 const ONLY_STEP: Record<string, string | undefined> = { stop: 'Stopping', backup: 'Making the backup' };
 const SEEN_MS = 15_000;
 const WAITS = 'The manager waits until the bot says that it is online, 10 minutes at most.';
+/** Of a new bot, whose whole form is stored when the work begins. */
+const MAY_CLOSE = 'You may also close this window: the next start shows how it ended.';
 const GOES_ON = 'The manager goes on by itself, and this place shows how it ends. You can look at your other bots meanwhile.';
 const STYLES: Record<End['outcome'], Style> = { good: 'good', bad: 'bad', unsure: 'warn' };
 const ENDED: Record<End['outcome'], string> = { good: 'done', bad: 'failed', unsure: "can't confirm how it ended" };
@@ -65,7 +69,7 @@ const ROOMY_ROWS = 30;
 const LOG_ROWS = 3;
 
 const workOf = (kind: Kind) => (kind === 'stop-database' ? 'stop' : kind);
-const requestOf = (kind: string, name: string) => (kind === 'changes' ? `the save of the settings of ${name}` : kind === 'stop-database' ? `the stop of the database of ${name}` : `the ${kind} of ${name}`);
+const requestOf = (kind: string, name: string) => (kind === 'add' ? `the adding of ${name}` : kind === 'changes' ? `the save of the settings of ${name}` : kind === 'stop-database' ? `the stop of the database of ${name}` : `the ${kind} of ${name}`);
 
 /** Draws a text in at most `most` rows, the last one cut with its mark, and returns the rows. */
 export function para(ui: Ui, x: number, y: number, w: number, text: string, style: Style = 'text', most = 3): number {
@@ -291,6 +295,7 @@ export class Works {
     if (key === 'x') return offersStop(bot) || offersDatabaseStop(bot, false) ? null : `${name} is stopped already.`;
     if (key === 'e') return runs ? null : `${name} is not running. Start it with S.`;
     if (key === 'u') return bot.sourceType === 'docker-image' ? `${name} runs from a finished image, so it has no code to update from.` : null;
+    if (key === 't' && bot.adding?.mixed && canChangeTyped(bot)) return `Can't confirm that all of the changed form of ${name} was saved. Change what I typed (C) sends it again.`;
     if (key === 't') return this.canAgain(bot, againKind(bot)) ? null : 'Nothing has failed that can be tried again here.';
     if (!bot.fleetBackup) return bot.dataPlace === 'json' ? `${name} keeps its data in files and makes its own backups.` : `The manager makes no backups of ${name}.`;
     if (bot.backupRunning) return `A backup of ${name} is being made now.`;
@@ -312,8 +317,7 @@ export class Works {
   /** Asks before the person leaves the screen while the manager works; false when nothing goes on. With `quits` the program ends then, and only what is not saved is asked about. */
   askLeave(leave: () => void, quits = false): boolean {
     const taken = this.session.list.bots.map((bot) => ({ name: botName(bot), phase: this.running(bot)?.phase })).filter((b) => b.phase);
-    const unsaved = this.saves.unsaved();
-    if (!unsaved && (quits || !taken.length)) return false;
+    if (!this.saves.unsaved() && (quits || !taken.length)) return false;
     const works = taken.filter((b) => b.phase !== 'took').map((b) => b.name);
     const unknown = taken.filter((b) => b.phase === 'took').map((b) => b.name);
     const goesOn = [works.length && `The manager still works on ${namesText(works)}.`, unknown.length && `Can't confirm whether the manager still works on ${namesText(unknown)}.`].filter(Boolean).join(' ');
@@ -321,7 +325,7 @@ export class Works {
       name: 'leave', botId: null,
       options: () => ({
         title: quits ? 'Leave the program now?' : 'Leave this screen now?', yes: 'Leave', no: 'Stay here', onYes: leave,
-        text: [unsaved, taken.length && `${goesOn} It finishes that by itself. ${quits ? 'This' : 'The list that comes next cannot show how it ends; this'} screen shows ${quits ? 'how it ended' : 'it'} at its next start.`].filter(Boolean).join('\n\n'),
+        text: [this.saves.unsaved(), taken.length && `${goesOn} It finishes that by itself. ${quits ? 'This' : 'The list that comes next cannot show how it ends; this'} screen shows ${quits ? 'how it ended' : 'it'} at its next start.`].filter(Boolean).join('\n\n'),
       }),
     };
     return true;
@@ -333,6 +337,7 @@ export class Works {
 
   private canAgain(bot: Bot, kind: string | null): boolean {
     if (kind === 'stop' || kind === 'stop-database') return offersStop(bot) || offersDatabaseStop(bot, false);
+    if (kind === 'add') return canAddAgain(bot);
     if (kind === 'backup') return !!bot.fleetBackup;
     if (kind === 'update' || kind === 'build') return kind === 'build' || bot.sourceType !== 'docker-image';
     return kind === 'start' || kind === 'restart' || kind === 'changes';
@@ -393,7 +398,7 @@ export class Works {
     if (end) this.close(bot, end);
     const asked: Asked = { kind, before: bot.lastWork?.id ?? null };
     this.asked.set(bot.id, asked);
-    void (kind === 'backup' ? this.backUp(bot) : this.session.act(bot, kind, withDatabase, true)).then((result) => {
+    void (kind === 'backup' ? this.backUp(bot) : kind === 'add' ? this.addAgain(bot) : this.session.act(bot, kind, withDatabase, true)).then((result) => {
       if (this.session.isStopped) return;
       asked.over = { result: result ?? { ok: false, text: `The manager works on ${botName(bot)} already, so nothing was sent.` }, seq: this.session.reread() };
       this.changed();
@@ -413,6 +418,12 @@ export class Works {
       this.changed();
       return seq;
     };
+  }
+
+  private async addAgain(bot: Bot): Promise<ActionResult> {
+    const r = await addAgain(this.session.client, bot.id);
+    if (r.ok === null) return { ok: null, text: `Can't confirm whether the adding of ${botName(bot)} goes on: the manager did not answer (${r.text}).` };
+    return { ok: r.ok, text: r.ok ? '' : sentence(r.text) };
   }
 
   private async backUp(bot: Bot): Promise<ActionResult> {
@@ -449,7 +460,7 @@ export class Works {
       : phase === 'asked' ? 'The manager was asked; waiting for its answer.'
         : kind === 'restart' ? 'It is offline until it has started again.'
           : kind === 'update' && bot.status === 'running' ? `It ${bot.report?.state === 'online' ? 'stays online' : 'goes on as it is'} until the new version starts.` : '';
-    at += para(ui, x, at, w, [about, GOES_ON].filter(Boolean).join(' '), 'text', 7) + gap;
+    at += para(ui, x, at, w, [about, GOES_ON, kind === 'add' && phase !== 'asked' && MAY_CLOSE].filter(Boolean).join(' '), 'text', 7) + gap;
     const work = phase === 'works' && view.work?.op === bot.activeOp ? view.work : null;
     const shown = this.stepsNow(kind, phase, work, waited?.steps);
     at += steps(ui, x, at, Math.min(w, 56), shown, Date.now()) + (shown.length ? gap : 0);
@@ -476,10 +487,13 @@ export class Works {
     const again = !good && this.canAgain(bot, end.kind);
     // A value that keeps the bot from coming online stays in place, so the way on is to change it.
     const offline = !good && end.kind === 'changes' && end.steps.some((step) => step.id === 'online' && step.state !== 'done');
+    // Of an add, what was typed can be changed as long as the manager calls it not done.
+    const typed = !good && end.kind === 'add' && canChangeTyped(bot);
     const items: ButtonItem[] = [
       ...(again ? [{ ...ACTIONS.again, main: true, safe: true, onPress: () => this.again(bot, end.kind) }] : []),
       ...(offline ? [{ label: ACTIONS.change.label, key: ACTIONS.change.key, onPress: () => { if (this.closeEnd(bot)) this.saves.change(bot); } }] : []),
-      { label: good ? 'Done' : 'Close', key: 'esc', main: !again, safe: !again, onPress: close },
+      ...(typed ? [{ ...ACTIONS.typed, main: !again, safe: !again, onPress: () => this.saves.typed(bot) }] : []),
+      { label: good ? 'Done' : 'Close', key: 'esc', main: !again && !typed, safe: !again && !typed, onPress: close },
     ];
     const under = buttonRows(items, w);
     let at = y;

@@ -68,7 +68,7 @@ const HOME_80 = `
 |                          ||   + More settings        3 of them               |
 |                          ||   Discord token: the bot signs in to Discord ... |
 |                          || - + Backups (3) - newest 2026-12-27 09:00 ------ |
-| ( Add a bot (A) )        || - + Activity (4) - 09:58:02  Checked the rem...- |
+| [ Add a bot (A) ]        || - + Activity (4) - 09:58:02  Checked the rem...- |
 +--------------------------++--------------------------------------------------+
 
  Bot: Community Bot  [ Back up now (B) ] [ Restart (E) ] [ Stop (X) ]
@@ -1040,7 +1040,7 @@ describe('m10-11 the words of a state', () => {
 });
 
 describe('m10-11 the home with no bot', () => {
-  it('answers in words to the keys of a bot, and to A that adding comes later', async () => {
+  it('answers in words to the keys of a bot, and to A with the form that adds one', async () => {
     const w = await home(SMALL, world({ bots: [] }));
     for (const key of ['2', '3', '4', '5', '6', '7', '8', '9', 'b', 'c', 'd', 'e', 'f', 'h', 'k', 'l', 'm', 'r', 's', 't', 'u', 'v', 'x', 'z']) {
       w.program.terminal.input.write('\t');
@@ -1051,7 +1051,7 @@ describe('m10-11 the home with no bot', () => {
       expect(notice(w), key).toBe('You have no bot yet. Add one with A.');
     }
     await w.press('Add a bot');
-    await w.see('Add a bot: this comes with a later version. Now: Q, then I on the present list.');
+    await w.see('Address of its code');
   });
 });
 
@@ -1060,7 +1060,7 @@ describe('m10-11 what a later version does', () => {
     const manager = world();
     const w = await home(BIG, manager);
     await w.see('+ 9 more of 2026-12-27');
-    for (const [part, label, key] of [['3', 'Change it', 'c'], ['2', 'Add a bot', 'a']] as const) {
+    for (const [part, label, key] of [['3', 'Change it', 'c']] as const) {
       await w.key(part);
       const frames: string[] = [];
       for (const how of ['clicks', 'keys'] as How[]) {

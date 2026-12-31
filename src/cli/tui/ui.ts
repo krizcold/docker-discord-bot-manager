@@ -107,6 +107,8 @@ export class Ui {
   clicksFrom = 0;
   /** Whether the key in hand is the repeat of a key held down. Only another key ends the run: a mouse stops no keyboard. */
   repeated = false;
+  /** Counts the keys and pastes. */
+  private presses = 0;
   /** Whether the mouse is off while a field has the focus, so that a right-click pastes; the field then says so. */
   mousePauses = false;
 
@@ -166,6 +168,43 @@ export class Ui {
     const id = keyId(name);
     if (this.keys.has(id)) this.problem(`two controls on one screen use the key ${keyLabel(id)}`);
     this.keys.set(id, press);
+  }
+
+  /**
+   * Draws a body of `total` rows in a place of `h` rows. One that is too high shows the rows around the control in focus, with counts above and
+   * below. All its controls keep their place in the Tab order, and only those in view take the mouse.
+   */
+  scroll(id: string, x: number, y: number, w: number, h: number, total: number, body: (y: number) => void): void {
+    if (total <= h) return body(y);
+    const m = this.memory(`view of ${id}`, { top: 0, shown: '' });
+    const { surface, areas: before } = this;
+    const [first, rows] = [this.order.length, Math.max(1, h - 2)];
+    const sheet = this.canvas = this.surface = new ScreenCanvas(this.columns, total, this.options);
+    this.areas = [];
+    body(0);
+    const drawn = this.areas;
+    this.canvas = this.surface = surface;
+    this.found.push(...sheet.lost());
+    const focus = this.onTop() ? this.order.slice(first).find((c) => c.id === this.focused) : undefined;
+    const shown = `${this.presses} ${focus?.id} ${focus?.y} ${focus?.h}`;
+    // The row above a control names it, and the one below says more about it. The wheel leaves the focus where it is.
+    if (focus && m.shown !== shown) m.top = Math.min(Math.max(m.top, focus.y + focus.h + 1 - rows), focus.y - 1);
+    m.shown = shown;
+    m.top = Math.max(0, Math.min(m.top, total - rows));
+    const { top } = m;
+    const move = (by: number) => { m.top = Math.max(0, Math.min(top + by, total - rows)); };
+    const placed = <T extends Area>(a: T): T => {
+      const at = y + 1 + a.y - top;
+      const from = Math.max(at, y + 1);
+      const { onClick } = a;
+      return { ...a, y: from, h: Math.max(0, Math.min(at + a.h, y + 1 + rows) - from), ...(onClick ? { onClick: (dx: number, dy: number) => onClick(dx, dy + from - at) } : {}) };
+    };
+    this.areas = [...before, { x, y, w, h, onWheel: (dir) => move(dir === 'up' ? -3 : 3), onClick: (_dx, dy) => (dy === 0 ? move(-rows) : dy === h - 1 ? move(rows) : undefined) }, ...drawn.map(placed)];
+    this.order = [...this.order.slice(0, first), ...this.order.slice(first).map(placed)];
+    surface.copy(sheet, x, top, y + 1, w, rows);
+    const text = (n: number) => `${n} more row${n === 1 ? '' : 's'}`;
+    if (top) surface.text(x, y, `^ ${text(top)} above`, 'accent', w);
+    if (total - rows > top) surface.text(x, y + h - 1, `v ${text(total - rows - top)} below`, 'accent', w);
   }
 
   /** Registers a control in the Tab order and says whether it has the focus. */
@@ -281,6 +320,7 @@ export class Ui {
   /** Acts on one event and draws. With `act`, for a key of the whole program, that is done and no control gets the event. */
   handle(event: UiEvent, now: number, act?: () => void): void {
     this.followKey(event, now);
+    if (event.type === 'key' || event.type === 'paste') this.presses++;
     if (event.type === 'click' && now < this.clicksFrom) return;
     if (event.type !== 'wheel' && this.message?.until !== undefined && now >= this.message.until) this.message = null;
     if (act) act();

@@ -66,7 +66,7 @@ export const laterText = ({ label, now }: Action) => `${label}: this comes with 
 const IN_MORE = 'More (9) has it now.';
 /** What can be done with a bot, here or in a later version. */
 export const ACTIONS = {
-  add: { label: 'Add a bot', key: 'a', now: 'Now: Q, then I on the present list.' },
+  add: { label: 'Add a bot', key: 'a' },
   backup: { label: 'Back up now', key: 'b' },
   change: { label: 'Change it', key: 'c', now: IN_MORE },
   site: { label: 'Turn on the dev site', key: 'd' },
@@ -83,6 +83,7 @@ export const ACTIONS = {
   again: { label: 'Try again', key: 't' },
   update: { label: 'Update', key: 'u' },
   stop: { label: 'Stop', key: 'x' },
+  typed: { label: 'Change what I typed', key: 'c' },
 } satisfies Record<string, Action>;
 
 // How a bot is
@@ -123,8 +124,8 @@ export function leftWord(bot: Bot, now: number): Said {
 /** Whether the containers run and the manager waits until the bot says that it is online. */
 export const waitsForOnline = (bot: Bot) => !!bot.lastWork?.waits || !!bot.onlineWait;
 
-const KINDS = ['start', 'stop', 'restart', 'build', 'update', 'backup', 'changes'];
-const noun = (kind: string) => (kind === 'changes' ? 'save' : KINDS.includes(kind) ? kind : 'work');
+const KINDS = ['start', 'stop', 'restart', 'build', 'update', 'backup', 'changes', 'add'];
+const noun = (kind: string) => (kind === 'changes' ? 'save' : kind === 'add' ? 'adding' : KINDS.includes(kind) ? kind : 'work');
 
 /** The last work as this screen tells it: of a save that broke off in its store the manager notes a failure, while its text can't confirm what is saved. */
 function lastOf({ lastWork: work }: Bot): LastWorkView | null {
@@ -146,7 +147,7 @@ export function workTrouble(bot: Bot): LastWorkView | null {
   return came && (work.kind === 'start' || work.kind === 'restart' || (work.kind === 'changes' && !bot.pendingApply) || (work.kind === 'update' && work.outcome === 'unsure')) ? null : work;
 }
 
-const troubleText = ({ kind, outcome }: LastWorkView) => (outcome === 'bad' && kind === 'changes' ? 'its last save of settings did not end well' : outcome === 'bad' ? `its last ${noun(kind)} failed` : `the manager can't confirm how its last ${noun(kind)} ended`);
+const troubleText = ({ kind, outcome }: LastWorkView) => (outcome === 'bad' && kind === 'add' ? 'its adding did not end well' : outcome === 'bad' && kind === 'changes' ? 'its last save of settings did not end well' : outcome === 'bad' ? `its last ${noun(kind)} failed` : `the manager can't confirm how its last ${noun(kind)} ended`);
 
 const ENDED: Record<WorkOutcome, string> = { good: 'it ended well', bad: 'it failed', unsure: "can't confirm how it ended" };
 
@@ -162,11 +163,26 @@ export function againKind(bot: Bot): string | null {
   const { lane, cutOp } = bot;
   if (lane?.op === 'delete') return null;
   const kind = workTrouble(bot)?.kind ?? lane?.op ?? (cutOp && !cutOp.unknown ? cutOp.op : undefined) ?? (bot.status === 'error' ? 'start' : '');
-  return KINDS.includes(kind) ? kind : null;
+  return canAddAgain(bot) ? 'add' : KINDS.includes(kind) && kind !== 'add' ? kind : null;
+}
+
+/** Whether what was typed for the bot can still be changed: its add is not done, and no removal of it was begun. */
+export const canChangeTyped = ({ adding, lane }: Bot) => !!adding && lane?.op !== 'delete';
+/** Whether the manager can go on with an add that did not end well, as the form stands in it. */
+export const canAddAgain = (bot: Bot) => canChangeTyped(bot) && !bot.adding!.mixed;
+
+/** That the add of the bot is not done, once nothing works on it any more; null when it is done or the bot is to be removed. `failed` is what failedWork says. */
+function notAdded(bot: Bot, failed: string | null): string | null {
+  if (!bot.adding || !canChangeTyped(bot) || bot.activeOp || waitsForOnline(bot)) return null;
+  const trouble = workTrouble(bot);
+  const { lane, cutOp } = bot;
+  const why = bot.adding.mixed ? "can't confirm that all of the changed form was saved" : 'not all that its form holds is in use';
+  if (!trouble && failed && (lane?.op ?? (cutOp?.unknown ? undefined : cutOp?.op)) !== 'add') return `${failed} Its adding is not done${bot.adding.mixed ? `: ${why}` : ''}.`;
+  return !trouble ? `its adding is not done: ${why}.` : trouble.kind === 'add' ? `${troubleText(trouble)}${bot.adding.mixed ? `, and ${why}` : ''}.` : `${troubleText(trouble)}, and its adding is not done.`;
 }
 
 const DOING: Record<string, string | undefined> = {
-  start: 'Starting', stop: 'Stopping', 'stop-database': 'Stopping the database of', restart: 'Restarting', build: 'Building', update: 'Updating', backup: 'Backing up', changes: 'Saving the settings of',
+  start: 'Starting', stop: 'Stopping', 'stop-database': 'Stopping the database of', restart: 'Restarting', build: 'Building', update: 'Updating', backup: 'Backing up', changes: 'Saving the settings of', add: 'Adding',
 };
 export const doingText = (kind: string, name: string) => `${DOING[kind] ?? 'Working on'} ${name}`;
 
@@ -207,7 +223,8 @@ export function withoutKeys(text: string): string {
 
 /** An update is told in the words of this screen, since the manager's name keys of the present one. */
 export function endTexts({ kind, outcome, text, steps, local }: End, name: string): { title: string; said: string | null } {
-  if (kind !== 'update' || local) return { title: capital(withoutKeys(text)), said: null };
+  // A sentence that begins with the bot's name keeps it as it is written.
+  if (kind !== 'update' || local) return { title: text.startsWith(name) ? withoutKeys(text) : capital(withoutKeys(text)), said: null };
   const back = steps.some((s) => s.id === 'back' && s.state === 'done');
   // An update of a bot that does not run has no start; one whose end a cut manager stored later has no steps at all.
   const good = steps.some((s) => s.id === 'start') ? `${name} was updated.` : steps.length ? `The new version of ${name} is built. Its next start uses it.` : `The update of ${name} ended well.`;
@@ -559,7 +576,9 @@ export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, no
   for (const text of dataTroubles(bot, times)) add(2, 'backups', text);
   const failed = failedWork(bot, now, hidden);
   const trouble = workTrouble(bot);
-  if (failed) add(3, 'activity', failed, ...(againKind(bot) ? [A.again] : []), ...(trouble ? [A.itsLog, A.conceal] : []));
+  const undone = notAdded(bot, failed);
+  if (undone) add(3, 'activity', undone, ...(canAddAgain(bot) ? [A.again] : []), A.typed, ...(trouble ? [A.itsLog] : []));
+  else if (failed) add(3, 'activity', failed, ...(againKind(bot) ? [A.again] : []), ...(trouble ? [A.itsLog, A.conceal] : []));
   if (missing.length) add(4, 'settings', `its ${missing[0]} is missing${others(missing)}.`, A.fill);
   if (lost.length) add(4, 'settings', `its ${lost[0]} can't be read any more${others(lost)}. Enter it again.`, A.fill);
   for (const text of notes) add(4, 'settings', text);
@@ -647,6 +666,16 @@ const FIND: Record<string, string | undefined> = {
 };
 /** Where a person finds the value of a setting with this name; undefined for one that this program does not know. */
 export const findText = (name: string) => FIND[name];
+
+const SHORT: Record<string, string | undefined> = {
+  'Discord token': "On the application's page Bot, under Token: Reset Token makes a new one.",
+  'Discord client secret': "On the application's page OAuth2: the value of Client Secret.",
+  'Application id': "On the application's page General Information: Application ID.",
+  'Server id': 'Discord shows the ids of servers while its Developer Mode is on.',
+  Admins: 'Discord user ids, with a comma between two.',
+};
+/** The same in one line, for a form that has said what "the application" is. */
+export const shortFind = (name: string) => SHORT[name];
 
 const EMPTY = 'not set, needed';
 

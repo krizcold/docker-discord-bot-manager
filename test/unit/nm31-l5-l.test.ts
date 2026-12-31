@@ -91,7 +91,7 @@ describe('nm31 l5 l: Delete texts', () => {
 
 describe('nm31 l5 l: the stored env', () => {
   const status = (vars: Record<string, string>, undecryptable: string[] = []) =>
-    vi.spyOn(envManager, 'getEnvVarsWithStatus').mockReturnValue({ vars, undecryptable, encrypted: [], corrupt: false });
+    vi.spyOn(envManager, 'getEnvVarsWithStatus').mockReturnValue({ vars, undecryptable, encrypted: [], corrupt: false, chosen: [] });
 
   it('an unreadable Database URL key gives no variant', async () => {
     await seedMain();

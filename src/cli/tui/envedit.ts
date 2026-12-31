@@ -225,7 +225,9 @@ export class EnvEditor {
   }
 
   // A secret is blank; a select keeps an unknown stored value as "(current)".
-  private hintRow(e: EditorVar): Row {
+  private hintRow(given: EditorVar): Row {
+    // A stored secret comes blank, so a choice or a list made of it would overwrite it on the next save.
+    const e = given.sensitive && given.isSet ? { ...given, options: undefined, list: undefined } : given;
     const current = e.value !== undefined && e.value !== null ? e.value : e.defaultValue || '';
     let value = e.sensitive ? '' : current;
     const options = e.options && e.options.length ? e.options : null;
@@ -478,10 +480,9 @@ export class EnvEditor {
         outOfBounds.push(`${h!.label || h!.displayLabel || key} takes a whole number from ${h!.min}${h!.max != null ? ` to ${h!.max}` : ''}.`);
         continue;
       }
-      if (row.sensitive && value === '') {
-        if (row.originalKey && row.originalKey !== key && this.stored.includes(row.originalKey)) renamed[key] = row.originalKey;
-        continue;
-      }
+      // Sent beside a typed value too: the route keeps the new name a secret by it.
+      if (row.sensitive && row.originalKey && row.originalKey !== key && this.stored.includes(row.originalKey)) renamed[key] = row.originalKey;
+      if (row.sensitive && value === '') continue;
       vars[key] = value;
     }
     const dupes = rowKeys.filter((k, i) => rowKeys.indexOf(k) !== i);

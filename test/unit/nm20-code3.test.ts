@@ -152,7 +152,7 @@ vi.mock('../../src/env/manager', async (importOriginal) => {
   return {
     ...real,
     getEnvVars: () => ({ ...h.env }),
-    getEnvVarsWithStatus: () => ({ vars: { ...h.env }, corrupt: false, undecryptable: [] }),
+    getEnvVarsWithStatus: () => ({ vars: { ...h.env }, corrupt: false, chosen: [], undecryptable: [] }),
     setEnvVars: () => {},
   };
 });

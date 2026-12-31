@@ -99,7 +99,7 @@ const ALWAYS_SHOW_ENV = new Set([
 function isAdvancedEnv(v: WizardEnvVar): boolean {
   if (v.advanced) return true;
   if (v.required) return false;
-  if (v.sensitive || isSensitive(v.key, v.defaultValue)) return false;
+  if (v.sensitive || isSensitive(v.key, v.defaultValue, [])) return false;
   if (ALWAYS_SHOW_ENV.has(v.key.toUpperCase())) return false;
   return (v.defaultValue || '').trim() !== '';
 }
@@ -207,7 +207,7 @@ export function buildWizardEnvList(
         defaultValue: '',
         required: false,
         source: 'compose',
-        sensitive: isSensitive(key),
+        sensitive: isSensitive(key, null, []),
         autoWired: false,
         ...(loginDropped ? { inactive: gatewayDroppedNote(options!.gateway!) } : {}),
       });
@@ -325,7 +325,7 @@ export function buildBotEnvList(
 }
 
 function botRows(detected: WizardEnvVar[], botId: string, tokenVarName?: string): EditorEnvVar[] {
-  const { vars: stored, undecryptable, encrypted } = getEnvVarsWithStatus(botId);
+  const { vars: stored, undecryptable, encrypted, chosen } = getEnvVarsWithStatus(botId);
   for (const key of undecryptable) stored[key] = '';
   const unreadable = (key: string) => (undecryptable.includes(key) ? { undecryptable: true } : {});
   const result: EditorEnvVar[] = [];
@@ -337,7 +337,7 @@ function botRows(detected: WizardEnvVar[], botId: string, tokenVarName?: string)
     if (d.autoWired) continue;   // deploy-injected, not user-editable
     seen.add(d.key);
     const isSet = stored[d.key] !== undefined;
-    const sensitive = d.sensitive || encrypted.includes(d.key) || isSensitive(d.key, isSet ? stored[d.key] : d.defaultValue);
+    const sensitive = d.sensitive || encrypted.includes(d.key) || isSensitive(d.key, isSet ? stored[d.key] : d.defaultValue, chosen);
     // A stored value keeps an editable row: a read-only row is not saved, and
     // the save would then remove the stored key.
     const keepEditable = isSet && !!d.inactive;
@@ -363,7 +363,7 @@ function botRows(detected: WizardEnvVar[], botId: string, tokenVarName?: string)
   for (const [key, value] of Object.entries(stored)) {
     if (seen.has(key)) continue;
     seen.add(key);
-    const sensitive = encrypted.includes(key) || isSensitive(key, value);
+    const sensitive = encrypted.includes(key) || isSensitive(key, value, chosen);
     result.push({
       key,
       displayLabel: '',
@@ -383,7 +383,7 @@ function botRows(detected: WizardEnvVar[], botId: string, tokenVarName?: string)
       displayLabel: normalizeEnvLabel(tokenVarName),
       description: '',
       required: true,
-      sensitive: isSensitive(tokenVarName),
+      sensitive: isSensitive(tokenVarName, null, chosen),
       value: '',
       isSet: false,
     });

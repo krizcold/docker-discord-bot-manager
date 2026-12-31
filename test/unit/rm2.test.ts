@@ -97,7 +97,7 @@ describe('the credential URL check is linear', () => {
   it('answers for a 100 KB value with no "://" within 500 ms', () => {
     const value = 'a'.repeat(100 * 1024);
     const started = Date.now();
-    expect(envManager.isSensitive('PLAIN_KEY', value)).toBe(false);
+    expect(envManager.isSensitive('PLAIN_KEY', value, [])).toBe(false);
     expect(Date.now() - started).toBeLessThan(500);
   });
 });

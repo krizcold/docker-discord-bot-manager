@@ -23,12 +23,13 @@ export interface VaultEntry {
   hidden: boolean;  // true = value masked in UI, false = shown in plain
 }
 
+/** `secret` on an entry: a setting that a person chose as a secret, which its name does not say. */
 export interface DeletedBotGroup {
   id: string;
   botName: string;
   sanitizedName: string;
   deletedAt: number;
-  entries: Array<{ key: string; value: string }>;
+  entries: Array<{ key: string; value: string; secret?: true }>;
 }
 
 export interface VaultConfig {
@@ -177,22 +178,21 @@ export function createVaultRoutes(): Router {
       // Bot instance groups
       for (const inst of instances ?? []) {
         try {
-          const envVars = envManager.getEnvVars(inst.id);
-          if (!envVars || Object.keys(envVars).length === 0) continue;
+          const { vars, undecryptable, chosen } = envManager.getEnvVarsWithStatus(inst.id);
+          for (const key of undecryptable) vars[key] = '';
+          if (Object.keys(vars).length === 0) continue;
 
-          // Detect which keys are sensitive
-          const sensitivePatterns = ['TOKEN', 'SECRET', 'PASSWORD', 'API_KEY'];
           groups.push({
             id: inst.id,
             name: inst.displayName || inst.id,
             type: 'instance',
-            entries: Object.entries(envVars).map(([key, value]) => {
-              const isSensitive = sensitivePatterns.some(p => key.toUpperCase().includes(p)) || envManager.hasCredentialUrl(value);
+            entries: Object.entries(vars).map(([key, value]) => {
+              const hidden = envManager.isSensitive(key, value, chosen);
               return {
                 key,
-                value: isSensitive ? '' : value,
+                value: hidden ? '' : value,
                 masked: maskValue(value),
-                hidden: isSensitive
+                hidden
               };
             })
           });

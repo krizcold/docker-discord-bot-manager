@@ -63,7 +63,7 @@ vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({
 }));
 vi.mock('../../src/env/manager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/env/manager')>()),
-  getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: 'postgres://bot-a-postgres/app' }, corrupt: false, undecryptable: [] }),
+  getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: 'postgres://bot-a-postgres/app' }, corrupt: false, chosen: [], undecryptable: [] }),
   getEnvVars: () => ({ DATABASE_URL: 'postgres://bot-a-postgres/app' }),
 }));
 vi.mock('../../src/docker/dockerClient', async (importOriginal) => ({

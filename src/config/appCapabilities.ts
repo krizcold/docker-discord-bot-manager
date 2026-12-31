@@ -310,3 +310,9 @@ export function managerEnvKeys(sourceUrl: string | null | undefined): Set<string
   const siteKey = findAppCapabilities(sourceUrl)?.devSite?.urlKey;
   return new Set(['BOT_ID', 'BOT_MANAGER_UPDATE_TOKEN', 'BOT_MANAGER_INTERNAL_URL', ...(siteKey ? [siteKey] : [])]);
 }
+
+/** The settings of the app of `sourceUrl` that the manager reads from the bot's record, where no secret stands. */
+export function recordEnvKeys(sourceUrl: string | null | undefined): string[] {
+  const caps = findAppCapabilities(sourceUrl);
+  return [caps?.companionDb?.env.mode?.key, caps?.hooks?.portEnvKey].filter((key): key is string => !!key);
+}

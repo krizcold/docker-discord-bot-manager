@@ -3,7 +3,7 @@
  * would be afterwards. No text of an answer quotes a value.
  */
 import { getDeploymentMode } from '../casaos/detector';
-import { findAppCapabilities, managerEnvKeys } from '../config/appCapabilities';
+import { findAppCapabilities, managerEnvKeys, recordEnvKeys } from '../config/appCapabilities';
 import * as configFileManager from '../config/configFileManager';
 import * as containerManager from '../docker/containerManager';
 import type { BotStores, ChangesToStore, DockerFacts, StoreEnd } from '../docker/containerManager';
@@ -22,6 +22,8 @@ export interface FileChange { path: string; body?: string; readOnly?: boolean; e
 export interface BotChanges {
   settings?: Record<string, string>;
   removed?: string[];
+  /** The names of settings that are kept as secrets from now on, whatever they are called. One without a value in `settings` keeps its stored one. */
+  secrets?: string[];
   files?: FileChange[];
   removedFiles?: Array<{ path: string; was: string | null }>;
   webAuth?: 'auto' | 'managed' | 'public';
@@ -43,13 +45,14 @@ export const CHANGES_BODY = {
 
 const NOTHING_SAVED = 'Nothing was saved.';
 
-export interface Refusal { status: number; body: { success: false; error: string; problems?: Array<{ key: string; text: string }>; asks?: SaveNeeds['asks'] } }
+type Problem = { key: string; text: string };
+export interface Refusal { status: number; body: { success: false; error: string; problems?: Problem[]; asks?: SaveNeeds['asks'] } }
 export class RefusedChanges extends Error {
   constructor(readonly refusal: Refusal) { super(refusal.body.error); }
 }
 
 /** Refuses with this text; a text of another route that ends with "nothing was changed" keeps its ending. */
-function refuse(status: number, text: string, problems?: Array<{ key: string; text: string }>): never {
+function refuse(status: number, text: string, problems?: Problem[]): never {
   const told = /nothing was (saved|changed|written)\.?$/i.test(text) ? text : `${text}${/[.!?]$/.test(text) ? '' : '.'} ${NOTHING_SAVED}`;
   throw new RefusedChanges({ status, body: { success: false, error: told, ...(problems ? { problems } : {}) } });
 }
@@ -73,6 +76,7 @@ const listWith = (item: Check): Check => value => Array.isArray(value) && value.
 const FIELDS: Record<keyof BotChanges, [Check, string]> = {
   settings: [value => isObject(value) && Object.values(value).every(isText), 'names with a text each'],
   removed: [listWith(isText), 'a list of names'],
+  secrets: [listWith(isText), 'a list of names'],
   files: [listWith(isObject), 'a list of files'],
   removedFiles: [listWith(isObject), 'a list of files, each with path and was'],
   webAuth: [oneOf('auto', 'managed', 'public'), 'auto, managed or public'],
@@ -110,18 +114,42 @@ export function readChanges(given: unknown): BotChanges {
 
 // ─── The checks ───
 
+const cantSave = (name: string, why: string): string => `The setting ${name || 'without a name'} can't be saved: ${why}.`;
+
+/** Why no setting can have this name; null when one can. */
+function nameFault(name: string, sourceUrl: string | null): string | null {
+  if (name === '') return cantSave(name, 'it needs a name');
+  if (name.includes('=')) return cantSave(name, 'a name has no = in it');
+  if (/[\s\0]/.test(name)) return cantSave(name, 'a name has no space, line end or NUL character in it');
+  if (managerEnvKeys(sourceUrl).has(name)) return cantSave(name, 'only the manager writes it');
+  return name === '__proto__' ? cantSave(name, 'the env store cannot hold this name') : null;
+}
+
 function checkNames({ settings = {}, removed = [] }: BotChanges, sourceUrl: string | null): void {
-  const managers = managerEnvKeys(sourceUrl);
-  const no = (name: string, why: string) => refuse(400, `The setting ${name || 'without a name'} can't be saved: ${why}`);
   for (const name of [...Object.keys(settings), ...removed]) {
-    if (name === '') no(name, 'it needs a name');
-    if (name.includes('=')) no(name, 'a name has no = in it');
-    if (/[\s\0]/.test(name)) no(name, 'a name has no space, line end or NUL character in it');
-    if (managers.has(name)) no(name, 'only the manager writes it');
-    if (name === '__proto__') no(name, 'the env store cannot hold this name');
+    const fault = nameFault(name, sourceUrl);
+    if (fault) refuse(400, fault);
   }
   const both = removed.find(name => has(settings, name));
-  if (both !== undefined) no(both, 'the request changes it and removes it');
+  if (both !== undefined) refuse(400, cantSave(both, 'the request changes it and removes it'));
+}
+
+/** Why settings can't be kept as secrets. `saved`: the stored settings that read; `lost`: those that do not; `chosen`: the chosen ones, for which nothing changes. */
+export function secretProblems({ settings = {}, removed = [], secrets = [] }: BotChanges, sourceUrl: string | null, { saved = {}, lost = [], chosen = [] }: { saved?: Record<string, string>; lost?: string[]; chosen?: string[] } = {}): Problem[] {
+  const why = (name: string): string | null => {
+    if (removed.includes(name)) return 'the request removes it';
+    if (chosen.includes(name)) return null;
+    if (recordEnvKeys(sourceUrl).includes(name)) return 'the manager itself has to read it';
+    if (has(settings, name)) return null;
+    if (lost.includes(name)) return "its saved value can't be read. Enter it again";
+    return has(saved, name) ? null : 'it has no value here and none is saved';
+  };
+  return [...new Set(secrets)].flatMap((name) => {
+    const fault = nameFault(name, sourceUrl);
+    const no = fault ? null : why(name);
+    const text = fault ?? (no && `${name} can't be kept as a secret: ${no}.`);
+    return text ? [{ key: name, text }] : [];
+  });
 }
 
 /** Half of a character of two UTF-16 units, which UTF-8 cannot hold: the stored text would be another one. */
@@ -136,15 +164,23 @@ function checkValues({ settings = {}, files = [] }: BotChanges, sourceUrl: strin
   if (problems.length > 0) refuse(400, problems.map(p => p.text).join(' '), problems);
 }
 
-function checkStores(botId: string, { settings = {}, files = [], removedFiles = [] }: BotChanges): void {
-  if (envManager.getEnvVarsWithStatus(botId).corrupt) refuse(409, `T${envManager.storeBrokenDiagnosis(botId)!.slice(1)}`);
+/** Answers the names of the request that become chosen secrets. */
+function checkStores(bot: InstanceConfig, changes: BotChanges, sourceUrl: string | null): string[] {
+  const { settings = {}, secrets = [], files = [], removedFiles = [] } = changes;
+  const { vars, undecryptable: lost, corrupt, chosen } = envManager.getEnvVarsWithStatus(bot.id);
+  if (corrupt) refuse(409, `T${envManager.storeBrokenDiagnosis(bot.id)!.slice(1)}`);
+  const problems = secretProblems(changes, sourceUrl, { saved: { ...onlyOnRecord({ instance: bot }), ...vars }, lost, chosen });
+  if (problems.length > 0) refuse(400, problems.map(p => p.text).join(' '), problems);
+  const fresh = envManager.newlyChosen(secrets, chosen);
   const problem = envManager.secretKeyProblem();
-  const secret = files.length > 0 || removedFiles.length > 0 || Object.entries(settings).some(([key, value]) => envManager.isSensitive(key, value));
+  const secret = files.length > 0 || removedFiles.length > 0 || fresh.length > 0 || Object.entries(settings).some(([key, value]) => envManager.isSensitive(key, value, chosen));
   if (problem && secret) refuse(409, new envManager.SecretKeyUnavailableError(problem).message);
+  return fresh;
 }
 
-function checkOpenOperations(botId: string, { settings, removed, files, removedFiles, source }: BotChanges): void {
-  if (settings || removed) refuseWith(containerManager.migrateEnvRefusal(botId, { vars: settings, removed }));
+/** `fresh`: the names that become chosen secrets, which is a change of a held setting like any other. */
+function checkOpenOperations(botId: string, { settings, removed = [], files, removedFiles, source }: BotChanges, fresh: string[]): void {
+  if (settings || removed.length > 0 || fresh.length > 0) refuseWith(containerManager.migrateEnvRefusal(botId, { vars: settings, removed: [...removed, ...fresh] }));
   if (files?.length || removedFiles?.length) refuseWith(containerManager.migrateRefusal(botId, 'files') ?? containerManager.keptOpRefusal(botId, 'files'));
   if (source !== undefined) refuseWith(containerManager.migrateRefusal(botId, 'setup') ?? containerManager.keptOpRefusal(botId, 'setup'));
 }
@@ -192,16 +228,24 @@ function checkDevSite(choice: NonNullable<BotChanges['devSite']>, after: BotStor
 
 // ─── The stores afterwards ───
 
-/** The settings of the request that these stores do not have as it wants them. */
-function changedSettings({ settings = {}, removed = [] }: BotChanges, stores: BotStores): { set: Record<string, string>; removed: string[] } {
+/**
+ * The settings of the request that these stores do not have as it wants them. `typed`: the new values. `secrets`: the
+ * names that become chosen. `set`: what is written, the new values and each value that becomes a secret.
+ */
+function changedSettings({ settings = {}, removed = [], secrets: names = [] }: BotChanges, stores: BotStores): { typed: Record<string, string>; secrets: string[]; set: Record<string, string>; removed: string[] } {
   const { instance, vars, lost } = stores;
   const record = instance.envVars ?? {};
+  const secrets = envManager.newlyChosen(names, stores.chosen);
+  const chosen = [...stores.chosen, ...secrets];
   const storeOnly = containerManager.storeOnlyKey(stores);
   const held = [...containerManager.migrateEnvUnchanged(instance.id, settings), ...containerManager.heldEnvKeys(instance).filter(key => settings[key] === vars[key])];
   const differs = ([key, value]: [string, string]) => !held.includes(key)
-    && (vars[key] !== value || (key !== storeOnly && !envManager.isSensitive(key, value) && record[key] !== value));
+    && (vars[key] !== value || (key !== storeOnly && !envManager.isSensitive(key, value, chosen) && record[key] !== value));
+  const typed = Object.fromEntries(Object.entries(settings).filter(differs));
+  const values: Record<string, string> = { ...onlyOnRecord(stores), ...vars, ...settings };
   return {
-    set: Object.fromEntries(Object.entries(settings).filter(differs)),
+    typed, secrets,
+    set: { ...typed, ...Object.fromEntries(secrets.map(key => [key, values[key]])) },
     removed: [...new Set(removed)].filter(key => has(vars, key) || lost.includes(key) || has(record, key)),
   };
 }
@@ -221,11 +265,15 @@ function filesAfter(changes: BotChanges, stores: BotStores, source: InstanceConf
 }
 
 /** The settings that the record alone has because the bot has no env store: no save took them away, so the next one gives them to the new store. */
-const onlyOnRecord = ({ instance }: BotStores): Record<string, string> => (envManager.hasEnvStore(instance.id) ? {} : { ...instance.envVars });
+const onlyOnRecord = ({ instance }: Pick<BotStores, 'instance'>): Record<string, string> => (envManager.hasEnvStore(instance.id) ? {} : { ...instance.envVars });
 
-/** The stores as a save of these changes leaves them, a setting that stood apart brought in line with the env store; one that an open migration holds stays as it is. */
-function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores; settings: boolean } {
-  const { set, removed } = changedSettings(changes, stores);
+/**
+ * The stores as a save of these changes leaves them, a setting that stood apart brought in line with the env store; one that
+ * an open migration holds stays as it is. `settings`: a value changes. `secrets`: the names that become chosen.
+ */
+function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores; settings: boolean; secrets: string[] } {
+  const { typed, secrets, set, removed } = changedSettings(changes, stores);
+  const chosen = [...stores.chosen.filter(key => !removed.includes(key)), ...secrets];
   const vars = Object.fromEntries(Object.entries({ ...onlyOnRecord(stores), ...stores.vars, ...set }).filter(([key]) => !removed.includes(key)));
   const storeOnly = containerManager.storeOnlyKey(stores);
   const instance: InstanceConfig = { ...stores.instance };
@@ -233,7 +281,7 @@ function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores
   const left = [...lost, ...containerManager.heldEnvKeys(stores.instance).filter(key => !has(set, key) && !removed.includes(key))];
   instance.envVars = {
     ...Object.fromEntries(Object.entries(stores.instance.envVars ?? {}).filter(([key]) => left.includes(key))),
-    ...Object.fromEntries(Object.entries(vars).filter(([key, value]) => !left.includes(key) && !envManager.isSensitive(key, value) && (key !== storeOnly || has(set, key)))),
+    ...Object.fromEntries(Object.entries(vars).filter(([key, value]) => !left.includes(key) && !envManager.isSensitive(key, value, chosen) && (key !== storeOnly || has(set, key)))),
   };
   if (changes.webAuth) instance.webAuth = changes.webAuth;
   if (changes.devSite === 'on') delete instance.devSiteChoice;
@@ -243,7 +291,7 @@ function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores
     instance.sourceUrl = sourceManager.getSource(changes.source)?.url ?? null;
     instance.lastBuiltCommit = null;
   }
-  return { after: { ...stores, ...filesAfter(changes, stores, instance), instance, vars, lost }, settings: Object.keys(set).length > 0 || removed.length > 0 };
+  return { after: { ...stores, ...filesAfter(changes, stores, instance), instance, vars, lost, chosen }, settings: Object.keys(typed).length > 0 || removed.length > 0, secrets };
 }
 
 const filesOn = ({ files }: BotStores) => files.filter(f => f.enabled !== false);
@@ -286,8 +334,8 @@ class Unanswered extends Error {
   constructor(readonly ask: () => Promise<Answers>) { super('an answer is missing'); }
 }
 
-/** The changes against one reading of the stores. `begins`: a save of them is a work; `marks`: it sets "Not applied", which the start of the same work clears. */
-export interface Judged { changes: BotChanges; stores: BotStores; after: BotStores; facts: NeedFacts; needs: SaveNeeds; begins: boolean; marks: boolean }
+/** The changes against one reading of the stores. `secrets`: the names that become chosen. `begins`: a save of them is a work; `marks`: it sets "Not applied", which the start of the same work clears. */
+export interface Judged { changes: BotChanges; stores: BotStores; after: BotStores; secrets: string[]; facts: NeedFacts; needs: SaveNeeds; begins: boolean; marks: boolean }
 
 /** Every check of a save, without a pause. `own`: the chain of the save itself, which holds the bot's lock. */
 function judge(botId: string, changes: BotChanges, answers: Answers, own?: string): Judged {
@@ -309,12 +357,11 @@ function judge(botId: string, changes: BotChanges, answers: Answers, own?: strin
   const sourceUrl = (changes.source !== undefined && sourceManager.getSource(changes.source)?.url) || bot.sourceUrl;
   checkNames(changes, sourceUrl);
   checkValues(changes, sourceUrl);
-  checkStores(botId, changes);
-  checkOpenOperations(botId, changes);
+  checkOpenOperations(botId, changes, checkStores(bot, changes, sourceUrl));
   const stores = containerManager.storesOf(botId)!;
   checkFiles(changes, stores);
   if (changes.source !== undefined) checkSource(changes.source, bot);
-  const { after, settings } = storesAfter(changes, stores);
+  const { after, settings, secrets } = storesAfter(changes, stores);
   if (changes.devSite) checkDevSite(changes.devSite, after, modeOf);
 
   const silent = (): never => refuse(503, "Docker did not answer, so the manager can't tell how to use the changes");
@@ -323,6 +370,9 @@ function judge(botId: string, changes: BotChanges, answers: Answers, own?: strin
   if (docker === 'silent') return silent();
   const facts = containerManager.needFactsOf(stores, docker, modeOf());
   const now = afterFacts(changes, stores, after, settings, facts.app, modeOf());
+  // The container has the value already, so the choice alone is stored and waits for no start.
+  const forTheBot = now.changed || facts.apart;
+  if (secrets.length > 0) now.changed = true;
   const plan = planOf(facts, now);
   const lost = filesLost(after);
   // The start of a bot that was never built builds it.
@@ -344,9 +394,9 @@ function judge(botId: string, changes: BotChanges, answers: Answers, own?: strin
   const underOff = facts.app !== null && facts.state === 'off';
   if (lost.length > 0 && (needs.need !== 'none' || (now.changed && (facts.app === null || underOff)))) needs.text += ` ${lostFilesText(facts.name, lost)}`;
   return {
-    changes, stores, after, facts, needs,
+    changes, stores, after, secrets, facts, needs,
     begins: stored || needs.need !== 'none' || needs.waits,
-    marks: (needs.starts && needs.need !== 'none') || (underOff && stored),
+    marks: (needs.starts && needs.need !== 'none') || (underOff && forTheBot),
   };
 }
 
@@ -385,24 +435,28 @@ export async function checkChanges(botId: string, given: unknown): Promise<{ sta
 
 // ─── What a save stores ───
 
-/** The typed values that no text may show: secrets, passwords inside addresses and the texts of files. A plain value can be an ordinary word. */
-export function secretsOf({ settings = {}, files = [] }: BotChanges): string[] {
-  const values = Object.entries(settings).flatMap(([key, value]) => [envManager.isSensitive(key, value) ? value : null, urlPassword(value)]);
-  return [...values, ...files.map(f => f.body)].filter((text): text is string => !!text);
+/**
+ * The values of a request that no text may show: secrets, passwords inside addresses, the texts of files and the stored
+ * value of a setting that becomes a secret without a new one. A plain value can be an ordinary word. `after`: the settings
+ * as the save leaves them.
+ */
+export function secretsOf({ settings = {}, secrets = [], files = [] }: BotChanges, after: Pick<BotStores, 'vars' | 'chosen'>): string[] {
+  const values = Object.entries(settings).flatMap(([key, value]) => [envManager.isSensitive(key, value, after.chosen) ? value : null, urlPassword(value)]);
+  return [...values, ...secrets.map(key => after.vars[key]), ...files.map(f => f.body)].filter((text): text is string => !!text);
 }
 
 const RECORD_FIELDS = ['envVars', 'webAuth', 'devSiteChoice', 'sourceId', 'sourceUrl', 'lastBuiltCommit'] as const;
 
 /** What each store gets. */
 export function toStore({ changes, stores, after, marks }: Pick<Judged, 'changes' | 'stores' | 'after' | 'marks'>): ChangesToStore {
-  const { set: sent, removed } = changedSettings(changes, stores);
+  const { set: sent, removed, secrets } = changedSettings(changes, stores);
   const set = { ...Object.fromEntries(Object.entries(onlyOnRecord(stores)).filter(([key]) => !removed.includes(key))), ...sent };
   const left = [...after.lost, ...containerManager.heldEnvKeys(stores.instance)];
   const recordAlone = Object.keys(stores.instance.envVars ?? {}).filter(key => !has(after.vars, key) && !left.includes(key));
   return {
     composeKeys: [...new Set([...removed, ...recordAlone])],
     ...(filesText(stores) === filesText(after) ? {} : { files: { changed: sentFiles(changes, after.instance, stores), removed: (changes.removedFiles ?? []).map(f => f.path) } }),
-    ...(Object.keys(set).length > 0 || removed.length > 0 ? { env: { set, removed } } : {}),
+    ...(Object.keys(set).length > 0 || removed.length > 0 ? { env: { set, removed, secrets } } : {}),
     record: (inst) => {
       const from = after.instance;
       for (const field of RECORD_FIELDS) {
@@ -414,19 +468,20 @@ export function toStore({ changes, stores, after, marks }: Pick<Judged, 'changes
   };
 }
 
-/** The changes of a request by their names, as the answer of a save lists them; no value of a setting and no text of a file. */
-export interface NamedChanges { settings: string[]; removed: string[]; files: string[]; webAuth?: BotChanges['webAuth']; devSite?: BotChanges['devSite']; source?: string }
+/** The changes of a request by their names, as the answer of a save lists them; no value of a setting and no text of a file. `secrets`: the settings that the request makes secrets, absent when there is none. */
+export interface NamedChanges { settings: string[]; removed: string[]; files: string[]; secrets?: string[]; webAuth?: BotChanges['webAuth']; devSite?: BotChanges['devSite']; source?: string }
 
-export function namesOf({ settings = {}, removed = [], files = [], removedFiles = [], webAuth, devSite, source }: BotChanges): NamedChanges {
+/** `secrets`: only the names that become chosen, which Judged has. */
+export function namesOf({ settings = {}, removed = [], secrets = [], files = [], removedFiles = [], webAuth, devSite, source }: BotChanges): NamedChanges {
   return {
     settings: Object.keys(settings), removed: [...new Set(removed)], files: [...files, ...removedFiles].map(f => f.path),
-    ...(webAuth ? { webAuth } : {}), ...(devSite ? { devSite } : {}), ...(source === undefined ? {} : { source }),
+    ...(secrets.length > 0 ? { secrets } : {}), ...(webAuth ? { webAuth } : {}), ...(devSite ? { devSite } : {}), ...(source === undefined ? {} : { source }),
   };
 }
 
 /** The changes of the request that stand in these stores, and those that do not. A plain setting stands when the record has it too, since the bot gets that copy. */
 function standing(changes: BotChanges, stores: BotStores): { saved: BotChanges; notSaved: BotChanges } {
-  const { settings = {}, removed = [], files = [], removedFiles = [], webAuth, devSite, source } = changes;
+  const { settings = {}, removed = [], secrets = [], files = [], removedFiles = [], webAuth, devSite, source } = changes;
   const { instance } = stores;
   const missing = changedSettings(changes, stores);
   const fileStands = ({ path: p, body, readOnly, enabled }: FileChange) => {
@@ -435,8 +490,9 @@ function standing(changes: BotChanges, stores: BotStores): { saved: BotChanges; 
   };
   const siteChoice = instance.devSiteChoice ?? 'on';
   const part = (stands: boolean): BotChanges => ({
-    settings: Object.fromEntries(Object.entries(settings).filter(([key]) => has(missing.set, key) !== stands)),
+    settings: Object.fromEntries(Object.entries(settings).filter(([key]) => has(missing.typed, key) !== stands)),
     removed: removed.filter(key => missing.removed.includes(key) !== stands),
+    secrets: secrets.filter(key => missing.secrets.includes(key) !== stands),
     files: files.filter(f => fileStands(f) === stands),
     removedFiles: removedFiles.filter(({ path: p }) => stores.files.some(f => f.path === p) !== stands),
     ...(webAuth && ((instance.webAuth ?? 'auto') === webAuth) === stands ? { webAuth } : {}),
@@ -446,18 +502,18 @@ function standing(changes: BotChanges, stores: BotStores): { saved: BotChanges; 
   return { saved: part(true), notSaved: part(false) };
 }
 
-const told = ({ settings = {}, removed = [], files = [], removedFiles = [], webAuth, devSite, source }: BotChanges): string[] => [
-  ...Object.keys(settings), ...removed.map(key => `the removal of ${key}`), ...files.map(f => f.path), ...removedFiles.map(f => `the removal of ${f.path}`),
+const told = ({ settings = {}, removed = [], secrets = [], files = [], removedFiles = [], webAuth, devSite, source }: BotChanges): string[] => [
+  ...Object.keys(settings), ...secrets.map(key => `that ${key} is a secret`), ...removed.map(key => `the removal of ${key}`), ...files.map(f => f.path), ...removedFiles.map(f => `the removal of ${f.path}`),
   ...(webAuth ? ['who can open the web page'] : []), ...(devSite ? ['the choice for the dev site'] : []), ...(source === undefined ? [] : ['the source of the code']),
 ];
 
 /** What a save says of which a store refused its write: from what each store has now. `saved` and `notSaved` are absent when every store is as before. */
-export function refusedSave({ changes, stores, after }: Judged, { files, env, record, why = 'unknown error' }: StoreEnd): { error: string; saved?: NamedChanges; notSaved?: NamedChanges } {
+export function refusedSave({ changes, stores, after, secrets }: Judged, { files, env, record, why = 'unknown error' }: StoreEnd): { error: string; saved?: NamedChanges; notSaved?: NamedChanges } {
   const reason = why.replace(/\.+$/, '');
   if (files === 'before' && env === 'before' && record === 'before') return { error: `Nothing was saved: ${reason}.` };
   const { files: texts, unreadable, hasFilesStore } = files === 'new' ? after : stores;
-  const { vars, lost } = env === 'new' ? after : stores;
-  const { saved, notSaved } = standing(changes, { ...stores, files: texts, unreadable, hasFilesStore, vars, lost, instance: record === 'new' ? after.instance : stores.instance });
+  const { vars, lost, chosen } = env === 'new' ? after : stores;
+  const { saved, notSaved } = standing({ ...changes, secrets }, { ...stores, files: texts, unreadable, hasFilesStore, vars, lost, chosen, instance: record === 'new' ? after.instance : stores.instance });
   const names = { saved: namesOf(saved), notSaved: namesOf(notSaved) };
   const [yes, no] = [told(saved), told(notSaved)];
   if (no.length === 0) return { error: `Your changes are saved, but the save could not be finished: ${reason}. Save again.`, ...names };

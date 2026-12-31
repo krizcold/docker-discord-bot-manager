@@ -42,7 +42,7 @@ vi.mock('../../src/casaos/detector', async (o) => ({
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 vi.mock('../../src/env/manager', async (o) => ({
   ...(await o<typeof import('../../src/env/manager')>()),
-  getEnvVarsWithStatus: (id: string) => ({ vars: { ...(h.env[id] || {}) }, undecryptable: [], encrypted: [], corrupt: false }),
+  getEnvVarsWithStatus: (id: string) => ({ vars: { ...(h.env[id] || {}) }, undecryptable: [], encrypted: [], corrupt: false, chosen: [] }),
   getEnvVars: (id: string) => ({ ...(h.env[id] || {}) }),
   setEnvVars: (id: string, vars: Record<string, string>) => { h.env[id] = { ...(h.env[id] || {}), ...vars }; },
 }));

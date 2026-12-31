@@ -834,16 +834,19 @@ export interface CreateSourceRequest {
   branch?: string;
 }
 
+/** `secrets`: the names in `envVars` that are kept as secrets, whatever they are called. */
 export interface CreateInstanceRequest {
   sourceId: string;
   displayName?: string;
   envVars?: Record<string, string>;
+  secrets?: string[];
 }
 
 export interface CreateDockerImageInstanceRequest {
   displayName: string;
   imageRef: string;
   envVars?: Record<string, string>;
+  secrets?: string[];
 }
 
 export interface UpdateInstanceRequest {

@@ -43,7 +43,7 @@ import { logCollectors, LOG_BOOT_ID } from '../../build/logCollector';
 import { makeUniqueName, validateName, resolveNames, checkFolderReuse, sanitizeName, InstallSource } from '../../naming';
 import * as fs from 'fs';
 import * as path from 'path';
-import { readEnvsFromComposeFile } from '../../docker/containerManager';
+import { readEnvsFromComposeFile, readSecretNamesFromComposeFile } from '../../docker/containerManager';
 import { getAppServiceName, getWebUiIndexPath, sharedNetworkName, frontingGatewayDropped, botPortBind, isLoopbackBind } from '../../templates/pcsProcessing';
 import { getBotDir, getEnvPath } from '../../git/repoManager';
 import { probeDatabaseUrl } from '../dbProbe';
@@ -520,7 +520,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         // or ciphertext a restored key file would decrypt again) - on the very
         // lane that promises preservation. Refuse; unchecking the env-preserve
         // option is the explicit consent path for deleting anyway.
-        const { corrupt, undecryptable } = envManager.getEnvVarsWithStatus(req.params.id);
+        const { corrupt, undecryptable, chosen } = envManager.getEnvVarsWithStatus(req.params.id);
         if (corrupt) {
           res.status(409).json({ success: false, error: 'The env store for this bot cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read), so its values cannot be vaulted. Restore the store first, or delete again without preserving env values to proceed.' });
           return;
@@ -534,7 +534,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
           const managerKeys = managerEnvKeys(bot.sourceUrl);
           const entries = Object.entries(envVars || {})
             .filter(([key]) => !managerKeys.has(key))
-            .map(([key, value]) => ({ key, value }));
+            .map(([key, value]) => ({ key, value, ...(chosen.includes(key) ? { secret: true as const } : {}) }));
           if (entries.length > 0) {
             // An unreadable vault file loads as an empty vault, so saving the
             // new group into it would overwrite every previously vaulted
@@ -1320,8 +1320,12 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       // cannot be, nothing is saved, or the removal of the old name would
       // destroy the only copy.
       const vars: Record<string, string> = { ...given };
+      let secrets: string[] = [];
       if (renamed && Object.keys(renamed).length > 0) {
-        const stored = envManager.getEnvVars(req.params.id);
+        const { vars: stored, undecryptable, chosen } = envManager.getEnvVarsWithStatus(req.params.id);
+        for (const key of undecryptable) stored[key] = '';
+        // Nobody was shown the value of such a name, so the new one hides it too.
+        secrets = Object.entries(renamed).filter(([, from]) => has(stored, from) && envManager.isSensitive(from, null, chosen)).map(([to]) => to);
         // Taken only when this same save does not free it: a stored name that is
         // neither removed nor itself renamed away (a swap, a chain, or a deleted
         // row whose name another row takes). Carried values below are read from
@@ -1362,7 +1366,7 @@ export function createBotRoutes(wss: WebSocketServer): Router {
 
       // updateBot is the dual-write funnel: the store takes everything
       // (sensitive values encrypted), the record keeps the non-sensitive keys.
-      await containerManager.updateBot(req.params.id, { envVars: { ...vars } });
+      await containerManager.updateBot(req.params.id, { envVars: { ...vars } }, secrets);
       let removal: ReturnType<typeof containerManager.removeStoredEnvKeys>;
       try {
         removal = containerManager.removeStoredEnvKeys(req.params.id, toRemove);
@@ -2685,12 +2689,14 @@ function recoverableEnvs(name: string, existingInstances: InstanceConfig[], sour
   const isSensitive = (key: string, value: string) => sensitivePatterns.some(p => key.toUpperCase().includes(p)) || envManager.hasCredentialUrl(value);
 
   const fromVault: Record<string, string> = {};
+  const secretInVault: string[] = [];
   const vaultLoad = readVault();
   const groups = vaultLoad.config.deletedBots
     .filter(g => g.sanitizedName === targetSanitized)
     .sort((a, b) => b.deletedAt - a.deletedAt);
   for (const entry of groups[0]?.entries || []) {
     fromVault[entry.key] = entry.value;
+    if (entry.secret) secretInVault.push(entry.key);
   }
   const dbEnv = findAppCapabilities(sourceUrl)?.companionDb?.env;
   const onDatabase = !dbEnv?.mode || (fromVault[dbEnv.mode.key] || '').trim().toLowerCase() === dbEnv.mode.value;
@@ -2704,6 +2710,7 @@ function recoverableEnvs(name: string, existingInstances: InstanceConfig[], sour
   const composePath = path.join(dataRoot, 'AppData', 'casaos', 'apps', targetSanitized, 'docker-compose.yml');
   const ownedByInstance = existingInstances.some(i => i.sanitizedName === targetSanitized);
   const fromCompose = ownedByInstance ? {} : readEnvsFromComposeFile(composePath, sourceUrl) || {};
+  const secretInCompose = Object.keys(fromCompose).length > 0 ? readSecretNamesFromComposeFile(composePath) ?? Object.keys(fromCompose) : [];
 
   const merged: Record<string, { value: string; source: 'vault' | 'compose' }> = {};
   for (const [k, v] of Object.entries(fromCompose)) {
@@ -2713,7 +2720,7 @@ function recoverableEnvs(name: string, existingInstances: InstanceConfig[], sour
     merged[k] = { value: v, source: 'vault' };
   }
 
-  const envs = Object.entries(merged).map(([key, { value, source }]) => ({ key, value, sensitive: isSensitive(key, value), source }));
+  const envs = Object.entries(merged).map(([key, { value, source }]) => ({ key, value, sensitive: isSensitive(key, value) || secretInVault.includes(key) || secretInCompose.includes(key), source }));
   return {
     envs,
     sources: { vault: envs.filter(e => e.source === 'vault').length, compose: envs.filter(e => e.source === 'compose').length },

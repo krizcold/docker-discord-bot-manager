@@ -14,7 +14,7 @@ const h = vi.hoisted(() => {
     shutting: false,
     mode: 'docker',
     dumps: [] as unknown[] | Error,
-    status: { vars: {}, corrupt: false, undecryptable: [] as string[] } as any,
+    status: { vars: {}, corrupt: false, chosen: [], undecryptable: [] as string[] } as any,
     env: {} as Record<string, string> | undefined,
     vault: { standalone: [], deletedBots: [] as any[] } as any,
     saves: [] as any[],
@@ -109,7 +109,7 @@ const gate = (method: string, reqPath: string): { passed: boolean; status?: numb
 afterAll(() => fs.rmSync(h.dir, { recursive: true, force: true }));
 beforeEach(() => {
   h.broadcasts = []; h.busy = null; h.shutting = false; h.mode = 'docker'; h.dumps = [];
-  h.status = { vars: {}, corrupt: false, undecryptable: [] }; h.env = {};
+  h.status = { vars: {}, corrupt: false, chosen: [], undecryptable: [] }; h.env = {};
   h.vault = { standalone: [], deletedBots: [] }; h.saves = []; h.saveError = null; h.vaultBroken = false;
   h.deleteImpl = async () => true; h.copies = [];
   h.statusImpl = async () => ({ state: 'running' }); h.orderImpl = async () => ({ accepted: true });
@@ -164,12 +164,12 @@ describe('DELETE /api/bots/:id', () => {
   });
 
   it('a corrupt env store refuses with the exact text', async () => {
-    h.status = { vars: {}, corrupt: true, undecryptable: [] };
+    h.status = { vars: {}, corrupt: true, chosen: [], undecryptable: [] };
     expect(await del()).toEqual({ status: 409, body: { success: false, error: 'The env store for this bot cannot be read (a copy is kept beside it as storage.json.corrupt-<time> when it could be read), so its values cannot be vaulted. Restore the store first, or delete again without preserving env values to proceed.' } });
   });
 
   it('values that no longer decrypt refuse with their names', async () => {
-    h.status = { vars: {}, corrupt: false, undecryptable: ['TOKEN', 'SECRET'] };
+    h.status = { vars: {}, corrupt: false, chosen: [], undecryptable: ['TOKEN', 'SECRET'] };
     expect(await del()).toEqual({ status: 409, body: { success: false, error: 'The env store for this bot holds values that no longer decrypt (TOKEN, SECRET), so they cannot be vaulted. Restoring the original encryption key would recover them; or delete again without preserving env values to proceed.' } });
   });
 

@@ -242,7 +242,7 @@ describe('nm31 admit: refusals change nothing', () => {
 
   it('A3: an env store that cannot be read refuses R8', async () => {
     await seedMain();
-    vi.spyOn(envManager, 'getEnvVarsWithStatus').mockReturnValue({ vars: {}, undecryptable: [], encrypted: [], corrupt: true });
+    vi.spyOn(envManager, 'getEnvVarsWithStatus').mockReturnValue({ vars: {}, undecryptable: [], encrypted: [], corrupt: true, chosen: [] });
     const { answer, before } = await press();
     expectRefused(answer, 409, R8);
     unchanged(before);

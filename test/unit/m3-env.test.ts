@@ -275,6 +275,18 @@ describe('m3 env editor: save', () => {
     v.unmount();
   });
 
+  it('a renamed secret with a typed value goes in renamed too, with the value in vars', async () => {
+    const f = base().on('PUT', ENV, saved());
+    const v = await openEditor(f);
+    await v.type('Typed.Secret');
+    await v.press(CTRL('r'), ...Array(13).fill(BACKSPACE));
+    await v.type('NEW_TOKEN');
+    await v.press(...TO_SAVE, ENTER);
+    await v.until('Environment variables of mybot saved');
+    expect(putBody(f)[0]).toMatchObject({ vars: { NEW_TOKEN: 'Typed.Secret' }, removed: ['DISCORD_TOKEN'], renamed: { NEW_TOKEN: 'DISCORD_TOKEN' } });
+    v.unmount();
+  });
+
   it('a running bot after the save is told to Apply or Restart', async () => {
     const f = base().on('PUT', ENV, saved({ notApplied: true }));
     const v = await openEditor(f);

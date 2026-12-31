@@ -1453,7 +1453,7 @@ describe('M10-16A, the cells of the table in builder.md that no case above has',
   }, LONG);
 
   it.each<[string, Record<string, unknown>, string]>([
-    ['the form', { secrets: ['CLIENT_ID'] }, 'secrets'],
+    ['the form', { chosen: ['CLIENT_ID'] }, 'chosen'],
     ['a settings file', { files: [{ ...FILE, mode: 'rw' }] }, 'files.mode'],
     ['a module collection', { repositories: [{ ...REPO, keepToken: true }] }, 'repositories.keepToken'],
   ])('ruling 2. an unknown field of %s: refused, and nothing is stored', async (_of, over, field) => {

@@ -17,7 +17,7 @@ vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({
 vi.mock('../../src/env/manager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/env/manager')>()),
   getEnvVars: () => ({ DATABASE_URL: h.url }),
-  getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: h.url }, undecryptable: [], corrupt: false }),
+  getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: h.url }, undecryptable: [], corrupt: false, chosen: [] }),
 }));
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 

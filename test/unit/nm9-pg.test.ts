@@ -20,7 +20,7 @@ vi.mock('../../src/env/manager', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../src/env/manager')>();
   return {
     ...real,
-    getEnvVarsWithStatus: (id: string) => ({ vars: { DATABASE_URL: h.urls[id] ?? '' }, corrupt: false, undecryptable: [], encrypted: [] }),
+    getEnvVarsWithStatus: (id: string) => ({ vars: { DATABASE_URL: h.urls[id] ?? '' }, corrupt: false, chosen: [], undecryptable: [], encrypted: [] }),
     getEnvVars: (id: string) => ({ DATABASE_URL: h.urls[id] ?? '' }),
   };
 });

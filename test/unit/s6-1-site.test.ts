@@ -295,7 +295,7 @@ describe('test 22: without what it needs there is no route and no address, and t
     delete real.vars.DISCORD_CLIENT_SECRET;
     vi.spyOn(envManager, 'getEnvVarsWithStatus').mockReturnValue({ ...real, undecryptable: ['DISCORD_CLIENT_SECRET'] });
     expect(await viewOf(id)).toMatchObject({ missing: [], unread: 'the stored value of the Discord client secret no longer decrypts' });
-    vi.mocked(envManager.getEnvVarsWithStatus).mockReturnValue({ vars: {}, encrypted: [], undecryptable: [], corrupt: true });
+    vi.mocked(envManager.getEnvVarsWithStatus).mockReturnValue({ vars: {}, encrypted: [], undecryptable: [], corrupt: true, chosen: [] });
     expect(await viewOf(id)).toMatchObject({ missing: [], unread: "the bot's env store could not be read" });
   });
 

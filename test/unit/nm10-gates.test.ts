@@ -13,7 +13,7 @@ const h = vi.hoisted(() => {
 vi.mock('../../src/webui/server', () => ({ broadcastToClients: () => {} }));
 vi.mock('../../src/env/manager', async (o) => ({
   ...(await o<typeof import('../../src/env/manager')>()),
-  getEnvVarsWithStatus: (id: string) => ({ vars: { ...(h.env[id] || {}) }, undecryptable: [], encrypted: [], corrupt: false }),
+  getEnvVarsWithStatus: (id: string) => ({ vars: { ...(h.env[id] || {}) }, undecryptable: [], encrypted: [], corrupt: false, chosen: [] }),
   getEnvVars: (id: string) => ({ ...(h.env[id] || {}) }),
 }));
 // NM20 part 3: the maintenance check provisions through fleetReplication; this file's docker is not faked.

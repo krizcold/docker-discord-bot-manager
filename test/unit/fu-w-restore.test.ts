@@ -28,7 +28,7 @@ vi.mock('../../src/env/manager', async (importOriginal) => {
   const url = 'postgres://app:Restore-Secret-0123456789@bot-a-postgres/app';
   return {
     ...real,
-    getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: url }, corrupt: false, undecryptable: [] }),
+    getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: url }, corrupt: false, chosen: [], undecryptable: [] }),
     getEnvVars: () => ({ DATABASE_URL: url }),
   };
 });

@@ -7,29 +7,31 @@ import { logCollectors } from '../build/logCollector';
 import * as configFileManager from '../config/configFileManager';
 import * as containerManager from '../docker/containerManager';
 import type { LaneResult } from '../docker/containerManager';
+import * as sourceManager from '../source/sourceManager';
 import type { ChainRecord, WorkOutcome } from '../types';
 import { beingWorkedOn, chainOpenText, chainRules, workedSince } from './chain';
 import { anotherVersion, appOf, doubtOf, reasonOf, unseenWhy, warningBeside } from './changeChain';
-import { secretsOf } from './changes';
+import { secretProblems, secretsOf } from './changes';
 import { asSentence, HiddenValues } from './work';
 
 const KIND = 'add';
 const WORD = 'adding';
 
-/** What a person typed to add one bot. `form`: the id that the program gave the form when it opened it. */
+/** What a person typed to add one bot. `form`: the id that the program gave the form when it opened it. `secrets`: the names in `vars` that are kept as secrets, whatever they are called. */
 export interface AddForm {
   form: string;
   sourceId: string;
   name: string;
   vars: Record<string, string>;
+  secrets?: string[];
   files?: configFileManager.BotConfigFile[];
   repositories?: Array<{ name: string; url: string; branch?: string; githubToken?: string }>;
 }
 
-/** `opId`: the id of the work. `id` in a refusal: the bot that has the form already. */
+/** `opId`: the id of the work. `id` in a refusal: the bot that has the form already. `problems`: the settings that a refusal is about. */
 export interface AddAnswer {
   status: number;
-  body: { success: true; id: string; name: string; opId: string; again: boolean } | { success: false; error: string; id?: string };
+  body: { success: true; id: string; name: string; opId: string; again: boolean } | { success: false; error: string; id?: string; problems?: Array<{ key: string; text: string }> };
 }
 
 // ─── The record of a work, and its end ───
@@ -92,7 +94,7 @@ function endOf({ name, since, built, unsaved, unlisted, stopped, replaced, start
 
 // ─── The form ───
 
-const FIELDS = ['form', 'sourceId', 'name', 'vars', 'files', 'repositories'];
+const FIELDS = ['form', 'sourceId', 'name', 'vars', 'secrets', 'files', 'repositories'];
 const FILE_FIELDS = ['path', 'body', 'readOnly', 'enabled', 'defaultHash'];
 const REPOSITORY_FIELDS = ['name', 'url', 'branch', 'githubToken'];
 
@@ -139,12 +141,15 @@ export async function addBot(form: AddForm): Promise<AddAnswer> {
   const known = containerManager.listedBots()?.find(bot => bot.addForm === form.form);
   if (known) return becameOf(known.id);
 
-  const { sourceId, name, vars, files = [] } = form;
+  const { sourceId, name, vars, secrets = [], files = [] } = form;
+  const source = sourceManager.getSource(sourceId);
+  const problems = secretProblems({ settings: vars, secrets }, source?.sourceType === 'docker-image' ? null : source?.url ?? null);
+  if (problems.length > 0) return { status: 400, body: { success: false, error: `${problems.map(p => p.text).join(' ')} Nothing was added.`, problems } };
   const repos = (form.repositories ?? []).map(r => ({ ...r, branch: r.branch || 'main' }));
   const rec: ChainRecord = { id: uuidv4(), kind: KIND, step: 'build', startedAt: new Date().toISOString(), before: { state: 'running', ran: false } };
   let refused: containerManager.LeftOfAdd | undefined;
   try {
-    const bot = await containerManager.createInstance({ sourceId, displayName: name, envVars: vars }, {
+    const bot = await containerManager.createInstance({ sourceId, displayName: name, envVars: vars, secrets }, {
       form: form.form, source: sourceId, files, repos, chain: rec,
       begin: ({ id }) => begin(id, rec),
       refused: (left) => { refused = left; },
@@ -153,7 +158,7 @@ export async function addBot(form: AddForm): Promise<AddAnswer> {
   } catch (err) {
     if (err instanceof containerManager.AddedAlready) return becameOf(err.botId);
     const typed = new HiddenValues();
-    typed.addTyped([...secretsOf({ settings: vars }), ...files.map(f => f.body), ...repos.flatMap(r => r.githubToken ?? [])]);
+    typed.addTyped([...secretsOf({ settings: vars }, { vars, chosen: secrets }), ...files.map(f => f.body), ...repos.flatMap(r => r.githubToken ?? [])]);
     const why = containerManager.errorText(err, text => typed.clean(text)).replace(/\.+$/, '');
     const error = !refused ? `${why}. Nothing was added.`
       : `${name} was not added: the manager could not save what you typed (${why}).${typed.clean(leftText(refused))}`;

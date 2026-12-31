@@ -116,7 +116,7 @@ export async function saveChanges(botId: string, given: unknown): Promise<SaveAn
     const answers: Answers = {};
     return await inTurn(botId, changes, answers, undefined, (judged): SaveAnswer | Promise<SaveAnswer> => {
       refuseUnasked(judged);
-      if (!judged.begins) return { status: 200, body: { success: true, need: 'none', saved: namesOf(changes) } };
+      if (!judged.begins) return { status: 200, body: { success: true, need: 'none', saved: namesOf({ ...changes, secrets: judged.secrets }) } };
       return beginSave(botId, answers, judged);
     });
   } catch (err) {
@@ -126,8 +126,8 @@ export async function saveChanges(botId: string, given: unknown): Promise<SaveAn
 }
 
 /** Opens the chain and takes the bot's lock in the turn in which the changes were judged. */
-function beginSave(botId: string, answers: Answers, { changes, facts }: Judged): Promise<SaveAnswer> {
-  const typed = secretsOf(changes);
+function beginSave(botId: string, answers: Answers, { changes, facts, after: stored }: Judged): Promise<SaveAnswer> {
+  const typed = secretsOf(changes, stored);
   const errorOf = (err: unknown) => containerManager.errorText(err, text => containerManager.cleanNow(botId, text, typed)).replace(/\.+$/, '');
   const rec: ChainRecord = {
     id: uuidv4(), kind: KIND, step: 'save', startedAt: new Date().toISOString(), before: { state: facts.state, ran: facts.app !== null },
@@ -182,7 +182,7 @@ async function store(botId: string, rec: ChainRecord, changes: BotChanges, answe
   try {
     return await inTurn(botId, changes, answers, rec.id, (judged): Stored => {
       refuseUnasked(judged);
-      const { needs, after } = judged;
+      const { needs, after, secrets } = judged;
       const { displayName, tokenVarName } = after.instance;
       const { step, ...patch } = nextStep(needs, rec.before);
       const end = containerManager.storeChanges(botId, rec.id, step, toStore(judged), patch);
@@ -194,7 +194,7 @@ async function store(botId: string, rec: ChainRecord, changes: BotChanges, answe
       const { missing } = envManager.hasRequiredEnvVars(botId, tokenVarName);
       return {
         status: 200,
-        body: { success: true, opId: rec.id, need: needs.need, starts: needs.starts, saved: namesOf(changes), missing },
+        body: { success: true, opId: rec.id, need: needs.need, starts: needs.starts, saved: namesOf({ ...changes, secrets }), missing },
         use: { ...useOf(displayName, 'all'), lost: filesLost(after) }, next: { ...rec, step, ...patch }, fetch: needs.because.includes('source'),
       };
     });

@@ -200,9 +200,10 @@ function loadRegistry(): InstanceRegistry {
  * encrypted env store, and container env assembly derives them from there at
  * read time (the PLAN_REPLICATION two-store ruling). Enforced at the
  * persistence boundary so every mutation path is covered and a record that
- * still carries old plaintext self-scrubs on its next save.
+ * still carries old plaintext self-scrubs on its next save. `chosen`: the
+ * settings that a person chose as secrets.
  */
-function withoutSensitiveKeys(envVars: Record<string, string> | undefined): Record<string, string> {
+function withoutSensitiveKeys(envVars: Record<string, string> | undefined, chosen: readonly string[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, raw] of Object.entries(envVars || {})) {
     // Same scalar coercion as the store's write side, so one dual write can
@@ -210,7 +211,7 @@ function withoutSensitiveKeys(envVars: Record<string, string> | undefined): Reco
     // bake a literal "null" into the compose while the store reads '').
     const given = raw as unknown;
     const value = given === null || given === undefined ? '' : String(given);
-    if (envManager.isSensitive(key, value)) continue;
+    if (envManager.isSensitive(key, value, chosen)) continue;
     out[key] = value;
   }
   return out;
@@ -370,9 +371,10 @@ export function recordSecrets(inst: InstanceConfig): string[] {
     if (joined?.ok) secrets.push(joined.code.repl.password, joined.code.app.password);
   }
   try {
-    for (const [key, value] of Object.entries(envManager.getEnvVars(inst.id))) {
+    const { vars, chosen } = envManager.getEnvVarsWithStatus(inst.id);
+    for (const [key, value] of Object.entries(vars)) {
       if (!value) continue;
-      if (envManager.isSensitive(key, value)) secrets.push(value);
+      if (envManager.isSensitive(key, value, chosen)) secrets.push(value);
       const pw = urlPassword(value);
       if (pw) secrets.push(pw);
     }
@@ -432,7 +434,8 @@ function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
 }
 
 function withRecordSecretsEncrypted(inst: InstanceConfig): InstanceConfig {
-  const out: InstanceConfig = inst.envVars ? { ...inst, envVars: withoutSensitiveKeys(inst.envVars) } : { ...inst };
+  // By the name and the value alone: the env store of every bot would be read at each save. Whoever writes a chosen setting keeps it off the record.
+  const out: InstanceConfig = inst.envVars ? { ...inst, envVars: withoutSensitiveKeys(inst.envVars, []) } : { ...inst };
   out.updateToken = encryptedOrStashed(inst.id, 'updateToken', out.updateToken);
   if (out.fleetDb?.replication) {
     out.fleetDb = { ...out.fleetDb, replication: { ...out.fleetDb.replication, password: encryptedOrStashed(inst.id, 'fleetDb.replication.password', out.fleetDb.replication.password) ?? '' } };
@@ -790,6 +793,16 @@ export interface NewBotAdd {
 /** What a refused add left on the disk: nothing; what the next start of the manager removes; what stays for good, since there is no list of bots; what stays until that list reads again; or why it can't be told. */
 export type LeftOfAdd = 'nothing' | 'until the next start' | 'for good' | 'until the list reads' | { unchecked: string };
 
+/** The names of the chosen secrets that a compose file holds; null when its list does not read. */
+export function readSecretNamesFromComposeFile(composePath: string): string[] | null {
+  try {
+    const names = YAML.parseDocument(fs.readFileSync(composePath, 'utf-8')).toJSON()?.[SECRETS_KEY] ?? [];
+    return Array.isArray(names) && names.every(name => typeof name === 'string') ? names : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Thrown when a bot has the form's id already. */
 export class AddedAlready extends Error {
   constructor(readonly botId: string) { super('This form has added a bot already'); }
@@ -805,9 +818,10 @@ function refuseUsedForm(registry: InstanceRegistry, add: NewBotAdd | undefined):
 
 /**
  * Stores a new bot without a pause: the mark, the settings files, the values, then the record. When one is refused, the
- * bot's folder is removed and the error is thrown on. `folder`: made also for a bot without values.
+ * bot's folder is removed and the error is thrown on. `folder`: made also for a bot without values. `secrets`: the values
+ * that are kept as secrets.
  */
-function storeNewBot(registry: InstanceRegistry, instance: InstanceConfig, folder: string, vars: Record<string, string>, add?: NewBotAdd & { vars: string[] }): void {
+function storeNewBot(registry: InstanceRegistry, instance: InstanceConfig, folder: string, vars: Record<string, string>, secrets: string[], add?: NewBotAdd & { vars: string[] }): void {
   const { id } = instance;
   if (absentRegistryLoads.has(registry)) unmarkBeforeFirstSave();
   try {
@@ -815,7 +829,7 @@ function storeNewBot(registry: InstanceRegistry, instance: InstanceConfig, folde
     writeFileAtomic(addMarkOf(id), '');
     makeFolder(folder);
     if (add && add.files.length > 0) configFileManager.setConfigFiles(id, add.files);
-    if (Object.keys(vars).length > 0) envManager.setEnvVars(id, vars);
+    if (Object.keys(vars).length > 0) envManager.setEnvVars(id, vars, secrets);
     if (add) {
       if (add.repos.length > 0) instance.firstRepos = firstRepoEntries(add.repos);
       instance.addForm = add.form;
@@ -957,6 +971,7 @@ export async function createInstance(request: CreateInstanceRequest, add?: NewBo
       displayName: request.displayName || source.composeName || source.imageRef.split('/').pop()!.split(':')[0],
       imageRef: source.imageRef,
       envVars: request.envVars,
+      secrets: request.secrets,
     }, add);
   }
 
@@ -989,6 +1004,7 @@ export async function createInstance(request: CreateInstanceRequest, add?: NewBo
 
   const mode = findAppCapabilities(source.url)?.companionDb?.env.mode;
   const envVars = { ...(mode ? { [mode.key]: mode.value } : {}), ...request.envVars };
+  const secrets = request.secrets ?? [];
 
   const instance: InstanceConfig = {
     id: instanceId,
@@ -1001,7 +1017,7 @@ export async function createInstance(request: CreateInstanceRequest, add?: NewBo
     status: 'stopped',
     containerIds: [],
     updateToken,
-    envVars: withoutSensitiveKeys(envVars),
+    envVars: withoutSensitiveKeys(envVars, secrets),
     botType: detection?.type,
     hasDatabase: detection?.hasDatabase,
     databases: detection?.databases,
@@ -1015,7 +1031,7 @@ export async function createInstance(request: CreateInstanceRequest, add?: NewBo
 
   // Create-time env goes through the store so sensitive values land encrypted;
   // the record keeps only the non-sensitive keys.
-  storeNewBot(registry, instance, getEnvPath(instanceId), envVars, add && { ...add, vars: Object.keys(request.envVars ?? {}) });
+  storeNewBot(registry, instance, getEnvPath(instanceId), envVars, secrets, add && { ...add, vars: Object.keys(request.envVars ?? {}) });
 
   console.log(`[ContainerManager] Instance ${instanceId} created ("${displayName}" -> ${names.sanitizedName})`);
   return instance;
@@ -1054,7 +1070,7 @@ export async function createDockerImageInstance(request: CreateDockerImageInstan
     status: 'stopped',
     containerIds: [],
     updateToken,
-    envVars: withoutSensitiveKeys(request.envVars),
+    envVars: withoutSensitiveKeys(request.envVars, request.secrets ?? []),
     lastBuiltCommit: null,
     createdAt: now,
     updatedAt: now,
@@ -1062,7 +1078,7 @@ export async function createDockerImageInstance(request: CreateDockerImageInstan
 
   // Same create-time routing as the git lane: store first, filtered record.
   const envVars = request.envVars ?? {};
-  storeNewBot(registry, instance, getDataPath(instanceId), envVars, add && { ...add, vars: Object.keys(envVars) });
+  storeNewBot(registry, instance, getDataPath(instanceId), envVars, request.secrets ?? [], add && { ...add, vars: Object.keys(envVars) });
 
   console.log(`[ContainerManager] Docker-image instance ${instanceId} created (${request.imageRef})`);
   return instance;
@@ -2002,10 +2018,10 @@ export function scrubbedRecordText(botId: string, text: string): string {
 }
 
 /** The credentials a build's args carry: sensitive values, passwords inside URLs and the platform's default password. */
-function buildArgSecrets(args: Record<string, string>): string[] {
+function buildArgSecrets(args: Record<string, string>, chosen: readonly string[]): string[] {
   const platform = process.env.APP_DEFAULT_PASSWORD;
   return Object.entries(args).flatMap(([key, value]) => [
-    envManager.isSensitive(key, value) ? value : null,
+    envManager.isSensitive(key, value, chosen) ? value : null,
     urlPassword(value),
     platform && value.includes(platform) ? platform : null,
   ]).filter((s): s is string => !!s);
@@ -3043,8 +3059,9 @@ function deployedTraces(instance: InstanceConfig): string[] {
   return traces;
 }
 
-export async function updateBot(botId: string, update: UpdateInstanceRequest): Promise<InstanceConfig | null> {
-  return updateBotCore(botId, update, false);
+/** `secrets`: the names in `update.envVars` that are kept as secrets from now on. An argument of its own, since a route hands its whole body over as `update`. */
+export async function updateBot(botId: string, update: UpdateInstanceRequest, secrets: string[] = []): Promise<InstanceConfig | null> {
+  return updateBotCore(botId, update, false, secrets);
 }
 
 /** updateBot for a lane that already holds this instance's op lock under op; only the migrate lane may change the held env keys. */
@@ -3053,7 +3070,7 @@ export async function updateBotInOp(botId: string, update: UpdateInstanceRequest
   return updateBotCore(botId, update, op === 'migrate');
 }
 
-async function updateBotCore(botId: string, update: UpdateInstanceRequest, migrateLane: boolean): Promise<InstanceConfig | null> {
+async function updateBotCore(botId: string, update: UpdateInstanceRequest, migrateLane: boolean, secrets: string[] = []): Promise<InstanceConfig | null> {
   const before = loadRegistry();
   const known = recordToUpdate(before, botId, false);
   if (!known) return null;
@@ -3116,8 +3133,8 @@ async function updateBotCore(botId: string, update: UpdateInstanceRequest, migra
     // (sensitive values encrypted; throws on a corrupt store before any state
     // changes), the record keeps only the non-sensitive keys.
     storeBefore = envManager.snapshotStoredKeys(botId, Object.keys(envVars));
-    envManager.setEnvVars(botId, envVars);
-    instance.envVars = withoutSensitiveKeys({ ...instance.envVars, ...envVars });
+    const chosen = envManager.setEnvVars(botId, envVars, secrets);
+    instance.envVars = withoutSensitiveKeys({ ...instance.envVars, ...envVars }, chosen);
   }
   instance.updatedAt = new Date().toISOString();
 
@@ -3144,21 +3161,21 @@ export function storeOnlyKey({ instance, vars }: Pick<BotStores, 'instance' | 'v
   return mode && (instance.fleetDb || instance.fleetJoin) && instance.envVars?.[mode.key] === undefined && vars[mode.key] === mode.value ? mode.key : null;
 }
 
-/** The settings whose copy on the record differs from the env store's, which is the newer one: a save that was cut or refused between the two left them. The container gets the record's. */
+/** The settings whose copy on the record differs from the env store's, which is the newer one, and the chosen secrets that still have a copy there: a save that was cut or refused between the two left them. The container gets the record's copy of a plain one. */
 export function settingsApart(botId: string): string[] {
   const stores = storesOf(botId);
   return stores ? apartIn(stores).apart : [];
 }
 
 /** `unread`: why some copies cannot be compared, null when all can. */
-function apartIn({ instance, vars, envRead, lost }: BotStores): { apart: string[]; unread: string | null } {
+function apartIn({ instance, vars, envRead, lost, chosen }: BotStores): { apart: string[]; unread: string | null } {
   if (!envRead) return { apart: [], unread: ENV_UNREAD };
   const record = instance.envVars ?? {};
   const storeOnly = storeOnlyKey({ instance, vars });
-  const plain = Object.keys(vars).filter(key => !envManager.isSensitive(key, vars[key]));
+  const plain = Object.keys(vars).filter(key => !envManager.isSensitive(key, vars[key], chosen));
   const keys = [...new Set([...Object.keys(record), ...plain])].filter(key => key !== storeOnly);
   const unread = keys.filter(key => lost.includes(key));
-  return { apart: keys.filter(key => !lost.includes(key) && record[key] !== vars[key]), unread: unread.length > 0 ? lostText(unread) : null };
+  return { apart: keys.filter(key => !lost.includes(key) && (record[key] !== vars[key] || chosen.includes(key))), unread: unread.length > 0 ? lostText(unread) : null };
 }
 
 /**
@@ -3299,11 +3316,11 @@ export function reassignSource(botId: string, newSourceId: string): InstanceConf
 
 // ─── A save of several changes ───
 
-/** What a save writes. `composeKeys`: the settings that go out of the deployed compose files. `files`, `env`: absent when nothing changes there. `mark`: the bot has to be started again for it. */
+/** What a save writes. `composeKeys`: the settings that go out of the deployed compose files. `files`, `env`: absent when nothing changes there. `secrets`: the names in `set` that become chosen secrets. `mark`: the bot has to be started again for it. */
 export interface ChangesToStore {
   composeKeys: string[];
   files?: { changed: configFileManager.ConfigFileChange[]; removed: string[] };
-  env?: { set: Record<string, string>; removed: string[] };
+  env?: { set: Record<string, string>; removed: string[]; secrets: string[] };
   record: (inst: InstanceConfig) => void;
   mark: boolean;
 }
@@ -3354,7 +3371,7 @@ export function storeChanges(botId: string, chainId: string, step: string, parts
       configFileManager.mergeConfigFiles(botId, parts.files.changed, parts.files.removed);
       wrote('files', undo);
     }
-    if (parts.env) wrote('env', envManager.changeEnvVars(botId, parts.env.set, parts.env.removed));
+    if (parts.env) wrote('env', envManager.changeEnvVars(botId, parts.env.set, parts.env.removed, parts.env.secrets));
     chainStep(botId, chainId, step, patch, (inst) => {
       parts.record(inst);
       if (parts.mark) inst.pendingApply = true;
@@ -5432,6 +5449,13 @@ function addDeliveredOverrides(botId: string, report: DeliveryReport, mode: Depl
 
 // What the last build used stands in the compose file it wrote, so the file and its facts are one write. Compose ignores x- keys.
 const BUILT_KEY = 'x-dbm-built';
+// Beside the values, so that an install under the same name still knows the chosen secrets of a compose file whose bot is gone.
+const SECRETS_KEY = 'x-dbm-secrets';
+
+function writeSecretNames(compose: Record<string, unknown>, chosen: string[]): void {
+  if (chosen.length > 0) compose[SECRETS_KEY] = chosen;
+  else delete compose[SECRETS_KEY];
+}
 
 function readBuiltFacts(compose: any): BuiltFacts | null {
   const isMap = (value: unknown, ok: (item: unknown) => boolean) => !!value && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every(ok);
@@ -5476,8 +5500,8 @@ function nameDiffers(built: string | null, vars: Record<string, string>, name: s
   return built !== (login ? loginPrint : settingPrint)(vars, name);
 }
 
-/** The compose of a build with the facts of that build. `names`: the ones whose value it put into the text. */
-function withBuiltFacts(content: string, facts: { instance: InstanceConfig; source: string | null; vars: Record<string, string>; names: string[]; files: Record<string, string> }): string {
+/** The compose of a build with the facts of that build. `names`: the ones whose value it put into the text. `chosen`: the chosen secrets, read with `vars`. */
+function withBuiltFacts(content: string, facts: { instance: InstanceConfig; source: string | null; vars: Record<string, string>; chosen: string[]; names: string[]; files: Record<string, string> }): string {
   const { instance, source, vars, files } = facts;
   const managerKeys = managerEnvKeys(instance.sourceUrl);
   // A start writes a changed login into a gateway, but neither blanks one nor publishes a port that waits for a password, so the two are always in the list.
@@ -5487,15 +5511,18 @@ function withBuiltFacts(content: string, facts: { instance: InstanceConfig; sour
     names: Object.fromEntries(names.map(name => [name, (facts.names.includes(name) ? settingPrint : loginPrint)(vars, name)])),
     ...(Object.keys(files).length > 0 ? { files } : {}),
   };
-  const { [BUILT_KEY]: _replaced, ...compose } = YAML.parseDocument(content).toJSON();
-  return YAML.stringify({ ...compose, [BUILT_KEY]: built }, { lineWidth: 0 });
+  const { [BUILT_KEY]: _replaced, ...rest } = YAML.parseDocument(content).toJSON();
+  const compose = { ...rest, [BUILT_KEY]: built };
+  writeSecretNames(compose, facts.chosen);
+  return YAML.stringify(compose, { lineWidth: 0 });
 }
 
-/** The stores of a bot, as they are or as a save would leave them. `lost`, `unreadable`: the settings and the paths of the files whose stored value no longer decrypts. */
+/** The stores of a bot, as they are or as a save would leave them. `lost`, `unreadable`: the settings and the paths of the files whose stored value no longer decrypts. `chosen`: the settings that a person chose as secrets. */
 export interface BotStores {
   instance: InstanceConfig;
   vars: Record<string, string>;
   lost: string[];
+  chosen: string[];
   envRead: boolean;
   files: configFileManager.BotConfigFile[];
   unreadable: string[];
@@ -5508,7 +5535,7 @@ export function storesOf(botId: string): BotStores | null {
   if (!instance) return null;
   const { files, undecryptable, corrupt } = configFileManager.getConfigFilesWithStatus(botId);
   const env = envManager.getEnvVarsWithStatus(botId);
-  return { instance, vars: env.vars, lost: env.undecryptable, envRead: !env.corrupt, files, unreadable: undecryptable, filesRead: !corrupt, hasFilesStore: configFileManager.hasConfigStore(botId) };
+  return { instance, vars: env.vars, lost: env.undecryptable, chosen: env.chosen, envRead: !env.corrupt, files, unreadable: undecryptable, filesRead: !corrupt, hasFilesStore: configFileManager.hasConfigStore(botId) };
 }
 
 /** The deployed compose file, on CasaOS the platform's, when it can be compared with what a build would write; `fault` says why it cannot. */
@@ -5552,7 +5579,7 @@ export function buildFactsOf(stores: BotStores, mode: DeploymentMode): BuildFact
   const built = readBuiltFacts(compose);
   const casaos = mode === 'casaos';
   const caps = instance.sourceType === 'docker-image' ? null : findAppCapabilities(instance.sourceUrl);
-  const env = deployedEnv(instance, vars);
+  const env = deployedEnv(instance, vars, stores.chosen);
   const stored = { ...env, ...vars };
   const database = caps?.companionDb;
   const container = fleetDbContainer(instance);
@@ -5958,12 +5985,12 @@ export function devSiteView(instance: InstanceConfig, mode: DeploymentMode | nul
   if (place !== 'served') return { place, missing: [] };
   const next = `https://${devSiteHostName(instance.sanitizedName)}`;
   const view: DevSiteView = { place, next, returnAddress: `${next}${spec.returnPath}`, missing: [], ...(instance.devSiteUrl ? { url: instance.devSiteUrl } : {}) };
-  const { vars, undecryptable, corrupt } = envManager.getEnvVarsWithStatus(instance.id);
+  const { vars, undecryptable, corrupt, chosen } = envManager.getEnvVarsWithStatus(instance.id);
   if (corrupt) return { ...view, unread: "the bot's env store could not be read" };
   const lost = spec.needs.filter(n => undecryptable.includes(n.key)).map(n => n.name);
   if (lost.length > 0) return { ...view, unread: `the stored value of ${lost.join(' and ')} no longer decrypts` };
   if (!(instance.updateToken ?? '').trim()) return { ...view, unread: 'the manager holds no readable update token of this bot, which the site needs' };
-  return { ...view, missing: devSiteMissing(spec, deployedEnv(instance, vars)) };
+  return { ...view, missing: devSiteMissing(spec, deployedEnv(instance, vars, chosen)) };
 }
 
 /**
@@ -6443,10 +6470,10 @@ export function sharedStorageConflicts(botId: string, composeContent: string): s
 }
 
 /** The record's env under the store's sensitive values, without a dev site address someone typed: only the manager writes that one. */
-function deployedEnv(instance: InstanceConfig, storeVars: Record<string, string>): Record<string, string> {
+function deployedEnv(instance: InstanceConfig, storeVars: Record<string, string>, chosen: readonly string[]): Record<string, string> {
   const merged: Record<string, string> = { ...instance.envVars };
   for (const [key, value] of Object.entries(storeVars)) {
-    if (envManager.isSensitive(key, value)) merged[key] = value;
+    if (envManager.isSensitive(key, value, chosen)) merged[key] = value;
   }
   const siteKey = findAppCapabilities(instance.sourceUrl)?.devSite?.urlKey;
   if (siteKey) delete merged[siteKey];
@@ -6466,14 +6493,14 @@ function deployedEnv(instance: InstanceConfig, storeVars: Record<string, string>
  * would be far worse than refusing with the cause named.
  */
 export function mergedEnvVars(instance: InstanceConfig): Record<string, string> {
-  const { vars, undecryptable, corrupt } = envManager.getEnvVarsWithStatus(instance.id);
+  const { vars, undecryptable, corrupt, chosen } = envManager.getEnvVarsWithStatus(instance.id);
   if (corrupt) {
     throw new Error(`The env store for ${instance.displayName} exists but cannot be read. Repair or replace storage.json (a copy of the damaged file is kept beside it as storage.json.corrupt-<time> when it could be read), or delete storage.json to deliberately start with an empty store and re-enter the values.`);
   }
   if (undecryptable.length > 0) {
     throw new Error(`The encrypted env store for ${instance.displayName} holds values that no longer decrypt (${undecryptable.join(', ')}). The encryption key or salt changed; re-enter them in the env editor.`);
   }
-  const merged = deployedEnv(instance, vars);
+  const merged = deployedEnv(instance, vars, chosen);
   const urlKey = findAppCapabilities(instance.sourceUrl)?.companionDb?.env.url;
   if (urlKey && isJoinCode(merged[urlKey] || vars[urlKey])) {
     throw new Error(`The Database URL of ${instance.displayName} holds a join code the manager has not checked yet. Build the instance, or paste the code into Join on its Database screen.`);
@@ -6615,6 +6642,7 @@ export function syncComposeEnvVars(instance: InstanceConfig, composePath: string
       && !(instance.fleetDb && replicaSvc.container_name === instance.fleetDb.containerName);
 
     capServiceLogs(services);
+    writeSecretNames(compose, envManager.getEnvVarsWithStatus(instance.id).chosen);
     let yaml = YAML.stringify(compose, { lineWidth: 0 });
     if (unrecordedReplica) {
       yaml = removeFleetPostgresReplicaService(yaml);
@@ -9091,6 +9119,7 @@ async function buildDockerImageInstance(
 
   const internalUrl = process.env.BOT_MANAGER_INTERNAL_URL || `http://discordbotmanagerapp:${process.env.PORT || '8080'}`;
   const envWithToken = { ...mergedEnvVars(instance), BOT_MANAGER_UPDATE_TOKEN: instance.updateToken || '', BOT_ID: instance.id, BOT_MANAGER_INTERNAL_URL: internalUrl };
+  const { chosen } = envManager.getEnvVarsWithStatus(botId);
 
   // Use displayName for the compose bot config (BotConfig compat)
   const botForCompose: any = { ...instance, envVars: envWithToken };
@@ -9131,7 +9160,7 @@ async function buildDockerImageInstance(
   }
 
   composeContent = await pinCompanionsForBuild(instance, composeContent, emit);
-  composeContent = withBuiltFacts(composeContent, { instance, source: null, vars: envWithToken, names: [], files: {} });
+  composeContent = withBuiltFacts(composeContent, { instance, source: null, vars: envWithToken, chosen, names: [], files: {} });
   refuseUnownedStorage(instance, appName, composeContent, isCasaOS);
 
   if (isCasaOS) {
@@ -9313,7 +9342,7 @@ function unbuiltDatabase(botId: string): MintedDatabase | null {
   if (!key || !record?.password || readDeployedCompose(botId)?.includes(record.password)) return null;
   const url = envManager.getEnvVars(botId)[key] || '';
   if (!url.includes(`:${record.password}@${record.containerName}:`) || dockerClient.volumeState(record.volume) !== 'absent') return null;
-  return { key, url, password: record.password, stored: { keys: [key], vars: {}, encrypted: {} }, record: undefined, recorded: true };
+  return { key, url, password: record.password, stored: { keys: [key], vars: {}, encrypted: {}, secret: [] }, record: undefined, recorded: true };
 }
 
 /** After a failed build: puts the URL and the record back unless the deployed compose has the database they are for. */
@@ -9487,7 +9516,7 @@ async function buildGitInstanceHeld(
   const imageName = builtImageName(instance, imageStamp);
   const imageOpts = (args: Record<string, string>) => {
     const hidden = hiddenNow(botId);
-    const secrets = buildArgSecrets(args);
+    const secrets = buildArgSecrets(args, envManager.getEnvVarsWithStatus(botId).chosen);
     hidden.add(secrets);
     // The platform's password can be an ordinary word, so the answer hides it only when the build or the bot was given it.
     const platform = process.env.APP_DEFAULT_PASSWORD;
@@ -9540,6 +9569,7 @@ async function buildGitInstanceHeld(
 
   const internalUrl = process.env.BOT_MANAGER_INTERNAL_URL || `http://discordbotmanagerapp:${process.env.PORT || '8080'}`;
   const envWithToken = { ...mergedEnvVars(instance), BOT_MANAGER_UPDATE_TOKEN: instance.updateToken || '', BOT_ID: instance.id, BOT_MANAGER_INTERNAL_URL: internalUrl };
+  const { chosen } = envManager.getEnvVarsWithStatus(botId);
   const botWithEnv: any = { ...instance, envVars: envWithToken };
 
   const existingComposePath = hasExistingCompose(repoPath);
@@ -9839,7 +9869,7 @@ async function buildGitInstanceHeld(
   // Docker mode: publish the bot's web UI on a host port (no gateway).
   if (!isCasaOS) composeContent = applyDockerHostPort(composeContent, instance, unrecorded);
   composeContent = withDevSite(composeContent, instance, isCasaOS);
-  composeContent = withBuiltFacts(composeContent, { instance, source: sourcePrint(builtSource), vars: envWithToken, names: builtNames, files: repoTexts(composeContent, repoPath, botFolder) });
+  composeContent = withBuiltFacts(composeContent, { instance, source: sourcePrint(builtSource), vars: envWithToken, chosen, names: builtNames, files: repoTexts(composeContent, repoPath, botFolder) });
 
   await writeBuiltCompose(botDir, appName, composeContent, isCasaOS, emit, () => recordBuiltMounts(botId, configFiles, emit, outsideBinds.keys()));
   saveBesideBuild(unrecorded, 'the address of the dev site', () => recordDevSite(instance, YAML.parseDocument(composeContent).toJSON()));

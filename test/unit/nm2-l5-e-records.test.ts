@@ -19,7 +19,7 @@ vi.mock('../../src/config/appCapabilities', async (importOriginal) => ({
 vi.mock('../../src/env/manager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/env/manager')>()),
   getEnvVars: () => ({ DATABASE_URL: 'postgresql://app:SEKRETPW@bot-a-postgres:5432/app' }),
-  getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: 'postgresql://app:SEKRETPW@bot-a-postgres:5432/app' }, undecryptable: [], encrypted: [], corrupt: false }),
+  getEnvVarsWithStatus: () => ({ vars: { DATABASE_URL: 'postgresql://app:SEKRETPW@bot-a-postgres:5432/app' }, undecryptable: [], encrypted: [], corrupt: false, chosen: [] }),
 }));
 
 import * as fs from 'fs';

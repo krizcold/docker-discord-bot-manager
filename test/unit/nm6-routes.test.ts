@@ -81,7 +81,7 @@ describe('RG2 (fixer 3): where a hooks bot without a managed database keeps its 
   const place = async (env: Record<string, string>, status: { corrupt?: boolean; undecryptable?: string[] } = {}, bot: Record<string, unknown> = {}) => {
     const { dataPlace } = await import('../../src/instance/dataPlace');
     const em = await import('../../src/env/manager');
-    const spy = vi.spyOn(em, 'getEnvVarsWithStatus').mockReturnValue({ vars: env, encrypted: [], corrupt: !!status.corrupt, undecryptable: status.undecryptable ?? [] });
+    const spy = vi.spyOn(em, 'getEnvVarsWithStatus').mockReturnValue({ vars: env, encrypted: [], corrupt: !!status.corrupt, undecryptable: status.undecryptable ?? [], chosen: [] });
     try { return dataPlace({ id: 'j', sourceUrl: 'x', ...bot } as any); } finally { spy.mockRestore(); }
   };
   it('the app has no mode key (fixer 4): its companion database is Postgres, so outside', async () => {
@@ -117,7 +117,7 @@ describe('RG3 (fixer 4): the bots list carries dataPlace for a hooks bot without
     delete j.fleetDb; delete j.fleetDbReplica;
     writeRegistry({ j });
     const em = await import('../../src/env/manager');
-    const spy = vi.spyOn(em, 'getEnvVarsWithStatus').mockReturnValue({ vars: { DATA_BACKEND: 'file' }, encrypted: [], corrupt: false, undecryptable: [] });
+    const spy = vi.spyOn(em, 'getEnvVarsWithStatus').mockReturnValue({ vars: { DATA_BACKEND: 'file' }, encrypted: [], corrupt: false, undecryptable: [], chosen: [] });
     try {
       const layer = (router as any).stack.find((l: any) => l.route?.path === '/' && l.route.methods.get);
       const res: any = { statusCode: 200 };

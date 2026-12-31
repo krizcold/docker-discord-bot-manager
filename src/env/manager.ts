@@ -110,9 +110,11 @@ const SENSITIVE_VARS = [
     : []),
 ].filter((k): k is string => !!k).map(k => k.toUpperCase());
 
+/** `secret`: the settings that a person chose as secrets, which their names do not say. */
 interface EnvStorage {
   vars: Record<string, string>;
   encrypted: Record<string, string>;
+  secret: string[];
 }
 
 const CREDENTIAL_URL = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s\/@:]*:[^\s\/@]+@/i;
@@ -122,10 +124,15 @@ export function hasCredentialUrl(value: string | undefined | null): boolean {
   return typeof value === 'string' && CREDENTIAL_URL.test(value);
 }
 
-/** Sensitive by name, or by a value that carries a URL with a password. */
-export function isSensitive(key: string, value?: string | null): boolean {
+/** Sensitive by name, by a value that carries a URL with a password, or as one of the bot's `chosen` settings. */
+export function isSensitive(key: string, value: string | null | undefined, chosen: readonly string[]): boolean {
   const upperKey = key.toUpperCase();
-  return SENSITIVE_VARS.some(s => upperKey.includes(s)) || hasCredentialUrl(value);
+  return chosen.includes(key) || SENSITIVE_VARS.some(s => upperKey.includes(s)) || hasCredentialUrl(value);
+}
+
+/** The names that become chosen: each once, without those that are chosen already or are secrets by themselves. */
+export function newlyChosen(names: readonly string[], chosen: readonly string[]): string[] {
+  return [...new Set(names)].filter(name => !isSensitive(name, null, chosen));
 }
 
 /** A fingerprint of a text that may hold a secret: a plain hash of a short one could be guessed from the disk. */
@@ -188,7 +195,7 @@ function loadEnvStorage(botId: string): { storage: EnvStorage; corrupt: boolean 
   const state = storeFileState(storagePath);
   if (state.kind === 'broken') {
     console.error(`[EnvManager] Failed to load env storage for bot ${botId}: ${state.error}`);
-    return { storage: { vars: {}, encrypted: {} }, corrupt: true };
+    return { storage: { vars: {}, encrypted: {}, secret: [] }, corrupt: true };
   }
   try {
     if (state.kind === 'present') {
@@ -206,20 +213,21 @@ function loadEnvStorage(botId: string): { storage: EnvStorage; corrupt: boolean 
       // legacy null value cannot condemn the whole store.
       const scalar = (x: unknown): boolean => x === null || typeof x === 'string' || typeof x === 'number' || typeof x === 'boolean';
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-        || !isMapOf(parsed.vars, scalar) || !isMapOf(parsed.encrypted, x => typeof x === 'string')) {
+        || !isMapOf(parsed.vars, scalar) || !isMapOf(parsed.encrypted, x => typeof x === 'string')
+        || (parsed.secret !== undefined && !(Array.isArray(parsed.secret) && parsed.secret.every((x: unknown) => typeof x === 'string')))) {
         throw new Error('storage.json is not an env store');
       }
       const vars: Record<string, string> = {};
       for (const [k, v] of Object.entries((parsed.vars ?? {}) as Record<string, unknown>)) vars[k] = v === null ? '' : String(v);
-      return { storage: { vars, encrypted: parsed.encrypted ?? {} }, corrupt: false };
+      return { storage: { vars, encrypted: parsed.encrypted ?? {}, secret: parsed.secret ?? [] }, corrupt: false };
     }
   } catch (error) {
     console.error(`[EnvManager] Failed to load env storage for bot ${botId}:`, error);
     preserveCorruptCopy(storagePath);
-    return { storage: { vars: {}, encrypted: {} }, corrupt: true };
+    return { storage: { vars: {}, encrypted: {}, secret: [] }, corrupt: true };
   }
 
-  return { storage: { vars: {}, encrypted: {} }, corrupt: false };
+  return { storage: { vars: {}, encrypted: {}, secret: [] }, corrupt: false };
 }
 
 /**
@@ -245,17 +253,18 @@ export const hasEnvStore = (botId: string): boolean => fs.existsSync(storagePath
  * the only source of secrets, so a kill mid-save must not leave it truncated
  * (the same hazard the registry save guards against).
  */
-function saveEnvStorage(botId: string, storage: EnvStorage): void {
-  writeFileAtomic(storagePathOf(botId), JSON.stringify(storage, null, 2), 0o600);
+function saveEnvStorage(botId: string, { vars, encrypted, secret }: EnvStorage): void {
+  writeFileAtomic(storagePathOf(botId), JSON.stringify({ vars, encrypted, ...(secret.length > 0 ? { secret } : {}) }, null, 2), 0o600);
 }
 
 /**
  * Get all environment variables for a bot, with the keys whose stored
  * ciphertext no longer decrypts reported separately instead of silently
  * reading as ''. Container env assembly refuses on those: starting a bot
- * without its secrets is worse than refusing to start it.
+ * without its secrets is worse than refusing to start it. `chosen`: the
+ * settings that a person chose as secrets, for isSensitive.
  */
-export function getEnvVarsWithStatus(botId: string): { vars: Record<string, string>; undecryptable: string[]; encrypted: string[]; corrupt: boolean } {
+export function getEnvVarsWithStatus(botId: string): { vars: Record<string, string>; undecryptable: string[]; encrypted: string[]; corrupt: boolean; chosen: string[] } {
   const { storage, corrupt } = loadEnvStorage(botId);
   const vars: Record<string, string> = { ...storage.vars };
   const undecryptable: string[] = [];
@@ -266,7 +275,7 @@ export function getEnvVarsWithStatus(botId: string): { vars: Record<string, stri
     else vars[key] = value;
   }
 
-  return { vars, undecryptable, encrypted: Object.keys(storage.encrypted), corrupt };
+  return { vars, undecryptable, encrypted: Object.keys(storage.encrypted), corrupt, chosen: storage.secret };
 }
 
 /**
@@ -280,18 +289,21 @@ export function getEnvVars(botId: string): Record<string, string> {
 }
 
 /**
- * Set environment variables for a bot
+ * Set environment variables for a bot. `chosen`: the ones of them that are kept as secrets from now on.
+ * Answers the chosen settings of the bot whose stored value decrypts: a plain copy of another one can be its last.
  */
-export function setEnvVars(botId: string, vars: Record<string, string>): void {
+export function setEnvVars(botId: string, vars: Record<string, string>, chosen: readonly string[] = []): string[] {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
 
-  putVars(storage, vars);
+  putVars(storage, vars, chosen);
   saveEnvStorage(botId, storage);
   console.log(`[EnvManager] Saved ${Object.keys(vars).length} env vars for bot ${botId}`);
+  return storage.secret.filter(key => storage.encrypted[key] === undefined || decryptOrNull(storage.encrypted[key]) !== null);
 }
 
-function putVars(storage: EnvStorage, vars: Record<string, string>): void {
+function putVars(storage: EnvStorage, vars: Record<string, string>, chosen: readonly string[]): void {
+  storage.secret = [...storage.secret, ...newlyChosen(chosen, storage.secret)];
   for (const [key, raw] of Object.entries(vars)) {
     // The API is a first-class surface and JSON bodies carry types: a scalar
     // coerces, a structured value refuses loudly - the writer must never
@@ -301,7 +313,7 @@ function putVars(storage: EnvStorage, vars: Record<string, string>): void {
       throw new Error(`The env value for ${key} is not a scalar; refusing to store it`);
     }
     const value = given === null || given === undefined ? '' : String(given);
-    if (isSensitive(key, value)) {
+    if (isSensitive(key, value, storage.secret)) {
       storage.encrypted[key] = encrypt(value);
       delete storage.vars[key];
     } else {
@@ -311,16 +323,19 @@ function putVars(storage: EnvStorage, vars: Record<string, string>): void {
   }
 }
 
-/** Changes and removes settings in one write. Answers the call that puts the store back as it was, byte for byte, or removes it when there was none. */
-export function changeEnvVars(botId: string, set: Record<string, string>, removed: string[]): () => void {
+function dropKey(storage: EnvStorage, key: string): void {
+  delete storage.vars[key];
+  delete storage.encrypted[key];
+  storage.secret = storage.secret.filter(name => name !== key);
+}
+
+/** Changes and removes settings in one write; `chosen` as in setEnvVars. Answers the call that puts the store back as it was, byte for byte, or removes it when there was none. */
+export function changeEnvVars(botId: string, set: Record<string, string>, removed: string[], chosen: readonly string[] = []): () => void {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
   const putBack = snapshotFile(storagePathOf(botId), bytes => writeFileAtomic(storagePathOf(botId), bytes, 0o600));
-  putVars(storage, set);
-  for (const key of removed) {
-    delete storage.vars[key];
-    delete storage.encrypted[key];
-  }
+  putVars(storage, set, chosen);
+  for (const key of removed) dropKey(storage, key);
   saveEnvStorage(botId, storage);
   console.log(`[EnvManager] Saved ${Object.keys(set).length} env vars for bot ${botId} and removed ${removed.length}`);
   return putBack;
@@ -393,17 +408,16 @@ export function addBackingPasswords(botId: string, add: Record<string, string>):
 export function deleteEnvVar(botId: string, key: string): void {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
-  delete storage.vars[key];
-  delete storage.encrypted[key];
+  dropKey(storage, key);
   saveEnvStorage(botId, storage);
 }
 
-/** The stored form of some keys, ciphertext included, so a refused follow-up write can put them back exactly. */
-export type StoredKeys = { keys: string[]; vars: Record<string, string>; encrypted: Record<string, string> };
+/** The stored form of some keys, ciphertext included, and which of them were chosen as secrets, so a refused follow-up write can put them back exactly. */
+export type StoredKeys = { keys: string[]; vars: Record<string, string>; encrypted: Record<string, string>; secret: string[] };
 
 export function snapshotStoredKeys(botId: string, keys: string[]): StoredKeys {
   const { storage } = loadEnvStorage(botId);
-  const snap: StoredKeys = { keys: [...keys], vars: {}, encrypted: {} };
+  const snap: StoredKeys = { keys: [...keys], vars: {}, encrypted: {}, secret: storage.secret.filter(name => keys.includes(name)) };
   for (const key of keys) {
     if (Object.prototype.hasOwnProperty.call(storage.vars, key)) snap.vars[key] = storage.vars[key];
     if (Object.prototype.hasOwnProperty.call(storage.encrypted, key)) snap.encrypted[key] = storage.encrypted[key];
@@ -416,11 +430,11 @@ export function restoreStoredKeys(botId: string, snap: StoredKeys): void {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
   for (const key of snap.keys) {
-    delete storage.vars[key];
-    delete storage.encrypted[key];
+    dropKey(storage, key);
     if (Object.prototype.hasOwnProperty.call(snap.vars, key)) storage.vars[key] = snap.vars[key];
     if (Object.prototype.hasOwnProperty.call(snap.encrypted, key)) storage.encrypted[key] = snap.encrypted[key];
   }
+  storage.secret = [...storage.secret, ...snap.secret];
   saveEnvStorage(botId, storage);
 }
 
@@ -592,12 +606,12 @@ export function extractConfigKeys(
   const out: Array<{ key: string; defaultValue: string; sensitive: boolean }> = [];
   for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
     if (value === null) {
-      out.push({ key, defaultValue: '', sensitive: isSensitive(key) });
+      out.push({ key, defaultValue: '', sensitive: isSensitive(key, null, []) });
       continue;
     }
     const t = typeof value;
     if (t === 'string' || t === 'number' || t === 'boolean') {
-      out.push({ key, defaultValue: String(value), sensitive: isSensitive(key, String(value)) });
+      out.push({ key, defaultValue: String(value), sensitive: isSensitive(key, String(value), []) });
     }
   }
   return out;
@@ -670,7 +684,7 @@ export function envVarsFromImageConfig(envLines: string[]): DetectedEnvVar[] {
       defaultValue: eq >= 0 ? line.slice(eq + 1) : '',
       required: false,
       source: 'image',
-      sensitive: isSensitive(key),
+      sensitive: isSensitive(key, null, []),
       autoWired: false,
     });
   }
@@ -876,7 +890,7 @@ export function detectEnvVars(
       defaultValue,
       required,
       source,
-      sensitive: isSensitive(key),
+      sensitive: isSensitive(key, null, []),
       autoWired: false,
     });
   };

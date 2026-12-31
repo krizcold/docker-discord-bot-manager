@@ -52,6 +52,7 @@ import { hasAppHooks } from '../../instance/appHookClient';
 import { dataPlace } from '../../instance/dataPlace';
 import { findAppCapabilities, managerEnvKeys } from '../../config/appCapabilities';
 import { devSitePlace } from '../../instance/devSite';
+import { tryDevSite } from '../../instance/devSiteTry';
 import { CHANGES_BODY, checkChanges } from '../../instance/changes';
 import { saveChanges } from '../../instance/changeChain';
 import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
@@ -2622,6 +2623,19 @@ export function createBotRoutes(wss: WebSocketServer): Router {
       const updated = containerManager.updateInstanceDevSiteChoice(req.params.id, choice);
       broadcastToClients(wss, 'bot:updated', publicBot(updated));
       res.json({ success: true, devSiteChoice: choice });
+    } catch (error) {
+      res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /**
+   * GET /api/bots/:id/dev-site/try - One try of the dev site's address at the server's web entrance: { state, text }, or 409
+   * with `missing` for a site that is off. Takes up to 15 s; nothing is stored.
+   */
+  router.get('/:id/dev-site/try', async (req: Request, res: Response) => {
+    try {
+      const { status, body } = await tryDevSite(req.params.id);
+      res.status(status).json(body);
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }

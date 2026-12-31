@@ -21,16 +21,26 @@ const utc = (ms: number) => tlv(0x17, Buffer.from(`${new Date(ms).toISOString().
 
 /** A self-signed pair whose only name is the host; `days` negative makes an expired one. */
 export function selfSigned(host: string, days = 3650): ServerPair {
+  return issue(host, days);
+}
+
+export type Authority = ServerPair & { name: string };
+export const authority = (name: string): Authority => ({ ...issue(name, 3650, undefined, true), name });
+
+/** A pair for the host, signed by the authority; by itself without one. */
+export function issue(host: string, days: number, by?: Authority, isAuthority = false): ServerPair {
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const algo = seq(oid('2a8648ce3d040302'));
-  const name = seq(tlv(0x31, seq(oid('550403'), tlv(0x0c, Buffer.from(host)))));
+  const nameOf = (cn: string) => seq(tlv(0x31, seq(oid('550403'), tlv(0x0c, Buffer.from(cn)))));
+  const name = nameOf(host);
+  const basic = isAuthority ? [seq(oid('551d13'), tlv(0x01, Buffer.from([255])), tlv(0x04, seq(tlv(0x01, Buffer.from([255])))))] : [];
   const alt = net.isIPv4(host) ? tlv(0x87, Buffer.from(host.split('.').map(Number))) : tlv(0x82, Buffer.from(host));
   const day = 24 * 3600_000;
   const end = Date.now() + days * day;
-  const tbs = seq(tlv(0xa0, tlv(0x02, Buffer.from([2]))), tlv(0x02, Buffer.concat([Buffer.from([1]), crypto.randomBytes(8)])), algo, name,
+  const tbs = seq(tlv(0xa0, tlv(0x02, Buffer.from([2]))), tlv(0x02, Buffer.concat([Buffer.from([1]), crypto.randomBytes(8)])), algo, by ? nameOf(by.name) : name,
     seq(utc(Math.min(Date.now(), end) - day), utc(end)), name, publicKey.export({ type: 'spki', format: 'der' }) as Buffer,
-    tlv(0xa3, seq(seq(oid('551d11'), tlv(0x04, seq(alt))))));
-  const der = seq(tbs, algo, tlv(0x03, Buffer.from([0]), crypto.sign('sha256', tbs, privateKey)));
+    tlv(0xa3, seq(...basic, seq(oid('551d11'), tlv(0x04, seq(alt))))));
+  const der = seq(tbs, algo, tlv(0x03, Buffer.from([0]), crypto.sign('sha256', tbs, by ? by.key : privateKey)));
   const cert = `-----BEGIN CERTIFICATE-----\n${der.toString('base64').replace(/(.{64})/g, '$1\n').trim()}\n-----END CERTIFICATE-----\n`;
   return { cert, key: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string };
 }

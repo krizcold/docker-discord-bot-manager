@@ -1565,6 +1565,23 @@ export async function saveChanges(client: Client, botId: string, changes: BotCha
   return { ok: true, value: r.value as ChangesSaved };
 }
 
+export interface DevSiteTried {
+  success?: boolean;
+  /** Why nothing was tried; a site that is off comes with `missing`, the values it lacks. */
+  error?: string;
+  missing?: string[];
+  /** `login`: the address answers and asks for the server's login. What the bot shows behind it is never known here. */
+  state?: 'login' | 'unsure';
+  text?: string;
+}
+
+/** GET /api/bots/:id/dev-site/try: one try of the dev site's address, which takes up to 15 s. */
+export async function tryDevSite(client: Client, botId: string): Promise<Outcome<DevSiteTried>> {
+  const r = await call(client, 'GET', `/api/bots/${botId}/dev-site/try`);
+  if (r.ok !== true) return r;
+  return { ok: true, value: r.value as DevSiteTried };
+}
+
 export interface VaultGroupEntry {
   key: string;
   value: string;

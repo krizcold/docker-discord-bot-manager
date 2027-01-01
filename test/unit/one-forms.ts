@@ -1,5 +1,6 @@
 import { expect } from 'vitest';
 import type { Client } from '../../src/cli/client';
+import { MOVED_HOLD_MS, MOVED_TEXT } from '../../src/cli/tui/ui';
 import { madeUp, type MadeUpBot, OneManager } from './one-manager';
 import { type Size, tick } from './one-terminal';
 import { type How, startWalker, Walker } from './one-walk';
@@ -99,11 +100,35 @@ export const places = (w: Walker, ids: RegExp): Record<string, Place> => Object.
   return ids.test(id) ? [[id, { from: Number(x), to: Number(x) + Number(cells) - 1, row: Number(y) }]] : [];
 }));
 
-/** Clicks on a cell of the window, whatever stands there. */
+/** Clicks on a cell of the window, whatever stands there, once a click on it is taken. */
 export async function clickCell(w: Walker, column: number, row: number): Promise<void> {
-  await pollUntil(() => performance.now() >= w.ui.clicksFrom);
-  await send(w, `\x1b[<0;${column + 1};${row + 1}M\x1b[<0;${column + 1};${row + 1}m`);
+  await pollUntil(() => performance.now() >= w.ui.clicksFrom && !w.ui.moved(column, row, performance.now()));
+  await clickNow(w, column, row);
 }
+export const clickNow = (w: Walker, column: number, row: number) => send(w, `\x1b[<0;${column + 1};${row + 1}M\x1b[<0;${column + 1};${row + 1}m`);
+
+/** Stops the clock by which the screen takes clicks, later than all that was drawn so far, so that a slow machine changes nothing; the returned function moves it on. */
+export function stopClock(w: Walker): (ms: number) => void {
+  const one = w.program.session.one as unknown as { now: () => number };
+  let at = performance.now() + 2 * MOVED_HOLD_MS;
+  one.now = () => at;
+  return (ms) => { at += ms; };
+}
+
+/** Clicks on a cell 100 ms after news put something else there, which does nothing but tell that, and again after the time in which it is not taken. */
+export async function clickMoved(w: Walker, pass: (ms: number) => void, column: number, row: number, state: () => unknown): Promise<void> {
+  const before = [state(), w.ui.focused];
+  pass(100);
+  await clickNow(w, column, row);
+  expect(w.text()).toContain(MOVED_TEXT);
+  expect([state(), w.ui.focused]).toEqual(before);
+  pass(MOVED_HOLD_MS);
+  await clickNow(w, column, row);
+  expect(w.text()).not.toContain(MOVED_TEXT);
+}
+/** The control that stands at a cell of the last frame. */
+export const ownerAt = (w: Walker, column: number, row: number) => w.ui.layout.split('\n').map((line) => /^(.*) (\d+) (\d+) (\d+) (\d+)$/.exec(line)!)
+  .filter(([, , x, y, cells, rows]) => row >= Number(y) && row < Number(y) + Number(rows) && column >= Number(x) && column < Number(x) + Number(cells)).at(-1)?.[1];
 
 /** Whether the secret was never written to the window. */
 export const neverShown = (w: Walker, secret: string) => expect(w.program.terminal.log.join('')).not.toContain(secret);

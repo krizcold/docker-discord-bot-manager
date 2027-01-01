@@ -70,11 +70,11 @@ const STATE_COLUMNS = 11;
 const SPIN_MS = 250;
 const STEP_STYLES: Record<StepState, Style> = { waiting: 'muted', working: 'accent', done: 'good', failed: 'bad', 'not reached': 'muted', 'not needed': 'muted' };
 
-/** An id for the text, a new one each time it comes to the screen, so that it starts at its top. */
-function freshId(ui: Ui, id: string): string {
-  const m = ui.memory(`visits of ${id}`, { frame: -1, count: 0 });
-  if (ui.frame - m.frame > 1) m.count++;
-  m.frame = ui.frame;
+/** An id for the text, a new one each time it comes to the screen or another `text` takes its place, so that it starts at its top. */
+export function freshId(ui: Ui, id: string, text = ''): string {
+  const m = ui.memory(`visits of ${id}`, { frame: -1, count: 0, text });
+  if (ui.frame - m.frame > 1 || m.text !== text) m.count++;
+  Object.assign(m, { frame: ui.frame, text });
   return `${id} ${m.count}`;
 }
 

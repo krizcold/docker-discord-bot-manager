@@ -2,11 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Bot, BotBackups } from '../../src/cli/tui/api';
 import { DELETE_NO_ANSWER } from '../../src/cli/tui/botdelete';
 import { ASK_SIZE } from '../../src/cli/tui/mouse';
-import { CLICK_HOLD_MS } from '../../src/cli/tui/ui';
+import { CLICK_HOLD_MS, MOVED_HOLD_MS, MOVED_TEXT } from '../../src/cli/tui/ui';
 import { WEB_AUTH_SAVED } from '../../src/cli/tui/webauth';
 import { Log } from '../../src/cli/tui/one/view';
 import { dataRows, lackingOf, leftWord, needsOf, noBackupsText, nothingNeedsDoing, ownBackupRows, type Row, settingRows, stateLine, timesIn } from '../../src/cli/tui/one/words';
-import { places } from './one-forms';
+import { clickMoved, clickNow, ownerAt, places, stopClock } from './one-forms';
 import { madeUp, type MadeUpBot, madeUpBots, OneManager } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, startWalker, walkCases, Walker } from './one-walk';
@@ -232,12 +232,12 @@ describe('m10-11 the buttons keep their places when news changes their words', (
       await w.see('the stop was cut');
       await w.press('Another log');
       await w.see('made to fail');
-      const before = places(w, /^do [tlh]$/);
-      expect(Object.keys(before)).toEqual(['do t', 'do l', 'do h']);
+      const before = places(w, /^do ([tl]|conceal)$/);
+      expect(Object.keys(before)).toEqual(['do t', 'do l', 'do conceal']);
       manager.bot('community').list.failedWork = null;
       await w.program.session.refresh();
       await w.see('Its log (L)');
-      expect(places(w, /^do [tlh]$/)).toEqual(before);
+      expect(places(w, /^do ([tl]|conceal)$/)).toEqual(before);
       await endPrograms();
     }
   });
@@ -1196,12 +1196,147 @@ describe('m10-11 news under the pointer', () => {
     await w.program.until(() => row() !== before && row() > 0);
     const click = () => w.program.terminal.input.write(`\x1b[<0;40;${row() + 1}M`);
     click();
-    await tick(100);
+    await w.see(MOVED_TEXT);
     expect(w.text()).toContain('+ Activity (4)');
-    await tick(CLICK_HOLD_MS);
+    await tick(MOVED_HOLD_MS);
     click();
     await w.see('- Activity (4) - ');
     await w.gone('+ Activity (4)');
+  });
+});
+
+describe('nm251 a click on the home right after news', () => {
+  it('on the first line does not press the button of another need that became the first', async () => {
+    for (const size of SIZES) {
+      const manager = world();
+      const w = await home(size, manager);
+      await w.see('Turn on the dev site');
+      const old = places(w, /^do [dh]$/);
+      const pass = stopClock(w);
+      manager.bot('community').pendingApply = true;
+      await w.program.session.refresh();
+      await w.see('a saved change waits for a restart.');
+      const { from, to, row } = places(w, /^do e$/)['do e'];
+      const cell = Object.values(old).flatMap((p) => Array.from({ length: p.to - p.from + 1 }, (_, i) => p.from + i)).find((x) => x >= from && x <= to)!;
+      expect([Object.values(old)[0].row, ownerAt(w, cell, row)], String(size)).toEqual([row, 'do e']);
+      await clickMoved(w, pass, cell, row, () => [manager.requests.filter((r) => r.method !== 'GET').length, w.text().includes('into use?')]);
+      await w.see('Put the saved changes of Community Bot into use?');
+      await endPrograms();
+    }
+  });
+
+  it('acts at once on a button that the news did not move', async () => {
+    const manager = world();
+    const w = await home(SMALL, manager);
+    await w.see('Turn on the dev site');
+    const before = w.ui.layout;
+    const pass = stopClock(w);
+    manager.bot('community').pendingApply = true;
+    await w.program.session.refresh();
+    await w.see('a saved change waits for a');
+    expect(w.ui.layout).not.toBe(before);
+    pass(100);
+    await clickNow(w, 3, 23);
+    await w.see('- Help -');
+  });
+
+  it('does not start the bot that took the place of the chosen one', async () => {
+    for (const size of SIZES) {
+      const manager = world({ bots: [madeUp('one', 'Bot one', { status: 'stopped', missing: ['GUILD_ID'] }), madeUp('two', 'Bot two', { status: 'stopped', missing: ['GUILD_ID'] })] });
+      const w = await home(size, manager);
+      const before = places(w, /^do [sb]$/);
+      const { from, row } = before['do s'];
+      const pass = stopClock(w);
+      manager.bots.shift();
+      await w.program.session.refresh();
+      await w.see('Bot one is no longer in the list.');
+      await w.see('Discord token');
+      await w.gone('Reading what it needs.');
+      expect([w.program.session.one!.chosen, places(w, /^do [sb]$/)], String(size)).toEqual(['two', before]);
+      const all = places(w, /^(do|place|line|all) /);
+      expect(Object.keys(all)).toEqual(expect.arrayContaining(['do f', 'all needs', 'do s', 'do c', 'do f8', 'place updates', ...(size[0] === 80 ? ['line backups'] : [])]));
+      const { now } = w.program.session.one as unknown as { now(): number };
+      expect(Object.keys(all).filter((id) => !w.ui.moved(all[id].from, all[id].row, now())), String(size)).toEqual([]);
+      const sent = () => manager.requests.filter((r) => r.method !== 'GET').map((r) => r.path);
+      await clickMoved(w, pass, from, row, sent);
+      await pollUntil(() => sent().length > 0);
+      expect(sent()[0]).toBe('/api/bots/two/start');
+      await endPrograms();
+    }
+  });
+
+  it('does not hide what failed where Not needed stood', async () => {
+    const size: Size = [110, 40];
+    const manager = world();
+    const w = await home(size, manager);
+    await w.see('Not needed (H)');
+    const { from, to, row } = places(w, /^do h$/)['do h'];
+    const pass = stopClock(w);
+    manager.outcome('community', 'backup', 'bad', 'The backup failed', { seen: true });
+    await w.program.session.refresh();
+    await w.see('Hide this (H)');
+    const [hide] = Object.values(places(w, /^do (h|conceal)$/));
+    const cell = Math.max(from, hide.from);
+    expect([hide.row, cell <= Math.min(to, hide.to)]).toEqual([row, true]);
+    await clickMoved(w, pass, cell, row, () => w.text().includes('Hide this (H)'));
+    await w.see('Hidden until this program ends.');
+  });
+
+  it.each([['', false], [', with a timer for a draw running already', true]])('holds what news put there also when the answer to a key shows it first%s', async (_title, runs) => {
+    const manager = world();
+    const w = await home(BIG, manager);
+    await w.see('Not needed (H)');
+    const old = places(w, /^do [dh]$/);
+    const pass = stopClock(w);
+    manager.bot('community').pendingApply = true;
+    const one = w.program.session.one as unknown as { news?: NodeJS.Timeout; handle(event: object): void };
+    clearTimeout(one.news);
+    one.handle({ type: 'key', name: 'f24' });
+    one.news = runs ? setTimeout(() => { one.news = undefined; }, 60_000) : undefined;
+    await new Promise<void>((resolve) => {
+      const stop = w.program.session.subscribe(() => {
+        if (!w.program.session.bot('community')?.pendingApply) return;
+        stop();
+        one.handle({ type: 'key', name: 'f24' });
+        clearTimeout(one.news);
+        one.news = undefined;
+        resolve();
+      });
+      void w.program.session.refresh();
+    });
+    const now = places(w, /^do e$/)['do e'];
+    const cell = Math.max(now.from, old['do d'].from);
+    expect([now.row, cell <= Math.max(old['do d'].to, old['do h'].to)]).toEqual([old['do d'].row, true]);
+    await clickMoved(w, pass, cell, now.row, () => w.text().includes('into use?'));
+    await w.see('Put the saved changes of Community Bot into use?');
+  });
+
+  it('on the list of the bots does not choose the bot that came under the pointer', async () => {
+    const manager = world();
+    const w = await home(BIG, manager);
+    const row = w.program.terminal.lines().findIndex((l) => /^\| +Test Bot/.test(l));
+    const pass = stopClock(w);
+    manager.bots.splice(1, 1);
+    await w.program.session.refresh();
+    await w.program.until(() => w.program.terminal.lines()[row].includes('Music Bot'));
+    await clickMoved(w, pass, 5, row, () => w.program.session.one!.chosen);
+    expect(w.program.session.one!.chosen).toBe('music');
+  });
+
+  it('on the settings does not open the one that came under the pointer', async () => {
+    const manager = world();
+    const w = await home(BIG, manager);
+    const rowOf = (text: string) => w.program.terminal.lines().findIndex((l) => l.includes(text));
+    const row = rowOf('Server id');
+    const pass = stopClock(w);
+    const { vars, list } = manager.bot('community');
+    Object.assign((list.fleetBackup as { main: object }).main, { lastFile: 'a-newer-one.dump' });
+    vars.splice(vars.findIndex((v) => v.key === 'GUILD_ID'), 1);
+    await w.program.session.refresh();
+    await w.program.until(() => rowOf('Application id') === row);
+    await clickMoved(w, pass, 40, row, () => w.text().includes('Cancel (Esc)'));
+    await w.see('Cancel (Esc)');
+    expect(w.text()).toContain('Application id of Community Bot');
   });
 });
 

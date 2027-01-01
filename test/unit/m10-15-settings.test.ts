@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Bot, EditorVar } from '../../src/cli/tui/api';
 import { databaseDoubt, listChanges, numberFault, setValue } from '../../src/cli/tui/envedit';
 import { filesSavedText, needsOf, type Row, stateLine, timesIn, useLabel, withoutKeys } from '../../src/cli/tui/one/words';
-import { BIG, chooseRow, clickCell, community, enter, FINE, flat, holdChecks, home, marks, neverShown, noKeyTwice, openRow, places, pressSave, saves, says, SECRET, send, SMALL, world } from './one-forms';
+import { BIG, chooseRow, clickCell, clickMoved, community, enter, FINE, flat, holdChecks, home, marks, neverShown, noKeyTwice, openRow, places, pressSave, saves, says, SECRET, send, SMALL, stopClock, world } from './one-forms';
 import { madeUp, OneManager } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, walkCases, type Walker } from './one-walk';
@@ -2512,6 +2512,41 @@ describe('m10-15 the buttons keep their places when news changes their words', (
       await w.see('Save 1 change and restart (F5)');
       await w.see('Take it off (F8)');
       expect(places(w, LINE)).toEqual(before);
+      await endPrograms();
+    }
+  });
+
+  it('the same line when the chosen change goes, and a click where Drop it stood does not drop another one', async () => {
+    const vars = [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('STORE', 'Store', { value: 'postgres', isSet: true }), row('STORE_NAME', 'Name of store', { value: 'one', isSet: true, showWhen: { key: 'STORE', equals: 'postgres' } })];
+    for (const size of SIZES) {
+      const manager = world([community({ vars: structuredClone(vars) })]);
+      const w = await home(size, manager);
+      for (const [name, value] of [['Discord token', SECRET], ['Name of store', 'two']]) {
+        await openRow(w, name);
+        await w.see(`${name} of Community Bot`);
+        if (name === 'Name of store') await enter(w, value);
+        else await w.paste(value);
+        await w.press('Keep for later');
+        await w.see(`Kept: ${name}.`);
+      }
+      await w.see('Save 2 changes and restart (F5)');
+      const LINE = /^(save kept|do c|do f[78])$/;
+      const before = places(w, LINE);
+      const pass = stopClock(w);
+      const [, store, name] = manager.bot('community').vars;
+      store.value = 'file';
+      name.value = 'two';
+      manager.bot('community').pendingApply = true;
+      await w.program.session.refresh();
+      await w.see('Save 1 change and restart (F5)');
+      await w.see('> Discord token');
+      await w.see('Drop it (F8)');
+      expect(places(w, LINE), String(size)).toEqual(before);
+      const { now } = w.program.session.one as unknown as { now(): number };
+      expect(Object.keys(before).filter((id) => w.ui.moved(before[id].from, before[id].row, now()))).toEqual(['do c', 'do f8']);
+      await clickMoved(w, pass, before['do f8'].from, before['do f8'].row, () => w.text().includes('Save 1 change'));
+      await w.see('That change is dropped.');
+      await w.gone('Save 1 change');
       await endPrograms();
     }
   });

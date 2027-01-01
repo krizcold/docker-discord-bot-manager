@@ -82,6 +82,7 @@ async function program(o: ProgramOptions = {}) {
     const y = terminal.lines().findIndex((l) => l.includes(text));
     if (y < 0) throw new Error(`Nothing shows "${text}":\n${terminal.text()}`);
     const x = terminal.lines()[y].indexOf(text);
+    await pollUntil(() => !session.one!.ui.moved(x + dx, y, performance.now()));
     await send(`\x1b[<0;${x + 1 + dx};${y + 1}M\x1b[<0;${x + 1 + dx};${y + 1}m`);
   };
   const p = { terminal, manager, state, done, session, send, until, click, quit, ui: () => session.one!.ui, count: (text: string) => terminal.log.filter((w) => w === text).length };

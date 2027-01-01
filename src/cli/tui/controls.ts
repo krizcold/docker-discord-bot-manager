@@ -13,6 +13,8 @@ export interface ButtonOptions {
   roomFor?: string[];
   /** False: no stop for Tab and never in focus, so only its key and a click press it. */
   tab?: boolean;
+  /** What it acts on, where news can put another thing there under the same id. */
+  part?: string;
   onPress: () => void;
 }
 
@@ -32,6 +34,8 @@ export type Noun = [one: string, many: string];
 
 export interface ListOptions {
   rows: Array<string | TextRow>;
+  /** What each row stands for, where news can bring rows or take them away. */
+  ids?: string[];
   /** The chosen row, for a caller that keeps it. */
   index?: number;
   onMove?: (index: number) => void;
@@ -75,8 +79,8 @@ export function button(ui: Ui, id: string, x: number, y: number, label: string, 
   const w = Math.min(wanted, room);
   if (w < wanted) ui.problem(`the button "${label}" does not fit its place`);
   const press = () => (o.disabled ? ui.notice(o.disabled, 'warn') : o.onPress());
-  const place = { x, y, w, h: 1, onClick: press };
-  if (o.tab === false) ui.area(place);
+  const place = { x, y, w, h: 1, onClick: press, part: () => o.part };
+  if (o.tab === false) ui.area({ ...place, owner: id });
   const on = o.tab !== false && ui.control(id, {
     ...place, autofocus: Number(o.safe ?? false),
     onKey: (k) => {
@@ -199,6 +203,7 @@ export function list(ui: Ui, id: string, x: number, y: number, w: number, h: num
   const steps = stepsOf(view, count);
   const on = ui.control(id, {
     x, y, w, h, autofocus: Number(o.autofocus ?? false), onWheel: wheel,
+    part: (dy) => (view.counts && (dy === 0 || dy === h - 1) ? undefined : o.ids?.[m.top + dy - Number(view.counts)]),
     onKey: (k) => {
       const step = steps[k];
       if (step === undefined && !(k === 'enter' && o.onOpen)) return false;

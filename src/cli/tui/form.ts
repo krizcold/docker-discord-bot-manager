@@ -1,4 +1,4 @@
-import { Body, box, help, question } from './boxes';
+import { Body, box, freshId, help, question } from './boxes';
 import { ButtonItem, buttonRows, scrollText, TextRow, wrapText } from './controls';
 import { Ui } from './ui';
 
@@ -81,7 +81,7 @@ export function form(ui: Ui, name: string, o: FormOptions, body: Body): void {
     if (o.scrolls) ui.scroll('fields', x, y, inner, h, o.h, (at) => body(x, at, inner, o.h));
     else body(x, y, inner, o.h);
     const at = y + h + gap;
-    if (said.length > effectRows) scrollText(ui, 'effect', x, at, inner, effectRows, { lines: [effect!] });
+    if (said.length > effectRows) scrollText(ui, freshId(ui, 'effect', effect!.text), x, at, inner, effectRows, { lines: [effect!] });
     else said.forEach((row, i) => ui.canvas.text(x, at + i, row.text, row.style, inner));
     reason.forEach((row, i) => ui.canvas.text(x, at + effectRows + i, row.text, row.style, inner));
   });

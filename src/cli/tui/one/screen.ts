@@ -5,7 +5,7 @@ import { MANAGER_RUNNING_NOTICE } from '../manager';
 import { ANSWER_MS, MouseReader, MouseReport, TerminalSize } from '../mouse';
 import { textCells } from '../canvas';
 import type { Session } from '../session';
-import { CLICK_HOLD_MS, Ui } from '../ui';
+import { Ui } from '../ui';
 import { FRAME_MS, FrameWriter } from '../writer';
 import { Add } from './add';
 import { Home, HomeHooks } from './home';
@@ -173,7 +173,9 @@ export class OneScreen {
 
   /** News can come in many pieces at once, such as the lines of a log. */
   private drawSoon(): void {
-    if (this.news || !this.hooks) return;
+    if (!this.hooks) return;
+    this.ui.pending = true;
+    if (this.news) return;
     this.news = setTimeout(() => {
       this.news = undefined;
       this.draw();
@@ -292,11 +294,7 @@ export class OneScreen {
   private draw(): void {
     if (this.handling) return;
     this.guard(() => {
-      const { layout } = this.ui;
-      const now = this.now();
-      this.ui.draw(now);
-      // News can move a line away under the pointer, and a click meant for it would act on another one.
-      if (this.ui.layout !== layout) this.ui.clicksFrom = Math.max(this.ui.clicksFrom, now + CLICK_HOLD_MS);
+      this.ui.draw(this.now());
       this.drawn();
     });
   }

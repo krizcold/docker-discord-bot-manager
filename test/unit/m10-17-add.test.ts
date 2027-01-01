@@ -8,7 +8,7 @@ import { field } from '../../src/cli/tui/fields';
 import { AddParts, RepoList } from '../../src/cli/tui/install';
 import { needsOf, timesIn } from '../../src/cli/tui/one/words';
 import type { Control } from '../../src/cli/tui/ui';
-import { BIG, enter, flat, holdChecks, neverShown, noKeyTwice, places, says, SECRET, send, SMALL } from './one-forms';
+import { BIG, clickCell, clickMoved, enter, flat, holdChecks, neverShown, noKeyTwice, ownerAt, places, says, SECRET, send, SMALL, stopClock } from './one-forms';
 import { madeUp, madeUpSource, type MadeUpBot, OneManager, POLL } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, startWalker, walkCases, Walker } from './one-walk';
@@ -59,10 +59,9 @@ const ownIds = (w: Walker, part: 'name' | 'value') => (w.ui as unknown as { orde
 async function focus(w: Walker, id: string): Promise<void> {
   if (w.how === 'clicks') {
     for (const dir of ['down', 'up'] as const) for (let i = 0; !controlOf(w, id)?.h && w.text().includes(`more rows ${dir === 'down' ? 'below' : 'above'}`) && i < 30; i++) await w.wheel(dir === 'down' ? 'below' : 'above', dir);
-    await pollUntil(() => performance.now() >= w.ui.clicksFrom);
     const c = controlOf(w, id);
     if (!c?.h) throw new Error(`${id} is not in view:\n${w.text()}`);
-    await send(w, `\x1b[<0;${c.x + 3};${c.y + 1}M`);
+    await clickCell(w, c.x + 2, c.y);
   } else for (let i = 0; w.ui.focused !== id && i < 80; i++) await w.key('tab');
   if (w.ui.focused !== id) throw new Error(`${id} never had the focus:\n${w.text()}`);
 }
@@ -2522,6 +2521,99 @@ describe('m10-17 a form that is higher than its window', () => {
       expect(w.ui.problems).toEqual([]);
       await endPrograms();
     }
+  });
+
+  it('makes no new secret for a click where Cancel stood before the address was read', async () => {
+    for (const size of SIZES) {
+      const manager = codeWorld({ envs: { vars: [hint('DISCORD_TOKEN', { sensitive: true }), hint('SESSION', { sensitive: true, generate: true } as Partial<EnvHint>)] } });
+      const go = holdChecks(manager, /^\/api\/sources\/[^/]+\/envs/);
+      const w = await start(manager, size);
+      await openForm(w);
+      await enter(w, POLL);
+      await w.key('enter');
+      await w.see('Reading what this bot needs.');
+      const { from, row } = places(w, /^form cancel$/)['form cancel'];
+      const pass = stopClock(w);
+      go();
+      await w.see('Make a new one');
+      expect(ownerAt(w, from, row), String(size)).toBe('Make a new one');
+      const { add } = w.program.session.one as unknown as { add: { form: { values: Map<string, { field: { text(): string } }> } } };
+      const made = () => add.form.values.get('SESSION')!.field.text();
+      const first = made();
+      await clickMoved(w, pass, from, row, made);
+      expect(made()).toMatch(/^[\da-f]{64}$/);
+      expect(made()).not.toBe(first);
+      await endPrograms();
+    }
+  });
+
+  it('takes no click on what an answer brought where Add one stood in the fields', async () => {
+    for (const size of SIZES) {
+      const manager = codeWorld({ envs: { vars: [hint('DISCORD_TOKEN', { sensitive: true }), hint('GUILD_ID'), hint('CLIENT_ID'), hint('FOUR'), hint('FIVE')] } });
+      const go = holdChecks(manager, /^\/api\/sources\/[^/]+\/envs/);
+      const w = await start(manager, size);
+      await openForm(w);
+      await focus(w, 'more');
+      await w.key('enter');
+      await focus(w, 'address');
+      await enter(w, POLL);
+      await w.key('enter');
+      await w.see('Reading what this bot needs.');
+      while (!controlOf(w, 'add own')!.h) await w.wheel('below', 'down');
+      const { from, row } = places(w, /^add own$/)['add own'];
+      const pass = stopClock(w);
+      go();
+      await w.program.until(() => /^value /.test(ownerAt(w, from + 1, row) ?? ''));
+      await w.settle();
+      const owner = ownerAt(w, from + 1, row);
+      await clickMoved(w, pass, from + 1, row, () => w.text().includes('Name of a setting of your own'));
+      expect([w.ui.focused, w.text().includes('Name of a setting of your own')]).toEqual([owner, false]);
+      await endPrograms();
+    }
+  });
+
+  it('does not take a known address that came under the pointer', async () => {
+    const manager = world();
+    const [a, b] = ['music', 'score'].map((id) => madeUpSource(id, `https://example.com/x/${id}-bot`));
+    manager.sources = [b];
+    const w = await start(manager);
+    await openForm(w);
+    await w.see('score-bot');
+    const rowOf = (text: string) => w.program.terminal.lines().findIndex((l) => l.includes(text));
+    const row = rowOf('score-bot');
+    const at = w.program.terminal.lines()[row].indexOf('score-bot');
+    const pass = stopClock(w);
+    manager.sources = [a, b];
+    await (w.program.session.one as unknown as { add: { readKnown(): Promise<unknown> } }).add.readKnown();
+    await w.program.until(() => rowOf('music-bot') === row);
+    await w.settle();
+    const read = () => manager.requests.filter((r) => r.path.endsWith('/envs')).map((r) => r.path);
+    await clickMoved(w, pass, at, row, read);
+    await pollUntil(() => read().length > 0);
+    expect(read()).toEqual(['/api/sources/music/envs']);
+  });
+
+  it('moves the focus to the first field of a bot that was read, also when a key comes before the draw', async () => {
+    const manager = codeWorld({});
+    manager.failNext('POST /api/bots/add', { error: 'npm failed', atStep: 'build' });
+    const w = await filledForm(manager);
+    await press(w, 'Add the bot');
+    await w.see('Change what I typed');
+    const { add, handle } = w.program.session.one as unknown as { add: { wanted: string | null; hooks: { changed(): void } }; handle(event: object): void };
+    const { changed } = add.hooks;
+    const focused: Array<string | undefined> = [];
+    add.hooks.changed = () => {
+      changed();
+      if (focused.length || add.wanted !== 'value DISCORD_TOKEN') return;
+      focused.push(w.ui.focused);
+      handle.call(w.program.session.one, { type: 'key', name: 'f24' });
+      focused.push(w.ui.focused);
+    };
+    await w.press('Change what I typed');
+    await pollUntil(() => focused.length > 0);
+    await w.settle();
+    expect(focused[0]).not.toBe('value DISCORD_TOKEN');
+    expect([focused[1], w.ui.focused]).toEqual(['value DISCORD_TOKEN', 'value DISCORD_TOKEN']);
   });
 
   it('holds more settings than 80 by 24 has rows, and each can be reached', async () => {

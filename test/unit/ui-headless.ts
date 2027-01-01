@@ -1,5 +1,5 @@
 import { CanvasOptions, textCells } from '../../src/cli/tui/canvas';
-import { Ui, UiEvent, WheelDir } from '../../src/cli/tui/ui';
+import { MOVED_HOLD_MS, Ui, UiEvent, WheelDir } from '../../src/cli/tui/ui';
 
 export interface Spot {
   x: number;
@@ -55,9 +55,10 @@ export class Headless {
     return this;
   }
 
-  /** A person looks at a new screen before clicking on it, so the time in which clicks are ignored passes first. */
+  /** A person looks at a new screen before clicking on it, so the time in which clicks are ignored or not taken passes first. */
   click(x: number, y: number): this {
     this.look();
+    if (this.ui.moved(x, y, this.now)) this.wait(MOVED_HOLD_MS);
     return this.send({ type: 'click', x, y });
   }
 

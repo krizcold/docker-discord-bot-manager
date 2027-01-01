@@ -16,6 +16,10 @@ export interface Area {
   /** Gets the place of the click inside the area. */
   onClick?: (dx: number, dy: number) => void;
   onWheel?: (dir: WheelDir) => void;
+  /** What a row of it stands for, where a click acts on one row and news can move the rows. */
+  part?: (dy: number) => string | undefined;
+  /** The name of what takes the click, for an area that is no control. */
+  owner?: string;
 }
 
 export interface Control extends Area {
@@ -41,6 +45,12 @@ interface Message extends Notice {
   onShown?: (whole: boolean) => void;
 }
 
+/** What a click on a cell goes to. No `owner`: nothing there takes it. */
+interface Spot {
+  area: Area & { id?: string };
+  owner?: string;
+}
+
 /** What the person can read in one frame, taken down as it is drawn. */
 export interface Held {
   /** The ids given to hold(), with no layer over them. */
@@ -51,6 +61,9 @@ export interface Held {
 
 /** Clicks are ignored for this long after a layer opened or closed, so a double click answers one screen. */
 export const CLICK_HOLD_MS = 350;
+/** A click does nothing for this long after news put something else under it, because it can be aimed at what stood there before. */
+export const MOVED_HOLD_MS = 600;
+export const MOVED_TEXT = 'The buttons moved just then, so that click was not taken. Click again.';
 /** A key held down repeats for the first time sooner than this: the longest start delay on Windows is 1 s. */
 export const KEY_START_MS = 1_100;
 /** It repeats again sooner than this: the slowest rate is about 2.5 a second. */
@@ -105,6 +118,8 @@ export class Ui {
   frame = 0;
   /** The time from which a click acts. */
   clicksFrom = 0;
+  /** Set when something that is no input of the person asks for a draw, until a draw begins. */
+  pending = false;
   /** Whether the key in hand is the repeat of a key held down. Only another key ends the run: a mouse stops no keyboard. */
   repeated = false;
   /** Counts the keys and pastes. */
@@ -114,6 +129,10 @@ export class Ui {
 
   private surface: ScreenCanvas;
   private areas: Array<Area & { id?: string }> = [];
+  /** The cells of the last draw, by row and column. */
+  private spots: Array<Array<Spot | undefined>> = [];
+  /** The cells that news changed last, and not the person: what owned each before, and when that was. */
+  private readonly moves = new Map<string, { before?: string; at: number }>();
   private keys = new Map<string, () => void>();
   private order: Array<Control & { id: string }> = [];
   private answerKey: ((key: string) => boolean) | null = null;
@@ -196,8 +215,11 @@ export class Ui {
     const placed = <T extends Area>(a: T): T => {
       const at = y + 1 + a.y - top;
       const from = Math.max(at, y + 1);
-      const { onClick } = a;
-      return { ...a, y: from, h: Math.max(0, Math.min(at + a.h, y + 1 + rows) - from), ...(onClick ? { onClick: (dx: number, dy: number) => onClick(dx, dy + from - at) } : {}) };
+      const { onClick, part } = a;
+      return {
+        ...a, y: from, h: Math.max(0, Math.min(at + a.h, y + 1 + rows) - from), ...(onClick ? { onClick: (dx: number, dy: number) => onClick(dx, dy + from - at) } : {}),
+        ...(part ? { part: (dy: number) => part(dy + from - at) } : {}),
+      };
     };
     this.areas = [...before, { x, y, w, h, onWheel: (dir) => move(dir === 'up' ? -3 : 3), onClick: (_dx, dy) => (dy === 0 ? move(-rows) : dy === h - 1 ? move(rows) : undefined) }, ...drawn.map(placed)];
     this.order = [...this.order.slice(0, first), ...this.order.slice(first).map(placed)];
@@ -298,13 +320,20 @@ export class Ui {
   }
 
   takesClick(x: number, y: number): boolean {
-    return this.topArea(x, y)?.onClick !== undefined;
+    return this.spots[y]?.[x]?.area.onClick !== undefined;
+  }
+
+  /** Whether news put what stands at this cell there so lately that a click on it is not taken. */
+  moved(x: number, y: number, now: number): boolean {
+    const owner = this.spots[y]?.[x]?.owner;
+    const move = this.moves.get(`${x} ${y}`);
+    return owner !== undefined && move !== undefined && owner !== move.before && now - move.at < MOVED_HOLD_MS;
   }
 
   resize(columns: number, rows: number, now: number): void {
     this.columns = columns;
     this.rows = rows;
-    this.draw(now);
+    this.draw(now, !this.pending);
   }
 
   /** Whether the control in focus is a field that is typed in. */
@@ -319,8 +348,13 @@ export class Ui {
 
   /** Acts on one event and draws. With `act`, for a key of the whole program, that is done and no control gets the event. */
   handle(event: UiEvent, now: number, act?: () => void): void {
+    const own = !this.pending;
     this.followKey(event, now);
     if (event.type === 'key' || event.type === 'paste') this.presses++;
+    if (event.type === 'click' && this.moved(event.x, event.y, now)) {
+      this.notice(MOVED_TEXT, 'warn');
+      return this.draw(now);
+    }
     if (event.type === 'click' && now < this.clicksFrom) return;
     if (event.type !== 'wheel' && this.message?.until !== undefined && now >= this.message.until) this.message = null;
     if (act) act();
@@ -328,10 +362,12 @@ export class Ui {
     else if (event.type === 'paste') this.paste(event.text);
     else if (event.type === 'wheel') this.wheel(event.x, event.y, event.dir);
     else this.click(event.x, event.y);
-    this.draw(now);
+    this.draw(now, own);
   }
 
-  draw(now: number): void {
+  /** Draws the screen: for news, or with `own` in answer to what the person did and nothing else. */
+  draw(now: number, own = false): void {
+    this.pending = false;
     this.frame++;
     const before = this.live;
     // What has the focus is known only after a draw, so a draw that moves it is done again.
@@ -351,6 +387,11 @@ export class Ui {
     const shape = this.layers.join('\n');
     if (shape !== this.shape) this.clicksFrom = now + CLICK_HOLD_MS;
     this.shape = shape;
+    this.placeNotice(now);
+    this.noteSpots(now, own);
+  }
+
+  private placeNotice(now: number): void {
     if (!this.message) return;
     this.message.until ??= now + this.message.keep;
     if (this.noticeShown) return;
@@ -360,6 +401,26 @@ export class Ui {
     this.holdNotice(this.columns);
     this.canvas.fill(0, y, this.columns, 1);
     this.canvas.text(0, y, this.message.text, this.message.style);
+  }
+
+  /** Takes down what a click on each cell goes to. Where that changed, news holds the cell back and the person's own frame frees it. */
+  private noteSpots(now: number, own: boolean): void {
+    const before = this.spots;
+    this.spots = Array.from({ length: this.rows }, () => new Array<Spot | undefined>(this.columns).fill(undefined));
+    for (const area of this.areas) {
+      const name = area.id ?? area.owner ?? `area at ${area.x} ${area.y}`;
+      for (let y = Math.max(0, area.y); y < Math.min(this.rows, area.y + area.h); y++) {
+        const owner = area.onClick || area.id !== undefined ? `${this.active}\n${name}\n${area.part?.(y - area.y) ?? ''}` : undefined;
+        this.spots[y].fill({ area, owner }, Math.max(0, area.x), Math.max(0, area.x + area.w));
+      }
+    }
+    if (this.frame === 1) return;
+    this.spots.forEach((row, y) => row.forEach((spot, x) => {
+      const old = before[y]?.[x]?.owner;
+      if (old === spot?.owner) return;
+      if (own) this.moves.delete(`${x} ${y}`);
+      else this.moves.set(`${x} ${y}`, { before: old, at: now });
+    }));
   }
 
   private clear(): void {
@@ -392,10 +453,6 @@ export class Ui {
     return this.order.find((c) => c.id === this.focused);
   }
 
-  private topArea(x: number, y: number, fits: (a: Area) => boolean = () => true): (Area & { id?: string }) | undefined {
-    return [...this.areas].reverse().find((a) => within(a, x, y) && fits(a));
-  }
-
   private followKey(event: UiEvent, now: number): void {
     if (event.type !== 'key') { this.repeated = false; return; }
     this.repeated = this.repeats(event.name, now);
@@ -426,12 +483,12 @@ export class Ui {
   }
 
   private wheel(x: number, y: number, dir: WheelDir): void {
-    const area = this.topArea(x, y, (a) => a.onWheel !== undefined) ?? this.inFocus();
+    const area = [...this.areas].reverse().find((a) => a.onWheel && within(a, x, y)) ?? this.inFocus();
     area?.onWheel?.(dir);
   }
 
   private click(x: number, y: number): void {
-    const area = this.topArea(x, y);
+    const area = this.spots[y]?.[x]?.area;
     if (!area) return;
     if (area.id !== undefined) this.focusOf.set(this.active, area.id);
     area.onClick?.(x - area.x, y - area.y);

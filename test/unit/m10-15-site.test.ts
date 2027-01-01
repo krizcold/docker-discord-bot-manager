@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SITE_TIMES } from '../../src/cli/tui/one/site';
-import { BIG, enter, flat, holdChecks, home, neverShown, noKeyTwice, openRow, places, pressSave, saves, says, SECRET, send, SMALL } from './one-forms';
+import { BIG, clickMoved, clickNow, enter, flat, holdChecks, home, neverShown, noKeyTwice, openRow, ownerAt, places, pressSave, saves, says, SECRET, send, SMALL, stopClock } from './one-forms';
+import { MOVED_TEXT } from '../../src/cli/tui/ui';
 import { madeUp, type MadeUpBot, OneManager } from './one-manager';
 import { endPrograms, tick } from './one-terminal';
 import { type How, SIZES, walkCases, type Walker } from './one-walk';
@@ -387,6 +388,29 @@ describe('m10-15 the page of the dev site', () => {
       await says(w, text);
       expect(places(w, BUTTONS), `${size} ${answer}`).toEqual(before);
       expect(w.ui.problems).toEqual([]);
+      await endPrograms();
+    }
+  });
+
+  it('takes no click on a button that a long answer moved there, and a click where it stood does nothing', async () => {
+    for (const size of SIZES) {
+      const manager = world([withSite()]);
+      const go = holdChecks(manager, /\/dev-site\/try$/);
+      manager.failNext(`GET ${TRY}`, { error: 'The address answers with an error of its server. '.repeat(size === BIG ? 12 : 6).trim(), status: 409 });
+      const w = await home(size, manager);
+      await send(w, 'd');
+      await w.see('Trying the address.');
+      const old = places(w, /^Change it$/)['Change it'];
+      const pass = stopClock(w);
+      go();
+      await says(w, 'The address answers with an error of its server.');
+      const now = places(w, /^Change it$/)['Change it'];
+      expect(now.row, String(size)).toBeGreaterThan(old.row);
+      expect(ownerAt(w, old.from, old.row)).toBeUndefined();
+      await clickNow(w, old.from, old.row);
+      expect(w.text()).not.toContain(MOVED_TEXT);
+      await clickMoved(w, pass, now.from, now.row, () => [manager.requests.length, w.text().includes('Cancel (Esc)')]);
+      await w.see('Cancel (Esc)');
       await endPrograms();
     }
   });

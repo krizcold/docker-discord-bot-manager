@@ -440,6 +440,18 @@ describe.each([[120, 50], [80, 24]])('m10-6 fields and forms at %i by %i', (colu
       expect(at({ blocked: 'Nothing has changed yet.' })).toEqual(at({}));
     });
 
+    it('shows a second long answer from its start, and leaves one that stays where the person scrolled it', () => {
+      const long = (word: string) => Array.from({ length: 12 }, (_, i) => `${word} ${i}`).join('\n');
+      const o: Partial<FormOptions> = { effect: long('first'), effectRoom: ['short'] };
+      const { h } = formed(o);
+      expect(h.has('first 0')).toBe(true);
+      h.clickText('more lines below').clickText('more lines below');
+      expect([h.has('first 0'), h.has('first 2'), h.wait(50).has('first 2')]).toEqual([false, true, true]);
+      o.effect = long('second');
+      h.wait(0);
+      expect([h.has('second 0'), h.has('more lines above'), h.problems()]).toEqual([true, false, []]);
+    });
+
     it('closes at once by Esc and by Cancel when nothing was changed, also after a change was taken back', () => {
       for (const keys of [['esc'], ['x', 'backspace', 'esc']]) {
         const { h, calls } = formed();

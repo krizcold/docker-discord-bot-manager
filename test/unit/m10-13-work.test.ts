@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Bot } from '../../src/cli/tui/api';
 import { againKind, type End, endTexts, lineText, neediest, otherLogText, stopDatabaseText, stopText, timesIn, unsavedText, untold, untoldMove, updateQuestion, usersText } from '../../src/cli/tui/one/words';
 import type { WorkStep } from '../../src/types';
+import { clickMoved, ownerAt, places, stopClock } from './one-forms';
 import { madeUp, type MadeUpBot, madeUpBots, OneManager } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, startWalker, walkCases, Walker } from './one-walk';
@@ -390,6 +391,27 @@ describe('m10-13 a restart', () => {
     await w.press('Stop');
     await w.press('Stop it');
     await w.see('Community Bot was stopped.');
+  });
+});
+
+describe('nm251 a click on how a work ended, right after news', () => {
+  it('does not try again where Close stood before the sentence about now took a second row', async () => {
+    const made = madeUp('community', 'Community Bot', { status: 'stopped', list: { ...FINE, adding: {}, databaseUp: true } });
+    const manager = world([made]);
+    const steps = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'].map((id): WorkStep => ({ id, label: `Step ${id}`, state: 'failed' }));
+    manager.outcome('community', 'add', 'bad', `Community Bot was added, but it could not be built: ${'npm failed again and again '.repeat(8)}`, { steps });
+    const w = await home([80, 24], manager);
+    await says(w, 'Now: stopped, its backups go on.');
+    expect(w.text()).not.toContain('The last lines of its log');
+    const { from, row } = places(w, /^Close$/).Close;
+    const pass = stopClock(w);
+    made.list.databaseUp = false;
+    await w.program.session.refresh();
+    await says(w, 'Now: stopped, nothing is backed up until you start it.');
+    expect(ownerAt(w, from + 2, row)).toBe('Try again');
+    const tries = () => posts(manager).filter(([to]) => to === 'community/add/again').length;
+    await clickMoved(w, pass, from + 2, row, tries);
+    await pollUntil(() => tries() === 1);
   });
 });
 

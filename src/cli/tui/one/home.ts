@@ -127,7 +127,7 @@ export class Home {
   private drawWork(ui: Ui, bot: Bot, bar: ButtonItem[]): void {
     ui.screen(this.works.screenOf(bot));
     this.titleRow(ui);
-    const line = this.works.free(bot) ? this.buttonLine(ui, 'Bot:', botName(bot), this.runButtons(ui, bot)) : { rows: 0, draw: () => {} };
+    const line = this.works.free(bot) ? this.buttonLine(ui, bot, 'Bot:', botName(bot), this.runButtons(ui, bot)) : { rows: 0, draw: () => {} };
     const h = ui.rows - 2 - line.rows - buttonRows(bar, ui.columns);
     const left = this.left = ui.columns >= WIDE_COLUMNS ? 32 : 28;
     this.leftSide(ui, 1, left, h, false);
@@ -272,7 +272,7 @@ export class Home {
       if (part === 'activity' && otherLog && this.logsOf(bot).includes(otherLog)) return { ...this.button(ui, bot, ACTIONS.log), roomFor: [label] };
       return { id, label, key, roomFor: [ACTIONS.log.label], onPress: () => this.showLog(ui, bot, 'last') };
     }
-    if (action === ACTIONS.conceal) return { id, label, key, onPress: () => { this.hide(ui, bot); } };
+    if (action === ACTIONS.conceal) return { id: 'do conceal', label, key, onPress: () => { this.hide(ui, bot); } };
     return later(action);
   }
 
@@ -351,6 +351,7 @@ export class Home {
     const steps: Record<string, number | undefined> = { up: -1, down: 1, pageup: -shown, pagedown: shown, home: -bots.length, end: bots.length };
     const on = ui.control('bots', {
       x, y, w, h: rows, onWheel: wheel,
+      part: (dy) => (over && (dy === 0 || dy === rows - 1) ? undefined : bots[m.top + Math.floor((dy - Number(over)) / per)]?.id),
       onKey: (key) => {
         const bot = this.views.bot();
         const step = steps[key];
@@ -441,7 +442,7 @@ export class Home {
   private topButtons(bot: Bot, needs: Need[], ui: Ui): ButtonItem[] {
     if (!needs.length) return [];
     const more = needs.length > 1 ? [{ id: 'all needs', label: `And ${needs.length - 1} more`, key: 'v', roomFor: ['And 99 more'], onPress: () => { this.listing = true; ui.focus('Close'); } }] : [];
-    return [...needs[0].buttons.map((a) => this.button(ui, bot, a)), ...more];
+    return [...needs[0].buttons.map((a) => this.button(ui, bot, a)), ...more].map((b) => ({ ...b, part: bot.id }));
   }
 
   /** The line with what the bot needs, and the one with how it is; returns the rows. */
@@ -486,7 +487,7 @@ export class Home {
         row++;
       }
       const press = () => this.open(ui, place, bot);
-      const on = ui.control(`place ${place.id}`, { x: at, y: y + row, w: cells, h: 1, onClick: press, onKey: (key) => isPress(key) && (press(), true) });
+      const on = ui.control(`place ${place.id}`, { x: at, y: y + row, w: cells, h: 1, part: () => bot.id, onClick: press, onKey: (key) => isPress(key) && (press(), true) });
       ui.canvas.text(at, y + row, mark ? `${text.trimEnd()}!` : text, on ? 'focus' : mark ? 'warn' : active ? 'chosen' : 'title');
       at += cells + 1;
     }
@@ -532,8 +533,8 @@ export class Home {
     const go = () => this.goTo(ui, bot, part.id);
     // Overview has the key 2 in a wide row of names, and a key stands on one button only.
     const twice = part.id === 'settings' && w >= WIDE_NAMES;
-    const on = !open && ui.control(`line ${part.id}`, { x, y, w, h: 1, onClick: go, onKey: (key) => isPress(key) && (go(), true) });
-    if (open && !twice) ui.area({ x, y, w, h: 1, onClick: go });
+    const on = !open && ui.control(`line ${part.id}`, { x, y, w, h: 1, part: () => bot.id, onClick: go, onKey: (key) => isPress(key) && (go(), true) });
+    if (open && !twice) ui.area({ x, y, w, h: 1, part: () => bot.id, owner: `line ${part.id}`, onClick: go });
     const title = `${open ? '' : '+ '}${NAMES[part.id]}${twice && !open ? '' : ` (${keyOf(part.id)})`}${bad ? ' !' : ''}`;
     const style = on ? 'focus' : bad ? 'warn' : part.id === this.views.view(bot.id).part ? 'accent' : 'title';
     const used = 1 + ui.canvas.rule(x, y, w, { title, style: 'muted', titleStyle: style });
@@ -551,7 +552,7 @@ export class Home {
     const textOf = (r: Row) => (r.value === '' ? r.name : `${r.name}${' '.repeat(Math.max(2, column - textCells(r.name)))}${r.value}`);
     const chosen = this.chosenRow(view, id, rows);
     list(ui, partId(id, bot), x, y, w, shown, {
-      rows: rows.map((r) => ({ text: textOf(r), style: r.style })), index: rows.indexOf(chosen), noun: ['line', 'lines'], clickOpens: true, markInFocusOnly: view.part !== id,
+      rows: rows.map((r) => ({ text: textOf(r), style: r.style })), ids: rows.map((r) => r.key), index: rows.indexOf(chosen), noun: ['line', 'lines'], clickOpens: true, markInFocusOnly: view.part !== id,
       onMove: (i) => { view.rows[id] = rows[i].key; },
       onOpen: (i) => {
         const [first] = this.rowButtons(ui, bot, view, rows[i]);
@@ -621,11 +622,12 @@ export class Home {
   }
 
   private rowButtons(ui: Ui, bot: Bot, view: BotView, row: Row): ButtonItem[] {
-    if (row.kind === 'setting') return row.key === 'schedule' ? [later(ACTIONS.change)] : this.settingButtons(ui, bot, view, row);
-    if (row.kind === 'backup') return [later(ACTIONS.restore), later(ACTIONS.file)];
+    const part = `${bot.id} ${row.key}`;
+    if (row.kind === 'setting') return row.key === 'schedule' ? [{ ...later(ACTIONS.change), part }] : this.settingButtons(ui, bot, view, row, part);
+    if (row.kind === 'backup') return [{ ...later(ACTIONS.restore), part }, { ...later(ACTIONS.file), part }];
     if (row.kind === 'info') return [];
     const open = view.opened.has(row.key);
-    return [{ id: 'do c', label: open ? 'Close it' : 'Open it', key: 'c', onPress: () => { if (!view.opened.delete(row.key)) view.opened.add(row.key); } }, ...(row.inner ? [this.addButton(bot)] : [])];
+    return [{ id: 'do c', part, label: open ? 'Close it' : 'Open it', key: 'c', onPress: () => { if (!view.opened.delete(row.key)) view.opened.add(row.key); } }, ...(row.inner ? [this.addButton(bot)] : [])];
   }
 
   private addButton(bot: Bot): ButtonItem {
@@ -633,13 +635,13 @@ export class Home {
   }
 
   /** Change it, then what F8 takes off: the change that is kept, else the saved value. */
-  private settingButtons(ui: Ui, bot: Bot, view: BotView, row: Row): ButtonItem[] {
+  private settingButtons(ui: Ui, bot: Bot, view: BotView, row: Row, part: string): ButtonItem[] {
     const isFile = row.key.startsWith('file ');
     const { label, key } = ACTIONS.change;
-    const change = { id: 'do c', label, key, disabled: row.closed ?? undefined, onPress: () => (isFile ? this.openFiles(ui, bot) : this.settings.openSetting(bot, row.key)) };
+    const change = { id: 'do c', part, label, key, disabled: row.closed ?? undefined, onPress: () => (isFile ? this.openFiles(ui, bot) : this.settings.openSetting(bot, row.key)) };
     const kept = this.settings.isKept(bot, row.key);
-    const off = kept ? [{ id: 'do f8', label: 'Drop it', key: 'f8', roomFor: [TAKE_OFF], onPress: () => this.settings.drop(bot, row.key) }]
-      : row.saved && !row.closed ? [{ id: 'do f8', label: TAKE_OFF, key: 'f8', onPress: () => this.settings.openOff(bot, row.key) }] : [];
+    const off = kept ? [{ id: 'do f8', part: `${part} kept`, label: 'Drop it', key: 'f8', roomFor: [TAKE_OFF], onPress: () => this.settings.drop(bot, row.key) }]
+      : row.saved && !row.closed ? [{ id: 'do f8', part, label: TAKE_OFF, key: 'f8', onPress: () => this.settings.openOff(bot, row.key) }] : [];
     // Where no line "More settings" stands, a setting is added from any other one.
     const add = row.inner || !this.settings.env(bot)?.vars?.some((v) => v.advanced) ? [this.addButton(bot)] : [];
     return [change, ...off, ...add];
@@ -651,8 +653,9 @@ export class Home {
     else this.hooks.open('config', bot.id);
   }
 
-  /** A row of the bottom: what it is about, and the buttons for it. */
-  private buttonLine(ui: Ui, label: string, text: string, items: ButtonItem[]): { rows: number; draw: (y: number) => void } {
+  /** A row of the bottom: what it is about, and the buttons for it, which act on the bot where they name nothing else. */
+  private buttonLine(ui: Ui, bot: Bot, label: string, text: string, given: ButtonItem[]): { rows: number; draw: (y: number) => void } {
+    const items = given.map((b) => ({ part: bot.id, ...b }));
     const full = label.length + textCells(text) + 4;
     const width = widthOf(items);
     const at = [...(ui.columns >= WIDE_COLUMNS ? [32] : []), full, Math.min(full, label.length + 14)].find((c) => c + width <= ui.columns - 1);
@@ -674,7 +677,7 @@ export class Home {
   }
 
   private bottomLines(ui: Ui, bot: Bot, taken: Set<string | undefined>): Array<{ rows: number; draw: (y: number) => void }> {
-    const line = (label: string, text: string, all: ButtonItem[]) => this.buttonLine(ui, label, text, all.filter((b) => !taken.has(b.key)));
+    const line = (label: string, text: string, all: ButtonItem[]) => this.buttonLine(ui, bot, label, text, all.filter((b) => !taken.has(b.key)));
     const view = this.views.view(bot.id);
     const { id, rows } = this.partOf(ui, bot, view, view.part);
     const row = rows && this.chosenRow(view, id, rows);

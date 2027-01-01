@@ -1009,7 +1009,7 @@ export class Add {
       draw: (_ui, x, y) => {
         ui.canvas.text(x, y, 'Known addresses, choose one to use it:', 'title', w);
         list(ui, 'known', x, y + 1, w, KNOWN_ROWS, {
-          rows: sources.map((s) => `${addressOf(s)}${isImageSource(s) ? ', an image' : s.isCloned ? '' : ', not on this machine yet'}`), noun: ['address', 'addresses'], empty: 'None of them has this in it.', clickOpens: true, markInFocusOnly: true,
+          rows: sources.map((s) => `${addressOf(s)}${isImageSource(s) ? ', an image' : s.isCloned ? '' : ', not on this machine yet'}`), ids: sources.map(addressOf), noun: ['address', 'addresses'], empty: 'None of them has this in it.', clickOpens: true, markInFocusOnly: true,
           onOpen: (i) => {
             f.address = addressOf(sources[i]);
             void this.read(f);

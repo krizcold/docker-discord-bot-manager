@@ -59,7 +59,11 @@ export class Walker {
     // Clicks wait after a box opened or closed, after news that moved a control and after a paste, and until the terminal has said its size.
     await pollUntil(() => performance.now() >= Math.max(this.ui.clicksFrom, (this.program.session.one as unknown as { clicksWaitTo: number }).clicksWaitTo));
     await this.settle();
-    const at = this.placeOf(text);
+    let at = this.placeOf(text);
+    await pollUntil(() => {
+      at = this.placeOf(text);
+      return !this.ui.moved(at.x, at.y, performance.now());
+    });
     await this.send(`\x1b[<0;${at.x + 1};${at.y + 1}M\x1b[<0;${at.x + 1};${at.y + 1}m`);
   }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { bottomRow, button, buttonRows, buttons, list, ListOptions, noticeLine, scrollText, wrapText } from '../../src/cli/tui/controls';
-import { keyLabel, Ui } from '../../src/cli/tui/ui';
+import { CLICK_HOLD_MS, keyLabel, MOVED_HOLD_MS, MOVED_TEXT, Ui } from '../../src/cli/tui/ui';
 import { Headless } from './ui-headless';
 
 const rowsOf = (count: number, word = 'row') => Array.from({ length: count }, (_, i) => `${word} ${i}.`);
@@ -176,6 +176,295 @@ describe.each([[120, 50], [80, 24]])('m10-5 ui at %i by %i', (columns, rows) => 
       let hits = 0;
       open((ui) => { button(ui, 'go', 0, 0, 'Go', { onPress: () => hits++ }); }).doubleClickText('Go');
       expect(hits).toBe(2);
+    });
+  });
+
+  describe('a click after news put something else under the pointer', () => {
+    /** Buttons beside each other, one that never moves, a list and a layer; M puts C before the others as news does in `st`. */
+    function moving(labels = ['A', 'B']) {
+      const hits: string[] = [];
+      const st = { labels, rows: ['r1', 'r2', 'r3'], texts: '', over: false };
+      const press = (what: string) => () => { hits.push(what); };
+      const h = open((ui) => {
+        ui.screen('home');
+        buttons(ui, 0, 0, 60, st.labels.map((label) => ({ label, key: label.toLowerCase(), onPress: press(label) })));
+        button(ui, 'still', 0, 2, 'Still', { onPress: press('still') });
+        list(ui, 'l', 0, 4, 20, 5, { rows: st.rows.map((r) => r + st.texts), ids: st.rows, clickOpens: true, onOpen: (i) => hits.push(st.rows[i]) });
+        ui.scroll('s', 30, 4, 30, 6, 12, (y) => { list(ui, 'inner', 30, y + 1, 30, 9, { rows: st.rows, ids: st.rows, clickOpens: true, onOpen: (i) => hits.push(`inner ${st.rows[i]}`) }); });
+        ui.answer((k) => {
+          if (k !== 'm') return false;
+          st.labels = ['C', ...labels];
+          return true;
+        });
+        if (!st.over) return;
+        ui.layer('box');
+        button(ui, 'close', 0, 0, 'Close', { tab: false, onPress: press('close') });
+      });
+      h.wait(1000);
+      /** News that is not drawn yet, and news that is. */
+      const comes = (change: Partial<typeof st>) => { Object.assign(st, change); h.ui.pending = true; };
+      const news = (change: Partial<typeof st>) => { comes(change); h.wait(0); };
+      /** A click so many milliseconds later, with no draw and no wait before it. */
+      const click = (after: number, x = 2, y = 0) => {
+        h.now += after;
+        h.send({ type: 'click', x, y });
+      };
+      return { h, st, hits, comes, news, click };
+    }
+
+    it('does nothing but tell that for 600 ms, and presses the button after them', () => {
+      const { h, hits, news, click } = moving();
+      h.key('tab');
+      news({ labels: ['C', 'A', 'B'] });
+      for (const after of [100, MOVED_HOLD_MS - 101]) {
+        click(after);
+        expect([hits, h.ui.focused, h.has(MOVED_TEXT), h.problems()]).toEqual([[], 'B', true, []]);
+        h.key('x');
+        expect(h.has(MOVED_TEXT)).toBe(false);
+      }
+      click(1);
+      expect([hits, h.ui.focused, h.has(MOVED_TEXT)]).toEqual([['C'], 'C', false]);
+    });
+
+    it('acts at once when a key of the person or a new size of the window moved it', () => {
+      const byKey = moving();
+      byKey.h.key('m');
+      byKey.click(0);
+      expect(byKey.hits).toEqual(['C']);
+      const bySize = moving();
+      bySize.st.labels = ['C', 'A'];
+      bySize.h.resize(columns - 1, rows);
+      bySize.click(0);
+      expect(bySize.hits).toEqual(['C']);
+    });
+
+    it('is not taken by a button that came where none was', () => {
+      const { h, hits, news, click } = moving([]);
+      news({ labels: ['A'] });
+      click(100);
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], true]);
+      click(MOVED_HOLD_MS);
+      expect(hits).toEqual(['A']);
+    });
+
+    it('does nothing and says nothing where the button went away', () => {
+      const { h, hits, news, click } = moving();
+      news({ labels: ['A'] });
+      click(100, 12);
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], false]);
+    });
+
+    it('acts at once on a button that stands where it stood', () => {
+      const { hits, news, click } = moving();
+      news({ labels: ['C', 'A', 'B'] });
+      click(0, 2, 2);
+      expect(hits).toEqual(['still']);
+    });
+
+    it('holds no key back', () => {
+      const { h, hits, news } = moving();
+      news({ labels: ['C', 'A', 'B'] });
+      h.key('c', 'a');
+      expect(hits).toEqual(['C', 'A']);
+    });
+
+    it('waits from the last of two changes', () => {
+      const { hits, news, click, h } = moving();
+      news({ labels: ['C', 'A', 'B'] });
+      h.wait(400);
+      news({ labels: ['B', 'A'] });
+      click(MOVED_HOLD_MS - 1);
+      expect(hits).toEqual([]);
+      click(1);
+      expect(hits).toEqual(['B']);
+    });
+
+    it('acts on a button that stood there before the news and is back by a key', () => {
+      const { h, hits, news, click } = moving(['C', 'A']);
+      news({ labels: ['A'] });
+      h.key('m');
+      click(0);
+      expect(hits).toEqual(['C']);
+    });
+
+    it('is held for a layer that news opened over the button, longer than the one rule for layers, and is silent beside its buttons', () => {
+      const { h, hits, news, click } = moving();
+      news({ over: true });
+      click(100, 2, 2);
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], false]);
+      click(CLICK_HOLD_MS);
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], true]);
+      click(MOVED_HOLD_MS - CLICK_HOLD_MS - 100);
+      expect(hits).toEqual(['close']);
+    });
+
+    it('is not taken by another button without a stop for Tab that came at the same place', () => {
+      const hits: string[] = [];
+      let label = 'Yes';
+      const h = open((ui) => { const now = label; button(ui, now, 0, 0, now, { tab: false, onPress: () => hits.push(now) }); });
+      h.wait(1000);
+      label = 'All';
+      h.wait(0).send({ type: 'click', x: 2, y: 0 });
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], true]);
+      expect(h.clickText('All') && hits).toEqual(['All']);
+    });
+
+    it('goes by the row that shows of a list whose first rows are out of view', () => {
+      const { h, hits, news, click } = moving();
+      h.wheel('down', 32, 9);
+      expect(h.lines()[5].slice(32)).toBe('r3');
+      news({ rows: ['r1', 'r2', 'new'] });
+      click(0, 32, 5);
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], true]);
+    });
+
+    it('acts on what the first frame showed once the time without clicks is over', () => {
+      let hits = 0;
+      const h = open((ui) => { button(ui, 'go', 0, 0, 'Go', { onPress: () => hits++ }); });
+      h.now = CLICK_HOLD_MS;
+      h.send({ type: 'click', x: 2, y: 0 });
+      expect(hits).toBe(1);
+    });
+
+    it('is not taken by a button that acts on another thing since the news', () => {
+      const hits: string[] = [];
+      let bot = 'one';
+      const h = open((ui) => { const now = bot; button(ui, 'start', 0, 0, 'Start', { part: now, onPress: () => hits.push(now) }); });
+      h.wait(1000);
+      bot = 'two';
+      h.wait(0).send({ type: 'click', x: 2, y: 0 });
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], true]);
+      expect(h.clickText('Start') && hits).toEqual(['two']);
+    });
+
+    it('counts from the news that the answer to a click that was not taken shows', () => {
+      const { hits, st, news, click } = moving();
+      news({ labels: ['C', 'A', 'B'] });
+      st.labels = ['B', 'A'];
+      click(500);
+      click(MOVED_HOLD_MS - 1);
+      expect(hits).toEqual([]);
+      click(1);
+      expect(hits).toEqual(['B']);
+    });
+
+    it('counts from news that is drawn with the answer to a key, a click or the wheel, which still act on what was seen', () => {
+      for (const [event, done] of [[{ type: 'key', name: 'c' }, []], [{ type: 'key', name: 'a' }, ['A']], [{ type: 'click', x: 2, y: 0 }, ['A']], [{ type: 'wheel', dir: 'down', x: 2, y: 0 }, []]] as const) {
+        const { h, hits, comes, click } = moving();
+        comes({ labels: ['C', 'A', 'B'] });
+        h.send(event);
+        expect([hits, h.lines()[0].startsWith('[ C (C) ]') || h.lines()[0].startsWith('> C (C) <')]).toEqual([done, true]);
+        click(100);
+        expect([hits, h.has(MOVED_TEXT), h.problems()]).toEqual([done, true, []]);
+        click(MOVED_HOLD_MS);
+        expect(hits).toEqual([...done, 'C']);
+      }
+    });
+
+    it('gives a key to what was seen when a layer came and is not drawn yet, and keeps a line that came with it', () => {
+      const { h, hits, comes } = moving();
+      comes({ over: true });
+      h.ui.notice('Something ended.');
+      h.key('b');
+      expect([hits, h.has('Something ended.'), h.has('Close')]).toEqual([['B'], true, true]);
+    });
+
+    it('takes the row that was seen in a list that got shorter and is not drawn yet', () => {
+      const hits: string[] = [];
+      let all = rowsOf(20);
+      const h = open((ui) => { const now = all; list(ui, 'l', 0, 0, 20, 5, { rows: now, ids: now, clickOpens: true, onOpen: (i) => hits.push(now[i]) }); });
+      h.wait(1000);
+      for (let i = 0; i < 6; i++) h.wheel('down', 2, 2);
+      expect(h.lines()[2]).toBe('  row 18.');
+      all = rowsOf(6);
+      h.ui.pending = true;
+      h.send({ type: 'click', x: 2, y: 2 });
+      expect(hits).toEqual(['row 18.']);
+    });
+
+    it('acts on what a key of the person put there after the news did', () => {
+      const { h, hits, news, click } = moving();
+      news({ labels: ['B', 'A'] });
+      h.now += 100;
+      h.key('m');
+      click(400);
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([['C'], false]);
+    });
+
+    it('is not taken on what a key put there while news was not drawn yet, and is on a button that did not move', () => {
+      const { h, hits, comes, click } = moving();
+      comes({ rows: ['r0', 'r1', 'r2'] });
+      h.key('m');
+      for (const [x, y] of [[2, 0], [2, 5]]) {
+        h.key('x');
+        click(0, x, y);
+        expect([hits, h.has(MOVED_TEXT)]).toEqual([[], true]);
+      }
+      click(100, 2, 2);
+      expect(hits).toEqual(['still']);
+      click(MOVED_HOLD_MS - 101);
+      expect(hits).toEqual(['still']);
+      click(1);
+      expect(hits).toEqual(['still', 'C']);
+    });
+
+    it('counts a new size of the window as news while news is not drawn yet', () => {
+      const { h, hits, comes, click } = moving();
+      comes({ labels: ['C', 'A'] });
+      h.resize(columns - 1, rows);
+      click(100);
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([[], true]);
+    });
+
+    it('tells what a key asked for from what the drawing itself asked for, which the next frame shows', () => {
+      const hits: string[] = [];
+      const st = { label: 'A', draws: false };
+      const h = open((ui) => {
+        const now = st.label;
+        button(ui, now, 0, 0, now, { onPress: () => hits.push(now) });
+        if (st.draws) ui.pending = true;
+        ui.answer((key) => {
+          st.label = key.toUpperCase();
+          return ui.pending = true;
+        });
+      });
+      h.wait(1000);
+      const click = () => h.send({ type: 'click', x: 2, y: 0 });
+      h.key('b');
+      click();
+      expect(hits).toEqual(['B']);
+      st.draws = true;
+      h.wait(0).key('c');
+      click();
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([['B'], true]);
+    });
+
+    it('acts at once on what came into view with the focus that a key moved', () => {
+      const hits: string[] = [];
+      const h = open((ui) => ui.scroll('fields', 0, 0, 30, 8, 20, (y) => {
+        for (let i = 0; i < 10; i++) button(ui, `b${i}`, 0, y + i * 2, `Button ${i}`, { onPress: () => hits.push(`b${i}`) });
+      }));
+      h.wait(1000).key('tab', 'tab', 'tab', 'tab', 'tab');
+      const { x, y } = h.find('Button 5')[0];
+      expect(h.has('above')).toBe(true);
+      h.send({ type: 'click', x, y });
+      expect([hits, h.has(MOVED_TEXT)]).toEqual([['b5'], false]);
+    });
+
+    it('goes by what a row of a list stands for, also in a part that scrolls, and not by its text', () => {
+      const { h, hits, news, click } = moving();
+      news({ texts: ' changed' });
+      click(0, 2, 5);
+      expect(hits).toEqual(['r2']);
+      news({ rows: ['new', 'r1', 'r2', 'r3'] });
+      for (const [x, y, now] of [[2, 5, 'r1'], [32, 7, 'inner r1']] as const) {
+        click(0, x, y);
+        expect([hits.length, h.has(MOVED_TEXT)]).toEqual([1, true]);
+        h.now += MOVED_HOLD_MS;
+        click(0, x, y);
+        expect(hits.pop()).toBe(now);
+        h.now -= MOVED_HOLD_MS;
+      }
     });
   });
 

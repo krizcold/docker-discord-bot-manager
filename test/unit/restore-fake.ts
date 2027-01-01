@@ -367,7 +367,7 @@ function part5Child(failing: boolean, out: string, fed: (text: string) => void):
 export function inspectAnswer(args: string[], c: { running: boolean; restarting?: boolean; restarts?: number; exit?: number }): string {
   const fields: Record<string, unknown> = {
     '.State.Running': c.running, '.State.Restarting': c.restarting ?? false, '.RestartCount': c.restarts ?? 0,
-    '.State.ExitCode': c.exit ?? 0, '.State.OOMKilled': false, '.State.Error': '',
+    '.State.ExitCode': c.exit ?? 0, '.State.OOMKilled': false, '.State.Error': '', '.State.StartedAt': '2026-01-01T00:00:00Z',
   };
   const format = args.find(a => a.includes('{{')) ?? '';
   if (!format || (format.match(/{{.*?}}/g) ?? []).some(f => !(f.slice(2, -2) in fields))) return `${c.running}\n`;

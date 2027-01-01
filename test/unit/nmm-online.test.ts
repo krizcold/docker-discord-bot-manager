@@ -317,6 +317,7 @@ describe('a schema backup during the wait', () => {
     const text = registryText();
     fs.writeFileSync(registryFile, '{');
     endDump!();
+    await until(() => !fleetBackup.inFlightLaneBlocker());
     await moveTo(Date.now() + 10 * SEC);
     const pushed = h.pushed.filter(p => p.type === 'bot:updated');
     fs.writeFileSync(registryFile, text);

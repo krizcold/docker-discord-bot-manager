@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'crypto';
+import { saveTexts } from '../../../instance/changeNeeds';
 import { Bot, BotChanges, BotEnv, botName, ChangesCheck, ChangesRefusal, checkChanges, EditorVar, NamedChanges, saveChanges, validateDb, VaultValue, vaultValues } from '../api';
 import { box, question } from '../boxes';
 import type { Style } from '../canvas';
@@ -298,10 +299,11 @@ export class SavedSecrets {
   }
 }
 
+const RESTARTS = ' and restart';
 /** Whether the app runs for a save: one that runs while the State is Off counts as one that does not. */
 const runs = (bot: Bot) => bot.status === 'running' && bot.maintenance?.state !== 'off';
 /** The words for what a save does to the bot, by the manager's answer: the end of the button that sends it, and what a kept line says. Without an answer they say no more than that it saves. */
-const doing = (bot: Bot, said: ChangesCheck | undefined) => (!said?.starts || said.need === 'none' ? { button: '', line: 'saves it' } : { button: runs(bot) ? ' and restart' : ' and start', line: 'puts it into use' });
+const doing = (bot: Bot, said: ChangesCheck | undefined) => (!said?.starts || said.need === 'none' ? { button: '', line: 'saves it' } : { button: runs(bot) ? RESTARTS : ' and start', line: 'puts it into use' });
 
 /** The settings of the bots as they are changed here: the forms, what is kept for later, and the one request that saves it. */
 export class Settings {
@@ -415,6 +417,11 @@ export class Settings {
   /** The button that saves what is kept. */
   saveLabel(bot: Bot): string {
     return `Save ${plural(this.count(bot), 'change')}${doing(bot, this.saidOf(bot)).button}`;
+  }
+
+  /** The longest words of that button: the bot can start or stop, and a kept change can go, by news. */
+  saveRoom(bot: Bot): string[] {
+    return [`Save ${'9'.repeat(Math.max(2, String(this.count(bot)).length))} changes${RESTARTS}`];
   }
 
   /** What is kept for the bot, in a few words; null for nothing. */
@@ -1008,14 +1015,17 @@ export class Settings {
     const isSecret = () => !!this.env(bot)?.vars?.some((v) => v.key === value?.v.key && v.sensitive);
     const put = (secret: string) => (isSecret() ? value!.pick(secret) : this.refuse(next, `The saved secret for ${value!.label} was not put in, since ${NOT_HIDDEN}.`));
     const more = Math.max(0, this.count(bot) - Number(this.isKept(bot, next.key())));
-    const also = more ? ` ${more === 1 ? 'The change' : `The ${more} changes`} you kept ${more === 1 ? 'is' : 'are'} saved with it.` : '';
+    const alsoText = (n: number) => ` ${n === 1 ? 'The change' : `The ${n} changes`} you kept ${n === 1 ? 'is' : 'are'} saved with it.`;
+    const also = more ? alsoText(more) : '';
     const own = next.wrong?.includes(next.key()) ? refusedFor(next.refused?.get(next.key())) : undefined;
     const alone = next.alone?.();
     const asked = this.fitting(this.asked, bot, kept);
     const { text, style } = alone ? { text: alone.text, style: undefined } : asked ?? {};
     const effect = next.refusal ? { text: own ? sentence(own) : next.refusal, style: 'warn' as const } : { text: blocked ? '' : `${text ?? 'Asking the manager what saving does.'}${style ? '' : also}`, style };
+    // A refusal comes with the person's own save, so it gets its own rows; it does not scroll.
+    const effectRoom = [...saveTexts(botName(bot)).map((said) => said + alsoText(99)), ...(next.refusal ? [effect.text] : [])];
     form(ui, `form ${next.botId} ${next.id}`, {
-      title: next.title, text: next.text, h: next.rows(), effect, changed: next.changed(), blocked, save: `Save${alone ? '' : doing(bot, asked?.said).button}`,
+      title: next.title, text: next.text, h: next.rows(), effect, effectRoom, changed: next.changed(), blocked, save: `Save${alone ? '' : doing(bot, asked?.said).button}`, saveRoom: [`Save${RESTARTS}`],
       onSave: () => this.saveOpen(next), onKeep: alone ? undefined : () => this.keepOpen(next), onClose: () => this.cancel(next), help: { title: 'Help', text: next.help },
       more: value ? [
         ...(isSecret() ? [{ label: 'Use a saved one', key: 'f3', onPress: () => this.saved.open(value.v.key, value.label, put) }] : []),

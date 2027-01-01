@@ -12,7 +12,7 @@ import { Site } from './site';
 import { BotView, OtherLog, Part, partOf, Views } from './view';
 import { para, Works } from './work';
 import {
-  Action, ACTIONS, capital, countsText, dataRows, dumpRows, lackingOf, laterText, leftWord, Need, needsOf, needText, NO_BOT, noBackupsText, NOT_READ, nothingNeedsDoing, otherLogText, ownBackupRows, Row, Said, sentence, settingRows, siteIsOff, stateLine, useLabel, workTrouble, workWord,
+  Action, ACTIONS, capital, countsText, dataRows, dumpRows, lackingOf, laterText, leftWord, Need, needsOf, needText, NO_BOT, noBackupsText, NOT_READ, nothingNeedsDoing, otherLogText, ownBackupRows, Row, Said, sentence, settingRows, siteIsOff, stateLine, USE_LABELS, useLabel, workTrouble, workWord,
 } from './words';
 
 export interface HomeHooks {
@@ -47,7 +47,11 @@ const GUIDE = 'Click a bot to see it on the right. The key of a button stands in
 /** The actions that this version does itself, by their keys; the others come later. */
 const DONE_HERE = ['b', 'e', 's', 'x', 'u', 't'];
 const ADD_ONE = { label: 'Add one', key: 'f7' };
+const TAKE_OFF = 'Take it off';
 const FREE_KEYS = ['g', 'i', 'j', 'o', 'p', 'w', 'y', 'n'];
+
+/** The places whose names a need can mark. */
+const MARKED: Record<Place['id'] & Need['part'], true> = { updates: true, web: true, modules: true, more: true };
 
 const clamp = (n: number, low: number, high: number) => Math.max(low, Math.min(high, n));
 const later = (action: Action): ButtonItem => ({ id: `do ${action.key}`, label: action.label, key: action.key, disabled: laterText(action), onPress: () => {} });
@@ -259,14 +263,14 @@ export class Home {
     if (action === ACTIONS.hide) return { id, label, key, onPress: () => this.site.notNeeded(bot) };
     if (action === ACTIONS.typed) return { id: 'do typed', label, key, onPress: () => this.add.openAgain(bot) };
     if (action === ACTIONS.fill) return { id, label, key, onPress: () => this.fill(bot) };
-    if (action === ACTIONS.restart && bot.pendingApply) return { id, label: useLabel(this.views.view(bot.id).check?.value), key, disabled: this.works.why(key, bot) ?? undefined, onPress: () => this.works.press(ui, key, bot) };
+    if (action === ACTIONS.restart) return { id, label: bot.pendingApply ? useLabel(this.views.view(bot.id).check?.value) : label, key, roomFor: USE_LABELS, disabled: this.works.why(key, bot) ?? undefined, onPress: () => this.works.press(ui, key, bot) };
     if (DONE_HERE.includes(key)) return { id, label, key, disabled: this.works.why(key, bot) ?? undefined, onPress: () => this.works.press(ui, key, bot) };
     if (action === ACTIONS.log) return { id, label, key, onPress: () => this.nextLog(ui, bot) };
     if (action === ACTIONS.itsLog) {
       const { part, otherLog } = this.views.view(bot.id);
       // From the log of the work this button has to lead on, since it takes the key of Another log.
-      if (part === 'activity' && otherLog && this.logsOf(bot).includes(otherLog)) return this.button(ui, bot, ACTIONS.log);
-      return { id, label, key, onPress: () => this.showLog(ui, bot, 'last') };
+      if (part === 'activity' && otherLog && this.logsOf(bot).includes(otherLog)) return { ...this.button(ui, bot, ACTIONS.log), roomFor: [label] };
+      return { id, label, key, roomFor: [ACTIONS.log.label], onPress: () => this.showLog(ui, bot, 'last') };
     }
     if (action === ACTIONS.conceal) return { id, label, key, onPress: () => { this.hide(ui, bot); } };
     return later(action);
@@ -436,7 +440,7 @@ export class Home {
 
   private topButtons(bot: Bot, needs: Need[], ui: Ui): ButtonItem[] {
     if (!needs.length) return [];
-    const more = needs.length > 1 ? [{ id: 'all needs', label: `And ${needs.length - 1} more`, key: 'v', onPress: () => { this.listing = true; ui.focus('Close'); } }] : [];
+    const more = needs.length > 1 ? [{ id: 'all needs', label: `And ${needs.length - 1} more`, key: 'v', roomFor: ['And 99 more'], onPress: () => { this.listing = true; ui.focus('Close'); } }] : [];
     return [...needs[0].buttons.map((a) => this.button(ui, bot, a)), ...more];
   }
 
@@ -451,7 +455,7 @@ export class Home {
       if (rest) used += para(ui, x, y, w, rest.text, rest.style, 6);
     } else {
       const text = needText(needs[0]);
-      const at = textCells(text) + 2;
+      const at = Math.max(textCells(text), textCells(needText({ ...needs[0], text: needs[0].room ?? '' }))) + 2;
       if (top.length && at + widthOf(top) <= w) {
         ui.canvas.text(x, y, text, 'warn');
         used += buttons(ui, x + at, y, w - at, top);
@@ -476,7 +480,7 @@ export class Home {
       const active = place.opens === 'here';
       const text = wide ? (active ? `[${place.name} (${place.key})]` : ` ${place.name} (${place.key}) `) : `${place.key} ${place.name}`;
       const mark = bad(place.id);
-      const cells = textCells(text) + Number(mark && !wide);
+      const cells = textCells(text) + Number(!wide && place.id in MARKED);
       if (at + cells > x + w) {
         at = x;
         row++;
@@ -634,8 +638,8 @@ export class Home {
     const { label, key } = ACTIONS.change;
     const change = { id: 'do c', label, key, disabled: row.closed ?? undefined, onPress: () => (isFile ? this.openFiles(ui, bot) : this.settings.openSetting(bot, row.key)) };
     const kept = this.settings.isKept(bot, row.key);
-    const off = kept ? [{ id: 'do f8', label: 'Drop it', key: 'f8', onPress: () => this.settings.drop(bot, row.key) }]
-      : row.saved && !row.closed ? [{ id: 'do f8', label: 'Take it off', key: 'f8', onPress: () => this.settings.openOff(bot, row.key) }] : [];
+    const off = kept ? [{ id: 'do f8', label: 'Drop it', key: 'f8', roomFor: [TAKE_OFF], onPress: () => this.settings.drop(bot, row.key) }]
+      : row.saved && !row.closed ? [{ id: 'do f8', label: TAKE_OFF, key: 'f8', onPress: () => this.settings.openOff(bot, row.key) }] : [];
     // Where no line "More settings" stands, a setting is added from any other one.
     const add = row.inner || !this.settings.env(bot)?.vars?.some((v) => v.advanced) ? [this.addButton(bot)] : [];
     return [change, ...off, ...add];
@@ -651,7 +655,7 @@ export class Home {
   private buttonLine(ui: Ui, label: string, text: string, items: ButtonItem[]): { rows: number; draw: (y: number) => void } {
     const full = label.length + textCells(text) + 4;
     const width = widthOf(items);
-    const at = (ui.columns >= WIDE_COLUMNS ? [32, full] : [full, Math.min(full, label.length + 14)]).find((c) => c + width <= ui.columns - 1);
+    const at = [...(ui.columns >= WIDE_COLUMNS ? [32] : []), full, Math.min(full, label.length + 14)].find((c) => c + width <= ui.columns - 1);
     if (at === undefined) return { rows: buttonRows(items, ui.columns - 2), draw: (y: number) => { buttons(ui, 1, y, ui.columns - 2, items); } };
     return {
       rows: 1,
@@ -675,7 +679,7 @@ export class Home {
     const { id, rows } = this.partOf(ui, bot, view, view.part);
     const row = rows && this.chosenRow(view, id, rows);
     const larger = { label: 'Fill the window', key: 'z', onPress: () => this.enlarge(ui, true) };
-    const kept = id === 'settings' && this.settings.count(bot) ? [{ id: 'save kept', label: this.settings.saveLabel(bot), key: 'f5', main: true, onPress: () => this.settings.saveKept(bot) }] : [];
+    const kept = id === 'settings' && this.settings.count(bot) ? [{ id: 'save kept', label: this.settings.saveLabel(bot), roomFor: this.settings.saveRoom(bot), key: 'f5', main: true, onPress: () => this.settings.saveKept(bot) }] : [];
     const ofLine = row ? line(LINES[id], row.name.trim().replace(/^[+-] /, ''), [...kept, ...this.rowButtons(ui, bot, view, row)]) : line(LINES[id], 'the wheel scrolls it', [this.button(ui, bot, ACTIONS.log), ...(this.large ? [] : [larger])]);
     if (this.large) return [ofLine];
     // A bot that keeps its data in files makes its own backups, and nothing can ask it for one.

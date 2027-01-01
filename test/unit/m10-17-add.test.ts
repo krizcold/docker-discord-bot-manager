@@ -8,7 +8,7 @@ import { field } from '../../src/cli/tui/fields';
 import { AddParts, RepoList } from '../../src/cli/tui/install';
 import { needsOf, timesIn } from '../../src/cli/tui/one/words';
 import type { Control } from '../../src/cli/tui/ui';
-import { BIG, enter, flat, neverShown, noKeyTwice, says, SECRET, send, SMALL } from './one-forms';
+import { BIG, enter, flat, holdChecks, neverShown, noKeyTwice, places, says, SECRET, send, SMALL } from './one-forms';
 import { madeUp, madeUpSource, type MadeUpBot, OneManager, POLL } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, startWalker, walkCases, Walker } from './one-walk';
@@ -2378,6 +2378,37 @@ describe('m10-17 a form that is higher than its window', () => {
   it('is drawn whole where it fits', () => {
     const { h } = tall({ rows: 10 });
     expect(h.text()).not.toContain('more rows');
+  });
+
+  it('keeps its first buttons in their places when the answers of the manager bring fields, sentences and buttons', async () => {
+    const FIRST = /^(form save|Look again)$/;
+    const ROWS = /^(form (save|cancel|help)|Look again|Use a saved one|Make a new one|Go to that bot)$/;
+    for (const size of SIZES) {
+      const secret = hint('SESSION', { displayLabel: 'Session', sensitive: true, generate: true } as Partial<EnvHint>);
+      const manager = codeWorld({ envs: { vars: [hint('DISCORD_TOKEN', { sensitive: true }), hint('GUILD_ID'), secret] } }, [madeUp('other', 'Other Bot')]);
+      const go = holdChecks(manager, /^\/api\/sources\/[^/]+\/envs/);
+      const w = await start(manager, size);
+      await openForm(w);
+      const before = places(w, FIRST);
+      expect(Object.keys(before)).toHaveLength(2);
+      await enter(w, POLL);
+      await w.key('enter');
+      await w.see('Reading what this bot needs.');
+      expect(places(w, FIRST)).toEqual(before);
+      go();
+      await w.see('The branch "');
+      await w.see('Make a new one');
+      expect(places(w, FIRST), String(size)).toEqual(before);
+      const { request } = manager.client;
+      manager.client.request = (async (method: string, to: string, o?: object) => (to === '/api/bots/add'
+        ? { status: 409, ok: false, body: { success: false, error: 'Other Bot is being worked on (adding). Nothing was changed.', id: 'other' } } : request(method as never, to, o as never))) as typeof manager.client.request;
+      await press(w, 'Add the bot');
+      await w.see('Go to that bot');
+      expect(new Set(Object.values(places(w, ROWS)).map((p) => p.row)).size).toBe(3);
+      expect(places(w, FIRST), String(size)).toEqual(before);
+      expect(w.ui.problems).toEqual([]);
+      await endPrograms();
+    }
   });
 
   it('holds more settings than 80 by 24 has rows, and each can be reached', async () => {

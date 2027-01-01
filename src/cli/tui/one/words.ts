@@ -357,6 +357,8 @@ export interface Need {
   /** The part or the place that holds it. */
   part: 'settings' | 'backups' | 'activity' | 'updates' | 'web' | 'modules' | 'more';
   text: string;
+  /** Its longest text where a count in it changes by news: the buttons behind it stand where that one ends. */
+  room?: string;
   buttons: Action[];
   /** A state that is no trouble, so the line does not call it something to do. */
   plain?: true;
@@ -539,8 +541,11 @@ function failedWork(bot: Bot, now: number, hidden = false): string | null {
   return unknown(bot, now) ? "its last start or work failed or was cut off, and the manager can't confirm whether it runs." : 'it is not running, and its last start or work failed.';
 }
 
+const PUT_INTO_USE = 'Put it into use';
 /** What the button that puts a waiting change into use is called, by what that needs. */
-export const useLabel = (check: ChangesCheck | undefined) => (check?.need === 'build' ? 'Put it into use' : ACTIONS.restart.label);
+export const useLabel = (check: ChangesCheck | undefined) => (check?.need === 'build' ? PUT_INTO_USE : ACTIONS.restart.label);
+/** Every label of the button that restarts a bot. */
+export const USE_LABELS = [ACTIONS.restart.label, PUT_INTO_USE];
 
 /** What the present form of the settings files saved, in the words of this screen. */
 export function filesSavedText(name: string, { needsUpdate, mountsUnknown, notApplied, warning }: ConfigSaveAnswer): string {
@@ -593,7 +598,8 @@ export function needsOf(bot: Bot, now: number, times: Times, { missing, lost, no
     out.push({ rank: 7, part: 'more', plain: true, ...(offersStop(bot) ? { text: 'It is stopped, but a part of it still runs.', buttons: [A.stop] } : { text: 'It is stopped.', buttons: [A.start, ...(offersDatabaseStop(bot, false) ? [A.stop] : [])] }) });
   }
   if (updateFailed(bot) && trouble?.kind !== 'update') add(8, 'updates', `last update: ${sentence(lastUpdateText(bot) ?? NO_REASON)}`, A.update);
-  if (bot.updateAvailable) add(8, 'updates', `an update waits${bot.behindBy ? `: ${plural(bot.behindBy, 'change')}` : ''}.`, A.update);
+  const updateText = (count?: number | null) => `an update waits${count ? `: ${plural(count, 'change')}` : ''}.`;
+  if (bot.updateAvailable) out.push({ rank: 8, part: 'updates', text: updateText(bot.behindBy), room: updateText(999), buttons: [A.update] });
   const repos = bot.firstRepos ?? [];
   if (repos.length) add(9, 'modules', `${repos.length === 1 ? 'one module collection' : `${repos.length} module collections`} of the first form ${repos.length === 1 ? 'is' : 'are'} not in the bot yet: ${waitingRepoText(repos[0])}`);
   if (siteIsOff(bot)) add(10, 'web', 'its dev site is off.', A.site, A.hide);

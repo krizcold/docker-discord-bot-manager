@@ -6,6 +6,7 @@ import { CLICK_HOLD_MS } from '../../src/cli/tui/ui';
 import { WEB_AUTH_SAVED } from '../../src/cli/tui/webauth';
 import { Log } from '../../src/cli/tui/one/view';
 import { dataRows, lackingOf, leftWord, needsOf, noBackupsText, nothingNeedsDoing, ownBackupRows, type Row, settingRows, stateLine, timesIn } from '../../src/cli/tui/one/words';
+import { places } from './one-forms';
 import { madeUp, type MadeUpBot, madeUpBots, OneManager } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, startWalker, walkCases, Walker } from './one-walk';
@@ -55,7 +56,7 @@ const HOME_80 = `
 |> Community Bot           || Needs doing: its dev site is off.                |
 |  running                 || [ Turn on the dev site (D) ] [ Not needed (H) ]  |
 |                          || Running and online, version 1a2b3c4, up to date  |
-|  Test Bot                || 2 Overview 5 Updates 6 Web pages! 7 Modules      |
+|  Test Bot                || 2 Overview 5 Updates  6 Web pages! 7 Modules     |
 |  stopped                 || 8 Files 9 More                                   |
 |                          || - Settings (2) - what the bot is given --------- |
 |  Music Bot               || > Discord token          saved, hidden           |
@@ -71,7 +72,7 @@ const HOME_80 = `
 | [ Add a bot (A) ]        || - + Activity (4) - 09:58:02  Checked the rem...- |
 +--------------------------++--------------------------------------------------+
 
- Bot: Community Bot  [ Back up now (B) ] [ Restart (E) ] [ Stop (X) ]
+ Bot: Community Bot  [ Back up now (B) ] [ Restart (E)         ] [ Stop (X) ]
  Setting: Discord token  [ Change it (C) ] [ Take it off (F8) ]
 [ Help (F1) ] [ Quit (Q) ] [ Options (F2) ] [ Select text (F4) ]`.slice(1);
 
@@ -106,7 +107,7 @@ describe('m10-11 the layout', () => {
       const at = (text: string) => rows.findIndex((l) => l.startsWith(text));
       expect(rows[0]).toBe('Needs doing: its dev site is off.  [ Turn on the dev site (D) ] [ Not needed (H) ]'.slice(0, size[0] === 120 ? 100 : 33));
       expect(rows.some((l) => l.startsWith('Running and online, version 1a2b3c4, up to date'))).toBe(true);
-      const names = size[0] === 120 ? '[Overview (2)]  Updates (5)   Web pages (6)!  Modules (7)   Files (8)   More (9)' : '2 Overview 5 Updates 6 Web pages! 7 Modules 8 Files 9 More';
+      const names = size[0] === 120 ? '[Overview (2)]  Updates (5)   Web pages (6)!  Modules (7)   Files (8)   More (9)' : '2 Overview 5 Updates  6 Web pages! 7 Modules  8 Files 9 More';
       const order = [at(names), at('- Settings (2) - what the bot is given'), at('- Backups (3) - the newest first'), at('- Activity (4) - what the bot is doing, the newest at the end')];
       expect(order).toEqual([...order].sort((a, b) => a - b));
       expect(order.every((i) => i > 0)).toBe(true);
@@ -164,6 +165,84 @@ describe('m10-11 the layout', () => {
   });
 });
 
+describe('m10-11 the buttons keep their places when news changes their words', () => {
+  it('the names of the places, when one is marked', async () => {
+    for (const size of [BIG, [110, 40], SMALL] as Size[]) {
+      // Two other needs stand before the update, so that the first line stays as it is.
+      const manager = world({ bots: [madeUp('community', 'Community Bot', { missing: ['GUILD_ID'], pendingApply: true, list: { devSite: undefined } })] });
+      const w = await home(size, manager);
+      await w.see('And 1 more');
+      const before = places(w, /^place /);
+      expect(Object.keys(before)).toHaveLength(6);
+      expect(w.text()).not.toMatch(/Updates( \(5\))?!/);
+      manager.bot('community').updateAvailable = true;
+      await w.program.session.refresh();
+      await w.program.until(() => /Updates( \(5\))?!/.test(w.text()));
+      await w.settle();
+      expect(places(w, /^place /)).toEqual(before);
+      expect(w.ui.problems).toEqual([]);
+      await endPrograms();
+    }
+  });
+
+  it('the first line, when the count of the changes in an update comes and grows', async () => {
+    for (const size of [BIG, [110, 40], SMALL] as Size[]) {
+      const manager = world({ bots: [madeUp('community', 'Community Bot', { updateAvailable: true })] });
+      const { list } = manager.bot('community');
+      const w = await home(size, manager);
+      await w.see('an update waits.');
+      const before = places(w, /^(do u|all needs)$/);
+      expect(Object.keys(before)).toEqual(['do u', 'all needs']);
+      for (const [behindBy, text] of [[1, '1 change.'], [2, '2 changes.'], [120, '120 changes.']] as const) {
+        list.behindBy = behindBy;
+        await w.program.session.refresh();
+        await w.see(`an update waits: ${text}`);
+        expect(places(w, /^(do u|all needs)$/), `${size} ${text}`).toEqual(before);
+      }
+      expect(w.ui.problems).toEqual([]);
+      await endPrograms();
+    }
+  });
+
+  it('the count of what else needs doing, from 9 to 10', async () => {
+    for (const size of SIZES) {
+      const manager = world({ bots: [madeUp('community', 'Community Bot', { list: { devSite: undefined } })] });
+      const bot = manager.bot('community');
+      const file = (i: number) => ({ path: `/app/config/f${i}.json`, body: 'no json', enabled: true, format: 'json', manifest: {}, parsed: null });
+      bot.files = Array.from({ length: 10 }, (_, i) => file(i));
+      const w = await home(size, manager);
+      await w.see('And 9 more (V)');
+      const before = places(w, /^all needs$/);
+      bot.files.push(file(10));
+      Object.assign((bot.list.fleetBackup as { main: object }).main, { lastFile: 'a-newer-one.dump' });
+      await w.program.session.refresh();
+      await w.see('And 10 more (V)');
+      expect(places(w, /^all needs$/)).toEqual(before);
+      await endPrograms();
+    }
+  });
+
+  it('the button for the log of a work, when the log that is shown is no longer kept', async () => {
+    for (const size of SIZES) {
+      const manager = world({ bots: [madeUp('community', 'Community Bot', { list: { devSite: undefined } })] });
+      manager.outcome('community', 'backup', 'bad', 'The backup of Community Bot failed: no room', { seen: true }, ['made to fail']);
+      manager.outcome('community', 'stop', 'unsure', "The stop of Community Bot was cut off: can't confirm how it ended.", { seen: true }, ['the stop was cut']);
+      const w = await home(size, manager);
+      await w.press('Its log');
+      await w.see('the stop was cut');
+      await w.press('Another log');
+      await w.see('made to fail');
+      const before = places(w, /^do [tlh]$/);
+      expect(Object.keys(before)).toEqual(['do t', 'do l', 'do h']);
+      manager.bot('community').list.failedWork = null;
+      await w.program.session.refresh();
+      await w.see('Its log (L)');
+      expect(places(w, /^do [tlh]$/)).toEqual(before);
+      await endPrograms();
+    }
+  });
+});
+
 describe('m10-11 what the parts show', () => {
   it('names each setting in plain words, shows no secret, and opens the settings most people leave alone in their place', async () => {
     const manager = world();
@@ -197,7 +276,7 @@ describe('m10-11 what the parts show', () => {
     bot.vars[0] = { ...bot.vars[0], isSet: false };
     bot.missing = ['DISCORD_TOKEN'];
     const w = await home(BIG, manager);
-    await w.see('Needs doing: its Discord token is missing.  [ Fill it in (F) ] [ And 1 more (V) ]');
+    await w.see('Needs doing: its Discord token is missing.  [ Fill it in (F) ] [ And 1 more (V)  ]');
     expect(w.text()).toContain('not set, needed');
     expect(w.text()).toContain('- Settings (2) ! - ');
   });
@@ -949,7 +1028,7 @@ describe('m10-11 the top line', () => {
     expect(needsOf(stopped, Date.now(), times)).toMatchObject([{ plain: true, text: 'It is stopped.', buttons: [{ key: 's' }] }]);
     const w = await home(BIG);
     await w.key('down');
-    await w.see('It is stopped.  [ Start (S) ] [ And 1 more (V) ]');
+    await w.see('It is stopped.  [ Start (S) ] [ And 1 more (V)  ]');
     expect(w.text()).toContain('Stopped, nothing is backed up until you start it');
   });
 

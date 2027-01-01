@@ -136,7 +136,9 @@ export function planOf(facts: NeedFacts, after: AfterFacts): { need: SaveNeed; s
   return { need, starts: runs || after.siteOn, because, asksVersion: need === 'build' && !because.includes('source') };
 }
 
-function sentence({ name, app, state, deployed }: NeedFacts, need: SaveNeed, starts: boolean, changed: boolean): string {
+const WAITS_TEXT = 'Something that was saved or built before comes into use too.';
+
+function sentence({ name, app, state, deployed }: Pick<NeedFacts, 'name' | 'app' | 'state' | 'deployed'>, need: SaveNeed, starts: boolean, changed: boolean): string {
   const off = app !== null && state === 'off';
   const runs = app !== null && !off;
   if (need === 'build') {
@@ -149,6 +151,15 @@ function sentence({ name, app, state, deployed }: NeedFacts, need: SaveNeed, sta
   if (!changed) return 'Nothing changed.';
   if (runs) return `Saving stores the changes. ${name} needs no restart for them.`;
   return off ? `${name} is Off, so saving does not restart it. It uses the changes from its next start.` : `${name} does not run. It uses the changes from its next start.`;
+}
+
+/** Every text that an answer about a save of this bot can have, each with the sentence about what waits, for a screen that keeps room for it. */
+export function saveTexts(name: string): string[] {
+  const either = [true, false];
+  const facts = [{ app: name, state: 'running' as const }, { app: name, state: 'off' as const }, { app: null, state: 'running' as const }];
+  const texts = facts.flatMap(fact => either.flatMap(deployed => (['none', 'start', 'build'] as const).flatMap(need => either.flatMap(starts =>
+    either.map(changed => sentence({ name, ...fact, deployed }, need, starts, changed))))));
+  return [...new Set(texts)].map(text => `${text} ${WAITS_TEXT}`);
 }
 
 /** `version`: given when planOf asks for it. */
@@ -176,6 +187,6 @@ export function needsOf(facts: NeedFacts, after: AfterFacts, version?: VersionIn
   return {
     need, starts, because, version: kept ? 'kept' : 'newest', ...(kept?.commit ? { commit: kept.commit } : {}),
     asks: asks.filter(({ kind }) => !after.accept.includes(kind)),
-    waits, text: waits && starts && need !== 'none' ? `${text} Something that was saved or built before comes into use too.` : text,
+    waits, text: waits && starts && need !== 'none' ? `${text} ${WAITS_TEXT}` : text,
   };
 }

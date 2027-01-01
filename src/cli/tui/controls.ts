@@ -9,6 +9,8 @@ export interface ButtonOptions {
   safe?: boolean;
   /** Why it cannot be used now; a press shows this text and does nothing else. */
   disabled?: string;
+  /** Other labels that it can get by news and not by the person's own key or click. It has the room of the longest one from the start, so that nothing moves then. */
+  roomFor?: string[];
   /** False: no stop for Tab and never in focus, so only its key and a click press it. */
   tab?: boolean;
   onPress: () => void;
@@ -65,7 +67,7 @@ function buttonLook(on: boolean, o: ButtonOptions, colours: boolean): { style: S
 }
 
 const buttonText = (label: string, key?: string) => (key ? `${label} (${keyLabel(key)})` : label);
-export const buttonWidth = (label: string, o: ButtonOptions) => textCells(buttonText(label, o.key)) + (o.main ? 6 : 4);
+export const buttonWidth = (label: string, o: ButtonOptions) => Math.max(...[label, ...(o.roomFor ?? [])].map((l) => textCells(buttonText(l, o.key)))) + (o.main ? 6 : 4);
 
 /** Draws a button of one row, in at most `room` cells, and returns the cells it took. */
 export function button(ui: Ui, id: string, x: number, y: number, label: string, o: ButtonOptions, room = ui.columns - x): number {

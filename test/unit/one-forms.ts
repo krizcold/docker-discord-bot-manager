@@ -1,4 +1,5 @@
 import { expect } from 'vitest';
+import type { Client } from '../../src/cli/client';
 import { madeUp, type MadeUpBot, OneManager } from './one-manager';
 import { type Size, tick } from './one-terminal';
 import { type How, startWalker, Walker } from './one-walk';
@@ -33,8 +34,13 @@ export async function send(w: Walker, bytes: string): Promise<void> {
   await w.settle();
 }
 
-/** The whole window as one line without borders, so that a sentence is found over the ends of its rows. */
-export const flat = (w: Walker) => w.program.terminal.lines().map((l) => (l.includes('||') ? l.slice(l.indexOf('||') + 2) : l).split('|').reduce((a, b) => (b.trim().length > a.trim().length ? b : a), '')).join(' ').replace(/\s+/g, ' ');
+/** The columns between the borders of a form. */
+const FORM_INNER = 74;
+/** The whole window as one line without borders, so that a sentence is found over the ends of its rows. Of a row with a form it takes the form, else the longest part. */
+export const flat = (w: Walker) => w.program.terminal.lines().map((l) => {
+  const parts = (l.includes('||') ? l.slice(l.indexOf('||') + 2) : l).split('|');
+  return parts.find((part) => part.length === FORM_INNER) ?? parts.reduce((a, b) => (b.trim().length > a.trim().length ? b : a), '');
+}).join(' ').replace(/\s+/g, ' ');
 export const says = (w: Walker, text: string) => w.program.until(() => flat(w).includes(text)).catch(() => { throw new Error(`never said "${text}":\n${w.text()}`); }).then(() => w.settle());
 
 export const noKeyTwice = (w: Walker) => {
@@ -72,6 +78,31 @@ export async function chooseRow(w: Walker, name: string): Promise<void> {
 export async function enter(w: Walker, text: string): Promise<void> {
   await send(w, '\x15');
   await w.paste(text);
+}
+
+/** Holds back what the manager says of a save, or to the requests with this path, until the returned function is called. */
+export function holdChecks({ client }: OneManager, held = /\/changes\/check$/): () => void {
+  const { request } = client;
+  let go = () => {};
+  const gate = new Promise<void>((resolve) => { go = resolve; });
+  client.request = (async (method, path, opts) => {
+    if (held.test(path)) await gate;
+    return request(method, path, opts);
+  }) as Client['request'];
+  return go;
+}
+
+export interface Place { from: number; to: number; row: number }
+/** The first and the last column and the row of each control whose id fits, in the order in which they are drawn. */
+export const places = (w: Walker, ids: RegExp): Record<string, Place> => Object.fromEntries(w.ui.layout.split('\n').flatMap((line) => {
+  const [, id, x, y, cells] = /^(.*) (\d+) (\d+) (\d+) \d+$/.exec(line)!;
+  return ids.test(id) ? [[id, { from: Number(x), to: Number(x) + Number(cells) - 1, row: Number(y) }]] : [];
+}));
+
+/** Clicks on a cell of the window, whatever stands there. */
+export async function clickCell(w: Walker, column: number, row: number): Promise<void> {
+  await pollUntil(() => performance.now() >= w.ui.clicksFrom);
+  await send(w, `\x1b[<0;${column + 1};${row + 1}M\x1b[<0;${column + 1};${row + 1}m`);
 }
 
 /** Whether the secret was never written to the window. */

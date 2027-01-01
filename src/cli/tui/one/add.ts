@@ -196,6 +196,8 @@ const MAIN = 'main';
 const PASTE_NAME = 'A name is typed here, not pasted. A secret belongs into the value.';
 /** What most bots need, until the manager has read what this one does. */
 const USUAL: EditorVar[] = [{ key: 'DISCORD_TOKEN', sensitive: true }, { key: 'GUILD_ID' }, { key: 'CLIENT_ID' }];
+/** The rows of the buttons with all of them, "Go to that bot" too. */
+const MOST_BUTTON_ROWS = 3;
 const ABOUT = 'The manager gets the code, builds the bot and starts it. "The application" is the one of your bot in the Discord developer portal.';
 const HELP = `Fill in the address first and press Enter: the form then shows what this bot needs. Under each field stands where you find its value. A secret shows as stars.
 
@@ -1156,7 +1158,7 @@ export class Add {
     const { text, style } = this.said(f).line;
     form(ui, `add ${f.id}`, {
       title: f.bot ? `Change what was typed for ${f.bot.name}` : 'Add a bot', text: ABOUT, h: blocks.reduce((n, b) => n + b.rows, 0), scrolls: true, effect: { text, style }, changed: asks, leave, blocked, save: 'Add the bot',
-      onSave: () => { void this.submit(f); }, onClose: go, help: { title: 'Help: add a bot', text: HELP },
+      leastButtonRows: MOST_BUTTON_ROWS, onSave: () => { void this.submit(f); }, onClose: go, help: { title: 'Help: add a bot', text: HELP },
       more: [
         this.lookAgain(f),
         ...(secret ? [{ label: 'Use a saved one', key: 'f3', onPress: () => this.saved.open(secret.v.key, secret.label, (value) => this.pickInto(f, secret.v.key, secret.label, value)) }] : []),

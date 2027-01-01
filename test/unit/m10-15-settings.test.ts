@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Bot, EditorVar } from '../../src/cli/tui/api';
 import { databaseDoubt, listChanges, numberFault, setValue } from '../../src/cli/tui/envedit';
 import { filesSavedText, needsOf, type Row, stateLine, timesIn, useLabel, withoutKeys } from '../../src/cli/tui/one/words';
-import { BIG, chooseRow, community, enter, FINE, flat, home, marks, neverShown, noKeyTwice, openRow, pressSave, saves, says, SECRET, send, SMALL, world } from './one-forms';
+import { BIG, chooseRow, clickCell, community, enter, FINE, flat, holdChecks, home, marks, neverShown, noKeyTwice, openRow, places, pressSave, saves, says, SECRET, send, SMALL, world } from './one-forms';
 import { madeUp, OneManager } from './one-manager';
 import { endPrograms, type Size, tick } from './one-terminal';
 import { type How, SIZES, walkCases, type Walker } from './one-walk';
@@ -381,7 +381,8 @@ describe('m10-15 a form for each kind of setting', () => {
     await turnPlain(w, manager);
     await w.key('enter');
     await w.gone('from Old Bot');
-    await says(w, 'The saved secret for Session was not put in, since this setting is not hidden.');
+    await w.see('The saved secret for Session was not put in, since this setting is not');
+    await w.see('| hidden. ');
     expect(w.text()).not.toContain('****');
     expect(JSON.stringify(manager.requests)).not.toContain(SECRET);
   });
@@ -2372,6 +2373,169 @@ it('m10-15 the made-up manager tells of a save only what the real one has', asyn
   expect(events).toEqual(['bot:updated']);
   const { vars } = (await client.request('GET', '/api/bots/community/env')).body as { vars: EditorVar[] };
   expect(vars.flatMap((v) => Object.keys(v))).not.toContain('serverMax');
+});
+
+describe('m10-15 the buttons keep their places when news changes their words', () => {
+  const VARS = [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('GUILD_ID', '', { value: '1', isSet: true }), row('SESSION', 'Session', { sensitive: true, generate: true })];
+  const FORM = /^(form |Use a saved one$|Make a new one$)/;
+  const BAR = /^(save kept|do )/;
+  /** A bot of which every answer about a save is held back. A save starts one that does not run only with the choice for the dev site, which is kept then. */
+  const held = async (size: Size, isRunning: boolean) => {
+    const manager = world([isRunning ? community({ vars: VARS, needsBuild: true }) : madeUp('community', 'Community Bot', { status: 'stopped', vars: VARS, list: { devSiteChoice: 'off', devSite: { place: 'served', missing: [] } } })]);
+    const go = holdChecks(manager);
+    const w = await home(size, manager);
+    if (!isRunning) {
+      await send(w, 'd');
+      await w.see('The dev site of Community Bot');
+      await w.press('Keep for later');
+      await w.see('Kept: the dev site.');
+    }
+    return { manager, go, w, words: isRunning ? ' and restart (F5)' : ' and start (F5)' };
+  };
+  const cases = [true, false].flatMap((isRunning) => SIZES.map((size) => ({ isRunning, size })));
+  const fill = async (w: Walker, name: string) => {
+    await openRow(w, name);
+    await w.see(`${name} of Community Bot`);
+    if (name === 'Session') await w.press('Make a new one');
+    else await enter(w, 'German');
+    await says(w, 'Asking the manager what saving does.');
+    await w.see('Save (F5)');
+  };
+
+  it('every button of the form of a setting, and a click where Keep for later stood keeps the change', async () => {
+    for (const { isRunning, size } of cases) for (const name of ['Language', 'Session']) {
+      const { manager, go, w, words } = await held(size, isRunning);
+      await fill(w, name);
+      const before = places(w, FORM);
+      expect(Object.keys(before)).toEqual(['form save', 'form keep', ...(name === 'Session' ? ['Use a saved one', 'Make a new one'] : []), 'form cancel', 'form help']);
+      go();
+      await w.see(`Save${words}`);
+      // The answer has two rows, and the sentence before it one.
+      await says(w, isRunning ? 'It stays online while it is built and is offline while it restarts.' : 'The change you kept is saved with it.');
+      expect(places(w, FORM), `${size} ${words} ${name}`).toEqual(before);
+      noKeyTwice(w);
+      await clickCell(w, before['form keep'].from, before['form keep'].row);
+      await w.see(`Kept: ${name}.`);
+      expect(saves(manager)).toEqual([]);
+      await endPrograms();
+    }
+  });
+
+  it('every button of the form, when the manager says at length why it can not tell', async () => {
+    const why = `${'The manager can not read a file that it needs for this. '.repeat(8)}That was the end.`;
+    for (const size of SIZES) {
+      const { manager, go, w } = await held(size, true);
+      manager.failNext('POST /api/bots/community/changes/check', { error: why, status: 409 });
+      await fill(w, 'Session');
+      const before = places(w, FORM);
+      go();
+      await w.see('The manager can not read a file');
+      expect(places(w, FORM), String(size)).toEqual(before);
+      expect(w.ui.problems).toEqual([]);
+      for (let i = 0; !w.text().includes('That was the end.'); i++) {
+        if (i > 9) throw new Error(`the end never came:\n${w.text()}`);
+        await w.wheel('The manager can not read a file', 'down').catch(() => w.wheel('for this.', 'down'));
+      }
+      await endPrograms();
+    }
+  });
+
+  it('the line of a setting still names it at 120 columns with the room of its buttons', async () => {
+    const manager = world([community({ vars: [row('DISCORD_TOKEN', '', { sensitive: true, isSet: true }), row('CLIENT_ID', '', { value: '1', isSet: true })] })]);
+    const w = await home(BIG, manager);
+    await openRow(w, 'Application id');
+    await w.see('Application id of Community Bot');
+    await enter(w, '77');
+    await w.press('Keep for later');
+    await w.see('Save 1 change and restart (F5)');
+    const line = w.program.terminal.lines()[places(w, BAR)['save kept'].row];
+    expect(line).toMatch(/^ Setting: Applic.*Save 1 change and restart \(F5\).*Change it \(C\).*Drop it \(F8\).*Add one \(F7\)/);
+    expect(w.ui.problems).toEqual([]);
+  });
+
+  it('the whole room of the Save button saves, right of its words too', async () => {
+    for (const { isRunning, size } of cases) {
+      const { manager, go, w, words } = await held(size, isRunning);
+      await fill(w, 'Language');
+      if (!isRunning) {
+        go();
+        await w.see(`Save${words}`);
+      }
+      const { to, row: at } = places(w, FORM)['form save'];
+      expect(w.program.terminal.lines()[at].slice(to - 4, to + 1)).toBe('     ');
+      await clickCell(w, to, at);
+      await pollUntil(() => saves(manager).length > 0);
+      expect(saves(manager)).toEqual([{ settings: { LANGUAGE: 'German' }, ...(isRunning ? {} : { devSite: 'on' }) }]);
+      await endPrograms();
+    }
+  });
+
+  it('the line that saves what is kept, and a click where Change it stood opens the form', async () => {
+    for (const { isRunning, size } of cases) {
+      const { manager, go, w, words } = await held(size, isRunning);
+      await fill(w, 'Language');
+      await w.press('Keep for later');
+      const label = `Save ${isRunning ? '1 change' : '2 changes'}`;
+      await w.see(`${label} (F5)`);
+      const before = places(w, BAR);
+      expect(Object.keys(before)).toEqual(expect.arrayContaining(['save kept', 'do c', 'do f8', 'do f7']));
+      go();
+      await w.see(label + words);
+      expect(places(w, BAR), `${size} ${words}`).toEqual(before);
+      noKeyTwice(w);
+      await clickCell(w, before['do c'].from, before['do c'].row);
+      await w.see('Language of Community Bot');
+      expect(saves(manager)).toEqual([]);
+      await endPrograms();
+    }
+  });
+
+  it('the same line when another window saves one of two kept changes', async () => {
+    for (const size of SIZES) {
+      const manager = world([community({ vars: VARS })]);
+      const w = await home(size, manager);
+      for (const [name, value] of [['Server id', '5'], ['Language', 'German']]) {
+        await openRow(w, name);
+        await w.see(`${name} of Community Bot`);
+        await enter(w, value);
+        await w.press('Keep for later');
+        await w.see(`Kept: ${name}.`);
+      }
+      await w.see('Save 2 changes and restart (F5)');
+      await w.see('Drop it (F8)');
+      const LINE = /^(save kept|do c|do f[78])$/;
+      const before = places(w, LINE);
+      expect(Object.keys(before)).toEqual(['save kept', 'do c', 'do f8', 'do f7']);
+      manager.bot('community').env.LANGUAGE = 'German';
+      manager.bot('community').pendingApply = true;
+      await w.program.session.refresh();
+      await w.see('Save 1 change and restart (F5)');
+      await w.see('Take it off (F8)');
+      expect(places(w, LINE)).toEqual(before);
+      await endPrograms();
+    }
+  });
+
+  it('the button that puts a waiting change into use, in the first line and beside Stop', async () => {
+    for (const size of SIZES) for (const isFirst of [true, false]) {
+      const manager = world([community({ needsBuild: true, pendingApply: isFirst, updateAvailable: true, missing: isFirst ? [] : ['GUILD_ID'] })]);
+      const go = holdChecks(manager);
+      const w = await home(size, manager);
+      await w.see('Restart (E)');
+      const ids = isFirst ? /^(do [ebx]|all needs)$/ : /^do [ebx]$/;
+      const before = places(w, ids);
+      expect(Object.keys(before)).toEqual(isFirst ? ['do e', 'all needs', 'do b', 'do x'] : ['do b', 'do e', 'do x']);
+      manager.bot('community').pendingApply = true;
+      await w.program.session.refresh();
+      await w.settle();
+      expect(places(w, ids)).toEqual(before);
+      go();
+      await w.see('Put it into use (E)');
+      expect(places(w, ids), `${size} ${isFirst}`).toEqual(before);
+      noKeyTwice(w);
+      await endPrograms();
+    }
+  });
 });
 
 describe('m10-15 points of NM224', () => {

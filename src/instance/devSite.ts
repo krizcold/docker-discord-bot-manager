@@ -7,6 +7,9 @@ export const DEV_GATE_HEADER = 'X-Dev-Gate';
 
 export const NO_WEB_PAGES = 'this server has no web pages. Run sudo ./setup.sh to add them.';
 
+/** What a try of the site's address says when the server's login answered. */
+export const siteAnswersText = (name: string, url: string) => `The address ${url} answers and asks for the server's login. What ${name} shows behind the login was not tried.`;
+
 /** The app computes the same value from the same token, in lowercase hex. */
 export function devGateProof(updateToken: string): string {
   return createHmac('sha256', updateToken).update('dev-site-gate').digest('hex');

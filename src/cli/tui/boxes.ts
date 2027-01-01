@@ -15,6 +15,8 @@ export interface BoxOptions {
   /** The columns of the whole box; the window can make it narrower. */
   w?: number;
   buttons: ButtonItem[];
+  /** The rows that the buttons have at least, where more of them can come by news. */
+  leastButtonRows?: number;
 }
 
 export interface Tick {
@@ -52,7 +54,8 @@ export interface SectionOptions {
   h: number;
 }
 
-export type PageLine = string | TextRow | { address: string };
+/** `room`: other texts that a line can get by news. It has the rows of the longest one from the start, so that nothing under it moves then. */
+export type PageLine = string | (TextRow & { room?: string[] }) | { address: string };
 export interface PageOptions {
   title: string;
   lines: PageLine[];
@@ -85,7 +88,7 @@ function drawBox(ui: Ui, textId: string, o: BoxOptions, body?: Body): { atEnd: b
   const inner = w - 4;
   const lines = o.text ? wrapText(o.text, inner) : [];
   const bodyRows = o.h ?? 0;
-  const under = buttonRows(o.buttons, inner);
+  const under = Math.max(o.leastButtonRows ?? 0, buttonRows(o.buttons, inner));
   const rest = 2 + (under ? under + 1 : 0);
   const between = lines.length && bodyRows ? 1 : 0;
   const fits = rest + lines.length + bodyRows + (2 + between) * ui.canvas.gap <= ui.rows;
@@ -199,8 +202,10 @@ function pageRows(line: PageLine, columns: number): TextRow[] {
     if (cells <= columns) return [{ text: line.address, style: 'accent' }];
     return pageRows({ text: `The window is too narrow to show this address: it has ${cells} characters and a row holds ${columns}. Make the window wider.`, style: 'warn' }, columns);
   }
-  const { text, style } = typeof line === 'string' ? { text: line, style: undefined } : line;
-  return wrapText(text, columns - 4).map((row) => ({ text: `  ${row}`, style }));
+  const { text, style, room = [] } = typeof line === 'string' ? { text: line } : line;
+  const rows = wrapText(text, columns - 4).map((row): TextRow => ({ text: `  ${row}`, style }));
+  const least = Math.max(0, ...room.map((other) => wrapText(other, columns - 4).length));
+  return [...rows, ...Array.from({ length: Math.max(0, least - rows.length) }, () => ({ text: '' }))];
 }
 
 /**

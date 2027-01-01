@@ -1,5 +1,5 @@
 import { findAppCapabilities } from '../../../config/appCapabilities';
-import { NO_WEB_PAGES } from '../../../instance/devSite';
+import { NO_WEB_PAGES, siteAnswersText } from '../../../instance/devSite';
 import { Bot, botName, setDevSiteChoice, tryDevSite } from '../api';
 import { page, PageLine } from '../boxes';
 import type { Style } from '../canvas';
@@ -218,7 +218,7 @@ export class Site {
       '2. Open the dev site in your browser. The login page of the server comes first: sign in there with the account devs.',
       { address: url },
       '3. Then sign in with Discord, as one of the admins of the bot.',
-      { text: trying?.busy && !trying.text ? 'Trying the address.' : trying?.text ?? '', style: 'accent' },
+      { text: trying?.busy && !trying.text ? 'Trying the address.' : trying?.text ?? '', style: 'accent', room: [siteAnswersText(botName(bot), url)] },
       { text: 'F4 pauses the mouse, so that you can mark an address and copy it.', style: 'muted' },
     ];
     page(ui, `dev site ${bot.id}`, y, h, {

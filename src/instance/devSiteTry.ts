@@ -4,6 +4,7 @@ import type { TLSSocket } from 'tls';
 import YAML from 'yaml';
 import * as containerManager from '../docker/containerManager';
 import type { InstanceConfig } from '../types';
+import { siteAnswersText } from './devSite';
 
 /** Where the web entrance is: its container's name, since a container does not always reach the server's public address. Only the tests change it. */
 export const ENTRANCE = { host: 'caddy', port: 443 };
@@ -88,7 +89,7 @@ export async function tryDevSite(botId: string): Promise<{ status: number; body:
   const runs = await appRuns(bot);
   if (runs === false) return unsure(`${name} does not run`);
   const seen = runs ? await askEntrance(url) : 'unreached';
-  if (seen === 'login') return answer('login', `The address ${url} answers and asks for the server's login. What ${name} shows behind the login was not tried.`);
+  if (seen === 'login') return answer('login', siteAnswersText(name, url));
   if (seen === 'no-certificate') return unsure('the server has no valid certificate for its address yet');
   if (seen === 'unreached') return unsure("the manager could not reach the server's web entrance");
   return unsure(`the server's web entrance answered ${seen.status} and did not ask for the login`);

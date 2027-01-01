@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SITE_TIMES } from '../../src/cli/tui/one/site';
-import { BIG, enter, flat, home, neverShown, noKeyTwice, openRow, pressSave, saves, says, SECRET, send, SMALL } from './one-forms';
+import { BIG, enter, flat, holdChecks, home, neverShown, noKeyTwice, openRow, places, pressSave, saves, says, SECRET, send, SMALL } from './one-forms';
 import { madeUp, type MadeUpBot, OneManager } from './one-manager';
 import { endPrograms, tick } from './one-terminal';
 import { type How, SIZES, walkCases, type Walker } from './one-walk';
@@ -368,6 +368,25 @@ describe('m10-15 the page of the dev site', () => {
       expect(manager.count('GET', TRY)).toBe(2);
       await w.press('Close');
       await w.see('Your bots (1)');
+      await endPrograms();
+    }
+  });
+
+  it('keeps its buttons in their places when the try of the address answers', async () => {
+    for (const size of SIZES) for (const [answer, text] of [['login', LOGIN], ['unsure', UNSURE]] as const) {
+      const manager = world([withSite()]);
+      manager.siteTry = answer;
+      const go = holdChecks(manager, /\/dev-site\/try$/);
+      const w = await home(size, manager);
+      await send(w, 'd');
+      await w.see('Trying the address.');
+      const BUTTONS = /^(Close|Check again|Change it)$/;
+      const before = places(w, BUTTONS);
+      expect(Object.keys(before)).toHaveLength(3);
+      go();
+      await says(w, text);
+      expect(places(w, BUTTONS), `${size} ${answer}`).toEqual(before);
+      expect(w.ui.problems).toEqual([]);
       await endPrograms();
     }
   });

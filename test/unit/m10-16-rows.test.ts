@@ -58,9 +58,12 @@ import { format, inspect } from 'util';
 import { logCollectors } from '../../src/build/logCollector';
 import { Client, CliResponse } from '../../src/cli/client';
 import * as api from '../../src/cli/tui/api';
+import { APP_CAPABILITIES } from '../../src/config/appCapabilities';
 import * as containerManager from '../../src/docker/containerManager';
 import * as envList from '../../src/env/envList';
+import * as envManager from '../../src/env/manager';
 import { devSitePlace } from '../../src/instance/devSite';
+import { findImageEnvHints } from '../../src/source/imageHints';
 import * as sourceManager from '../../src/source/sourceManager';
 import { frontingGatewayDropped } from '../../src/templates/pcsProcessing';
 import type { DeploymentMode } from '../../src/types';
@@ -438,6 +441,51 @@ describe('M10-16B formRows, the one function behind the form and the check', () 
   });
 });
 
+/** A source whose token is named by this file alone. */
+const tokenIn = (name: string, text: string) => files({ '.env.example': 'PLACE=\n', 'docker-compose.yml': 'services:\n  bot:\n    build: .\n', [name]: text });
+/** A file that names the token, its text, the name, and the folder that does not read in place of the file. */
+const NAMES_TOKEN: Array<[string, string, string, string?]> = [
+  ['.env.sample', 'BOT_TOKEN=\n', 'BOT_TOKEN'],
+  ['example.env', 'BOT_TOKEN=\n', 'BOT_TOKEN'],
+  ['config.example.json', '{"botToken":""}', 'botToken'],
+  ['config.json.example', '{"botToken":""}', 'botToken'],
+  ['config.example.yml', 'DISCORD_TOKEN: ""\n', 'DISCORD_TOKEN'],
+  ['settings/bot.yml', 'DISCORD_TOKEN: here\n', 'DISCORD_TOKEN'],
+  ['settings/bot.yml', 'DISCORD_TOKEN: here\n', 'DISCORD_TOKEN', 'settings'],
+  ['src/index.js', 'start(process.env.MUSICBOT_TOKEN);\n', 'MUSICBOT_TOKEN'],
+  ['src/index.js', 'start(process.env.BOT_TOKEN);\n', 'BOT_TOKEN', 'src'],
+];
+
+describe('NM249: a row that is marked as a secret has a name that the store takes for one', () => {
+  const byName = (key: string) => envManager.isSensitive(key, null, []);
+  const marked = () => envList.formRows(sourceOf('src1'), 'docker').vars.filter(v => v.sensitive).map(v => v.key);
+
+  const INTO_COMPOSE = 'services:\n  bot:\n    build: .\n    environment:\n      BOT_TOKEN: ${BOT_TOKEN}\n';
+
+  it.each([...NAMES_TOKEN, ['docker-compose.yml', INTO_COMPOSE, 'BOT_TOKEN'] as const])('N1: the token that %s names',(name, text, key) => {
+    tokenIn(name, text);
+    expect(marked()).toEqual([key]);
+    expect(byName(key)).toBe(true);
+  });
+
+  it('N1: a source that reads only DISCORD_KEY has no marked row', () => {
+    tokenIn('src/index.js', 'start(process.env.DISCORD_KEY);\n');
+    expect(marked()).toEqual([]);
+  });
+
+  it('N2: every row that the record of an app or the hints of the known image mark', () => {
+    const keys = [...APP_CAPABILITIES.flatMap(app => app.wizardFields ?? []), ...findImageEnvHints(IMAGE)].filter(v => v.sensitive).map(v => v.key);
+    expect(keys).toEqual(expect.arrayContaining(['DISCORD_CLIENT_SECRET', 'DATA_BACKEND_URL', 'TOKEN']));
+    expect(keys.filter(key => !byName(key)), 'the store would keep a value of these in plain: give the setting a name that says it is a secret, or make the store follow the mark of the row').toEqual([]);
+  });
+
+  it('the settings of a bot hide the default of a marked row while nothing is stored, whatever its name', () => {
+    h.fields = [FIELD('PIN', { sensitive: true, defaultValue: '4711' })];
+    files({}, 'fields');
+    expect(envList.buildBotEnvList(repoOf('fields'), 'b1', undefined, ADDRESS.fields).find(r => r.key === 'PIN')).toMatchObject({ sensitive: true, value: '', isSet: false });
+  });
+});
+
 describe('M10-16B an add from a source whose files cannot be read', () => {
   /** Every needed setting that the compose does not set. */
   const typed = { ZONE: 'z', SELF: 's', BLANKED: 'b', DISCORD_TOKEN: TOKEN };
@@ -459,20 +507,7 @@ describe('M10-16B an add from a source whose files cannot be read', () => {
     expect(printed.join('\n')).not.toContain(TOKEN);
   });
 
-  /** A source whose token is named by this file alone. */
-  const tokenIn = (name: string, text: string) => files({ '.env.example': 'PLACE=\n', 'docker-compose.yml': 'services:\n  bot:\n    build: .\n', [name]: text });
-
-  it.each<[string, string, string, string?]>([
-    ['.env.sample', 'BOT_TOKEN=\n', 'BOT_TOKEN'],
-    ['example.env', 'BOT_TOKEN=\n', 'BOT_TOKEN'],
-    ['config.example.json', '{"botToken":""}', 'botToken'],
-    ['config.json.example', '{"botToken":""}', 'botToken'],
-    ['config.example.yml', 'DISCORD_TOKEN: ""\n', 'DISCORD_TOKEN'],
-    ['settings/bot.yml', 'DISCORD_TOKEN: here\n', 'DISCORD_TOKEN'],
-    ['settings/bot.yml', 'DISCORD_TOKEN: here\n', 'DISCORD_TOKEN', 'settings'],
-    ['src/index.js', 'start(process.env.MUSICBOT_TOKEN);\n', 'MUSICBOT_TOKEN'],
-    ['src/index.js', 'start(process.env.BOT_TOKEN);\n', 'BOT_TOKEN', 'src'],
-  ])('only %s names the token (%s): without it the add is refused, also when that file does not read (%s, %s)', async (name, text, key, folder) => {
+  it.each(NAMES_TOKEN)('only %s names the token (%s): without it the add is refused, also when that file does not read (%s, %s)', async (name, text, key, folder) => {
     tokenIn(name, text);
     const read = await add({}) as { status: number; body: any };
     expect([read.status, read.body.problems]).toEqual([400, [{ key, text: `${key === 'botToken' || key === 'MUSICBOT_TOKEN' ? key : 'Discord Bot Token'} is needed.` }]]);

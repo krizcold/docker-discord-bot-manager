@@ -426,6 +426,80 @@ describe('NM239 row 16: the settings of a bot, GET /:id/env', () => {
   }, LONG);
 });
 
+describe('NM249: a row that the source marks for its example value, under a plain name', () => {
+  const PLAIN = 'redis://cache:6379';
+  const WITH_PASSWORD = `redis://user:${NEWER}@cache:6379`;
+  const HIDDEN = { sensitive: true, value: '', isSet: true };
+  const SHOWN = { sensitive: false, value: PLAIN, isSet: true };
+  beforeEach(() => repoFile('config.example.json', JSON.stringify({ cacheUri: `redis://user:${SECOND}@cache:6379` })));
+
+  /** What each place of the manager has for a setting of b1, and the text of the three answers. */
+  async function places(key: string) {
+    const list = await good('GET', '/api/bots');
+    const vault = await good('GET', '/api/vault');
+    const settings = await good('GET', '/api/bots/b1/env');
+    return {
+      values: {
+        store: rawEnv().vars[key], record: stored().envVars[key], list: list.body.bots.find((b: any) => b.id === 'b1').envVars[key],
+        vault: vault.body.groups.find((g: any) => g.id === 'b1').entries.find((e: any) => e.key === key).value,
+        settings: settings.body.vars.find((v: any) => v.key === key).value,
+      },
+      text: list.text + vault.text + settings.text,
+    };
+  }
+
+  it('N3: the row is hidden while nothing is stored, and then by what the store made of the value', async () => {
+    const r = await good('GET', '/api/bots/b1/env');
+    expect(r.body.vars.find((v: any) => v.key === 'cacheUri')).toMatchObject({ sensitive: true, value: '', isSet: false });
+    expect(r.text).not.toContain(SECOND);
+    await save({ settings: { cacheUri: PLAIN } });
+    expect(await envRow('cacheUri')).toMatchObject(SHOWN);
+    await save({ settings: { cacheUri: WITH_PASSWORD } });
+    expect(await envRow('cacheUri')).toMatchObject(HIDDEN);
+    await save({ settings: { cacheUri: PLAIN } });
+    expect(await envRow('cacheUri')).toMatchObject(SHOWN);
+    await save({ settings: { cacheUri: PLAIN }, secrets: ['cacheUri'] });
+    expect(await envRow('cacheUri')).toMatchObject(HIDDEN);
+  }, LONG);
+
+  it.each(DOORS)('N4: a value without a password is the same in the store, on the record, in the list, in the vault and in the settings (%s)', async (_door, send) => {
+    await send({ cacheUri: PLAIN });
+    expect((await places('cacheUri')).values).toEqual({ store: PLAIN, record: PLAIN, list: PLAIN, vault: PLAIN, settings: PLAIN });
+  }, LONG);
+
+  it.each(DOORS)('N4: a token that a source file names is encrypted, off the record and in no answer (%s)', async (_door, send) => {
+    repoFile('index.js', 'start(process.env.MUSICBOT_TOKEN);\n');
+    expect(await envRow('MUSICBOT_TOKEN')).toMatchObject({ sensitive: true, required: true, isSet: false });
+    await send({ MUSICBOT_TOKEN: NEWER });
+    expect(envManager.decryptOrNull(rawEnv().encrypted.MUSICBOT_TOKEN ?? '')).toBe(NEWER);
+    const { values, text } = await places('MUSICBOT_TOKEN');
+    expect(values).toEqual({ store: undefined, record: undefined, list: undefined, vault: '', settings: '' });
+    expect(text).not.toContain(NEWER);
+  }, LONG);
+
+  it('N6: a stored value that no longer decrypts is hidden and named so', async () => {
+    await save({ settings: { cacheUri: WITH_PASSWORD } });
+    const raw = rawEnv();
+    raw.encrypted.cacheUri = LOST;
+    fs.writeFileSync(envFile, JSON.stringify(raw, null, 2));
+    expect(await envRow('cacheUri')).toMatchObject({ ...HIDDEN, undecryptable: true });
+  }, LONG);
+
+  it.each(DOORS)('N7: a setting that is hidden for its stored address alone is shown once a value without a password takes its place, and stays hidden when `secrets` names it (%s)', async (_door, send) => {
+    repoFile('.env.example', 'REDIS_URL=\n');
+    await send({ REDIS_URL: WITH_PASSWORD });
+    expect(await envRow('REDIS_URL')).toMatchObject(HIDDEN);
+    await send({ REDIS_URL: PLAIN });
+    expect(rawEnv().vars.REDIS_URL).toBe(PLAIN);
+    expect(rawEnv().encrypted).not.toHaveProperty('REDIS_URL');
+    expect(await envRow('REDIS_URL')).toMatchObject(SHOWN);
+    await send({ REDIS_URL: WITH_PASSWORD });
+    await save({ settings: { REDIS_URL: PLAIN }, secrets: ['REDIS_URL'] });
+    expect(rawEnv().vars).not.toHaveProperty('REDIS_URL');
+    expect(await envRow('REDIS_URL')).toMatchObject(HIDDEN);
+  }, LONG);
+});
+
 describe('NM239 row 26: the settings that a source offers for a new bot', () => {
   it('go by the name and the default alone, also when a bot of that source has the setting chosen', async () => {
     repoFile('.env.example', 'MY_VALUE=shown\nMY_API_KEY=\n');

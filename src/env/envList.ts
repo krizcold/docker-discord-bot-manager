@@ -339,7 +339,7 @@ function botRows(detected: WizardEnvVar[], botId: string, tokenVarName?: string)
     if (d.autoWired) continue;   // deploy-injected, not user-editable
     seen.add(d.key);
     const isSet = stored[d.key] !== undefined;
-    const sensitive = d.sensitive || encrypted.includes(d.key) || isSensitive(d.key, isSet ? stored[d.key] : d.defaultValue, chosen);
+    const sensitive = (!isSet && d.sensitive) || encrypted.includes(d.key) || isSensitive(d.key, isSet ? stored[d.key] : d.defaultValue, chosen);
     // A stored value keeps an editable row: a read-only row is not saved, and
     // the save would then remove the stored key.
     const keepEditable = isSet && !!d.inactive;

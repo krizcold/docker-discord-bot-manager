@@ -17,7 +17,7 @@ vi.mock('child_process', async (importOriginal) => {
     const line = args.join(' ');
     if (line.startsWith('image inspect')) throw fail('Error: No such image: x');
     if (line.startsWith('volume')) throw fail('Error: No such volume: x');
-    if (line.includes('{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}')) return 'false true 0';
+    if (line.includes('{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}')) return 'false true 0 2026-12-31T10:00:00.5Z';
     return '';
   };
   const execFileSync = (_f: string, args: string[]) => answer(args);

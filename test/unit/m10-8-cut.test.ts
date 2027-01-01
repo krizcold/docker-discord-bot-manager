@@ -611,7 +611,7 @@ describe('M10-8 43. a cut between the log file and the registry', () => {
 describe("M10-8 44. a cut between the save of an update's end and its log file", () => {
   const good = () => {};
   const unsure = () => {
-    fake.extra = (_cmd, args) => (args.some(a => a.includes('.State.Restarting')) ? { code: 0, out: 'false true 3', err: '' } : undefined);
+    fake.extra = (_cmd, args) => (args.some(a => a.includes('.State.Restarting')) ? { code: 0, out: 'false true 3 2026-12-31T10:00:00.5Z', err: '' } : undefined);
   };
   const bad = () => { fake.buildFail = () => 'error TS2322'; };
 

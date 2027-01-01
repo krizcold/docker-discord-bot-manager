@@ -18,7 +18,7 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...mod, default: mod };
 });
 
-import { composeImages, containerRestarts, imagesByLabel, listBotContainers, listBotContainersAsync, readLogTail, verifyComposeProjectRunning } from '../../src/docker/dockerClient';
+import { composeImages, containerRestarts, containerRun, imagesByLabel, listBotContainers, listBotContainersAsync, readLogTail, verifyComposeProjectRunning } from '../../src/docker/dockerClient';
 
 const FORMAT = '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}|{{.Label "bot-id"}}|{{.Label "com.docker.compose.service"}}';
 const ARGV = ['ps', '-a', '--filter', 'label=managed-by=discord-bot-manager', '--format', FORMAT];
@@ -68,13 +68,20 @@ describe('NM86: the images of a label', () => {
 
 describe('NM86: what docker says about the restarts of a container', () => {
   it.each([
-    ['a count of two digits is read whole', 'false true 12', { ok: true, restarting: false, count: 12 }],
-    ['a container between two restarts is not gone', 'true false 1', { ok: true, restarting: true, count: 1 }],
-    ['an answer with text before it is an error that quotes it', 'note: false true 0', { error: "docker's answer could not be read: note: false true 0" }],
-    ['an answer with text after it is an error that quotes it', 'false true 0 x', { error: "docker's answer could not be read: false true 0 x" }],
+    ['a count of two digits is read whole', 'false true 12 2026-12-31T10:00:00.5Z', { ok: true, restarting: false, count: 12 }],
+    ['a container between two restarts is not gone', 'true false 1 2026-12-31T10:00:00.5Z', { ok: true, restarting: true, count: 1 }],
+    ['an answer with text before it is an error that quotes it', 'note: false true 0 2026-12-31T10:00:00.5Z', { error: "docker's answer could not be read: note: false true 0 2026-12-31T10:00:00.5Z" }],
+    ['an answer with text after it is an error that quotes it', 'false true 0 2026-12-31T10:00:00.5Z x', { error: "docker's answer could not be read: false true 0 2026-12-31T10:00:00.5Z x" }],
   ])('%s', async (_name, out, answer) => {
     d.out = out;
     expect(await containerRestarts('c1')).toEqual(answer);
+  });
+
+  it('NM246: one look gives the state, the count and the last start, also of a container that has ended', async () => {
+    d.out = 'false false 2 2026-12-31T09:59:58.123456789Z\n';
+    expect(await containerRun('c1')).toEqual({ ok: true, restarting: false, running: false, count: 2, startedAt: '2026-12-31T09:59:58.123456789Z' });
+    expect(d.argv).toEqual([['container', 'inspect', '-f', '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}} {{.State.StartedAt}}', 'c1']]);
+    expect(await containerRestarts('c1')).toEqual({ gone: true });
   });
 
   it('a failure without a reason reads as no answer from docker', async () => {

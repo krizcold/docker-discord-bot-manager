@@ -127,7 +127,7 @@ it('a start of a bot that never reports, whose ended container docker starts aga
   const { created } = fake.containers[APP];
   fake.extra = (cmd, args) => {
     if (cmd !== 'docker' || args[0] !== 'compose' || !args.includes('up')) return undefined;
-    fake.containers[APP].state = 'running';
+    Object.assign(fake.containers[APP], { state: 'running', restarts: 0, startedAt: ++fake.starts });
     return { code: 0, out: '', err: '' };
   };
   expect(await containerManager.startBot('b1')).toMatchObject({ success: true });

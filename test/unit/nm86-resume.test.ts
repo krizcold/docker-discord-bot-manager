@@ -238,7 +238,7 @@ describe.each(['docker', 'casaos'] as const)('NM86 7. a cut Update is run again 
 describe("NM86 7. docker's one answer after a cut Update whose build fails when run again", () => {
   const CUT = 'The update to bbbbbbb was cut by a restart of the manager and failed when it was run again. The version in place is bbbbbbb. ';
   const restarts = (out: string | null) => {
-    fake.extra = (_cmd, args) => (!args.some(a => a.includes('.State.Restarting')) ? undefined : out === null ? { code: 1, out: '', err: 'no answer' } : { code: 0, out, err: '' });
+    fake.extra = (_cmd, args) => (!args.some(a => a.includes('.State.Restarting')) ? undefined : out === null ? { code: 1, out: '', err: 'no answer' } : { code: 0, out: out && `${out} 2026-12-31T10:00:00.5Z`, err: '' });
   };
   it.each([
     ['runs after 3 restarts', 'false true 3', "The bot's container still had the version from before and ran when the update ended; docker had restarted it 3 times since its start.", false],

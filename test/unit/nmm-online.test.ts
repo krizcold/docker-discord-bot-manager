@@ -370,7 +370,7 @@ describe('the end of the wait', () => {
 });
 
 describe('the end of a start whose bot never reports', () => {
-  const RESTARTS = '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}';
+  const RESTARTS = '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}} {{.State.StartedAt}}';
   const told = () => { const { outcome, text } = stored().lastWork; return { outcome, text }; };
   /** The next start keeps the container: a waiting change is applied to one that runs, and one that has ended is started again. `unread`: docker gives no answer about it before the start. */
   async function keepsContainer(restarts: number, { state = 'running', unread = false }: { state?: 'running' | 'exited'; unread?: boolean } = {}): Promise<() => number> {
@@ -380,7 +380,7 @@ describe('the end of a start whose bot never reports', () => {
     let refused = 0;
     fake.extra = (_cmd, args) => {
       if (args[0] === 'compose' && args.includes('up')) {
-        fake.containers[APP].state = 'running';
+        if (state === 'exited') Object.assign(fake.containers[APP], { state: 'running', restarts: 0, startedAt: ++fake.starts });
         return { code: 0, out: '', err: '' };
       }
       return unread && refused === 0 && args[0] === 'ps' && args.includes('-a') && args.includes('-q') && ++refused ? { code: 1, out: '', err: 'Cannot connect to the Docker daemon' } : undefined;
@@ -391,7 +391,7 @@ describe('the end of a start whose bot never reports', () => {
   it('its container had ended after 3 restarts and runs again: those 3 are not told as restarts since', async () => {
     await keepsContainer(3, { state: 'exited' });
     await good(start());
-    expect(fake.containers[APP].restarts).toBe(3);
+    expect(fake.containers[APP].restarts).toBe(0);
     expect(told()).toEqual({ outcome: 'good', text: `B1 was started. ${UNSEEN}` });
   }, LONG);
 
@@ -412,7 +412,7 @@ describe('the end of a start whose bot never reports', () => {
   it('the container ends between two answers of docker: bad', async () => {
     await plainBot();
     await good(containerManager.stopBot('b1'));
-    onceStarted(() => { fake.extra = (_cmd, args) => (args.includes(RESTARTS) ? { code: 0, out: 'false false 0', err: '' } : undefined); });
+    onceStarted(() => { fake.extra = (_cmd, args) => (args.includes(RESTARTS) ? { code: 0, out: 'false false 0 2026-12-31T10:00:00.5Z', err: '' } : undefined); });
     await good(start());
     expect(told()).toEqual({ outcome: 'bad', text: 'B1 was started. It does not run now: docker shows no running container of it.' });
   }, LONG);

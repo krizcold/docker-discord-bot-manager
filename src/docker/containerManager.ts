@@ -3804,7 +3804,7 @@ export interface RunningWork {
 const runningWorks = new Map<string, RunningWork>();
 
 /** What a work reads before it begins. `appName`: the name of the project, which is not read again while the registry may have stopped reading. `reports`: its bot reports by itself. `container`: the app's, null for none, absent when it was not read. */
-interface BeforeWork { appName: string; state: MaintenanceRecord['state']; reports: boolean; container?: { id: string; restarts: number | null } | null }
+interface BeforeWork { appName: string; state: MaintenanceRecord['state']; reports: boolean; container?: workEnds.AppLook | null }
 /** An ended work whose bot is waited for. `told`: its outcome as it waits; `base`: its own sentence, cleaned and not cut; `onlineBase`: the same for an end with "online"; `unsure`: it ended so before the wait; `stop` ends the wait. */
 interface WaitedWork {
   work: RunningWork; told: LastWork; base: string; onlineBase: string; unsure: boolean; entries: BuildLogEntry[]; before: BeforeWork; record?: MaintenanceRecord | null;
@@ -4162,27 +4162,22 @@ export function endOnlineWait(botId: string, word: string): void {
   if (waited) endWait(waited, workEnds.waitCutBy(word));
 }
 
-/** The app's container of a bot that never reports, also one that has ended, and docker's count of its restarts; undefined when docker did not answer. */
+/** The app's container of a bot that never reports, also one that has ended, and how it runs; undefined when docker did not answer. */
 async function appContainerBefore(botId: string, appName: string): Promise<BeforeWork['container']> {
   const id = await runningAppContainerId(botId, appName, true);
-  return typeof id === 'string' ? { id, restarts: await dockerClient.containerRestartCount(id) } : id;
+  if (typeof id !== 'string') return id;
+  const run = await dockerClient.containerRun(id);
+  return { id, run: 'ok' in run ? run : null };
 }
 
 /** The end of a work whose bot never reports, from docker's one answer about its app. */
 async function endWithoutReports(work: RunningWork, end: workEnds.WorkEnd, { appName, container: before }: BeforeWork): Promise<workEnds.WorkEnd> {
   const id = await runningAppContainerId(work.botId, appName);
-  const read = id ? await dockerClient.containerRestarts(id) : null;
-  if (id === null || (read && 'gone' in read)) return { outcome: workEnds.APP_GONE.outcome, text: workEnds.joined(end.text, workEnds.APP_GONE.tail) };
-  let since: number | null = null;
-  const total = read && 'ok' in read ? read.count : 0;
-  if (read && 'ok' in read) {
-    // The count belongs to the container's whole life, so of one that may be the one from before it says nothing alone.
-    const known = before === undefined ? null : before && before.id === id ? before.restarts : 0;
-    if (known !== null) since = read.count >= known ? read.count - known : read.count;
-    else if (read.count === 0) since = 0;
-    if (since === 0 && read.restarting) since = 1;
-  }
-  return workEnds.endUnseen(end.text, since, total);
+  const run = id ? await dockerClient.containerRun(id) : null;
+  const ended = !!run && ('gone' in run || ('ok' in run && !run.running && !run.restarting));
+  if (id === null || ended) return { outcome: workEnds.APP_GONE.outcome, text: workEnds.joined(end.text, workEnds.APP_GONE.tail) };
+  if (!id || !run || !('ok' in run)) return workEnds.endUnseen(end.text, null);
+  return workEnds.endUnseen(end.text, workEnds.restartsSince(before, { id, run }), run.count);
 }
 
 /** Whether a work that ended this way started its bot, whose report is then to be waited for. */

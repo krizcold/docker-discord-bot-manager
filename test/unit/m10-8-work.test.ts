@@ -156,7 +156,7 @@ const onDocker = (sub: string, then: () => { code: number; out: string; err: str
 const failDown = () => onDocker('down', () => ({ code: 1, out: '', err: 'down failed' }));
 /** What docker says of restarts when an update ends; null is no answer. */
 const restarts = (out: string | null) => {
-  fake.extra = (_cmd, args) => (!args.some(a => a.includes('.State.Restarting')) ? undefined : out === null ? { code: 1, out: '', err: 'no answer' } : { code: 0, out, err: '' });
+  fake.extra = (_cmd, args) => (!args.some(a => a.includes('.State.Restarting')) ? undefined : out === null ? { code: 1, out: '', err: 'no answer' } : { code: 0, out: `${out} 2026-12-31T10:00:00.5Z`, err: '' });
 };
 const silentOnceStarted = () => {
   logCollectors.get('b1').on('log', (entry: { message: string }) => { if (entry.message === '[Success] B1 is now running!') fake.silent = ['ps']; });

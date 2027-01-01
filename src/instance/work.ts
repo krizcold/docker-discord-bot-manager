@@ -9,6 +9,7 @@ import type { BuildLogEntry } from '../build/logCollector';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
 import { MIN_SECRET_LENGTH, redactSecrets } from '../config/secretText';
 import { writeFileAtomic } from '../config/storeFile';
+import type { ContainerRun } from '../docker/dockerClient';
 import type { LastWork, WorkOutcome, WorkStep, WorkStepState } from '../types';
 import { BotReport, saysMaintenance, silentReason } from './botReport';
 import type { ChainRule } from './chain';
@@ -116,12 +117,36 @@ export function endOfWait(report: BotReport | null, { kind, boundMs, unsure, sta
 }
 
 const times = (count: number): string => (count === 1 ? 'once' : `${count} times`);
-/** The end of a work whose bot never reports. `restarts`: how often docker restarted its container since the work, null when docker did not say; `total` is then the count of the container's whole life, when docker gave that. */
-export function endUnseen(base: string, restarts: number | null, total = 0): WorkEnd {
-  if (restarts === 0) return { outcome: 'good', text: `${base} The manager can't see whether it answers in Discord.` };
+
+/** The app's container at a look at docker; `run` is null when docker did not say how it runs. */
+export interface AppLook { id: string; run: ContainerRun | null }
+/** How often docker restarted a container; `least`: it can be more. */
+export interface Restarts { count: number; least?: true }
+
+/**
+ * How often docker's restart policy restarted the app's container since a work, from the looks before and after it; null
+ * when that is not known. `before`: null for no container, undefined when docker did not answer.
+ */
+export function restartsSince(before: AppLook | null | undefined, after: { id: string; run: ContainerRun }): Restarts | null {
+  const { run } = after;
+  const exact = (count: number): Restarts => ({ count: count === 0 && run.restarting ? 1 : count });
+  if (before === null || (before && before.id !== after.id)) return exact(run.count);
+  if (!before?.run) return run.count === 0 ? exact(0) : null;
+  const was = before.run;
+  // Docker's policy starts no container that has ended, and only a start by hand lowers the count.
+  if (!was.running || run.count < was.count) return exact(run.count);
+  if (run.startedAt === was.startedAt) return exact(run.count - was.count);
+  // Docker raises the count when the container ends, so a restart that was pending before is in both counts.
+  if (run.count === was.count && !was.restarting) return exact(run.count);
+  return { count: Math.max(1, run.count - was.count), least: true };
+}
+
+/** The end of a work whose bot never reports. `restarts`: how often docker restarted its container since the work, null when that is not known; `total` is then docker's whole count, when docker gave that. */
+export function endUnseen(base: string, restarts: Restarts | null, total = 0): WorkEnd {
+  if (restarts?.count === 0) return { outcome: 'good', text: `${base} The manager can't see whether it answers in Discord.` };
   if (restarts === null && total > 0) return { outcome: 'unsure', text: `${base} Docker has restarted its container ${times(total)}. Can't confirm whether that was since: docker did not give the count from before.` };
   if (restarts === null) return { outcome: 'unsure', text: `${base} Can't confirm that it still runs: docker did not answer.` };
-  return { outcome: 'unsure', text: `${base} Docker has restarted it ${times(restarts)} since.` };
+  return { outcome: 'unsure', text: `${base} Docker has restarted it ${restarts.least ? 'at least ' : ''}${times(restarts.count)} since.` };
 }
 
 export const joined = (base: string, tail: string): string => [base, tail].filter(Boolean).join(' ');

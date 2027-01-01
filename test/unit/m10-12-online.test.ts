@@ -770,8 +770,8 @@ describe('M10-12 41: a bot that never reports', () => {
 
   it.each([
     [3, 'good', UNSEEN],
-    [4, 'unsure', 'Docker has restarted it once since.'],
-    [5, 'unsure', 'Docker has restarted it 2 times since.'],
+    [4, 'unsure', 'Docker has restarted it at least once since.'],
+    [5, 'unsure', 'Docker has restarted it at least 2 times since.'],
   ] as const)('an applied change that keeps its container, restarted 3 times before and %i after: %s', async (after, outcome, tail) => {
     await plainBot();
     await good(build());
@@ -779,7 +779,7 @@ describe('M10-12 41: a bot that never reports', () => {
     const { created } = fake.containers[APP];
     fake.extra = (cmd, args) => {
       if (cmd !== 'docker' || args[0] !== 'compose' || !args.includes('up')) return undefined;
-      fake.containers[APP].restarts = after;
+      if (after > 3) Object.assign(fake.containers[APP], { restarts: after, startedAt: ++fake.starts });
       return { code: 0, out: '', err: '' };
     };
     await good(start());

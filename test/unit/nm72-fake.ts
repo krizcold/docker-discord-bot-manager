@@ -7,7 +7,7 @@ import YAML from 'yaml';
 export const DIGEST_D = 'd'.repeat(64);
 export const DIGEST_E = 'e'.repeat(64);
 
-type Container = { project: string; service: string; image: string; imageId: string; state: 'running' | 'exited' | 'restarting'; created: number; def: string; anon?: number; healthy?: boolean; exitCode?: number; /** Restarts by docker's restart policy. */ restarts?: number };
+type Container = { project: string; service: string; image: string; imageId: string; state: 'running' | 'exited' | 'restarting'; created: number; def: string; anon?: number; healthy?: boolean; exitCode?: number; /** Restarts by docker's restart policy since the last start by hand. */ restarts?: number; /** The `starts` of its last start. */ startedAt?: number };
 /** `named`: the digest references a pull by digest gave a name of their own (containerd keeps those across a tag move). */
 type Image = { id: string; digests: string[]; named?: string[]; labels?: Record<string, string> };
 
@@ -22,6 +22,8 @@ export const fake = {
   unready: [] as string[],
   upFail: null as RegExp | null,
   seq: 0,
+  /** Counts the starts of containers, which docker's StartedAt tells apart. */
+  starts: 0,
   /**
    * containerd's image store (Docker 29 on the fleet): a tag pull that moves the tag strips the old build's digest
    * names except those a pull by digest named; `run --pull never` and a compose up of a missing image fail.
@@ -57,7 +59,7 @@ export const fake = {
 };
 
 export function resetFake(): void {
-  Object.assign(fake, { calls: [], limits: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, extra: null, containerd: false, registry: {}, offline: false, imageStore: false, buildFail: null, onBuild: null, onUp: null, silent: [], health: {}, oneShot: {}, started: [], early: [] });
+  Object.assign(fake, { calls: [], limits: [], containers: {}, images: {}, versions: {}, pullTo: null, unready: [], upFail: null, seq: 0, starts: 0, extra: null, containerd: false, registry: {}, offline: false, imageStore: false, buildFail: null, onBuild: null, onUp: null, silent: [], health: {}, oneShot: {}, started: [], early: [] });
 }
 
 const fail = (msg: string) => Object.assign(new Error(msg), { stderr: msg, code: 1 });
@@ -159,7 +161,9 @@ function compose(args: string[]): string {
     const unmet = deps.filter(([dep, d]) => d.required && !met(dep, d.condition)).map(([dep, d]) => `${s} before ${dep}: ${d.condition}`);
     fake.started.push(s);
     fake.early.push(...unmet);
-    Object.assign(c, { state: unmet.length > 0 ? 'exited' : 'running', healthy: undefined, exitCode: unmet.length > 0 ? 1 : undefined });
+    // Docker does not start one that its policy restarts right now, so that one keeps its count.
+    if (c.state === 'exited') c.restarts = 0;
+    Object.assign(c, { startedAt: ++fake.starts, state: unmet.length > 0 ? 'exited' : 'running', healthy: undefined, exitCode: unmet.length > 0 ? 1 : undefined });
   };
   if (sub === 'config') return JSON.stringify(doc);
   if (sub === 'down') {
@@ -307,7 +311,7 @@ export function answer(args: string[]): string {
     if (format === '{{.Image}}') return c.imageId;
     if (format === '{{.State.Status}}') return c.state;
     if (format.includes('com.docker.compose.service')) return c.service;
-    if (format === '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}}') return `${c.state === 'restarting'} ${c.state !== 'exited'} ${c.restarts ?? 0}`;
+    if (format === '{{.State.Restarting}} {{.State.Running}} {{.RestartCount}} {{.State.StartedAt}}') return `${c.state === 'restarting'} ${c.state !== 'exited'} ${c.restarts ?? 0} ${new Date(Date.UTC(2026, 0, 1) + (c.startedAt ?? 0) * 1000).toISOString()}`;
     const label = /^\{\{index \.Config\.Labels "([^"]+)"\}\}$/.exec(format)?.[1];
     if (label) return String({ ...imageOf(c.image)?.labels, ...JSON.parse(c.def).labels }[label] ?? '');
     if (format === '{{json .HostConfig.PortBindings}}') return portBindings(JSON.parse(c.def).ports);

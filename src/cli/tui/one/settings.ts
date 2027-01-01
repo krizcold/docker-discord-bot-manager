@@ -11,7 +11,7 @@ import type { Session } from '../session';
 import type { Ui } from '../ui';
 import { pickable } from '../vaultpick';
 import type { Reading, Views } from './view';
-import { capital, findText, hasLostFile, lackingKeys, named, namesText, NO_REASON, Row, sentence, workNow } from './words';
+import { capital, findText, hasLostFile, isAdded, isOwn, lackingKeys, named, namesText, NO_REASON, Row, sentence, workNow } from './words';
 import type { Works } from './work';
 
 export type SiteChoice = 'on' | 'off' | 'none';
@@ -30,8 +30,10 @@ export type Fate = 'typed' | 'sending' | 'unsaved' | 'lost' | { readonly refused
 interface Sent {
   readonly value: string | null;
   readonly hidden: boolean;
-  /** It holds a secret that was picked from the saved ones, which goes only into a setting that the manager hides. */
+  /** It holds a secret that was picked from the saved ones, which goes only into a setting that the manager hides or that is kept as a secret. */
   readonly picked?: true;
+  /** The person keeps it as a secret: its name goes out with it. `hidden` is also true of a value that is only covered. */
+  readonly secret?: true;
 }
 
 /** All that is known of one kept change. Nothing writes to a record: another fate is a new one. */
@@ -52,7 +54,7 @@ const envOf = (kept: ReadonlyMap<string, Sent>): EnvChanges => {
   const own = [...kept].filter(([key]) => key !== SITE);
   return { set: Object.fromEntries(own.flatMap(([key, { value }]) => (value === null ? [] : [[key, value] as const]))), removed: own.filter(([, { value }]) => value === null).map(([key]) => key) };
 };
-const keysOf = ({ settings = [], removed = [], devSite }: Partial<NamedChanges>) => [...settings, ...removed, ...(devSite ? [SITE] : [])];
+const keysOf = ({ settings = [], removed = [], secrets = [], devSite }: Partial<NamedChanges>) => [...settings, ...removed, ...secrets, ...(devSite ? [SITE] : [])];
 
 /** A form over the screen. It holds what is typed until that was kept or sent. */
 export interface OpenForm {
@@ -148,18 +150,23 @@ const PICK_KEY_COLUMNS = 30;
 
 export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 export const NOT_HIDDEN = 'this setting is not hidden';
+/** The same of a setting of the person's own. */
+export const NOT_KEPT = 'this setting is not kept as a secret';
 /** What a form says of a secret that it took out, which was a saved one or of an earlier bot. */
-export const tookOutText = (of: 'saved' | 'earlier', name = '') => `The ${of === 'saved' ? 'saved secret' : 'secret of the earlier bot'}${name && ` for ${name}`} was taken out, since ${NOT_HIDDEN}.`;
+export const tookOutText = (of: 'saved' | 'earlier', name = '', why = NOT_HIDDEN) => `The ${of === 'saved' ? 'saved secret' : 'secret of the earlier bot'}${name && ` for ${name}`} was taken out, since ${why}.`;
 export const HIDDEN = 'The one saved now stays hidden. What you paste here takes its place.';
+const STAYS_SECRET = 'It stays a secret. To make it plain again, take it off, save that, and add it anew. One whose name says that it is a secret is always hidden.';
+export const PASTE_NAME = 'A name is typed here, not pasted. A secret belongs into the value.';
 const FORM_KEYS = `F5  save, and restart the bot when it runs
 F6  keep it for later, to save several changes with one restart
 F3  use a saved secret; Ctrl+G  make a random one, where the form offers it
 Ctrl+U  empty the field
 Enter, Tab  to the next field or button
 Esc  cancel`;
-/** The keys of a form for a setting of which the manager has not said that it is a secret. */
-const ADD_KEYS = `F5  save, and restart the bot when it runs
+/** The keys of a form for a setting of the person's own. */
+const OWN_KEYS = `F5  save, and restart the bot when it runs
 F6  keep it for later, to save several changes with one restart
+F3  use a saved secret; the setting is then kept as a secret
 Ctrl+U  empty the field
 Enter, Tab  to the next field or button
 Esc  cancel`;
@@ -174,6 +181,10 @@ export class ValueField {
   covered = false;
   /** It holds a secret that was picked from the saved ones, which nothing shows until the field was emptied. */
   picked = false;
+  /** A setting of the person's own, which they can keep as a secret. */
+  own = false;
+  /** It is kept as a secret, whatever it holds: nothing shows it, and its name goes out with it. */
+  secret = false;
   private readonly first: string;
   private readonly values: Array<{ value: string; label: string }> | null = null;
 
@@ -203,7 +214,7 @@ export class ValueField {
 
   /** Whether what it holds stays hidden while it is kept. */
   get hides(): boolean {
-    return this.picked || !!this.v.sensitive;
+    return this.picked || this.secret || !!this.v.sensitive;
   }
 
   get takesSecret(): boolean {
@@ -217,14 +228,28 @@ export class ValueField {
 
   pick(value: string): void {
     this.picked = true;
+    if (this.own) this.secret = true;
     this.value = value;
     this.touched(true);
+  }
+
+  /** Keeps it as a secret or not. Turned off, it takes out what is left of a secret that the person did not type, and tells whether it did; what they typed stays covered. */
+  keepSecret(on: boolean): boolean {
+    const isOut = !on && this.picked;
+    this.secret = on;
+    this.covered = true;
+    if (isOut) {
+      this.value = '';
+      this.picked = false;
+    }
+    this.touched();
+    return isOut;
   }
 
   blocked(): string | undefined {
     const { v } = this;
     const empty = !this.text().trim();
-    if (empty && v.sensitive) return 'Paste the secret first.';
+    if (empty && (v.sensitive || this.secret)) return 'Paste the secret first.';
     if (empty && v.required) return 'Type a value first.';
     const fault = numberFault(v, this.value);
     if (fault === 'number') return `${this.label} takes a number.`;
@@ -254,8 +279,17 @@ export class ValueField {
       });
     } else if (this.values && this.values.length <= MOST_RADIO) radio(ui, id, x, y, w, { values: this.values, value: this.value, onChange: change, autofocus });
     else if (this.values) choice(ui, id, x, y, w, { label: this.label, values: this.values, value: this.value, onChange: change, autofocus });
-    else field(ui, id, x, y, w, { value: this.value, onChange: change, secret: !!v.sensitive || this.covered || this.picked, placeholder: v.placeholder, autofocus, hint });
+    else field(ui, id, x, y, w, { value: this.value, onChange: change, secret: this.hides || this.covered, placeholder: v.placeholder, autofocus, hint });
   }
+}
+
+/** The rows of `ownTicks`. */
+export const TICK_ROWS = 2;
+/** Draws what stands under the value of a setting of the person's own: whether it is kept as a secret, and whether the value shows. `tookOut` is told when a saved secret went out with the tick. */
+export function ownTicks(ui: Ui, id: string, x: number, y: number, w: number, value: ValueField, tookOut: () => void): void {
+  check(ui, `${id}secret`, x, y, 'Keep it as a secret', { checked: value.secret, onChange: (on) => { if (value.keepSecret(on)) tookOut(); } }, w);
+  if (value.secret) ui.canvas.text(x, y + 1, 'It stays hidden, here and once it is saved.', 'muted', w);
+  else check(ui, `${id}show`, x, y + 1, 'Show the value', { checked: !value.covered, onChange: (on) => { value.covered = !on; } }, w);
 }
 
 /** The list of the saved secrets over a form. It knows the key of the setting it was opened for, and `put` finds the field that this setting has when one is chosen. */
@@ -359,17 +393,27 @@ export class Settings {
     return sameValue(this.views.view(botId).env?.value?.vars?.find((v) => v.key === key), a, b);
   }
 
-  /** The record of a value: the one that is kept, or that the open form had refused, for this very value; else a new one, which is lost when a request without an answer sent the same. */
-  private recordOf(botId: string, kept: Kept, key: string, value: string | null, hides: boolean, picks: boolean): Change {
-    const isIt = this.holds(botId, key, value);
-    const known = [kept, this.open?.botId === botId ? this.open.refused : undefined].map((records) => records?.get(key)).find(isIt);
-    if (known) return (known.hidden || !hides) && (known.picked || !picks) ? known : { ...known, hidden: known.hidden || hides, ...(picks ? { picked: true } : {}) };
+  /**
+   * The record of a value: the one that is kept, or that the open form had refused, for this very value; else a new one, which is lost when a request
+   * without an answer sent the same. Whether it is a secret is what the form says now, and a refusal counts only for a value that was sent in the same way.
+   */
+  private recordOf(botId: string, kept: Kept, key: string, value: string | null, hides: boolean, picks: boolean, secret: boolean): Change {
+    const all = [kept, this.open?.botId === botId ? this.open.refused : undefined].map((records) => records?.get(key)).filter(this.holds(botId, key, value));
+    const same = all.find((r) => !!r!.secret === secret);
+    if (same) return (same.hidden || !hides) && (same.picked || !picks) ? same : { ...same, hidden: same.hidden || hides, ...(picks ? { picked: true } : {}) };
+    const known = all.find((r) => typeof r!.fate !== 'object');
     const lost = this.unanswered(botId, key, value);
-    return { value, hidden: hides || !!lost?.hidden, ...(picks || lost?.picked ? { picked: true } : {}), fate: lost ? 'lost' : 'typed' };
+    const before = known ?? all[0] ?? lost;
+    return { value, hidden: hides || !!before?.hidden, ...(picks || before?.picked ? { picked: true } : {}), ...(secret ? { secret: true } : {}), fate: known?.fate ?? (lost ? 'lost' : 'typed') };
   }
 
   private holds(botId: string, key: string, value: string | null) {
     return (r: Sent | undefined) => !!r && this.isSame(botId, key, r.value, value);
+  }
+
+  /** Whether two records change a setting to the same value and both keep it as a secret, or neither does. */
+  private isAlike(botId: string, key: string, a: Sent, b: Sent): boolean {
+    return !!a.secret === !!b.secret && this.isSame(botId, key, a.value, b.value);
   }
 
   /** What an unsettled request without an answer sent for this setting, when that is this very value. */
@@ -386,22 +430,22 @@ export class Settings {
     return !!this.unanswered(botId, key, value) || fate === 'sending' || fate === 'lost';
   }
 
-  /** The changes once a setting has this value, or is taken off (null). A value that is as it was saved is no change, unless it was typed, sent and is not known as saved. */
-  change(botId: string, vars: EditorVar[], kept: Kept, key: string, value: string | null, hides = false, picks = false): Kept {
-    const isChange = listChanges(vars, setValue(vars, { set: {}, removed: [] }, key, value)).length > 0;
-    const record = this.recordOf(botId, kept, key, value, hides, picks);
+  /** The changes once a setting has this value, or is taken off (null). A value that is as it was saved is no change, unless it was typed, sent and is not known as saved, or is kept as a secret from now on. */
+  change(botId: string, vars: EditorVar[], kept: Kept, key: string, value: string | null, hides = false, picks = false, secret = false): Kept {
+    const isChange = secret || listChanges(vars, setValue(vars, { set: {}, removed: [] }, key, value)).length > 0;
+    const record = this.recordOf(botId, kept, key, value, hides, picks, secret);
     return this.put(kept, key, isChange || (record.fate !== 'typed' && !record.picked) ? record : null);
   }
 
   /** The changes with this choice for the dev site; `now` is the one that holds already. */
   choose(botId: string, kept: Kept, choice: SiteChoice, now: SiteChoice | null): Kept {
-    const record = this.recordOf(botId, kept, SITE, choice, false, false);
+    const record = this.recordOf(botId, kept, SITE, choice, false, false, false);
     return this.put(kept, SITE, choice !== now || record.fate !== 'typed' ? record : null);
   }
 
-  /** Whether the settings show this value, or for null that none is saved. A secret is never shown. */
-  private isShown(botId: string, key: string, value: string | null): boolean {
-    return !listChanges(this.views.view(botId).env?.value?.vars ?? [], envOf(new Map([[key, { value, hidden: false }]]))).length;
+  /** Whether the settings show this value, or for null that none is saved. A secret is never shown: a plain row with its value does not have the choice. */
+  private isShown(botId: string, key: string, { value, secret }: Sent): boolean {
+    return !secret && !listChanges(this.views.view(botId).env?.value?.vars ?? [], envOf(new Map([[key, { value, hidden: false }]]))).length;
   }
 
   private put(kept: Kept, key: string, record: Change | null): Kept {
@@ -451,7 +495,7 @@ export class Settings {
     const unsure = !!change && this.isUnsure(bot.id, key, change);
     this.keep(bot.id, this.put(kept, key, null));
     const isSaved = this.env(bot)?.vars?.some((v) => v.key === key && v.isSet);
-    const isShown = !!change && key !== SITE && this.isShown(bot.id, key, change.value);
+    const isShown = !!change && key !== SITE && this.isShown(bot.id, key, change);
     this.tell(`That change is dropped.${unsure ? " Can't confirm whether it was saved." : isShown ? ' The settings show it already, so the next save can still store it.' : isSaved ? ' The value from before stays.' : ''}`, 'accent');
     this.ask();
   }
@@ -461,10 +505,17 @@ export class Settings {
     this.stored(botId, [SITE]);
   }
 
-  /** The keys of the picked secrets among these changes whose settings the manager does not hide any more. */
+  /** The keys of the picked secrets among these changes that are not kept as secrets and whose settings the manager does not hide any more. */
   private bareOf(bot: Bot, changes: ReadonlyMap<string, Sent>): string[] {
     const vars = this.env(bot)?.vars;
-    return vars ? [...changes].filter(([key, { picked }]) => picked && !vars.some((v) => v.key === key && v.sensitive)).map(([key]) => key) : [];
+    return vars ? [...changes].filter(([key, { picked, secret }]) => picked && !secret && !vars.some((v) => v.key === key && v.sensitive)).map(([key]) => key) : [];
+  }
+
+  /** Whether no row of the bot describes this setting, so that a person added it or is about to. */
+  private isOwnKey(bot: Bot, key: string): boolean {
+    const env = this.env(bot);
+    const v = env?.vars?.find((x) => x.key === key);
+    return key !== SITE && (!v || isOwn(v, env!.tokenVarName));
   }
 
   /** Ends the keeping of these picked secrets, and gives back the sentences that say so. `own` is the key of the form that says them. */
@@ -473,7 +524,7 @@ export class Settings {
     const isOut = (key: string) => keys.includes(key) && !!kept.get(key)?.picked;
     const unsure = [...kept].some(([key, change]) => isOut(key) && this.isUnsure(bot.id, key, change));
     this.keep(bot.id, new Map([...kept].filter(([key]) => !isOut(key))));
-    return [...keys.map((key) => tookOutText('saved', key === own ? '' : this.nameOf(bot, key))), ...(unsure ? ["Can't confirm whether it was saved before."] : [])].join(' ');
+    return [...keys.map((key) => tookOutText('saved', key === own ? '' : this.nameOf(bot, key), this.isOwnKey(bot, key) ? NOT_KEPT : NOT_HIDDEN)), ...(unsure ? ["Can't confirm whether it was saved before."] : [])].join(' ');
   }
 
   /** Takes each picked secret out of the form and of what is kept whose setting the manager does not hide any more. Tells whether there was one, after it has said so. */
@@ -508,16 +559,18 @@ export class Settings {
     const bare = this.bareOf(bot, kept);
     const marked = (key: string, name: string, now: string | null): Row => {
       const v = env?.vars?.find((x) => x.key === key);
-      const { value: to, fate } = kept.get(key)!;
+      const change = kept.get(key)!;
+      const { value: to, fate, secret } = change;
       const what = to === null ? 'taken off' : !v && key !== SITE ? 'added' : 'changed';
+      const choice = !secret || v?.sensitive ? '' : v ? ' to a secret' : ' as a secret';
       const saves = (what: string) => (bare.includes(key) ? `The saved secret is not sent, since ${NOT_HIDDEN}.` : `Save (F5) ${what}.`);
       const as = (value: string, about: string): Row => ({ key, kind: 'setting', name, value, style: 'warn', about });
       if (fate === 'lost') return as("sent, can't confirm", `${name.trim()}: can't confirm whether this change was saved, since ${this.unanswered(bot.id, key, to)?.why ?? NO_ANSWER}. ${saves('sends it again')}`);
       if (fate === 'sending') return as(`${what}, ${workNow('changes')}`, `${name.trim()}: ${what}, ${workNow('changes')}.`);
       if (typeof fate === 'object') return as(`${what}, refused`, sentence(fate.refused));
-      if (fate === 'unsaved' && key !== SITE && this.isShown(bot.id, key, to)) return as(`${what}, not saved`, `${name.trim()}: not saved, though the settings show it. ${saves('sends it again')}`);
-      const before = now === null ? '' : v?.value && !v.isSet ? ` No value of it is saved now; the bot's own is ${now}.` : ` Now: ${now}.`;
-      return as(`${what}, not saved`, `${name.trim()}: ${what}, not saved.${before} ${saves(line)}`);
+      if (fate === 'unsaved' && key !== SITE && this.isShown(bot.id, key, change)) return as(`${what}, not saved`, `${name.trim()}: not saved, though the settings show it. ${saves('sends it again')}`);
+      const before = now === null ? '' : choice ? ' Now: not a secret.' : v?.value && !v.isSet ? ` No value of it is saved now; the bot's own is ${now}.` : ` Now: ${now}.`;
+      return as(`${what}${choice}, not saved`, `${name.trim()}: ${what}${choice}, not saved.${before} ${saves(line)}`);
     };
     const out = rows.map((r) => (keys.includes(r.key) ? { ...r, ...marked(r.key, r.name, r.value) } : r));
     const fold = rows.find((r) => r.key === 'more' && r.name.startsWith('+'));
@@ -543,7 +596,7 @@ export class Settings {
       if (!env?.vars || env.storeBroken || this.sending.has(id)) continue;
       const inLine = this.readBefore.has(id) && this.readBefore.get(id) !== read;
       if (inLine) this.readBefore.delete(id);
-      this.stored(id, [...kept].filter(([key, { value, fate }]) => key !== SITE && (fate === 'typed' || (inLine && fate === 'unsaved')) && this.isShown(id, key, value)).map(([key]) => key));
+      this.stored(id, [...kept].filter(([key, change]) => key !== SITE && (change.fate === 'typed' || (inLine && change.fate === 'unsaved')) && this.isShown(id, key, change)).map(([key]) => key));
     }
     const bot = this.open && this.session.bot(this.open.botId);
     if (bot && !this.env(bot)?.storeBroken && this.bareOf(bot, this.open!.put(NOTHING_KEPT)).length) this.tookOut(bot, this.open);
@@ -569,10 +622,16 @@ export class Settings {
       const { lastWork: last } = bot;
       const env = this.env(bot);
       if (this.sending.has(id) || !env?.vars || env.storeBroken || !work || last?.id !== work || !last.steps.some((s) => s.id === 'save' && s.state === 'done')) continue;
-      const shown = listChanges(env.vars, envOf(changes)).every(({ key, value }) => value !== null && env.vars!.some((v) => v.key === key && v.sensitive && v.isSet));
+      const isHidden = (key: string) => env.vars!.some((v) => v.key === key && v.sensitive && v.isSet);
+      const shown = listChanges(env.vars, envOf(changes)).every(({ key, value }) => value !== null && isHidden(key)) && [...changes].every(([key, { secret }]) => !secret || isHidden(key));
       const site = siteOf(changes);
       if (!shown || (site && (bot.devSiteChoice ?? 'on') !== site)) continue;
-      this.keep(id, new Map([...this.keptOf(id)].filter(([key, { value }]) => !changes.has(key) || !this.isSame(id, key, changes.get(key)!.value, value))));
+      this.keep(id, new Map([...this.keptOf(id)].flatMap(([key, change]): Array<[string, Change]> => {
+        const what = changes.get(key);
+        if (!what || !this.isSame(id, key, what.value, change.value)) return [[key, change]];
+        // The same value with the other tick is another change, and nothing has sent that one yet.
+        return this.isAlike(id, key, what, change) ? [] : [[key, { ...change, fate: change.fate === 'lost' ? 'typed' : change.fate }]];
+      })));
       this.unlose(id, [...changes.keys()], (other) => other.seq <= sent.seq);
       if (site === 'on') this.site.sent(bot);
     }
@@ -583,6 +642,11 @@ export class Settings {
     if (!keys.length) return;
     this.keep(botId, new Map([...this.keptOf(botId)].filter(([key]) => !keys.includes(key))));
     this.unlose(botId, keys, () => true);
+  }
+
+  /** Hides these settings in what was read before they were stored as secrets, until the next reading has them so. */
+  private cover(bot: Bot, keys: string[]): void {
+    for (const v of this.env(bot)?.vars ?? []) if (keys.includes(v.key)) Object.assign(v, { sensitive: true, isSet: true, value: '' });
   }
 
   /** Marks what a refused store left of the sent changes as not saved. One of which an earlier request can have been stored stays unsure, unless the manager names it. */
@@ -651,56 +715,75 @@ export class Settings {
     const stored = env.vars?.find((v) => v.key === key);
     const bare = this.bareOf(bot, this.keptOf(bot.id)).filter((k) => k === key);
     const took = bare.length ? this.takeOut(bot, bare, key) : undefined;
-    // One that is no row yet was added here, or is one that the manager needs and does not describe; it may be a secret.
-    const next = this.valueForm(bot, stored ?? { key, required: !!env.missing?.includes(key), sensitive: true }, env);
+    // One that is no row yet was added here, or is one that the manager needs and does not describe.
+    const next = this.valueForm(bot, stored ?? { key, required: !!env.missing?.includes(key) }, env);
     this.show(next);
     if (took) this.refuse(next, took);
   }
 
   private valueForm(bot: Bot, v: EditorVar, env: BotEnv): OpenForm {
     const [name, about] = named(v, env.tokenVarName);
-    const { value: start, hidden: hides = false, picked: wasPicked } = this.keptOf(bot.id).get(v.key) ?? {};
+    const { value: start, hidden: hides = false, picked: wasPicked, secret: wasSecret = false } = this.keptOf(bot.id).get(v.key) ?? {};
+    const own = wasSecret || this.isOwnKey(bot, v.key);
+    const hasTicks = own && !v.sensitive;
+    // It can be hidden for its old value alone, and then only its name in the request keeps a new one hidden.
+    const staysSecret = isAdded(v, env.tokenVarName) && !!v.sensitive && !!v.isSet;
     let isPicked = !!wasPicked;
     const value: ValueField = new ValueField(hides ? { ...v, options: undefined, list: false } : v, name, start ?? undefined, (isPick) => {
       isPicked = isPick || (isPicked && value.picked);
       this.touched();
     });
-    value.picked = hides;
+    value.picked = own ? isPicked : hides;
+    // The value of a setting that is no row of the list may be a secret.
+    Object.assign(value, { own, secret: wasSecret, covered: hasTicks && (hides || !v.isSet) });
     const text = [
       capital(sentence(about)), findText(name), v.defaultValue && !v.sensitive ? `The bot came with: ${v.defaultValue}.` : null, v.value && !v.isSet && !v.sensitive ? 'No value of it is saved now.' : null,
-      v.undecryptable ? "The saved value can't be read any more. Enter it again." : v.sensitive && v.isSet ? HIDDEN : null,
+      v.undecryptable ? "The saved value can't be read any more. Enter it again." : v.sensitive && v.isSet ? HIDDEN : null, staysSecret ? STAYS_SECRET : null,
     ];
     return {
       id: `set ${v.key}`, key: () => v.key, botId: bot.id, title: `${name} of ${botName(bot)}`, text: text.filter(Boolean).join('\n'), about: name,
-      help: formHelp('Type or paste the new value, then press the Save button. Nothing changes before that. A secret shows as stars.'),
-      rows: () => value.rows(), draw: (ui, x, y, w) => value.draw(ui, 'value', x, y, w, 2), changed: () => value.changed(), blocked: () => value.blocked(),
-      put: (kept) => this.change(bot.id, env.vars ?? [], kept, v.key, value.text(), value.hides, isPicked), clear: () => this.showSetting(bot, v.key), secretField: () => (value.takesSecret ? value : null),
+      help: formHelp('Type or paste the new value, then press the Save button. Nothing changes before that. A secret shows as stars.', own ? OWN_KEYS : FORM_KEYS),
+      rows: () => value.rows() + (hasTicks ? TICK_ROWS : 0),
+      draw: (ui, x, y, w) => {
+        value.draw(ui, 'value', x, y, w, 2);
+        if (hasTicks) ownTicks(ui, '', x, y + value.rows(), w, value, this.toldTookOut);
+      },
+      changed: () => value.changed() || value.secret !== wasSecret, blocked: () => value.blocked(),
+      put: (kept) => this.change(bot.id, env.vars ?? [], kept, v.key, value.text(), value.hides || value.covered, isPicked, value.secret || (staysSecret && !!value.text().trim())), clear: () => this.showSetting(bot, v.key), secretField: () => (value.takesSecret ? value : null),
     };
   }
+
+  /** The open form says that the tick took a saved secret out. */
+  private readonly toldTookOut = () => this.open && this.refuse(this.open, tookOutText('saved', '', NOT_KEPT));
 
   openAdd(bot: Bot): void {
     const no = this.why(bot);
     if (no) return this.tell(no, 'warn');
     const env = this.env(bot)!;
-    let [key, shows] = ['', false];
+    let key = '';
     const value = new ValueField({ key: '' }, 'the new setting', '', this.touched);
+    Object.assign(value, { own: true, covered: true });
     const taken = () => env.vars?.some((v) => v.key === key.trim()) || this.isKept(bot, key.trim());
     this.show({
       id: 'add', key: () => key.trim(), botId: bot.id, title: `Add a setting to ${botName(bot)}`, about: 'the new setting',
       text: 'For a setting that is not in the list. The bot reads it by its name, so type the name as the bot expects it.',
-      help: formHelp('To give a setting another name, keep Take it off (F8) for the old one and add one with the new name: both go in one save. The program does not know a saved secret, so that one has to be entered again.', ADD_KEYS),
-      rows: () => 6,
+      help: formHelp('To give a setting another name, keep Take it off (F8) for the old one and add one with the new name: both go in one save. The program does not know a saved secret, so that one has to be entered again, with the tick "Keep it as a secret". A setting with that tick is never shown again, here or in the list, whatever it is called.', OWN_KEYS),
+      rows: () => 5 + TICK_ROWS,
       draw: (ui, x, y, w) => {
         ui.canvas.text(x, y, 'Its name:', 'title', w);
-        field(ui, 'name', x, y + 1, w, { value: key, hint: false, autofocus: 2, onChange: (next) => { key = next; this.touched(); } });
+        field(ui, 'name', x, y + 1, w, { value: key, hint: false, noPaste: PASTE_NAME, autofocus: 2, onChange: (next) => { key = next; this.touched(); } });
         ui.canvas.text(x, y + 2, 'Its value:', 'title', w);
-        value.covered = !shows;
         value.draw(ui, 'value', x, y + 3, w);
-        check(ui, 'show', x, y + 5, 'Show the value', { checked: shows, onChange: (on) => { shows = on; } }, w);
+        ownTicks(ui, '', x, y + 5, w, value, this.toldTookOut);
       },
-      changed: () => key !== '' || value.changed(),
-      blocked: () => (!key.trim() ? 'Type its name first.' : /[\s=]/.test(key.trim()) ? 'A name holds no space and no =.' : taken() ? `${key.trim()} is in the list already. Change it there.` : undefined),
-      put: (kept) => this.change(bot.id, [], kept, key.trim(), value.text()),
+      changed: () => key !== '' || value.changed() || value.secret,
+      blocked: () => (!key.trim() ? 'Type its name first.' : /[\s=]/.test(key.trim()) ? 'A name holds no space and no =.' : taken() ? `${key.trim()} is in the list already. Change it there.` : value.blocked()),
+      put: (kept) => this.change(bot.id, [], kept, key.trim(), value.text(), value.hides || value.covered, value.picked, value.secret),
+      clear: () => {
+        value.picked = false;
+        value.put('');
+      },
+      secretField: () => value,
     });
   }
 
@@ -742,9 +825,12 @@ export class Settings {
 
   private body(bot: Bot, kept: Kept): BotChanges {
     const bare = this.bareOf(bot, kept);
-    const { set, removed } = envOf(new Map([...kept].filter(([key, { value, fate }]) => !bare.includes(key) && (fate !== 'typed' || !this.isShown(bot.id, key, value)))));
+    const sent = [...kept].filter(([key, change]) => !bare.includes(key) && (change.fate !== 'typed' || !this.isShown(bot.id, key, change)));
+    const { set, removed } = envOf(new Map(sent));
+    // A picked one is named too: its row can be hidden for its old value alone, and the manager would store the new one in plain.
+    const secrets = sent.filter(([, { secret, picked }]) => secret || picked).map(([key]) => key);
     const site = siteOf(kept);
-    return { ...(Object.keys(set).length ? { settings: set } : {}), ...(removed.length ? { removed } : {}), ...(site ? { devSite: site } : {}) };
+    return { ...(Object.keys(set).length ? { settings: set } : {}), ...(secrets.length ? { secrets } : {}), ...(removed.length ? { removed } : {}), ...(site ? { devSite: site } : {}) };
   }
 
   /** What the manager's answer on a save holds for: the changes, and the bot as it stands. */
@@ -919,15 +1005,19 @@ export class Settings {
     const r = await saveChanges(client, bot.id, { ...body, request }, SAVE_MS);
     if (this.session.isStopped) return;
     this.answered(bot.id, changes, r.ok === null || (r.ok === false && r.unsure) ? 'lost' : undefined);
-    /** What the answer names as saved of the changes that were sent. */
-    const savedOf = (saved: Partial<NamedChanges> = {}) => keysOf(saved).filter((key) => changes.has(key));
+    /** What the answer names as saved of the changes that were sent, whole: a value without the choice to keep it as a secret is not. */
+    const savedOf = (saved: Partial<NamedChanges> = {}, notSaved: Partial<NamedChanges> = {}) => keysOf({ ...saved, secrets: [] }).filter((key) => changes.has(key) && !keysOf(notSaved).includes(key));
+    const store = (saved: string[]) => {
+      this.stored(bot.id, saved);
+      this.cover(bot, saved.filter((key) => changes.get(key)!.secret));
+    };
     if (r.ok !== false || (r.status >= 500 && !r.asks.length)) {
       this.sending.delete(bot.id);
       if (changes.size) this.last.set(bot.id, { keys: [...changes.keys()], first: s.first });
     }
     if (r.ok === true) {
       const saved = savedOf(r.value.saved);
-      this.stored(bot.id, saved);
+      store(saved);
       this.readBefore.set(bot.id, this.views.view(bot.id).env);
       if (saved.includes(SITE) && siteOf(changes) === 'on') this.site.sent(bot);
       ended(r.value.opId ? { ok: true, text: '' } : null);
@@ -944,7 +1034,7 @@ export class Settings {
       this.askAll(s, r.asks);
     } else if (r.status >= 500) {
       // A store that refused can have stored a part; the rest stays, and the end says which is which.
-      this.stored(bot.id, savedOf(r.saved));
+      store(savedOf(r.saved, r.notSaved));
       this.unstored(bot.id, changes, keysOf(r.notSaved ?? {}));
       ended({ ok: false, text: r.text });
       this.views.renew(bot.id);
@@ -978,7 +1068,7 @@ export class Settings {
     const problems = new Map((refusal?.problems ?? []).map(({ key, text }) => [key, text]));
     const withReasons = (records: Kept): Kept => new Map([...records].map(([key, change]) => {
       const [refused, sent] = [problems.get(key), changes.get(key)];
-      return [key, refused !== undefined && sent && this.isSame(bot.id, key, sent.value, change.value) ? { ...change, fate: { refused } } : change];
+      return [key, refused !== undefined && sent && this.isAlike(bot.id, key, sent, change) ? { ...change, fate: { refused } } : change];
     }));
     const isBack = from && !this.open && this.views.chosen === bot.id;
     this.keep(bot.id, withReasons(isBack ? before : this.keptOf(bot.id)));
@@ -1011,8 +1101,8 @@ export class Settings {
     const kept = next.put(this.keptOf(bot.id));
     const blocked = next.blocked() ?? (kept.size || this.isKept(bot, next.key()) ? undefined : 'Nothing is changed yet.');
     const value = next.secretField?.(ui) ?? null;
-    // Only the manager knows which settings are secrets, and it shows the value of every other one, also of one that is added here.
-    const isSecret = () => !!this.env(bot)?.vars?.some((v) => v.key === value?.v.key && v.sensitive);
+    // The manager shows the value of every setting that it does not call a secret. One of the person's own becomes one with what is put in.
+    const isSecret = () => !!value?.own || !!this.env(bot)?.vars?.some((v) => v.key === value?.v.key && v.sensitive);
     const put = (secret: string) => (isSecret() ? value!.pick(secret) : this.refuse(next, `The saved secret for ${value!.label} was not put in, since ${NOT_HIDDEN}.`));
     const more = Math.max(0, this.count(bot) - Number(this.isKept(bot, next.key())));
     const alsoText = (n: number) => ` ${n === 1 ? 'The change' : `The ${n} changes`} you kept ${n === 1 ? 'is' : 'are'} saved with it.`;
@@ -1028,7 +1118,7 @@ export class Settings {
       title: next.title, text: next.text, h: next.rows(), effect, effectRoom, changed: next.changed(), blocked, save: `Save${alone ? '' : doing(bot, asked?.said).button}`, saveRoom: [`Save${RESTARTS}`],
       onSave: () => this.saveOpen(next), onKeep: alone ? undefined : () => this.keepOpen(next), onClose: () => this.cancel(next), help: { title: 'Help', text: next.help },
       more: value ? [
-        ...(isSecret() ? [{ label: 'Use a saved one', key: 'f3', onPress: () => this.saved.open(value.v.key, value.label, put) }] : []),
+        ...(isSecret() ? [{ label: 'Use a saved one', key: 'f3', onPress: () => this.saved.open(value.own ? next.key() : value.v.key, value.label, put) }] : []),
         ...(value.v.generate ? [{ label: 'Make a new one', key: 'ctrl-g', onPress: () => { value.picked = false; value.put(randomBytes(32).toString('hex')); } }] : []),
       ] : [],
     }, (x, y, w) => next.draw(ui, x, y, w));

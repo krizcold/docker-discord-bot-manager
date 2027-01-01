@@ -111,6 +111,8 @@ export class BotView {
   /** The operation that runs and has no log of its own. */
   silentOp: string | null = null;
   readFor = '';
+  /** Counts the saves after which it was read again: an answer from before one is not taken. */
+  renewed = 0;
 }
 
 interface Live {
@@ -181,7 +183,9 @@ export class Views {
 
   /** Reads the settings of a bot again, since a save changed them. */
   renew(botId: string): void {
-    this.view(botId).readFor = '';
+    const view = this.view(botId);
+    view.readFor = '';
+    view.renewed++;
     this.follow();
   }
 
@@ -263,7 +267,7 @@ export class Views {
   private readParts(bot: Bot): void {
     const view = this.view(bot.id);
     const { main, copy } = bot.fleetBackup ?? {};
-    const now = [this.visit, bot.status, bot.pendingApply, bot.activeOp, main?.lastFile, copy?.lastFile].join(' ');
+    const now = [this.visit, view.renewed, bot.status, bot.pendingApply, bot.activeOp, main?.lastFile, copy?.lastFile].join(' ');
     const same = view.readFor === now;
     if (same && Date.now() - view.askedAt < RENEW_MS) return;
     view.readFor = now;

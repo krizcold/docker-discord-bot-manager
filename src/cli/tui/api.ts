@@ -1501,6 +1501,8 @@ export async function saveBotConfig(client: Client, botId: string, files: Config
 export interface BotChanges {
   settings?: Record<string, string>;
   removed?: string[];
+  /** The names of settings that are kept as secrets from now on, whatever they are called. */
+  secrets?: string[];
   files?: Array<{ path: string; body?: string; readOnly?: boolean; enabled?: boolean; was: string | null }>;
   removedFiles?: Array<{ path: string; was: string | null }>;
   webAuth?: 'auto' | 'managed' | 'public';
@@ -1517,6 +1519,8 @@ export interface NamedChanges {
   settings: string[];
   removed: string[];
   files: string[];
+  /** Only the names that were no secrets before; absent when there is none. */
+  secrets?: string[];
   webAuth?: 'auto' | 'managed' | 'public';
   devSite?: 'on' | 'off' | 'none';
   source?: string;

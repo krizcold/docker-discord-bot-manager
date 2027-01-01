@@ -7,14 +7,14 @@ import { question } from '../boxes';
 import type { Style } from '../canvas';
 import type { ConfigFile } from '../configfiles';
 import { button, ButtonItem, list, wrapText } from '../controls';
-import { check, field } from '../fields';
+import { field } from '../fields';
 import { form, formColumns } from '../form';
 import { AddPart, AddParts, offeredFiles, sameUrl } from '../install';
 import type { Session } from '../session';
 import type { Ui } from '../ui';
-import { NOT_HIDDEN, plural, SavedSecrets, tookOutText, ValueField } from './settings';
+import { NOT_HIDDEN, ownTicks, PASTE_NAME, plural, SavedSecrets, TICK_ROWS, tookOutText, ValueField } from './settings';
 import type { Views } from './view';
-import { holdsIn, named, namesText, NO_REASON, sentence, shortFind } from './words';
+import { holdsIn, isOwn, named, namesText, NO_REASON, sentence, shortFind } from './words';
 
 /** What is known of the code of the bot: one read of it, for one address. */
 interface Code {
@@ -116,18 +116,28 @@ class Value {
   get isEntered(): boolean {
     return this.origin.by !== 'program';
   }
+
+  /** The manager holds it as a secret, so it shows none of it. */
+  get isHidden(): boolean {
+    return !!this.field.v.isSet && !!this.field.v.sensitive;
+  }
+
+  /** Whether its value goes out as that of a secret: one that was picked or was a secret of an earlier bot too. Nothing tells why the manager hides a row, which can be the choice of a person. */
+  get sendsSecret(): boolean {
+    return (this.field.secret || this.field.picked || this.isHidden) && !!this.field.text().trim();
+  }
 }
 
 /** A setting that is no row of the bot. Its name is that of its `v`. */
 class Own extends Value {
-  shows = false;
-
   constructor(readonly id: number, readonly v: EditorVar, start?: string, origin?: Origin, hides?: boolean) {
     super(v, start, origin, hides);
+    Object.assign(this.field, { own: true, covered: !v.isSet });
   }
 }
 
-interface EnteredValue { readonly key: string; readonly name: string; readonly text: string }
+/** `secret`: the person keeps it as a secret, or it is one that was picked or came from an earlier bot. */
+interface EnteredValue { readonly key: string; readonly name: string; readonly text: string; readonly secret?: boolean }
 
 /** What a person entered in the form; nothing that the program put there. */
 interface Entered {
@@ -194,7 +204,6 @@ const REST_MS = 250;
 const KNOWN_ROWS = 4;
 const FOLD_COLUMNS = 26;
 const MAIN = 'main';
-const PASTE_NAME = 'A name is typed here, not pasted. A secret belongs into the value.';
 /** What most bots need, until the manager has read what this one does. */
 const USUAL: EditorVar[] = [{ key: 'DISCORD_TOKEN', sensitive: true }, { key: 'GUILD_ID' }, { key: 'CLIENT_ID' }];
 /** The rows of the buttons with all of them, "Go to that bot" too. */
@@ -203,7 +212,7 @@ const ABOUT = 'The manager gets the code, builds the bot and starts it. "The app
 const HELP = `Fill in the address first and press Enter: the form then shows what this bot needs. Under each field stands where you find its value. A secret shows as stars.
 
 F5  add the bot; F9  look again: read the code anew, or search all of it for more settings
-F3  use a saved secret, in a setting that the manager hides
+F3  use a saved secret, in a setting that the manager hides or in one of your own, which is then kept as a secret
 Ctrl+G  make a random one, where the form offers it
 F7  add a setting of your own; F8  take one of these off
 Ctrl+U  empty the field
@@ -220,14 +229,13 @@ const secretNow = () => randomBytes(32).toString('hex');
 const worded = (text: string) => text.replace(/module repository/g, 'module collection');
 // The program can move a value to another key of the same name.
 const isOf = (a: EnteredValue) => (b: EnteredValue) => a.key === b.key || a.name === b.name;
-const isIn = (all: readonly EnteredValue[], x: EnteredValue) => all.filter(isOf(x)).some((y) => y.text === x.text);
+const isIn = (all: readonly EnteredValue[], x: EnteredValue) => all.filter(isOf(x)).some((y) => y.text === x.text && !!y.secret === !!x.secret);
 /** Whether a person has entered what was entered when this was sent. What was typed since and is what the request held all the same is no change. */
 function isSame({ values, name, tookOut, ...now }: Entered, { entered: { values: before, name: nameBefore, tookOut: _out, ...then }, body }: Sent): boolean {
-  const { vars, name: sent } = JSON.parse(body) as AddForm;
+  const { vars, secrets = [], name: sent } = JSON.parse(body) as AddForm;
   return JSON.stringify(now) === JSON.stringify(then) && (name ?? sent) === (nameBefore ?? sent) && before.every((x) => isIn(values, x) || isIn(tookOut, x))
-    && values.every((x) => tookOut.some(isOf(x)) || (before.some(isOf(x)) ? isIn(before, x) : (vars[x.key] ?? '') === x.text));
+    && values.every((x) => tookOut.some(isOf(x)) || (before.some(isOf(x)) ? isIn(before, x) : (vars[x.key] ?? '') === x.text && secrets.includes(x.key) === !!x.secret));
 }
-const isBare = (v: EditorVar) => !v.label && !v.displayLabel && !v.description;
 
 /** The row of a setting that the code of the bot names; a choice starts on its first value. */
 function rowOf(h: EnvHint): EditorVar {
@@ -330,10 +338,10 @@ export class Add {
 
   private entered(f: Form): Entered {
     const values = [
-      ...[...f.values].filter(([, x]) => x.isEntered).map(([key, x]) => ({ key, name: named(f.rows.find((v) => v.key === key) ?? { key })[0], text: x.field.text().trim() })),
-      ...f.own.filter((o) => o.isEntered).map((o) => ({ key: o.v.key.trim(), name: o.v.key.trim(), text: o.field.text().trim() })).filter((x) => x.key || x.text),
+      ...[...f.values].filter(([, x]) => x.isEntered).map(([key, x]) => ({ key, name: named(f.rows.find((v) => v.key === key) ?? { key })[0], text: x.field.text().trim(), secret: x.field.picked })),
+      ...f.own.filter((o) => o.isEntered).map((o) => ({ key: o.v.key.trim(), name: o.v.key.trim(), text: o.field.text().trim(), secret: o.field.secret })).filter((x) => x.key || x.text),
     ];
-    const tookOut = [...f.values].flatMap(([key, x]) => (x.tookOut ? [{ key, name: x.field.label, text: x.tookOut.text }] : []));
+    const tookOut = [...f.values].flatMap(([key, x]) => (x.tookOut ? [{ key, name: x.field.label, text: x.tookOut.text, secret: true }] : []));
     const { files, repos } = f.parts;
     const off = [...f.off.filter((key) => !f.own.some((o) => o.v.key.trim() === key)), ...this.filesOff(f)].sort();
     return { address: f.address.trim(), branch: f.branch.trim() || MAIN, ...(f.nameTyped ? { name: f.name.trim() } : {}), values, tookOut, files: files.entered(), off, repos: JSON.stringify(repos.entries()) };
@@ -512,15 +520,15 @@ export class Add {
     if (why || env.ok !== true || config.ok !== true || !bot) f.code = { address: '', state: 'failed', why: `What was typed for ${f.bot!.name} can't be read: ${sentence(why ?? 'it is not in the list of your bots')}` };
     else {
       const vars = env.value.vars ?? [];
-      const bare = (v: EditorVar) => isBare(v) && named(v)[0] === v.key;
-      this.setRows(f, vars.filter((v) => !bare(v)));
-      const stored = vars.filter((v) => bare(v) && !f.off.includes(v.key));
+      this.setRows(f, vars.filter((v) => !isOwn(v)));
+      const stored = vars.filter((v) => isOwn(v) && !f.off.includes(v.key));
       const entered = f.own.filter((o) => o.isEntered);
       const others = entered.filter((o) => !stored.some((v) => v.key === o.v.key.trim()));
       f.own = [...stored.map((v) => {
         const mine = entered.find((o) => o.v.key.trim() === v.key);
-        const own = mine ? new Own(this.ownId++, v, mine.field.text(), mine.origin, mine.field.picked) : new Own(this.ownId++, v);
-        own.shows = true;
+        if (!mine) return new Own(this.ownId++, v);
+        const own = new Own(mine.id, v, mine.field.text(), mine.origin, mine.field.picked);
+        Object.assign(own.field, { secret: mine.field.secret, covered: mine.field.covered });
         return own;
       }), ...others];
       const files = bot.adding?.files ?? [];
@@ -592,10 +600,11 @@ export class Add {
       this.takeBack(f);
       const rowFor = (key: string) => f.rows.find((v) => v.key === key);
       const auto = envs.filter((e) => rowFor(e.key)?.autoWired).map((e) => e.key);
-      const could = envs.filter((e) => isAsked(rowFor(e.key) ?? e));
+      const could = envs.filter((e) => isAsked(rowFor(e.key) ?? e) && (rowFor(e.key) || !e.sensitive || e.value.trim()));
       const stays = f.wasFilled ? could.filter((e) => this.settingOf(f, e.key)?.isEntered) : [];
       const fits = could.filter((e) => !stays.includes(e));
-      const bare = fits.filter((e) => e.sensitive && !rowFor(e.key)?.sensitive);
+      // One without a row comes in as a setting of the person's own that is kept as a secret.
+      const bare = fits.filter((e) => e.sensitive && rowFor(e.key) && !rowFor(e.key)!.sensitive);
       const used = fits.filter((e) => !bare.includes(e));
       const over = used.filter((e) => {
         const now = this.settingOf(f, e.key);
@@ -610,7 +619,9 @@ export class Add {
         const origin: Origin = { by: 'earlier', bot: name, before };
         if (row) f.values.set(key, new Value(row, value, origin, !!sensitive));
         else {
-          const own = new Own(this.ownId++, { key, sensitive }, value, origin);
+          const old = before as Own | null;
+          const own = new Own(old?.id ?? this.ownId++, { key }, value, origin, !!sensitive);
+          own.field.secret = !!sensitive || !!old?.field.secret;
           f.own = before ? f.own.map((o) => (o === before ? own : o)) : [...f.own, own];
         }
       }
@@ -659,14 +670,17 @@ export class Add {
   private bodyOf(f: Form): AddForm {
     const vars: Record<string, string> = {};
     const guessed = USUAL.filter((v) => f.rows.includes(v)).map((v) => v.key);
-    const own = f.own.map((o) => ({ v: { ...o.v, key: o.v.key.trim() }, value: o.field.text().trim() })).filter((o) => o.v.key);
-    for (const { v, value } of [...this.asks(f).map((row) => ({ v: row, value: f.values.get(row.key)!.field.text().trim() })), ...own]) {
-      if (value || !(v.sensitive || guessed.includes(v.key))) vars[v.key] = value;
+    const secrets: string[] = [];
+    const all = [...this.asks(f).map((v) => ({ v, key: v.key, of: f.values.get(v.key)! })), ...f.own.map((o) => ({ v: o.v, key: o.v.key.trim(), of: o as Value }))];
+    for (const { v, key, of } of all.filter((x) => x.key)) {
+      const value = of.field.text().trim();
+      if (value || !(v.sensitive || guessed.includes(key))) vars[key] = value;
+      if (of.sendsSecret) secrets.push(key);
     }
     const files = f.parts.files.collect();
     const repositories = f.parts.repos.entries().map(({ keepToken: _kept, ...repo }) => repo);
     return {
-      form: f.id, sourceId: this.codeOf(f).source?.id ?? '', name: f.name.trim() || f.bot?.name || '', vars, ...(files.length ? { files } : {}),
+      form: f.id, sourceId: this.codeOf(f).source?.id ?? '', name: f.name.trim() || f.bot?.name || '', vars, ...(secrets.length ? { secrets } : {}), ...(files.length ? { files } : {}),
       ...(f.takesRepos && (repositories.length || f.bot) ? { repositories } : {}),
     };
   }
@@ -705,6 +719,8 @@ export class Add {
     if (f.own.some((o, i) => !names[i] && o.field.text().trim())) return 'A value has no name: type its name first, or take it off.';
     const wrong = names.find((n) => /[\s=]/.test(n)) ?? names.find((n, i) => n && (names.indexOf(n) !== i || f.rows.some((v) => v.key === n)));
     if (wrong) return /[\s=]/.test(wrong) ? 'The name of a setting holds no space and no =.' : `${wrong} is in the form twice.`;
+    const blank = f.own.findIndex((o, i) => names[i] && o.field.secret && !o.isHidden && !o.field.text().trim());
+    if (blank >= 0) return `${names[blank]} is kept as a secret, so it needs a value. Paste it, or take the setting off.`;
     const collections = f.takesRepos ? moduleReposRefusal(f.parts.repos.entries()) : null;
     return f.parts.files.unfinished() ?? (collections && worded(collections));
   }
@@ -880,8 +896,8 @@ export class Add {
     return problem && isAsSent(JSON.parse(last.body) as AddForm) ? problem.text : undefined;
   }
 
-  private valueProblem(f: Form, key: string, value: ValueField): string | undefined {
-    return this.problemOf(f, key, ({ vars }) => (vars[key] ?? '') === value.text().trim());
+  private valueProblem(f: Form, key: string, value: ValueField, isSecret: boolean): string | undefined {
+    return this.problemOf(f, key, ({ vars, secrets = [] }) => (vars[key] ?? '') === value.text().trim() && secrets.includes(key) === isSecret);
   }
 
   private fileProblem(f: Form, { path, body }: ConfigFile): string | undefined {
@@ -1029,12 +1045,12 @@ export class Add {
   }
 
   private valueBlock(ui: Ui, f: Form, v: EditorVar, w: number, out: Block[]): void {
-    const { field: value, tookOut: secret } = f.values.get(v.key)!;
+    const { field: value, tookOut: secret, sendsSecret } = f.values.get(v.key)!;
     const [name] = named(v);
     const tookOut = secret && !v.sensitive ? wrapText(tookOutText(secret.of), w) : [];
     const about = v.undecryptable ? "The saved value can't be read any more. Enter it again, or it is taken off." : shortFind(name) ?? v.description ?? '';
     const stored = !!v.sensitive && !!v.isSet && !v.undecryptable;
-    const problem = this.valueProblem(f, v.key, value);
+    const problem = this.valueProblem(f, v.key, value, sendsSecret);
     const under = wrapText(stored ? 'What you type takes the place of the saved one.' : sentence(about || `The bot reads it as ${v.key}`), w);
     const plain = value.takesSecret;
     // The line under a field says how to paste while it is in use, so a longer text gets rows of its own.
@@ -1081,8 +1097,9 @@ export class Add {
     }
     for (const v of rows) this.valueBlock(ui, f, v, w, out);
     for (const own of f.own) this.ownBlock(ui, f, own, w, out);
-    const target = f.own.find((o) => ui.focused?.startsWith(`own ${o.id} `)) ?? f.own.at(-1);
-    const inUse = f.own.length === 1 || !!target && !!ui.focused?.startsWith(`own ${target.id} `);
+    const focused = this.focusOf(ui, f);
+    const target = f.own.find((o) => focused?.startsWith(`own ${o.id} `)) ?? f.own.at(-1);
+    const inUse = f.own.length === 1 || !!target && !!focused?.startsWith(`own ${target.id} `);
     const items: ButtonItem[] = [
       { id: 'add own', label: 'Add one', key: 'f7', onPress: add },
       ...(target ? [{ id: 'take off', label: inUse ? 'Take it off' : 'Take the last one off', key: 'f8', onPress: () => {
@@ -1094,33 +1111,56 @@ export class Add {
   }
 
   private ownBlock(ui: Ui, f: Form, own: Own, w: number, out: Block[]): void {
-    const { v, field: value } = own;
-    const problem = this.valueProblem(f, v.key.trim(), value);
+    const { v, field: value, isHidden } = own;
+    const problem = this.valueProblem(f, v.key.trim(), value, own.sendsSecret);
     const isStored = !!v.isSet;
+    // A sentence with a row of its own would move the buttons under it.
+    const said = own.tookOut ? 'the saved secret was taken out, since the tick is off.' : problem;
     out.push({
-      rows: isStored || v.sensitive ? 5 : 6,
+      rows: isHidden ? 5 : 5 + TICK_ROWS,
       draw: (_ui, x, y) => {
-        ui.canvas.text(x, y, !isStored ? 'Name of a setting of your own' : v.sensitive && !value.text() ? `${v.key}: saved, hidden` : v.key, 'title', w);
+        ui.canvas.text(x, y, !isStored ? 'Name of a setting of your own' : isHidden && !value.text() ? `${v.key}: saved, hidden` : v.key, 'title', w);
         if (isStored) ui.canvas.text(x, y + 1, 'It was added by a person.', 'muted', w);
         else field(ui, `own ${own.id} name`, x, y + 1, w, { value: v.key, hint: false, noPaste: PASTE_NAME, onChange: (key) => { v.key = key; } });
-        ui.canvas.text(x, y + 2, problem ? `Its value: ${problem}` : 'Its value', problem ? 'warn' : 'title', w);
-        value.covered = !own.shows;
-        value.draw(ui, `own ${own.id} value`, x, y + 3, w, undefined, v.sensitive && isStored ? 'What you type takes the place of the saved one.' : undefined);
-        if (!isStored && !v.sensitive) check(ui, `own ${own.id} show`, x, y + 5, 'Show the value', { checked: own.shows, onChange: (on) => { own.shows = on; } }, w);
+        ui.canvas.text(x, y + 2, said ? `Its value: ${said}` : 'Its value', said ? 'warn' : 'title', w);
+        value.draw(ui, `own ${own.id} value`, x, y + 3, w, undefined, isHidden ? 'What you type takes the place of the saved one.' : undefined);
+        if (!isHidden) ownTicks(ui, `own ${own.id} `, x, y + 5, w, value, () => { own.tookOut = { text: '', of: 'saved' }; });
       },
     });
   }
 
-  /** The field that a saved secret goes into. A plain setting takes none, and neither does one of the person's own: the manager shows the value of each one that it does not call a secret. */
-  private savedField(ui: Ui, f: Form): ValueField | undefined {
-    const isPlain = f.rows.some((v) => !v.sensitive && ui.focused === `value ${v.key}`) || !!ui.focused?.startsWith('own ');
-    return isPlain ? undefined : this.secretField(ui, f, (v) => !!v.sensitive);
+  /** What has the focus in the form, also while the list of the saved secrets or the help is over it. */
+  private focusOf(ui: Ui, f: Form): string | undefined {
+    return ui.focusIn(`add ${f.id}`);
+  }
+
+  /** What the button that uses a saved secret does now: it goes into the setting of the person's own that is in use, else into a hidden row. A plain row takes none, since the manager shows its value. */
+  private useSaved(ui: Ui, f: Form): (() => void) | undefined {
+    const focused = this.focusOf(ui, f);
+    const own = f.own.find((o) => focused?.startsWith(`own ${o.id} `));
+    if (own) {
+      const key = own.v.key.trim();
+      const name = key || 'the new setting';
+      return () => this.saved.open(key, name, (secret) => this.pickOwn(f, own.id, name, secret));
+    }
+    if (f.rows.some((v) => !v.sensitive && focused === `value ${v.key}`)) return undefined;
+    const row = this.secretField(ui, f, (v) => !!v.sensitive);
+    return row && (() => this.saved.open(row.v.key, row.label, (secret) => this.pickInto(f, row.v.key, row.label, secret)));
+  }
+
+  /** Puts a saved secret into the setting of the person's own that the list was opened for, which is then kept as a secret. */
+  private pickOwn(f: Form, id: number, name: string, secret: string): void {
+    if (this.form !== f) return;
+    const own = f.own.find((o) => o.id === id);
+    f.notPut = own ? null : `The saved secret for ${name} was not put in, since that setting is not in the form any more.`;
+    own?.field.pick(secret);
   }
 
   /** The field that a secret goes into: the one in use, else the first one. */
   private secretField(ui: Ui, f: Form, takes: (v: EditorVar) => boolean): ValueField | undefined {
     const rows = this.asks(f).filter((v) => takes(v) && f.values.get(v.key)!.field.takesSecret && (!v.advanced || f.more));
-    const row = rows.find((v) => ui.focused === `value ${v.key}`) ?? rows[0];
+    const focused = this.focusOf(ui, f);
+    const row = rows.find((v) => focused === `value ${v.key}`) ?? rows[0];
     return row && f.values.get(row.key)!.field;
   }
 
@@ -1162,7 +1202,7 @@ export class Add {
     const blocks = this.blocks(ui, f, formColumns(ui) - 4);
     const blocked = this.f5(f) ?? undefined;
     const { asks, leave, go } = this.leaving(f);
-    const secret = this.savedField(ui, f);
+    const useSaved = this.useSaved(ui, f);
     const made = this.secretField(ui, f, (v) => !!v.generate);
     const now = this.became(f);
     const theirs = 'id' in now && now.is !== 'added' && now.id ? this.session.bot(now.id) : undefined;
@@ -1172,7 +1212,7 @@ export class Add {
       leastButtonRows: MOST_BUTTON_ROWS, onSave: () => { void this.submit(f); }, onClose: go, help: { title: 'Help: add a bot', text: HELP },
       more: [
         this.lookAgain(f),
-        ...(secret ? [{ label: 'Use a saved one', key: 'f3', onPress: () => this.saved.open(secret.v.key, secret.label, (value) => this.pickInto(f, secret.v.key, secret.label, value)) }] : []),
+        ...(useSaved ? [{ label: 'Use a saved one', key: 'f3', onPress: useSaved }] : []),
         ...(made ? [{ label: 'Make a new one', key: 'ctrl-g', onPress: () => { made.picked = false; made.put(secretNow()); } }] : []),
         ...(theirs ? [{ label: 'Go to that bot', onPress: () => this.goTo(f, theirs.id) }] : []),
       ],

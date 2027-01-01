@@ -155,7 +155,7 @@ describe('m10-15 a form for each kind of setting', () => {
       await w.see('changed, not saved');
       await pressSave(w, 'Save 1 change and restart');
       await says(w, USED);
-      expect(saves(manager)).toEqual([{ settings: { DISCORD_TOKEN: PICKED } }]);
+      expect(saves(manager)).toEqual([{ settings: { DISCORD_TOKEN: PICKED }, secrets: ['DISCORD_TOKEN'] }]);
       await w.press('Done');
       neverShown(w, SECRET);
       neverShown(w, PICKED);
@@ -200,39 +200,42 @@ describe('m10-15 a form for each kind of setting', () => {
     expect(manager.count('GET', '/api/vault/all-values')).toBe(0);
   });
 
-  it('of a new setting offers no saved secret, since the manager shows a value that it does not call a secret', async () => {
+  it('of a new setting offers the saved secrets from the start, and opens a kept plain one in stars', async () => {
     for (const how of ['clicks', 'keys'] as How[]) for (const size of SIZES) {
       const manager = world();
       manager.savedValues = [{ key: 'TONGUE', value: SECRET, source: 'Old Bot' }];
       const w = await home(size, manager, how);
       await chooseRow(w, 'Language');
       await send(w, '\x1b[18~');
-      const none = async () => {
+      const offers = async () => {
         await send(w, '\x1bOR');
-        await tick(100);
-        expect(w.text()).not.toMatch(/F3|saved one/);
-        expect(manager.count('GET', '/api/vault/all-values')).toBe(0);
+        await w.see('from Old Bot');
+        await w.press('Close');
+        await w.gone('from Old Bot');
+        expect(w.text()).toContain('[ ] Keep it as a secret');
       };
-      await none();
-      await w.paste('TONGUE');
+      await offers();
+      await w.type('TONGUE');
       await send(w, '\t');
-      await none();
+      await offers();
       await w.paste('German');
+      await send(w, '\t');
       await send(w, '\t');
       await w.key(' ');
       await w.see('[x] Show the value');
       await w.see('[German ');
       noKeyTwice(w);
       await w.press('Help');
+      await w.see('F3  use a saved secret');
       await w.see('empty the field');
-      expect(w.text()).not.toMatch(/F3|saved one/);
       await w.press('Close');
       await w.gone('empty the field');
       await w.press('Keep for later');
       await w.see('added, not saved');
       await openRow(w, 'TONGUE');
       await w.see('TONGUE of Community Bot');
-      await none();
+      await w.see('[****** ');
+      await offers();
       await endPrograms();
     }
   });
@@ -467,7 +470,7 @@ describe('m10-15 a form for each kind of setting', () => {
     await w.key('enter');
     await pressSave(w, 'Save and restart');
     await says(w, USED);
-    expect(saves(manager)).toEqual([{ settings: { DISCORD_TOKEN: SECRET } }]);
+    expect(saves(manager)).toEqual([{ settings: { DISCORD_TOKEN: SECRET }, secrets: ['DISCORD_TOKEN'] }]);
   });
 
   it('saves the value that the bot came with for a setting that has none saved', async () => {
@@ -594,7 +597,7 @@ describe('m10-15 what is kept for later', () => {
     await w.press('Drop it');
     await w.see('That change is dropped. The value from before stays.');
     await send(w, '\x1b[18~');
-    await w.paste('TONGUE');
+    await w.type('TONGUE');
     await w.press('Keep for later');
     await chooseRow(w, 'TONGUE');
     await w.press('Drop it');
@@ -1810,7 +1813,7 @@ describe('m10-15 what is known of a kept value', () => {
       await done(w);
       await stands(w, 'SESSION', null);
       // An answer that the case gives itself does not reach the made-up manager.
-      expect(saves(manager)).toEqual(Array(kind === 'lost' ? 2 : 1).fill({ settings: { SESSION: PICKED } }));
+      expect(saves(manager)).toEqual(Array(kind === 'lost' ? 2 : 1).fill({ settings: { SESSION: PICKED }, secrets: ['SESSION'] }));
       neverShown(w, PICKED);
       await endPrograms();
     }
@@ -2226,12 +2229,14 @@ describe('m10-15 a setting that is added, taken off or renamed', () => {
       await w.press('Add one');
       await w.see('Add a setting to Community Bot');
       noKeyTwice(w);
-      await w.paste('GUILD_ID');
+      await w.type('GUILD_ID');
       await says(w, 'GUILD_ID is in the list already. Change it there.');
-      await enter(w, 'TONGUE');
+      await send(w, '\x15');
+      await w.type('TONGUE');
       await send(w, '\t');
       await w.paste('German');
       expect(w.text()).not.toContain('German');
+      await send(w, '\t');
       await send(w, '\t');
       await w.key(' ');
       await w.see('German');

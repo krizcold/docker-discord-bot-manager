@@ -655,12 +655,20 @@ const NAMED: Record<string, [name: string, about: string] | undefined> = {
   DISCORD_CLIENT_SECRET: ['Discord client secret', 'people sign in to the dev site with it.'],
 };
 
+const isToken = (key: string, tokenVarName?: string) => key === tokenVarName || TOKEN.test(key);
+
 /** What a setting is called on this screen, and what it is. */
 export function named(v: EditorVar, tokenVarName?: string): [name: string, about: string] {
-  if (v.key === tokenVarName || TOKEN.test(v.key)) return ['Discord token', 'the bot signs in to Discord with it.'];
+  if (isToken(v.key, tokenVarName)) return ['Discord token', 'the bot signs in to Discord with it.'];
   const name = v.label || v.displayLabel || v.key;
   return NAMED[v.key] ?? [name, v.description || `the bot reads it as ${v.key}.`];
 }
+
+/** Whether the bot does not describe this stored setting, so that a person added it. */
+export const isAdded = (v: EditorVar, tokenVarName?: string) => !v.label && !v.displayLabel && !v.description && !isToken(v.key, tokenVarName);
+
+/** Whether this is a setting that a person added and that the screen knows by its name alone. */
+export const isOwn = (v: EditorVar, tokenVarName?: string) => isAdded(v, tokenVarName) && named(v, tokenVarName)[0] === v.key;
 
 const PORTAL = "In the Discord developer portal, open the bot's application, then";
 const FIND: Record<string, string | undefined> = {

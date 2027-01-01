@@ -275,6 +275,11 @@ export class Ui {
     return this.focusOf.get(this.active);
   }
 
+  /** What has the focus in this form or question, also while another one is over it. */
+  focusIn(name: string): string | undefined {
+    return this.focusOf.get(`over ${name}`);
+  }
+
   /** Moves the focus to a control of the next draw. */
   focus(id: string): void {
     this.wanted = id;

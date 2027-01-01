@@ -322,23 +322,27 @@ describe('m10-17 the needed values', () => {
     for (const secret of [SECRET, OTHER]) neverShown(w, secret);
   });
 
-  it('offers no saved secret for a setting of one\'s own, also for one that is stored', async () => {
+  it('offers the saved secrets for a setting of one\'s own, also for one that is stored in plain, which is then sent as a secret', async () => {
     const manager = world();
     manager.savedValues = [{ key: 'MY_VALUE', value: SECRET, source: 'Old Bot' }];
     manager.failNext('POST /api/bots/add', { error: 'npm failed', atStep: 'build' });
     const w = await filledForm(manager);
-    const none = async () => {
+    const offers = async (name: string) => {
       await send(w, '\x1bOR');
-      await tick(100);
-      expect(w.text()).not.toMatch(/F3|Use a saved one/);
-      expect(manager.count('GET', '/api/vault/all-values')).toBe(0);
+      await w.see(`Use a saved one for ${name}`);
+      await w.see('from Old Bot');
+    };
+    const offersOnly = async (name: string) => {
+      await offers(name);
+      await w.press('Close');
+      await w.gone('from Old Bot');
     };
     await press(w, 'More settings');
     await press(w, 'Add one');
-    await none();
+    await offersOnly('the new setting');
     await w.type('MY_VALUE');
     await w.key('tab');
-    await none();
+    await offersOnly('MY_VALUE');
     await w.paste('mine');
     await press(w, 'Add the bot');
     await says(w, 'npm failed');
@@ -347,7 +351,18 @@ describe('m10-17 the needed values', () => {
     await says(w, 'Discord token: saved, hidden');
     await press(w, 'More settings');
     await focus(w, ownIds(w, 'value')[0]);
-    await none();
+    await w.see('[mine ');
+    await w.see('[ ] Keep it as a secret');
+    await offers('MY_VALUE');
+    await w.key('enter');
+    await w.gone('from Old Bot');
+    await w.see('[x] Keep it as a secret');
+    await fill(w, 'value DISCORD_TOKEN', 'a-token');
+    await press(w, 'Add the bot');
+    await pollUntil(() => sent(manager).length === 2);
+    expect(sent(manager)[0]).not.toHaveProperty('secrets');
+    expect(sent(manager)[1]).toMatchObject({ vars: { MY_VALUE: SECRET }, secrets: ['DISCORD_TOKEN', 'MY_VALUE'] });
+    neverShown(w, SECRET);
   });
 
   it('takes a saved secret with F3, and shows none of its value', async () => {
@@ -797,7 +812,7 @@ describe('m10-17 the name, an earlier bot and settings of one\'s own', () => {
     }
   });
 
-  it('leaves out each secret of an earlier bot that has no hidden row here, and names them', async () => {
+  it('leaves out a secret of an earlier bot whose row here is plain, and names it; one without a row comes in as a secret of one\'s own', async () => {
     const HOOK = 'a-hook-that-nobody-may-see-24680';
     const manager = codeWorld({ envs: { vars: [TOKEN, hint('WEBHOOK_URL', { displayLabel: 'Webhook' }), hint('GUILD_ID')] } });
     manager.earlier = {
@@ -807,10 +822,11 @@ describe('m10-17 the name, an earlier bot and settings of one\'s own', () => {
     const w = await start(manager);
     await openForm(w);
     await address(w);
-    await useEarlier(w, '2 settings of the earlier bot are filled in. Look at them before you add the bot. 2 settings were left out, since they were secrets there and are not hidden here: Webhook and MY_OWN.');
+    await useEarlier(w, '3 settings of the earlier bot are filled in. Look at them before you add the bot. 1 setting was left out, since it was a secret there and is not hidden here: Webhook.');
     await press(w, 'Add the bot');
     await pollUntil(() => sent(manager).length);
-    expect(sent(manager)[0].vars).toEqual({ DISCORD_TOKEN: SECRET, WEBHOOK_URL: '', GUILD_ID: '1' });
+    expect(sent(manager)[0].vars).toEqual({ DISCORD_TOKEN: SECRET, WEBHOOK_URL: '', GUILD_ID: '1', MY_OWN: `own-${HOOK}` });
+    expect(sent(manager)[0].secrets).toEqual(['DISCORD_TOKEN', 'MY_OWN']);
     for (const secret of [SECRET, HOOK]) neverShown(w, secret);
     await endPrograms();
     const w2 = await start(manager);
@@ -2064,7 +2080,7 @@ describe('m10-17 a bot whose add did not end well', () => {
     await press(w, 'Add the bot');
     await says(w, DONE);
     const [first, second] = sent(manager);
-    expect(second).toEqual({ ...first, vars: { ...VARS, GUILD_ID: '555' }, files: expect.any(Array), repositories: [] });
+    expect(second).toEqual({ ...first, vars: { ...VARS, GUILD_ID: '555' }, secrets: ['DISCORD_TOKEN'], files: expect.any(Array), repositories: [] });
     expect(manager.bots).toHaveLength(1);
     neverShown(w, SECRET);
   });
@@ -2268,7 +2284,7 @@ describe('m10-17 a bot whose add did not end well', () => {
     await press(w, 'Add the bot');
     await says(w, DONE);
     const again = { ...form, vars: { API_KEY: 'new-key', GUILD_ID: '1', MY_OWN: 'mine' }, repositories: [{ name: 'Polls', url: 'https://example.com/polls', branch: 'main' }] };
-    expect(sent(manager).slice(1)).toEqual([again, { ...again, vars: { ...again.vars, DISCORD_TOKEN: SECRET } }]);
+    expect(sent(manager).slice(1)).toEqual([{ ...again, secrets: ['API_KEY'] }, { ...again, vars: { ...again.vars, DISCORD_TOKEN: SECRET }, secrets: ['DISCORD_TOKEN', 'API_KEY'] }]);
     for (const secret of [SECRET, REPO_TOKEN]) neverShown(w, secret);
   });
 

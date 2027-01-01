@@ -4,7 +4,7 @@ import type { Client, CliResponse } from '../../src/cli/client';
 import { TERMINAL_OPTIONS } from '../../src/manager/terminalOptions';
 import type { AddForm, BotChanges, ChangesCheck, ConfigOp, EnvHint, LastWorkView, NamedChanges, SourceEnvs } from '../../src/cli/tui/api';
 import { setAt } from '../../src/cli/tui/guided';
-import { findAppCapabilities, managerEnvKeys } from '../../src/config/appCapabilities';
+import { APP_CAPABILITIES, findAppCapabilities, managerEnvKeys, recordEnvKeys } from '../../src/config/appCapabilities';
 import { type ModuleRepoEntry, readFirstRepos } from '../../src/config/moduleRepos';
 import { devSiteMissing } from '../../src/instance/devSite';
 import type { GoneWork, WorkOutcome, WorkStep } from '../../src/types';
@@ -24,6 +24,11 @@ export interface MadeUpBot {
   list: Record<string, unknown>;
   /** The answers of its other routes: the rows of its settings beside those of `env`, its settings files, its backups, its containers. */
   vars: Array<Record<string, unknown>>;
+  /** The names that a person chose as secrets, and the settings of `env` that a person added: no row of the code describes one of these. */
+  chosen?: string[];
+  added?: string[];
+  /** The settings of `vars` that are hidden only for the value or the choice of a person, as the real manager judges them anew after each save. */
+  judged?: string[];
   missing: string[];
   files: Array<Record<string, unknown>>;
   backups: Array<Record<string, unknown>>;
@@ -50,9 +55,10 @@ export type Failure = { error: string; status?: number } | 'no answer' | 'lost' 
 
 /**
  * A save whose store breaks off, so that the manager can't confirm what is saved, or refuses its write. `stored`: the keys of the settings that are
- * saved before it breaks off. `env`: the env store was written and could not be put back when the bot's record refused.
+ * saved before it breaks off. `env`: the env store was written and could not be put back when the bot's record refused. `files`: the store of the settings
+ * files was, when the env store refused.
  */
-export type StoreFailure = { store: 'breaks off'; error: string; stored?: string[] } | { store: 'refuses'; error: string; env?: 'new' };
+export type StoreFailure = { store: 'breaks off'; error: string; stored?: string[] } | { store: 'refuses'; error: string; env?: 'new'; files?: 'new' };
 
 export interface Request { method: string; path: string; body: unknown }
 
@@ -111,9 +117,29 @@ function nameProblem(names: string[], offered: string[], url: string | null): st
   return faults[0] ?? (own ? `The setting ${own} can't be saved: only the manager writes it.` : null);
 }
 
+/** The names of an add that can't be kept as secrets: secretProblems of src/instance/changes.ts, as addBot.ts asks it with the settings of the form alone. */
+function addedSecretProblems(secrets: string[], vars: Record<string, string>, url: string | null): Problem[] {
+  return [...new Set(secrets)].filter((key) => key in vars && recordEnvKeys(url).includes(key)).map((key) => ({ key, text: `${key} can't be kept as a secret: the manager itself has to read it.` }));
+}
+
 function fileProblem(paths: string[]): string | null {
   return paths.flatMap((path, i) => (!path ? ['A settings file has no path.'] : !path.startsWith('/') || path.split('/').includes('..') ? [`The path of the settings file ${path} must begin with "/" and hold no "..".`]
     : paths.indexOf(path) < i ? [`The settings file ${path} is in the list twice.`] : []))[0] ?? null;
+}
+
+// What src/instance/changes.ts and src/env/manager.ts say of secrets. Loading the second one makes key material, so their words stand here again.
+type SentChanges = BotChanges & { secrets?: string[] };
+type Named = NamedChanges & { secrets?: string[] };
+const SECRET_NAMES = ['DISCORD_TOKEN', 'API_KEY', 'SECRET', 'PASSWORD', 'TOKEN', ...APP_CAPABILITIES.flatMap((app) => (app.companionDb?.env.url ? [app.companionDb.env.url.toUpperCase()] : []))];
+const CREDENTIAL_URL = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s\/@:]*:[^\s\/@]+@/i;
+/** isSensitive */
+export const isSecret = (key: string, value: string | null, chosen: readonly string[] = []) => chosen.includes(key) || SECRET_NAMES.some((name) => key.toUpperCase().includes(name)) || CREDENTIAL_URL.test(value ?? '');
+
+/** nameFault */
+function nameFault(name: string, url: string | null): string | null {
+  const why = name === '' ? 'it needs a name' : name.includes('=') ? 'a name has no = in it' : /[\s\0]/.test(name) ? 'a name has no space, line end or NUL character in it'
+    : managerEnvKeys(url).has(name) ? 'only the manager writes it' : name === '__proto__' ? 'the env store cannot hold this name' : null;
+  return why && `The setting ${name || 'without a name'} can't be saved: ${why}.`;
 }
 
 interface Work { bot: MadeUpBot; op: string; opId: string; log: LogCollector; failure: { error: string; atStep: string } | null; run: Run; startedAt: string; timer?: NodeJS.Timeout }
@@ -317,7 +343,7 @@ export const madeUpBots = (): MadeUpBot[] => [
 
 interface LogLine { log: string; timestamp: string }
 /** The fields that readChanges of src/instance/changes.ts knows. */
-const FIELDS = ['settings', 'removed', 'files', 'removedFiles', 'webAuth', 'devSite', 'source', 'accept', 'request'];
+const FIELDS = ['settings', 'removed', 'secrets', 'files', 'removedFiles', 'webAuth', 'devSite', 'source', 'accept', 'request'];
 const STREAM = /^\/api\/bots\/([^/]+)\/containers\/([^/]+)\/logs\/stream\?lines=(\d+)$/;
 
 /** A manager that remembers what it is told. Its answers and its frames have the form of src/webui/routes. */
@@ -480,8 +506,13 @@ export class OneManager {
     if (!what) return refused(404, { success: false, error: 'Not found' });
     if (!bot) return refused(404, { success: false, error: 'Bot not found' });
     if (method === 'GET' && what === 'env') {
-      const own = Object.entries(bot.env).map(([key, value]) => row(key, key[0] + key.slice(1).toLowerCase(), value));
-      return ok({ success: true, vars: [...bot.vars, ...own], tokenVarName: 'DISCORD_TOKEN', valid: !bot.missing.length, missing: bot.missing, undecryptable: [], storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.envAnswer });
+      // A setting that a person added comes as botRows of src/env/envList.ts gives it: without a label, and blank when it is a secret.
+      const own = Object.entries(bot.env).map(([key, value]) => {
+        const sensitive = isSecret(key, value, bot.chosen);
+        return bot.added?.includes(key) ? row(key, '', sensitive ? '' : value, { sensitive, isSet: true }) : row(key, key[0] + key.slice(1).toLowerCase(), sensitive ? '' : value, { sensitive, isSet: value !== '' });
+      });
+      const described = bot.vars.map((v) => (bot.chosen?.includes(v.key as string) ? { ...v, sensitive: true, value: '' } : v));
+      return ok({ success: true, vars: [...described, ...own], tokenVarName: 'DISCORD_TOKEN', valid: !bot.missing.length, missing: bot.missing, undecryptable: [], storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.envAnswer });
     }
     if (method === 'GET' && what === 'config') return ok({ success: true, files: bot.files, storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.filesAnswer });
     if (method === 'GET' && what === 'fleet-backups') return ok({ success: true, backups: bot.backups });
@@ -567,8 +598,8 @@ export class OneManager {
   // The one request of sheets/M10-16.md, sections 2, 5 and 8.
 
   /**
-   * Refuses with the status, the text and the problems of addChecked in src/instance/addBot.ts. The checks of a manager that can't store now,
-   * of docker, and of `secrets` against the app are not here: a case orders their answers with failNext.
+   * Refuses with the status, the text and the problems of addChecked in src/instance/addBot.ts. The checks of a manager that can't store now
+   * and of docker are not here: a case orders their answers with failNext.
    */
   private addBot(given: unknown, failure: Work['failure']): CliResponse {
     const no = (status: number, text: string, problems?: Problem[]) => refused(status, { success: false, error: text, ...(problems ? { problems } : {}) });
@@ -598,7 +629,7 @@ export class OneManager {
     const refusedFor = (problems: Problem[]) => (problems.length ? no(400, `${problems.map((p) => p.text).join(' ')} ${none}`, problems) : null);
     const files = (form.files ?? []).map((file) => ({ ...file, path: file.path.trim() }));
     const badFile = fileProblem(files.map((file) => file.path));
-    const wrong = refusedFor(this.valueProblems(hints, vars, source, keeps)) ?? (badFile ? no(400, `${badFile} ${none}`) : null)
+    const wrong = refusedFor(addedSecretProblems(form.secrets ?? [], vars, source.url ?? null)) ?? refusedFor(this.valueProblems(hints, vars, source, keeps)) ?? (badFile ? no(400, `${badFile} ${none}`) : null)
       ?? refusedFor(files.filter((file) => HALF.test(file.body)).map(({ path }) => ({ key: path, text: `The text of the settings file ${path} has half of a character in it.` })));
     if (wrong) return wrong;
     const repos = form.repositories?.length ? readFirstRepos(form.repositories, source.envs.moduleRepos === true, form.name.trim()) : null;
@@ -723,13 +754,25 @@ export class OneManager {
   /** The plain settings that only the env store has: the settings show them, and the bot still gets what it had before. */
   private readonly apart = new Set<string>();
 
-  private storeValues(bot: MadeUpBot, { settings = {}, removed = [], devSite }: BotChanges): void {
+  /** newlyChosen */
+  private newlyChosen(bot: MadeUpBot, { secrets = [] }: SentChanges): string[] {
+    return [...new Set(secrets)].filter((key) => !isSecret(key, null, bot.chosen));
+  }
+
+  private storeValues(bot: MadeUpBot, { settings = {}, removed = [], devSite, secrets }: SentChanges): void {
+    bot.chosen = [...(bot.chosen ?? []), ...this.newlyChosen(bot, { secrets })].filter((key) => !removed.includes(key));
     for (const [key, value] of [...Object.entries(settings), ...removed.map((k) => [k, null] as const)]) {
       const v = bot.vars.find((x) => x.key === key);
-      if (!v && value === null) delete bot.env[key];
-      else if (!v) bot.env[key] = value!;
-      else Object.assign(v, { isSet: value !== null, value: v.sensitive ? '' : value ?? '', undecryptable: undefined });
-      if (v?.sensitive && value !== null) this.typed.set(`${bot.id} ${key}`, value);
+      if (v && bot.judged?.includes(key)) v.sensitive = isSecret(key, value, bot.chosen);
+      if (!v && value === null) {
+        delete bot.env[key];
+        bot.added = bot.added?.filter((k) => k !== key);
+        this.typed.delete(`${bot.id} ${key}`);
+      } else if (!v) {
+        if (!(key in bot.env)) bot.added = [...(bot.added ?? []), key];
+        bot.env[key] = value!;
+      } else Object.assign(v, { isSet: value !== null, value: v.sensitive ? '' : value ?? '', undecryptable: undefined });
+      if (value !== null && (v?.sensitive || isSecret(key, value, bot.chosen))) this.typed.set(`${bot.id} ${key}`, value);
       if (value) bot.missing = bot.missing.filter((k) => k !== key);
     }
     if (devSite) bot.list.devSiteChoice = devSite === 'on' ? null : devSite;
@@ -738,35 +781,60 @@ export class OneManager {
   }
 
   /** What the checks before the first store refuse, but for the questions. */
-  private refusal(bot: MadeUpBot, body: BotChanges): CliResponse | null {
+  private refusal(bot: MadeUpBot, body: SentChanges): CliResponse | null {
     const unknown = Object.keys(body).find((field) => !FIELDS.includes(field));
     if (unknown) return refused(400, { success: false, error: `The manager does not know the field ${unknown}. Nothing was saved.` });
-    const { settings = {} } = body;
+    const { settings = {}, removed = [], secrets = [] } = body;
+    if (!Array.isArray(secrets) || !secrets.every(isText)) return refused(400, { success: false, error: 'The field secrets has to be a list of names. Nothing was saved.' });
     const running = this.work.get(bot.id);
     if (running) return refused(409, { success: false, error: `${bot.displayName} is being worked on (${running.op === 'changes' ? 'use of the saved changes' : running.op}). Nothing was saved.` });
+    const url = (bot.list.sourceUrl as string | undefined) ?? null;
+    const both = removed.find((key) => key in settings);
+    // A name in `settings` or `removed` is refused before any value is looked at, and that answer has no `problems`.
+    const badName = [...Object.keys(settings), ...removed].map((key) => nameFault(key, url)).find((text) => text !== null) ?? (both === undefined ? null : `The setting ${both} can't be saved: the request changes it and removes it.`);
+    if (badName) return refused(400, { success: false, error: `${badName} Nothing was saved.` });
     const problems = Object.entries(settings).flatMap(([key, value]) => {
       const v = bot.vars.find((x) => x.key === key);
       const max = bot.serverMax?.[key] ?? v?.max;
       return v?.inputType === 'number' && !(Number(value) >= Number(v.min ?? 0) && Number(value) <= Number(max ?? Infinity)) ? [{ key, text: `${String(v.displayLabel)} takes a whole number from ${String(v.min)} to ${String(max)}.` }] : [];
     });
-    return problems.length ? refused(400, { success: false, error: `${problems.map((p) => p.text).join(' ')} Nothing was saved.`, problems }) : null;
+    const wrong = problems.length ? problems : this.secretProblems(bot, body, url);
+    if (wrong.length) return refused(400, { success: false, error: `${wrong.map((p) => p.text).join(' ')} Nothing was saved.`, problems: wrong });
+    const { secretKeyProblem: keyProblem } = bot.envAnswer;
+    const hasSecret = this.newlyChosen(bot, body).length > 0 || Object.entries(settings).some(([key, value]) => isSecret(key, value, bot.chosen));
+    return keyProblem && hasSecret ? refused(409, { success: false, error: `Secrets cannot be saved: ${String(keyProblem)}. Nothing was written.` }) : null;
   }
 
-  private plan(bot: MadeUpBot, body: BotChanges): ChangesCheck {
+  /** secretProblems */
+  private secretProblems(bot: MadeUpBot, { settings = {}, removed = [], secrets = [] }: SentChanges, url: string | null): Problem[] {
+    const isLost = (key: string) => bot.vars.some((v) => v.key === key && v.undecryptable);
+    const why = (key: string) => (removed.includes(key) ? 'the request removes it' : bot.chosen?.includes(key) ? null : recordEnvKeys(url).includes(key) ? 'the manager itself has to read it'
+      : key in settings ? null : isLost(key) ? "its saved value can't be read. Enter it again" : this.valueOf(bot, key) === undefined ? 'it has no value here and none is saved' : null);
+    return [...new Set(secrets)].flatMap((key) => {
+      const no = why(key);
+      const text = nameFault(key, url) ?? (no && `${key} can't be kept as a secret: ${no}.`);
+      return text ? [{ key, text }] : [];
+    });
+  }
+
+  private plan(bot: MadeUpBot, body: SentChanges): ChangesCheck {
     const name = bot.displayName;
     const isOff = bot.status === 'running' && isStateOff(bot);
     const ran = bot.status === 'running' && !isOff;
     const site = bot.list.devSite as { url?: string; place?: string } | undefined;
-    const sent = Object.keys(body.settings ?? {}).length + (body.removed ?? []).length > 0 || !!body.devSite;
+    const sent = Object.keys(body.settings ?? {}).length + (body.removed ?? []).length > 0 || !!body.devSite || this.newlyChosen(bot, body).length > 0;
     const on = body.devSite === 'on';
+    // The container has the value already, so a choice alone waits for no start.
+    const isChoice = this.newlyChosen(bot, body).length > 0 && !body.devSite && !body.removed?.length
+      && Object.entries(body.settings ?? {}).every(([key, value]) => this.valueOf(bot, key) === value && !this.apart.has(`${bot.id} ${key}`));
     const after = (key: string) => (body.removed?.includes(key) ? undefined : body.settings?.[key] ?? this.valueOf(bot, key));
     const spec = findAppCapabilities(bot.list.sourceUrl as string)?.devSite;
     const choice = body.devSite ? on : !bot.list.devSiteChoice;
     const comes = !!site && site.place === 'served' && !site.url && choice && !devSiteMissing(spec!, Object.fromEntries(spec!.needs.map((n) => [n.key, after(n.key) ?? '']))).length;
     const build = bot.needsBuild || comes;
-    const starts = (ran && (sent || bot.pendingApply)) || (!ran && on);
+    const starts = (ran && ((sent && (!isChoice || build)) || bot.pendingApply)) || (!ran && on);
     const need = build && (starts || sent) ? 'build' : starts ? 'start' : 'none';
-    const text = !sent && !starts ? 'Nothing changed.' : !ran && starts ? (build ? `Saving builds ${name} again and starts it.` : `Saving starts ${name}.`)
+    const text = !sent && !starts ? 'Nothing changed.' : ran && !starts ? `Saving stores the changes. ${name} needs no restart for them.` : !ran && starts ? (build ? `Saving builds ${name} again and starts it.` : `Saving starts ${name}.`)
       : isOff ? (build ? `${name} is Off. Saving builds it again and does not restart it. It uses the changes from its next start.` : `${name} is Off, so saving does not restart it. It uses the changes from its next start.`)
       : !ran ? (build ? `${name} does not run. Saving builds it again, and it uses the changes from its next start.` : `${name} does not run. It uses the changes from its next start.`)
       : build ? `Saving builds ${name} again and then restarts it. It stays online while it is built and is offline while it restarts.` : `Saving restarts ${name}. It is offline while it restarts.`;
@@ -782,26 +850,29 @@ export class OneManager {
    * The two answers with HTTP 500 out of a work that was opened already: src/instance/changeChain.ts, beginSave and store. The work of a store that broke off
    * has ended when the answer comes; that of one that refused still reads docker then.
    */
-  private storeFails(bot: MadeUpBot, changes: BotChanges, failure: StoreFailure): CliResponse {
+  private storeFails(bot: MadeUpBot, changes: SentChanges, failure: StoreFailure): CliResponse {
     const { error } = failure;
     const { settings = {}, removed = [], devSite } = changes;
     const broke = failure.store === 'breaks off';
-    const isPart = failure.store === 'refuses' && failure.env === 'new';
+    const isNew = failure.store === 'refuses' && failure.env === 'new';
+    const isPart = isNew || (failure.store === 'refuses' && failure.files === 'new');
+    const fresh = this.newlyChosen(bot, changes);
+    const chosen = [...(bot.chosen ?? []), ...fresh];
     // The bot gets a plain setting from its record, so one that only the env store has is not saved.
-    const stands = (key: string, value?: string) => bot.vars.some((v) => v.key === key && v.sensitive) || (!this.apart.has(`${bot.id} ${key}`) && this.valueOf(bot, key) === value);
+    const stands = (key: string, value?: string) => (isNew && (bot.vars.some((v) => v.key === key && v.sensitive) || isSecret(key, value ?? null, chosen))) || (!this.apart.has(`${bot.id} ${key}`) && this.valueOf(bot, key) === value);
     const isChosen = (bot.list.devSiteChoice ?? 'on') === devSite;
-    const part = (saved: boolean): NamedChanges => ({
-      settings: Object.keys(settings).filter((key) => stands(key, settings[key]) === saved), removed: removed.filter((key) => stands(key) === saved), files: [], ...(devSite && isChosen === saved ? { devSite } : {}),
+    const part = (saved: boolean): Named => ({
+      settings: Object.keys(settings).filter((key) => stands(key, settings[key]) === saved), removed: removed.filter((key) => stands(key) === saved), files: [], ...(fresh.length && isNew === saved ? { secrets: fresh } : {}), ...(devSite && isChosen === saved ? { devSite } : {}),
     });
     const [saved, notSaved] = [part(true), part(false)];
-    if (isPart) {
-      this.storeValues(bot, { settings, removed });
+    if (isNew) {
+      this.storeValues(bot, { settings, removed, secrets: fresh });
       for (const key of [...notSaved.settings, ...notSaved.removed]) this.apart.add(`${bot.id} ${key}`);
       if (bot.plan!.starts) bot.pendingApply = true;
     }
-    if (failure.store === 'breaks off') this.storeValues(bot, { settings: Object.fromEntries((failure.stored ?? []).map((key) => [key, settings[key]])) });
-    const told = (names: NamedChanges) => [...names.settings, ...names.removed.map((key) => `the removal of ${key}`), ...(names.devSite ? ['the choice for the dev site'] : [])];
-    const [yes, no, onlyShown] = [told(saved), told(notSaved), [...notSaved.settings, ...notSaved.removed]];
+    if (failure.store === 'breaks off') this.storeValues(bot, { settings: Object.fromEntries((failure.stored ?? []).map((key) => [key, settings[key]])), secrets: fresh.filter((key) => failure.stored?.includes(key)) });
+    const told = (names: Named) => [...names.settings, ...(names.secrets ?? []).map((key) => `that ${key} is a secret`), ...names.removed.map((key) => `the removal of ${key}`), ...(names.devSite ? ['the choice for the dev site'] : [])];
+    const [yes, no, onlyShown] = [told(saved), told(notSaved), isNew ? [...notSaved.settings, ...notSaved.removed] : []];
     const what = yes.length ? `Only a part of your changes is saved. Saved: ${listOf(yes)}. Not saved: ${listOf(no)}.` : `Your changes are not saved whole. Not saved: ${listOf(no)}.`;
     const earlier = onlyShown.length ? ` The settings show the change of ${listOf(onlyShown)} already, but ${bot.displayName} still gets what it had before.` : '';
     const refusal = !isPart ? `Nothing was saved: ${error}.` : !no.length ? `Your changes are saved, but the save could not be finished: ${error}. Save again.` : `${what}${earlier} The reason: ${error}. Save again.`;
@@ -829,14 +900,15 @@ export class OneManager {
     return refused(500, { success: false, error: broke ? `Can't confirm which of your changes are saved: ${error}.` : refusal, ...(isPart ? { saved, notSaved } : {}) });
   }
 
-  private saveChanges(bot: MadeUpBot, body: BotChanges, failure: Work['failure'], store?: StoreFailure): CliResponse {
+  private saveChanges(bot: MadeUpBot, body: SentChanges, failure: Work['failure'], store?: StoreFailure): CliResponse {
     const no = this.refusal(bot, body);
     if (no) return no;
     const { accept = [], request, ...changes } = body;
     const plan = this.plan(bot, changes);
     const asks = plan.asks.filter((a) => !accept.includes(a.kind));
     if (asks.length) return refused(409, { success: false, error: asks[0].text, asks });
-    const saved: NamedChanges = { settings: Object.keys(changes.settings ?? {}), removed: changes.removed ?? [], files: [], ...(changes.devSite ? { devSite: changes.devSite } : {}) };
+    const fresh = this.newlyChosen(bot, changes);
+    const saved: Named = { settings: Object.keys(changes.settings ?? {}), removed: changes.removed ?? [], files: [], ...(fresh.length ? { secrets: fresh } : {}), ...(changes.devSite ? { devSite: changes.devSite } : {}) };
     if (!Object.keys(changes).length && plan.need === 'none') return ok({ success: true, need: 'none', saved });
     const hadSite = !!(bot.list.devSite as { url?: string } | undefined)?.url;
     bot.plan = { ...plan, ran: bot.status === 'running' && !isStateOff(bot), site: plan.because.includes('site') ? 'came' : hadSite && changes.devSite && changes.devSite !== 'on' ? 'went' : null, ...(request ? { request } : {}) };
@@ -1068,6 +1140,10 @@ export class OneManager {
       const text = this.dockerSilent ? `${SAVED}. Can't confirm whether ${name} runs: docker did not answer. ${failed}` : bot.status === 'running' ? `${SAVED}, but ${name} still runs with the old ones. ${failed}`
         : `${SAVED}, but ${name} is not running. ${failed}`;
       this.outcome(bot.id, 'changes', this.dockerSilent ? 'unsure' : 'bad', text, work, [...lines, error]);
+      return;
+    }
+    if (!starts && need === 'none' && ran) {
+      this.outcome(bot.id, 'changes', 'good', `${SAVED}. ${name} needs no restart for them.`, work, lines);
       return;
     }
     if (!starts) {

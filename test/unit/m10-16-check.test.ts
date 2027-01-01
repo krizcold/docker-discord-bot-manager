@@ -1164,6 +1164,7 @@ describe('the made-up manager of the one screen, test/unit/one-manager.ts', () =
     ['keep, a field that it does not know', 400, form({}, { keep: ['DISCORD_TOKEN'] })],
     ['keepToken, a field that it does not know', 400, form({}, { repositories: [{ ...REPO, keepToken: true }] })],
     ['a name in secrets that is not in vars', 400, form({}, { secrets: ['PIN'] })],
+    ['a secret that the manager reads itself', 400, form({ WEBUI_PORT: '8080' }, { secrets: ['WEBUI_PORT'] })],
     ['a source that is not in the list', 409, form({}, { sourceId: 'gone' })],
     ['a name without a letter', 400, form({}, { name: '!!!' })],
     ['the name Unnamed', 400, form({}, { name: 'Unnamed' })],

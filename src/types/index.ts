@@ -878,6 +878,7 @@ export interface DetectionResult {
   tokenVarName: string;
   tokenVarDetected: boolean;    // true when a real token var was found; false when tokenVarName is just the fallback guess
   tokenVarUnchecked?: { scanned: number; total: number };   // the fallback guess came from a source scan that stopped at its file cap
+  tokenFilesUnread?: true;      // a file that can name the token is there and did not read, so the token can be another one or missing
   isTypeScript: boolean;
   packageName?: string;         // Rust binary name / C# assembly name
   webPort?: number;             // detected web dashboard port, if any

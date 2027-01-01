@@ -55,8 +55,8 @@ import { devSitePlace } from '../../instance/devSite';
 import { tryDevSite } from '../../instance/devSiteTry';
 import { CHANGES_BODY, checkChanges } from '../../instance/changes';
 import { saveChanges } from '../../instance/changeChain';
-import '../../instance/addBot';
-import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
+import { ADD_BODY, addChecked } from '../../instance/addBot';
+import { readFirstRepos } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
 import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';
 
@@ -375,6 +375,14 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
     }
+  });
+
+  /** POST /api/bots/add - A whole form: checked, stored at once as a new bot, answered, and then built and started (instance/addBot.ts). */
+  router.post('/add', largeJsonBody(ADD_BODY), async (req: Request, res: Response) => {
+    const { status, body } = await addChecked(req.body);
+    res.status(status).json(body);
+    const bot = body.success ? containerManager.getBot(body.id) : null;
+    if (bot) broadcastToClients(wss, 'bot:created', withActiveOp(publicBot(bot)));
   });
 
   /**
@@ -1731,25 +1739,13 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         res.status(404).json({ success: false, error: 'Bot not found' });
         return;
       }
-      if (!findAppCapabilities(bot.sourceUrl)?.firstRepos) {
-        res.status(409).json({ success: false, error: `${bot.displayName} takes no module repositories at its first start. Nothing was saved.` });
-        return;
-      }
       const given = (req.body as { repositories?: unknown } | undefined)?.repositories;
-      const text = (v: unknown): v is string | undefined => v === undefined || typeof v === 'string';
-      if (!Array.isArray(given) || given.some(r => !r || typeof r !== 'object' || ![r.name, r.url, r.branch, r.githubToken].every(text))) {
-        res.status(400).json({ success: false, error: 'repositories must be a list of { name, url, branch, githubToken }. Nothing was saved.' });
+      const read = readFirstRepos(given, !!findAppCapabilities(bot.sourceUrl)?.firstRepos, bot.displayName);
+      if ('error' in read) {
+        res.status(read.status).json({ success: false, error: `${read.error} Nothing was saved.` });
         return;
       }
-      const repos: ModuleRepoEntry[] = given.map(r => ({
-        name: (r.name ?? '').trim(), url: (r.url ?? '').trim(), branch: (r.branch ?? '').trim() || 'main', ...(r.githubToken ? { githubToken: r.githubToken } : {}),
-      }));
-      const refusal = moduleReposRefusal(repos);
-      if (refusal) {
-        res.status(400).json({ success: false, error: `${refusal} Nothing was saved.` });
-        return;
-      }
-      containerManager.setFirstRepos(bot.id, repos);
+      containerManager.setFirstRepos(bot.id, read.repos);
       broadcastToClients(wss, 'bot:updated', publicBot(containerManager.getBot(bot.id)));
       res.json({ success: true });
     } catch (error) {

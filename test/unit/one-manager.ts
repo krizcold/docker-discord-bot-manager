@@ -4,7 +4,8 @@ import type { Client, CliResponse } from '../../src/cli/client';
 import { TERMINAL_OPTIONS } from '../../src/manager/terminalOptions';
 import type { AddForm, BotChanges, ChangesCheck, ConfigOp, EnvHint, LastWorkView, NamedChanges, SourceEnvs } from '../../src/cli/tui/api';
 import { setAt } from '../../src/cli/tui/guided';
-import { findAppCapabilities } from '../../src/config/appCapabilities';
+import { findAppCapabilities, managerEnvKeys } from '../../src/config/appCapabilities';
+import { type ModuleRepoEntry, readFirstRepos } from '../../src/config/moduleRepos';
 import { devSiteMissing } from '../../src/instance/devSite';
 import type { GoneWork, WorkOutcome, WorkStep } from '../../src/types';
 import { type Frame, listBody, ok, refused } from './m1-fake';
@@ -60,6 +61,8 @@ export interface MadeUpSource {
   id: string; url?: string; imageRef?: string; sourceType?: string; branch: string; composeName?: string | null; isCloned: boolean;
   /** The answers of its envs route, and what a scan or a look into the image adds. */
   envs: SourceEnvs; more?: SourceEnvs;
+  /** The settings that its compose file gives a value. */
+  sets?: string[];
 }
 const hint = (key: string, over: Partial<EnvHint> = {}): EnvHint => ({ key, displayLabel: key, description: '', defaultValue: '', required: false, sensitive: false, ...over });
 export const madeUpSource = (id: string, url: string, over: Partial<MadeUpSource> = {}): MadeUpSource => ({
@@ -71,6 +74,47 @@ export const madeUpSource = (id: string, url: string, over: Partial<MadeUpSource
   },
 });
 export const POLL = 'https://example.com/somebody/poll-bot';
+
+// What src/instance/addBot.ts refuses of a form, in its words.
+interface Problem { key: string; text: string }
+/** A form that is sent again can hold `keep` and `keepToken` too once M10-16C takes one. */
+type SentForm = Omit<AddForm, 'repositories'> & { keep?: string[]; repositories?: Array<ModuleRepoEntry & { keepToken?: true }> };
+const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const HALF = /\p{Surrogate}/u;
+const PARTS = {
+  files: { path: 'string', body: 'string', readOnly: 'boolean', enabled: 'boolean', defaultHash: 'string' }, repositories: { name: 'string', url: 'string', branch: 'string', githubToken: 'string' },
+} as const;
+const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const isText = (value: unknown) => typeof value === 'string';
+
+/** Why the form can't be read; null when it can. */
+function unreadOf(form: Record<string, unknown>, again: boolean): string | null {
+  const isList = (value: unknown, item: (entry: unknown) => boolean) => value === undefined || (Array.isArray(value) && value.every(item));
+  const lists = ['files', 'repositories'] as const;
+  const { sourceId, name, vars, secrets } = form;
+  const inParts = (fieldsOf: (entry: Record<string, unknown>, types: Record<string, string>, part: string) => string[]) =>
+    lists.flatMap((part) => ((form[part] ?? []) as Array<Record<string, unknown>>).flatMap((entry) => fieldsOf(entry, PARTS[part], part).map((field) => `${part}.${field}`)))[0];
+  const shape = !isText(sourceId) ? 'sourceId' : !isText(name) ? 'name' : !isObject(vars) || !Object.values(vars).every(isText) ? 'vars' : !isList(secrets, isText) ? 'secrets' : lists.find((part) => !isList(form[part], isObject));
+  const wrong = shape ?? inParts((entry, types) => Object.keys(types).filter((field) => (entry[field] !== undefined || field === 'path' || field === 'body') && typeof entry[field] !== types[field]));
+  if (wrong) return `${wrong} has the wrong type`;
+  const unknown = Object.keys(form).find((field) => !['form', 'sourceId', 'name', 'vars', 'secrets', ...lists, ...(again ? ['keep'] : [])].includes(field))
+    ?? inParts((entry, types, part) => Object.keys(entry).filter((field) => !(field in types) && !(again && part === 'repositories' && field === 'keepToken')));
+  if (unknown) return `the manager does not know its field ${unknown}`;
+  return (secrets as string[] | undefined)?.some((key) => !(key in (vars as object))) ? 'secrets names a setting that is not in vars' : null;
+}
+
+function nameProblem(names: string[], offered: string[], url: string | null): string | null {
+  const faults = names.flatMap((name, i) => (offered.includes(name) ? [] : /^[0-9]+$/.test(name) ? ['A setting has a name of digits only. Give it a name that begins with a letter.']
+    : !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? [`The name of setting ${i + 1} has a character that is not a letter, a digit or "_", or begins with a digit.`]
+      : name.length >= 20 && /[0-9]/.test(name) && !(/^[A-Z0-9_]+$/.test(name) && name.includes('_')) ? [`The name of setting ${i + 1} looks like a secret. Put the secret into the value and give the setting a short name.`] : []));
+  const own = names.find((name) => managerEnvKeys(url).has(name));
+  return faults[0] ?? (own ? `The setting ${own} can't be saved: only the manager writes it.` : null);
+}
+
+function fileProblem(paths: string[]): string | null {
+  return paths.flatMap((path, i) => (!path ? ['A settings file has no path.'] : !path.startsWith('/') || path.split('/').includes('..') ? [`The path of the settings file ${path} must begin with "/" and hold no "..".`]
+    : paths.indexOf(path) < i ? [`The settings file ${path} is in the list twice.`] : []))[0] ?? null;
+}
 
 interface Work { bot: MadeUpBot; op: string; opId: string; log: LogCollector; failure: { error: string; atStep: string } | null; run: Run; startedAt: string; timer?: NodeJS.Timeout }
 /** An operation: it halts where the real one waits for something, and gives back the error it fails with. */
@@ -428,7 +472,7 @@ export class OneManager {
     if (path === '/api/vault/all-values' && method === 'GET') return ok({ success: true, values: this.savedValues });
     const own = this.sourceRoute(method, path, body);
     if (own) return own;
-    if (path === '/api/bots/add' && method === 'POST') return this.addBot(body as AddForm, failure);
+    if (path === '/api/bots/add' && method === 'POST') return this.addBot(body, failure);
     const again = /^\/api\/bots\/([^/]+)\/add\/again$/.exec(path)?.[1];
     if (again && method === 'POST') return this.addAgain(again, failure);
     const [, id, what] = /^\/api\/bots\/([^/]+)\/([^/]+|changes\/check|dev-site\/try)$/.exec(path) ?? [];
@@ -476,7 +520,7 @@ export class OneManager {
       for (const op of ops) setAt(data, op.path, op.value);
       return ok({ success: true, body: JSON.stringify(data), skipped: [] });
     }
-    const shows = ({ envs: _envs, more: _more, ...source }: MadeUpSource) => ({ sourceType: 'git', ...source });
+    const shows = ({ envs: _envs, more: _more, sets: _sets, ...source }: MadeUpSource) => ({ sourceType: 'git', ...source });
     if (path === '/api/sources' && method === 'GET') return ok({ success: true, sources: this.sources.map(shows) });
     if (path === '/api/sources' && method === 'POST') {
       const { url, branch } = body as { url: string; branch: string };
@@ -522,48 +566,62 @@ export class OneManager {
 
   // The one request of sheets/M10-16.md, sections 2, 5 and 8.
 
-  private addBot(form: AddForm, failure: Work['failure']): CliResponse {
-    const old = this.bots.find((b) => b.list.addForm === form.form);
+  /**
+   * Refuses with the status, the text and the problems of addChecked in src/instance/addBot.ts. The checks of a manager that can't store now,
+   * of docker, and of `secrets` against the app are not here: a case orders their answers with failNext.
+   */
+  private addBot(given: unknown, failure: Work['failure']): CliResponse {
+    const no = (status: number, text: string, problems?: Problem[]) => refused(status, { success: false, error: text, ...(problems ? { problems } : {}) });
+    if (Buffer.byteLength(JSON.stringify(given)) > 2 * 1024 * 1024) return no(413, 'The form is too large: more than 2 MB. Nothing was added.');
+    if (!isObject(given)) return no(400, 'The form could not be read: it is no JSON object. Nothing was added.');
+    if (!UUID.test(String(given.form))) return no(400, 'The form could not be read: form has the wrong type. Nothing was added.');
+    const old = this.bots.find((b) => b.list.addForm === given.form);
     const none = old ? 'Nothing was changed.' : 'Nothing was added.';
-    if (old) {
-      const no = this.notAgain(old);
-      if (no) return no;
-    }
+    const taken = old && this.notAgain(old);
+    if (taken) return taken;
+    const unread = unreadOf(given, !!old);
+    if (unread) return no(400, `The form could not be read: ${unread}. ${none}`);
+    const form = given as unknown as SentForm;
     const source = this.sources.find((s) => s.id === form.sourceId);
-    if (!source) return refused(409, { success: false, error: `The address of the code is not in the manager's list any more. ${none}` });
-    if (!source.isCloned) return refused(409, { success: false, error: `The code is not on this machine yet; get it first. ${none}` });
+    if (!source) return no(409, `The address of the code is not in the manager's list any more. ${none}`);
+    if (!source.isCloned) return no(409, `The code is not on this machine yet; get it first. ${none}`);
+    if (!/[a-z0-9]/i.test(form.name) || form.name.toLowerCase().replace(/[^a-z0-9]/g, '') === 'unnamed') return no(400, `Give the bot a name with at least one letter or digit. ${none}`);
     const hints = source.envs.vars ?? [];
-    const holds = (when: EnvHint['showWhen']) => !when || when.equals === form.vars[when.key];
+    const badName = nameProblem(Object.keys(form.vars), hints.map((v) => v.key), source.url ?? null);
+    if (badName) return no(400, `${badName} ${none}`);
+    const secret = (key: string) => hints.find((v) => v.key === key)?.sensitive || !!form.secrets?.includes(key) || /TOKEN|SECRET|PASSWORD|API_KEY/i.test(key) || !!old?.vars.find((v) => v.key === key)?.sensitive;
+    // A blank secret and a blank of a setting that the compose file sets are left out.
+    const vars = Object.fromEntries(Object.entries(form.vars).filter(([key, value]) => value.trim() || !(secret(key) || source.sets?.includes(key))));
     const keeps = (key: string) => !!form.keep?.includes(key) && !!old && !!this.valueOf(old, key);
     const lost = form.keep?.find((key) => !keeps(key));
-    if (lost) return refused(409, { success: false, error: `The manager has no value for ${lost} any more; type it again. ${none}` });
-    const problems = hints.filter((v) => !v.autoWired && !v.inactive && holds(v.showWhen)).flatMap((v) => {
-      const [value, label] = [form.vars[v.key] ?? '', v.label ?? v.displayLabel ?? v.key];
-      if ((v.requiredWhen ? holds(v.requiredWhen) : v.required) && !value && !keeps(v.key)) return [{ key: v.key, text: `${label} is needed.` }];
-      const max = this.serverMax[v.key] ?? v.max ?? Infinity;
-      return v.inputType === 'number' && value && !(Number(value) >= (v.min ?? 0) && Number(value) <= max) ? [{ key: v.key, text: `${label} takes a whole number from ${v.min} to ${max}.` }] : [];
-    });
-    if (problems.length) return refused(400, { success: false, error: `${problems.map((p) => p.text).join(' ')} ${none}`, problems });
+    if (lost) return no(409, `The manager has no value for ${lost} any more; type it again. ${none}`);
+    const refusedFor = (problems: Problem[]) => (problems.length ? no(400, `${problems.map((p) => p.text).join(' ')} ${none}`, problems) : null);
+    const files = (form.files ?? []).map((file) => ({ ...file, path: file.path.trim() }));
+    const badFile = fileProblem(files.map((file) => file.path));
+    const wrong = refusedFor(this.valueProblems(hints, vars, source, keeps)) ?? (badFile ? no(400, `${badFile} ${none}`) : null)
+      ?? refusedFor(files.filter((file) => HALF.test(file.body)).map(({ path }) => ({ key: path, text: `The text of the settings file ${path} has half of a character in it.` })));
+    if (wrong) return wrong;
+    const repos = form.repositories?.length ? readFirstRepos(form.repositories, source.envs.moduleRepos === true, form.name.trim()) : null;
+    if (repos && 'error' in repos) return no(repos.status, `${repos.error} ${none}`);
     if (old && this.keepsPart !== null) {
-      for (const v of old.vars) if (!v.sensitive && form.vars[v.key as string] !== undefined) Object.assign(v, { value: form.vars[v.key as string], isSet: true });
+      for (const v of old.vars) if (!v.sensitive && vars[v.key as string] !== undefined) Object.assign(v, { value: vars[v.key as string], isSet: true });
       (old.list.adding as { mixed: boolean }).mixed = true;
       return refused(500, { success: false, error: `Only a part of what you changed was saved (${this.keepsPart}). Send the form again.` });
     }
     const bot = old ?? madeUp(randomUUID(), this.freeName(form.name), { status: 'stopped', needsBuild: true, env: {}, vars: [], files: [], backups: [] });
     const name = bot.displayName;
-    const secret = (key: string) => hints.find((v) => v.key === key)?.sensitive ?? (/TOKEN|SECRET|PASSWORD/.test(key) || !!bot.vars.find((v) => v.key === key)?.sensitive);
-    for (const [key, value] of Object.entries(form.vars)) if (secret(key)) this.typed.set(`${bot.id} ${key}`, value);
-    const kept = (form.keep ?? []).filter((key) => !(key in form.vars));
-    const all = { ...form.vars, ...Object.fromEntries(kept.map((key) => [key, this.valueOf(bot, key)!])) };
+    for (const [key, value] of Object.entries(vars)) if (secret(key)) this.typed.set(`${bot.id} ${key}`, value);
+    const kept = (form.keep ?? []).filter((key) => !(key in vars));
+    const all = { ...vars, ...Object.fromEntries(kept.map((key) => [key, this.valueOf(bot, key)!])) };
     const rows = [...hints.map((v) => v.key), ...Object.keys(all).filter((key) => !hints.some((v) => v.key === key))];
     bot.vars = rows.map((key) => {
       const v = hints.find((x) => x.key === key) ?? { key, displayLabel: '', description: '', required: false };
       return { ...v, sensitive: secret(key), isSet: key in all, value: secret(key) ? '' : all[key] ?? (v as EnvHint).defaultValue ?? '' };
     });
-    bot.files = (form.files ?? []).map((file) => ({ format: 'json', manifest: null, parsed: null, ...file }));
+    bot.files = files.map((file) => ({ format: 'json', manifest: null, parsed: null, ...file }));
     const waiting = (bot.list.firstRepos ?? []) as Array<{ url: string; branch: string; hasToken: boolean }>;
     Object.assign(bot.list, {
-      addForm: form.form, adding: { vars: Object.keys(form.vars), files: (form.files ?? []).map((f) => f.path), mixed: false }, sourceId: source.id, sourceUrl: source.url ?? null, sourceType: source.sourceType ?? 'git',
+      addForm: form.form, adding: { vars: Object.keys(vars), files: files.map((f) => f.path), source: source.id }, sourceId: source.id, sourceUrl: source.url ?? null, sourceType: source.sourceType ?? 'git',
       firstRepos: (form.repositories ?? []).map(({ githubToken, keepToken, ...repo }, i) => ({ id: `r${i}`, ...repo, hasToken: !!githubToken || (!!keepToken && waiting.some((x) => x.url === repo.url && x.branch === repo.branch && x.hasToken)) })),
     });
     bot.needsBuild = true;
@@ -572,6 +630,33 @@ export class OneManager {
       this.bots.push(bot);
     }
     return this.goOn(bot, failure, !!old, name);
+  }
+
+  /** As unfitValues of src/instance/changes.ts, and formProblems of src/env/envList.ts after it. */
+  private valueProblems(hints: EnvHint[], vars: Record<string, string>, source: MadeUpSource, keeps: (key: string) => boolean): Problem[] {
+    const mode = findAppCapabilities(source.url)?.companionDb?.env.mode;
+    const all: Record<string, string> = { ...(mode ? { [mode.key]: mode.value } : {}), ...vars };
+    const valueIn = (key: string) => (all[key] ?? '').trim();
+    const holds = (when: EnvHint['showWhen']) => !when || [when.equals].flat().includes(valueIn(when.key));
+    const unfit = Object.entries(vars).flatMap(([key, value]) => (value.includes('\0') ? [{ key, text: `${key} has a NUL character in its value.` }] : HALF.test(value) ? [{ key, text: `${key} has half of a character in its value.` }] : []));
+    const missing = hints.filter((v) => !v.autoWired && !v.inactive && holds(v.showWhen) && (v.requiredWhen ? holds(v.requiredWhen) : v.required) && !valueIn(v.key) && !keeps(v.key));
+    const wrong = Object.keys(all).flatMap((key) => {
+      const row = hints.find((v) => v.key === key);
+      const takes = row && valueIn(key) ? this.takes(row, valueIn(key)) : null;
+      return takes ? [{ key, text: `${row!.displayLabel || key} takes ${takes}.` }] : [];
+    });
+    return [...unfit, ...[...missing.map((v) => ({ key: v.key, text: `${v.displayLabel || v.key} is needed.` })), ...wrong].filter((p) => !unfit.some((u) => u.key === p.key))];
+  }
+
+  /** What this row takes when it does not take the value; null when it does. */
+  private takes({ key, options, inputType, min, step, ...v }: EnvHint, value: string): string | null {
+    if (options?.length) return options.some((o) => o.value === value) ? null : `one of: ${options.map((o) => o.value).join(', ')}`;
+    if (inputType !== 'number') return null;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 'a number';
+    const max = this.serverMax[key] ?? v.max;
+    if ((step !== 1 || /^-?[0-9]+$/.test(value)) && n >= (min ?? -Infinity) && n <= (max ?? Infinity)) return null;
+    return `${step === 1 ? 'a whole number' : 'a number'}${min !== undefined ? ` from ${min}${max !== undefined ? ` to ${max}` : ''}` : max !== undefined ? ` of ${max} or less` : ''}`;
   }
 
   /** The highest number that the checks of an add take for a setting, where that is another one than its row says. */

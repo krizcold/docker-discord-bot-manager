@@ -1272,7 +1272,8 @@ describe('m10-17 what becomes of the request', () => {
     answer();
     await says(w, 'poll-bot was not added: the disk is full. Add a bot (A) has what you typed.');
     await w.press('Quit');
-    await says(w, 'The form for poll-bot is not sent, and lost when you leave.');
+    await says(w, 'What you typed for poll-bot is lost when you leave. The manager answered: poll-bot was not added: the disk is full.');
+    expect(flat(w)).not.toContain('is not sent');
     await w.press('Stay here');
     await openForm(w);
     await says(w, 'poll-bot was not added: the disk is full.');
@@ -1310,7 +1311,7 @@ describe('m10-17 what becomes of the request', () => {
   });
 
   it.each(WAYS)('refused with problems: marks each field, keeps all, and a changed value loses its mark, by %s at %s', async (how, size) => {
-    const manager = codeWorld({ envs: { vars: [hint('DISCORD_TOKEN', { sensitive: true, required: true }), hint('SHARDS', { displayLabel: 'Shards', inputType: 'number', min: 1, max: 9 }), hint('LANES', { displayLabel: 'Lanes', inputType: 'number', min: 1, max: 9 })] } });
+    const manager = codeWorld({ envs: { vars: [hint('DISCORD_TOKEN', { sensitive: true, required: true }), hint('SHARDS', { displayLabel: 'Shards', inputType: 'number', min: 1, max: 9, step: 1 }), hint('LANES', { displayLabel: 'Lanes', inputType: 'number', min: 1, max: 9, step: 1 })] } });
     manager.serverMax = { SHARDS: 4, LANES: 4 };
     const w = await start(manager, size, how);
     await openForm(w);
@@ -1333,6 +1334,77 @@ describe('m10-17 what becomes of the request', () => {
     const [first, second] = sent(manager);
     expect(second).toEqual({ ...first, vars: { DISCORD_TOKEN: SECRET, SHARDS: '3', LANES: '2' } });
     neverShown(w, SECRET);
+  });
+
+  it('refused without a problem of a field: says it in the words of the manager, keeps all, and sends again', async () => {
+    const named = 'Give the bot a name with at least one letter or digit. Nothing was added.';
+    const gone = "The address of the code is not in the manager's list any more. Nothing was added.";
+    for (const [status, text] of [
+      [400, named], [409, gone], [413, 'The form is too large: more than 2 MB. Nothing was added.'], [500, 'poll-bot was not added: the manager could not save what you typed (the disk is full).'],
+      [503, 'The manager is shutting down, so this was refused and nothing was changed; retry once it is back up'],
+    ] as Array<[number, string]>) {
+      const manager = world();
+      const w = await filledForm(manager);
+      const { sources } = manager;
+      if (text === named) await fill(w, 'name', 'Unnamed');
+      else if (text === gone) manager.sources = [];
+      else manager.failNext('POST /api/bots/add', { error: text, status });
+      await press(w, 'Add the bot');
+      await says(w, text);
+      expect(flat(w)).not.toMatch(/Can't confirm|was changed since/);
+      for (const typed of ['[100000000000000009 ', '[200000000000000009 ', `[${'*'.repeat(SECRET.length)} `]) await w.see(typed);
+      manager.sources = sources;
+      if (text === named) await fill(w, 'name', 'poll-bot');
+      await press(w, 'Add the bot');
+      await says(w, 'It is online.');
+      expect(sent(manager).map((form) => form.vars)).toEqual([VARS, VARS]);
+      await endPrograms();
+    }
+  });
+
+  it('refused for the text of a settings file: marks the file in the form and on its own screen until it is changed', async () => {
+    const manager = codeWorld({ envs: { configFiles: [{ ...FILE, rawBody: `{"text":"${String.fromCharCode(0xd83d)}"}` }, { ...FILE, inContainerPath: '/app/config/other.json' }] } });
+    const PROBLEM = 'The text of the settings file /app/config/welcome.json has half of a character in it.';
+    editor();
+    const w = await filledForm(manager);
+    await press(w, 'Add the bot');
+    await says(w, `Settings files 2: welcome.json, other.json ${PROBLEM}`);
+    await says(w, `${PROBLEM} Nothing was added.`);
+    // Once under the line of the files, and once in what the manager said.
+    expect(flat(w).split(PROBLEM)).toHaveLength(3);
+    await focus(w, 'files');
+    await w.key('enter');
+    await w.program.until('Settings files of the new bot');
+    await oldSays(w, `[x] /app/config/welcome.json ${PROBLEM}`);
+    expect(w.text().match(/half of a/g)).toHaveLength(1);
+    await old(w, /Enter Edit in nano/);
+    await oldKey(w, '\r');
+    await oldSays(w, 'Took the edited body of /app/config/welcome.json');
+    expect(w.text()).not.toContain('half of a');
+    await oldKey(w, '\x1b');
+    await w.see('Add the bot');
+    expect(flat(w)).not.toContain('half of a');
+    await press(w, 'Add the bot');
+    await says(w, 'It is online.');
+  });
+
+  it('refused for a setting of one\'s own: marks its value until it is changed', async () => {
+    const manager = world();
+    manager.earlier = { 'poll-bot': { envs: [{ key: 'MY_OWN', value: `a${String.fromCharCode(0xd83d)}` }] } };
+    const w = await filledForm(manager);
+    await focus(w, 'earlier');
+    await w.key('enter');
+    await says(w, '1 setting of the earlier bot is filled in.');
+    await press(w, 'More settings');
+    await press(w, 'Add the bot');
+    await says(w, 'MY_OWN has half of a character in its value. Nothing was added.');
+    await focus(w, ownIds(w, 'value')[0]);
+    await w.see('Its value: MY_OWN has half of a character in its value.');
+    await fill(w, ownIds(w, 'value')[0], 'whole');
+    expect(w.text()).not.toContain('Its value: MY_OWN');
+    await press(w, 'Add the bot');
+    await says(w, 'It is online.');
+    expect(sent(manager)[1].vars).toEqual({ ...VARS, MY_OWN: 'whole' });
   });
 
   it('refused with a bot: leads to it, and asks before what was typed is lost', async () => {
@@ -1948,6 +2020,8 @@ describe('m10-17 a bot whose add did not end well', () => {
     manager.failNext('POST /api/bots/add', { error: 'npm failed', atStep: 'build' });
     return manager;
   };
+  /** No field of the request keeps a stored secret yet, so a changed form takes it typed again. */
+  const tokenAgain = (w: Walker) => fill(w, 'value DISCORD_TOKEN', SECRET);
 
   it.each(WAYS)('tries again with T, on the same bot, by %s at %s', async (how, size) => {
     const manager = failing();
@@ -1986,13 +2060,12 @@ describe('m10-17 a bot whose add did not end well', () => {
     await says(w, 'Change what was typed for poll-bot');
     expect(w.text()).not.toMatch(/Address of its code|> Name/);
     await pollUntil(() => w.ui.focused === 'value DISCORD_TOKEN');
+    await tokenAgain(w);
     await fill(w, 'value GUILD_ID', '555');
     await press(w, 'Add the bot');
     await says(w, DONE);
     const [first, second] = sent(manager);
-    const { DISCORD_TOKEN: _token, ...vars } = VARS;
-    expect(second).toMatchObject({ form: first.form, sourceId: 'poll', vars: { ...vars, GUILD_ID: '555' }, keep: ['DISCORD_TOKEN'] });
-    expect(second.vars).not.toHaveProperty('DISCORD_TOKEN');
+    expect(second).toEqual({ ...first, vars: { ...VARS, GUILD_ID: '555' }, files: expect.any(Array), repositories: [] });
     expect(manager.bots).toHaveLength(1);
     neverShown(w, SECRET);
   });
@@ -2005,6 +2078,7 @@ describe('m10-17 a bot whose add did not end well', () => {
       await press(w, 'Add the bot');
       await says(w, FAILED);
       await w.press('Change what I typed');
+      await tokenAgain(w);
       await fill(w, 'value GUILD_ID', '555');
       const { client } = manager;
       const real = client.request.bind(client);
@@ -2073,8 +2147,8 @@ describe('m10-17 a bot whose add did not end well', () => {
     await press(w, 'Add the bot');
     await says(w, FAILED);
     await w.press('Change what I typed');
+    await tokenAgain(w);
     await fill(w, 'value GUILD_ID', '555');
-    await says(w, 'Adding it again saves this form in place of the one before, and builds and starts the bot.');
     manager.keepsPart = 'disk full';
     const answer = holdAdd(manager);
     await press(w, 'Add the bot');
@@ -2166,7 +2240,7 @@ describe('m10-17 a bot whose add did not end well', () => {
     expect(need({})[0]).toBe('its adding is not done: not all that its form holds is in use.');
   });
 
-  it('after a closed window C fills the form from the bot: hidden secrets are kept, an unreadable one is typed again', async () => {
+  it('after a closed window C fills the form from the bot, and sends no field for a stored secret or token that is not typed again', async () => {
     const manager = failing({ envs: { configFiles: [FILE], moduleRepos: true, vars: [hint('DISCORD_TOKEN', { sensitive: true, required: true }), hint('API_KEY', { displayLabel: 'Api key', sensitive: true, required: true }), hint('GUILD_ID')] } });
     manager.sources = [...manager.web];
     const form: AddForm = {
@@ -2189,15 +2263,17 @@ describe('m10-17 a bot whose add did not end well', () => {
     await says(w, 'Settings files 1: welcome.json');
     await fill(w, 'value API_KEY', 'new-key');
     await press(w, 'Add the bot');
+    // The manager names the secret that the request did not hold.
+    await says(w, 'DISCORD_TOKEN is needed. Nothing was changed.');
+    await tokenAgain(w);
+    await press(w, 'Add the bot');
     await says(w, DONE);
-    expect(sent(manager)[1]).toEqual({
-      ...form, vars: { API_KEY: 'new-key', GUILD_ID: '1', MY_OWN: 'mine' }, keep: ['DISCORD_TOKEN'], files: [{ path: FILE.inContainerPath, body: 'typed text', enabled: true }],
-      repositories: [{ name: 'Polls', url: 'https://example.com/polls', branch: 'main', keepToken: true }],
-    });
+    const again = { ...form, vars: { API_KEY: 'new-key', GUILD_ID: '1', MY_OWN: 'mine' }, repositories: [{ name: 'Polls', url: 'https://example.com/polls', branch: 'main' }] };
+    expect(sent(manager).slice(1)).toEqual([again, { ...again, vars: { ...again.vars, DISCORD_TOKEN: SECRET } }]);
     for (const secret of [SECRET, REPO_TOKEN]) neverShown(w, secret);
   });
 
-  it('C shows a stored setting of one\'s own that the manager calls a secret as saved and hidden, and keeps it', async () => {
+  it('C shows a stored setting of one\'s own that the manager calls a secret as saved and hidden, and does not send it', async () => {
     const OWN = 'my-own-secret-that-nobody-may-see';
     const manager = failing();
     const w = await filledForm(manager);
@@ -2214,11 +2290,48 @@ describe('m10-17 a bot whose add did not end well', () => {
     await focus(w, ownIds(w, 'value')[0]);
     await w.see('MY_TOKEN: saved, hidden');
     await press(w, 'Add the bot');
-    await says(w, DONE);
-    expect(sent(manager)[1].keep).toEqual(['DISCORD_TOKEN', 'MY_TOKEN']);
-    expect(sent(manager)[1].vars).not.toHaveProperty('MY_TOKEN');
+    await pollUntil(() => sent(manager).length === 2);
+    const { DISCORD_TOKEN: _token, ...vars } = VARS;
+    expect(sent(manager)[1]).toEqual({ ...sent(manager)[0], vars });
     expect(manager.typed.get(`${manager.bots[0].id} MY_TOKEN`)).toBe(OWN);
     neverShown(w, OWN);
+  });
+
+  it('C does not show a blank secret of one\'s own as saved, since the manager left it out', async () => {
+    const manager = failing();
+    const w = await filledForm(manager);
+    await press(w, 'More settings');
+    await press(w, 'Add one');
+    await w.type('MY_TOKEN');
+    await press(w, 'Add the bot');
+    await says(w, FAILED);
+    expect(sent(manager)[0].vars).toEqual({ ...VARS, MY_TOKEN: '' });
+    await w.press('Change what I typed');
+    await says(w, 'Discord token: saved, hidden');
+    await press(w, 'More settings');
+    expect(w.text()).not.toContain('MY_TOKEN');
+    expect(ownIds(w, 'value')).toEqual([]);
+  });
+
+  it('C of a manager that takes no form again says so before it is sent, shows its answer, keeps what was typed and leads to the bot', async () => {
+    const manager = failing();
+    const w = await filledForm(manager);
+    await press(w, 'Add the bot');
+    await says(w, FAILED);
+    await w.press('Change what I typed');
+    await fill(w, 'value GUILD_ID', '555');
+    await says(w, 'The manager does not take a changed form of a bot that was added. Change the bot under Settings (2), then press Start (S), or Restart (E) when it runs.');
+    expect(flat(w)).not.toMatch(/saves this form|builds and starts/);
+    const { client } = manager;
+    const real = client.request.bind(client);
+    const error = `${FAILED}. Open the bot and press Start.`;
+    client.request = (async (method: string, to: string, o?: object) => (to === '/api/bots/add' ? { status: 409, ok: false, body: { success: false, id: manager.bots[0].id, error } } : real(method as never, to, o as never))) as typeof client.request;
+    await press(w, 'Add the bot');
+    await says(w, error);
+    await w.see('[555 ');
+    await w.press('Go to that bot');
+    await w.press('Go there');
+    await says(w, FAILED);
   });
 
   it('C says so when the bot is removed meanwhile, and gives way to a form that is still on its way', async () => {

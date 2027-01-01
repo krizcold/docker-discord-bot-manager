@@ -1,17 +1,24 @@
 /**
- * Add a bot as one operation: one turn stores a whole form as a new bot with an open chain, and the chain builds the bot,
- * starts it and waits for "online", also after a restart of the manager. Its rule is set when this module loads.
+ * Add a bot as one operation: a form is checked, one turn stores it whole as a new bot with an open chain, and the chain
+ * builds the bot, starts it and waits for "online", also after a restart of the manager. Its rule is set when this module loads.
  */
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, validate as isUuid } from 'uuid';
 import { logCollectors } from '../build/logCollector';
+import { getDeploymentMode } from '../casaos/detector';
+import { findAppCapabilities } from '../config/appCapabilities';
 import * as configFileManager from '../config/configFileManager';
+import { readFirstRepos } from '../config/moduleRepos';
 import * as containerManager from '../docker/containerManager';
 import type { LaneResult } from '../docker/containerManager';
+import * as dockerClient from '../docker/dockerClient';
+import { cloneEnded, formProblems, formRows, repoComposeEnv, withDefaultHashes } from '../env/envList';
+import * as envManager from '../env/manager';
+import { isUsableName } from '../naming';
 import * as sourceManager from '../source/sourceManager';
-import type { ChainRecord, WorkOutcome } from '../types';
+import type { ChainRecord, DeploymentMode, SourceMeta, WorkOutcome } from '../types';
 import { beingWorkedOn, chainOpenText, chainRules, workedSince } from './chain';
 import { anotherVersion, appOf, doubtOf, reasonOf, unseenWhy, warningBeside } from './changeChain';
-import { secretProblems, secretsOf } from './changes';
+import { nameFault, secretProblems, secretsOf, unfitFiles, unfitValues } from './changes';
 import { asSentence, HiddenValues } from './work';
 
 const KIND = 'add';
@@ -133,18 +140,190 @@ function leftText(left: containerManager.LeftOfAdd): string {
   return ' What it had saved is removed at the next start of the manager.';
 }
 
+/** What a form that has a bot already is told, null for a form without one. */
+function takenBy(form: string): AddAnswer | null {
+  const bot = containerManager.listedBots()?.find(b => b.addForm === form);
+  return bot ? becameOf(bot.id) : null;
+}
+
+type Problem = { key: string; text: string };
+const refusal = (status: number, text: string): AddAnswer => ({ status, body: { success: false, error: `${text}${/[.!?]$/.test(text) ? '' : '.'} Nothing was added.` } });
+/** One refusal with every problem; null without one. */
+const refusalFor = (problems: Problem[]): AddAnswer | null =>
+  (problems.length === 0 ? null : { status: 400, body: { success: false, error: `${problems.map(p => p.text).join(' ')} Nothing was added.`, problems } });
+const unknownRefusal = (form: AddForm): AddAnswer | null => {
+  const field = unknownField(form);
+  return field === undefined ? null : refusal(400, `The form could not be read: the manager does not know its field ${field}`);
+};
+
+/** The address of the bot's code; null for a ready image. */
+const addressOf = (source: SourceMeta | null): string | null => (source?.sourceType === 'docker-image' ? null : source?.url ?? null);
+
+/** What an answer may not repeat of a form. */
+function typedIn({ vars, secrets = [], files = [], repositories = [] }: AddForm): HiddenValues {
+  const typed = new HiddenValues();
+  typed.addTyped([...secretsOf({ settings: vars }, { vars, chosen: secrets }), ...files.map(f => f.body), ...repositories.flatMap(r => r.githubToken ?? [])]);
+  return typed;
+}
+const reasonIn = (err: unknown, typed: HiddenValues): string => containerManager.errorText(err, text => typed.clean(text)).replace(/\.+$/, '');
+
+// ─── The checks of a request ───
+
+/** The body of a request with a form is over 2 MB, or cut or damaged. */
+export const ADD_BODY = {
+  tooLarge: 'The form is too large: more than 2 MB. Nothing was added.',
+  damaged: 'The form arrived damaged, so it could not be read. Send it again. Nothing was added.',
+};
+
+const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const isText = (value: unknown): boolean => typeof value === 'string';
+const isListOf = (value: unknown, item: (entry: unknown) => boolean): boolean => Array.isArray(value) && value.every(item);
+const has = (o: object, key: string): boolean => Object.prototype.hasOwnProperty.call(o, key);
+
+/** The first field of the form that has the wrong type; the path and the text of a file have to be there. */
+function wrongField(given: Record<string, unknown>): string | undefined {
+  const { sourceId, name, vars, secrets, files, repositories } = given;
+  if (!isText(sourceId)) return 'sourceId';
+  if (!isText(name)) return 'name';
+  if (!isObject(vars) || !Object.values(vars).every(isText)) return 'vars';
+  if (secrets !== undefined && !isListOf(secrets, isText)) return 'secrets';
+  if (files !== undefined && !isListOf(files, isObject)) return 'files';
+  if (repositories !== undefined && !isListOf(repositories, isObject)) return 'repositories';
+  const inList = (list: unknown, place: string, types: Record<string, string>, required: string[] = []) => (list as Array<Record<string, unknown>> | undefined ?? [])
+    .flatMap(entry => Object.keys(types).filter(field => (entry[field] !== undefined || required.includes(field)) && typeof entry[field] !== types[field])).map(field => `${place}.${field}`);
+  return [
+    ...inList(files, 'files', { path: 'string', body: 'string', readOnly: 'boolean', enabled: 'boolean', defaultHash: 'string' }, ['path', 'body']),
+    ...inList(repositories, 'repositories', { name: 'string', url: 'string', branch: 'string', githubToken: 'string' }),
+  ][0];
+}
+
+/** Why the settings can't have these names. A name that can be a pasted secret is told by its place alone. */
+function namesRefusal(vars: Record<string, string>, source: SourceMeta, rows: Array<{ key: string }>): AddAnswer | null {
+  const fault = (name: string, at: number): string | null => {
+    if (name === '') return null;
+    if (/^[0-9]+$/.test(name)) return 'A setting has a name of digits only. Give it a name that begins with a letter.';
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return `The name of setting ${at + 1} has a character that is not a letter, a digit or "_", or begins with a digit.`;
+    const looksSecret = name.length >= 20 && /[0-9]/.test(name) && !(/^[A-Z0-9_]+$/.test(name) && name.includes('_'));
+    return looksSecret ? `The name of setting ${at + 1} looks like a secret. Put the secret into the value and give the setting a short name.` : null;
+  };
+  const names = Object.keys(vars);
+  const wrong = names.flatMap((name, at) => { const text = rows.some(r => r.key === name) ? null : fault(name, at); return text ? [{ name, text }] : []; });
+  if (wrong.length > 0) {
+    const declared = source.sourceType === 'docker-image' ? envManager.envVarsFromImageConfig(dockerClient.inspectImageEnv(source.imageRef || '') ?? []) : [];
+    const first = wrong.find(({ name }) => !declared.some(v => v.key === name));
+    if (first) return refusal(400, first.text);
+  }
+  const lost = names.map(name => nameFault(name, addressOf(source))).find(text => text !== null);
+  return lost ? refusal(400, lost) : null;
+}
+
+function filesRefusal(files: configFileManager.BotConfigFile[]): AddAnswer | null {
+  const seen = new Set<string>();
+  for (const { path } of files) {
+    if (path === '') return refusal(400, 'A settings file has no path');
+    if (!path.startsWith('/') || path.split('/').includes('..')) return refusal(400, `The path of the settings file ${path} must begin with "/" and hold no "..".`);
+    if (seen.has(path)) return refusal(400, `The settings file ${path} is in the list twice`);
+    seen.add(path);
+  }
+  return refusalFor(unfitFiles(files));
+}
+
+const CODE_UNREAD = 'The files of the code could not be read';
+
+/** Why the code of this source can't be used now. */
+function codeRefusal(source: SourceMeta): AddAnswer | null {
+  if (source.sourceType === 'docker-image') return null;
+  const repoPath = sourceManager.getSourceRepoPath(source.id);
+  if (!sourceManager.isSourceCloned(source) || !cloneEnded(repoPath)) return refusal(409, 'The code is not on this machine yet; get it first');
+  try {
+    repoComposeEnv(repoPath);
+  } catch {
+    return refusal(409, CODE_UNREAD);
+  }
+  return null;
+}
+
+/** The form as it is stored, or why it is refused. Nothing waits in it, so what it looked at still holds when addBot begins. */
+function checkedForm(form: AddForm, mode: DeploymentMode): AddForm | AddAnswer {
+  if (containerManager.isShuttingDown()) return { status: 503, body: { success: false, error: containerManager.SHUTDOWN_REFUSAL } };
+  const fault = sourceManager.sourceRegistryFault();
+  if (fault) return refusal(503, fault);
+  const keyProblem = envManager.secretKeyProblem();
+  if (keyProblem) return refusal(503, `Secrets cannot be saved: ${keyProblem}`);
+
+  const source = sourceManager.getSource(form.sourceId);
+  if (!source) return refusal(409, "The address of the code is not in the manager's list any more");
+  const noCode = codeRefusal(source);
+  if (noCode) return noCode;
+  const { vars: rows, composeSets, detection } = formRows(source, mode);
+  if (detection?.tokenFilesUnread) return refusal(409, CODE_UNREAD);
+  if (!isUsableName(form.name)) return refusal(400, 'Give the bot a name with at least one letter or digit');
+
+  const badName = namesRefusal(form.vars, source, rows);
+  if (badName) return badName;
+
+  const named = form.secrets ?? [];
+  const leftOut = (key: string, value: string) => value.trim() === ''
+    && (named.includes(key) || composeSets.includes(key) || envManager.isSensitive(key, value, []) || rows.some(r => r.key === key && r.sensitive));
+  const vars = Object.fromEntries(Object.entries(form.vars).filter(([key, value]) => !leftOut(key, value)));
+  const secrets = named.filter(key => has(vars, key));
+  const caps = findAppCapabilities(addressOf(source));
+  const created = caps?.companionDb?.env.mode;
+  const unfit = unfitValues(vars);
+  const wrong = refusalFor(secretProblems({ settings: vars, secrets }, addressOf(source)))
+    ?? refusalFor([...unfit, ...formProblems(rows, { ...(created ? { [created.key]: created.value } : {}), ...vars }).filter(p => !unfit.some(u => u.key === p.key))]);
+  if (wrong) return wrong;
+
+  const files = (form.files ?? []).map(f => ({ ...f, path: f.path.trim() }));
+  const badFile = filesRefusal(files);
+  if (badFile) return badFile;
+  const read = form.repositories?.length ? readFirstRepos(form.repositories, !!caps?.firstRepos, form.name.trim()) : { repos: [] };
+  if ('error' in read) return refusal(read.status, read.error);
+  return { ...form, vars, secrets, files: withDefaultHashes(files, source.sourceType === 'docker-image' ? null : source.id), repositories: read.repos };
+}
+
+/** The answer to a request that adds a bot: the form is checked whole, and a refusal has stored nothing. */
+export async function addChecked(given: unknown): Promise<AddAnswer> {
+  let read: AddForm | undefined;
+  const reasonOfThrow = (err: unknown): string => reasonIn(err, read ? typedIn(read) : new HiddenValues());
+  try {
+    if (!isObject(given)) return refusal(400, 'The form could not be read: it is no JSON object');
+    if (!isUuid(given.form as string)) return refusal(400, 'The form could not be read: form has the wrong type');
+    // Whatever else the request holds: this settles a lost answer.
+    const known = takenBy(given.form as string);
+    if (known) return known;
+    const field = wrongField(given);
+    if (field !== undefined) return refusal(400, `The form could not be read: ${field} has the wrong type`);
+    const form = given as unknown as AddForm;
+    read = form;
+    const unknown = unknownRefusal(form);
+    if (unknown) return unknown;
+    if (form.secrets?.some(name => !has(form.vars, name))) return refusal(400, 'The form could not be read: secrets names a setting that is not in vars');
+
+    let mode: DeploymentMode;
+    try {
+      mode = await getDeploymentMode();
+    } catch (err) {
+      return refusal(503, reasonOfThrow(err));
+    }
+    const checked = takenBy(form.form) ?? checkedForm(form, mode);
+    return 'status' in checked ? checked : await addBot(checked);
+  } catch (err) {
+    return refusal(500, reasonOfThrow(err));
+  }
+}
+
 /** Stores the form as a new bot, or nothing of it, and answers; the work goes on by itself. The form is taken as checked. */
 export async function addBot(form: AddForm): Promise<AddAnswer> {
-  const unknown = unknownField(form);
-  if (unknown !== undefined) return { status: 400, body: { success: false, error: `The form could not be read: the manager does not know its field ${unknown}. Nothing was added.` } };
+  const unknown = unknownRefusal(form);
+  if (unknown) return unknown;
   // Asked again in the turn of the save. Here it settles a lost answer also while the source is gone or docker is silent.
-  const known = containerManager.listedBots()?.find(bot => bot.addForm === form.form);
-  if (known) return becameOf(known.id);
+  const known = takenBy(form.form);
+  if (known) return known;
 
   const { sourceId, name, vars, secrets = [], files = [] } = form;
-  const source = sourceManager.getSource(sourceId);
-  const problems = secretProblems({ settings: vars, secrets }, source?.sourceType === 'docker-image' ? null : source?.url ?? null);
-  if (problems.length > 0) return { status: 400, body: { success: false, error: `${problems.map(p => p.text).join(' ')} Nothing was added.`, problems } };
+  const unkept = refusalFor(secretProblems({ settings: vars, secrets }, addressOf(sourceManager.getSource(sourceId))));
+  if (unkept) return unkept;
   const repos = (form.repositories ?? []).map(r => ({ ...r, branch: r.branch || 'main' }));
   const rec: ChainRecord = { id: uuidv4(), kind: KIND, step: 'build', startedAt: new Date().toISOString(), before: { state: 'running', ran: false } };
   let refused: containerManager.LeftOfAdd | undefined;
@@ -157,9 +336,8 @@ export async function addBot(form: AddForm): Promise<AddAnswer> {
     return { status: 200, body: { success: true, id: bot.id, name: bot.displayName, opId: rec.id, again: false } };
   } catch (err) {
     if (err instanceof containerManager.AddedAlready) return becameOf(err.botId);
-    const typed = new HiddenValues();
-    typed.addTyped([...secretsOf({ settings: vars }, { vars, chosen: secrets }), ...files.map(f => f.body), ...repos.flatMap(r => r.githubToken ?? [])]);
-    const why = containerManager.errorText(err, text => typed.clean(text)).replace(/\.+$/, '');
+    const typed = typedIn(form);
+    const why = reasonIn(err, typed);
     const error = !refused ? `${why}. Nothing was added.`
       : `${name} was not added: the manager could not save what you typed (${why}).${typed.clean(leftText(refused))}`;
     return { status: 500, body: { success: false, error } };

@@ -117,7 +117,7 @@ export function readChanges(given: unknown): BotChanges {
 const cantSave = (name: string, why: string): string => `The setting ${name || 'without a name'} can't be saved: ${why}.`;
 
 /** Why no setting can have this name; null when one can. */
-function nameFault(name: string, sourceUrl: string | null): string | null {
+export function nameFault(name: string, sourceUrl: string | null): string | null {
   if (name === '') return cantSave(name, 'it needs a name');
   if (name.includes('=')) return cantSave(name, 'a name has no = in it');
   if (/[\s\0]/.test(name)) return cantSave(name, 'a name has no space, line end or NUL character in it');
@@ -155,12 +155,21 @@ export function secretProblems({ settings = {}, removed = [], secrets = [] }: Bo
 /** Half of a character of two UTF-16 units, which UTF-8 cannot hold: the stored text would be another one. */
 const HALF = /\p{Surrogate}/u;
 
-function checkValues({ settings = {}, files = [] }: BotChanges, sourceUrl: string | null): void {
-  const unfit = Object.entries(settings).flatMap(([key, value]) => (value.includes('\0') ? [{ key, text: `${key} has a NUL character in its value.` }]
+/** The values that no store can hold as they are. */
+export function unfitValues(settings: Record<string, string>): Problem[] {
+  return Object.entries(settings).flatMap(([key, value]) => (value.includes('\0') ? [{ key, text: `${key} has a NUL character in its value.` }]
     : HALF.test(value) ? [{ key, text: `${key} has half of a character in its value.` }] : []));
+}
+
+/** The settings files whose text no store can hold as it is. */
+export function unfitFiles(files: Array<{ path: string; body?: string }>): Problem[] {
+  return files.filter(f => f.body !== undefined && HALF.test(f.body)).map(f => ({ key: f.path, text: `The text of the settings file ${f.path} has half of a character in it.` }));
+}
+
+function checkValues({ settings = {}, files = [] }: BotChanges, sourceUrl: string | null): void {
+  const unfit = unfitValues(settings);
   const wrong = valueProblems(findAppCapabilities(sourceUrl)?.wizardFields ?? [], settings).filter(p => !unfit.some(n => n.key === p.key));
-  const texts = files.filter(f => f.body !== undefined && HALF.test(f.body)).map(f => ({ key: f.path, text: `The text of the settings file ${f.path} has half of a character in it.` }));
-  const problems = [...unfit, ...wrong, ...texts];
+  const problems = [...unfit, ...wrong, ...unfitFiles(files)];
   if (problems.length > 0) refuse(400, problems.map(p => p.text).join(' '), problems);
 }
 

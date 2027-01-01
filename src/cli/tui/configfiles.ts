@@ -98,6 +98,8 @@ export class ConfigFileList {
   files: ConfigFile[] = [];
   /** Set while a guided file's form is written into its body before nano opens; keys wait meanwhile. */
   waiting: string | null = null;
+  /** What the manager found wrong with a file of a form that it refused. */
+  problemOf?: (cf: ConfigFile) => string | undefined;
 
   constructor(
     private client: Client,
@@ -349,6 +351,8 @@ export class ConfigFileList {
     this.files.forEach((cf, i) => {
       const path = cf.path.text;
       push(`  [${cf.enabled ? 'x' : ' '}] ${path.trim() || '(new file: give it a path)'}`.slice(0, inner), { focus: `c${i}` });
+      const problem = this.problemOf?.(cf);
+      if (problem) for (const t of wrapText(problem, inner, '      ')) push(t);
       if (focus === `c${i}`) for (const t of wrapText(ENABLED_HELP, inner, '      ')) push(t);
       if (cf.inactive) for (const t of wrapText(cf.inactive, inner, '      ')) push(t);
       if (cf.template) for (const t of wrapText('Repo default, not saved yet: Save keeps it only if you change it.', inner, '      ')) push(t);

@@ -718,17 +718,22 @@ const SOURCE_SCAN_FILE_CAP = 400;
 // Common process-level vars that are not bot configuration; excluded from scan results.
 const ENV_SCAN_DENYLIST = new Set(['NODE_ENV', 'PATH', 'PWD', 'HOME', 'PORT', 'HOSTNAME', 'TERM', 'LANG', 'TZ', 'PUID', 'PGID']);
 
-/** The first SOURCE_SCAN_FILE_CAP source files under root, and how many it holds in all. */
-function walkSourceFiles(root: string): { files: string[]; seen: number } {
+/** A link that leads nowhere or to a folder holds no source text. */
+const readFailed = (err: unknown): boolean => !['ENOENT', 'EISDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code ?? '');
+
+/** The first SOURCE_SCAN_FILE_CAP source files under root, how many it holds in all, and whether a folder did not read. */
+function walkSourceFiles(root: string): { files: string[]; seen: number; unread: boolean } {
   const out: string[] = [];
   let seen = 0;
+  let unread = false;
   const stack: string[] = [root];
   while (stack.length > 0) {
     const dir = stack.pop() as string;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      unread ||= readFailed(err);
       continue;
     }
     for (const entry of entries) {
@@ -742,13 +747,15 @@ function walkSourceFiles(root: string): { files: string[]; seen: number } {
       }
     }
   }
-  return { files: out, seen };
+  return { files: out, seen, unread };
 }
 
+/** `unread`: a source file or folder is there and did not read. */
 export interface SourceScan {
   vars: string[];
   scanned: number;
   total: number;
+  unread?: true;
 }
 
 const ENV_REF_PATTERNS: RegExp[] = [
@@ -770,11 +777,13 @@ export function scanSourceForEnvVars(repoPath: string): SourceScan {
   const found = new Set<string>();
   const walk = walkSourceFiles(repoPath);
   let scanned = 0;
+  let unread = walk.unread;
   for (const file of walk.files) {
     let content: string;
     try {
       content = fs.readFileSync(file, 'utf-8');
-    } catch {
+    } catch (err) {
+      unread ||= readFailed(err);
       continue;
     }
     scanned++;
@@ -786,7 +795,7 @@ export function scanSourceForEnvVars(repoPath: string): SourceScan {
       }
     }
   }
-  return { vars: [...found], scanned, total: walk.seen };
+  return { vars: [...found], scanned, total: walk.seen, ...(unread ? { unread: true } : {}) };
 }
 
 function findComposeFile(repoPath: string): string | null {

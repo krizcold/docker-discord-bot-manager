@@ -2658,24 +2658,25 @@ export async function setDevSiteChoice(client: Client, botId: string, choice: 'o
   return failed(r.value) ? { ok: false, text: bodyError(r.value, 'the manager gave no reason') } : { ok: true, value: true };
 }
 
-// The calls that add a bot in one request: sheets/M10-16.md, sections 2, 3, 5 and 8.
+// The calls that add a bot in one request.
 
 export interface Bot {
   /** The id of the form that added it. */
   addForm?: string;
-  /** Stands until a start brought everything into use that the form stored: the names it stored, and whether the bot may hold settings of two forms. */
-  adding?: { vars: string[]; files: string[]; mixed?: boolean } | null;
+  /** Stands until a start brought everything into use that the form stored: the names it stored, the id of the source that it named, and whether the bot may hold settings of two forms. */
+  adding?: { vars: string[]; files: string[]; source?: string; mixed?: boolean } | null;
 }
 
 export interface AddForm {
+  /** Made when the form is opened, and sent with every try: one form makes one bot. */
   form: string;
   sourceId: string;
   name: string;
   vars: Record<string, string>;
+  /** The names in `vars` that are kept as secrets, whatever they are called. */
+  secrets?: string[];
   files?: ConfigFileBody[];
-  repositories?: Array<ModuleRepoEntry & { keepToken?: true }>;
-  /** The stored secrets that stay as they are. */
-  keep?: string[];
+  repositories?: ModuleRepoEntry[];
 }
 
 export interface Added {

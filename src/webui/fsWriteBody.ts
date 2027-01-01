@@ -9,6 +9,7 @@ import { JSON_BODY_LIMIT_KB, RequestBodyError } from './requestErrors';
 /** The routes that the default parser passes by. Each of them has to run largeJsonBody itself. */
 export const LARGE_BODIES: ReadonlyArray<{ method: string; address: string }> = [
   { method: 'PUT', address: '/api/bots/:id/fs/write' },
+  { method: 'POST', address: '/api/bots/add' },
   { method: 'POST', address: '/api/bots/:id/changes' },
   { method: 'POST', address: '/api/bots/:id/changes/check' },
 ];

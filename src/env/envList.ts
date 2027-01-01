@@ -7,11 +7,12 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { detectBotType } from '../detection';
-import { DetectionResult } from '../types';
+import { DeploymentMode, DetectionResult, SourceMeta } from '../types';
 import * as configFileManager from '../config/configFileManager';
 import * as sourceManager from '../source/sourceManager';
+import { findImageEnvHints } from '../source/imageHints';
 import { applyTemplateModifiers } from '../config/templateModifiers';
-import { findManifest, manifestDeclaredConfigFiles, sanitizeSeedRows } from '../config/installManifests';
+import { findManifest, manifestDeclaredConfigFiles, manifestHasInFileToken, sanitizeSeedRows } from '../config/installManifests';
 import {
   detectEnvVars,
   normalizeEnvLabel,
@@ -20,8 +21,8 @@ import {
   DetectedEnvVar,
 } from './manager';
 import { findAppCapabilities } from '../config/appCapabilities';
-import { DevSitePlace, NO_WEB_PAGES } from '../instance/devSite';
-import { declaredBindReadOnly, frontingGateway, frontingGatewayBindTargets, getAppServiceName } from '../templates/pcsProcessing';
+import { DevSitePlace, devSitePlace, NO_WEB_PAGES } from '../instance/devSite';
+import { declaredBindReadOnly, frontingGateway, frontingGatewayBindTargets, frontingGatewayDropped, getAppServiceName } from '../templates/pcsProcessing';
 import { hasExistingCompose } from '../templates/compose';
 import { parseDocument } from 'yaml';
 
@@ -74,7 +75,8 @@ function gatewayFileNote(gateway: GatewayDeploy): string {
   return gatewayDroppedNote(gateway).replace('this login', 'this file');
 }
 
-export type WizardEnvVar = DetectedEnvVar & EnvFieldMeta;
+/** `composeSets`: the row was needed, and is not, because the source's compose file gives it a value. */
+export type WizardEnvVar = DetectedEnvVar & EnvFieldMeta & { composeSets?: true };
 
 function envFieldMeta(v: EnvFieldMeta): EnvFieldMeta {
   const { options, generate, showWhen, requiredWhen, advanced, group, groupHelp, placeholder, inputType, min, max, step, list, semantic, inactive } = v;
@@ -411,6 +413,20 @@ export function valueProblems(rows: Array<Pick<WizardEnvVar, 'key' | 'displayLab
   });
 }
 
+/** The rows that are needed with these values. */
+function neededRows<T extends EnvFieldMeta & { required: boolean }>(rows: T[], valueOf: (key: string) => string): T[] {
+  const holds = (when: { key: string; equals: string | string[] }) => [when.equals].flat().includes(valueOf(when.key).trim());
+  return rows.filter(r => !r.inactive && (!r.showWhen || holds(r.showWhen)) && (r.requiredWhen ? holds(r.requiredWhen) : r.required));
+}
+
+/** What is wrong with the values of an add: a needed row without one, and what valueProblems finds. A default of a row is no value. */
+export function formProblems(rows: WizardEnvVar[], vars: Record<string, string>): Array<{ key: string; text: string }> {
+  const typed = new Map(Object.entries(vars));
+  const valueOf = (key: string) => typed.get(key) ?? '';
+  const missing = neededRows(rows.filter(r => !r.autoWired), valueOf).filter(r => valueOf(r.key).trim() === '');
+  return [...missing.map(r => ({ key: r.key, text: `${r.displayLabel || r.key} is needed.` })), ...valueProblems(rows, vars)];
+}
+
 /** The required variables of a bot that have no value, by name; unread says why some or all could not be checked. */
 export interface RequiredEnvView {
   missing: string[];
@@ -445,6 +461,65 @@ function settledValue(key: string, raw: string): string | null {
   return text.replaceAll('$$', '').includes('$') ? null : text;
 }
 
+/** Whether a compose entry leaves the key to the person: it refers to the key itself, alone or inside a longer text, without a default of its own (`$KEY`, `${KEY}`, `${KEY:-}`, `${KEY:?message}`, `${KEY:+text}`). */
+function asksForItself(key: string, raw: string): boolean {
+  const text = raw.replaceAll('$$', '');
+  const name = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`\\$${name}(?![A-Za-z0-9_])`).test(text)) return true;
+  return [...text.matchAll(new RegExp(`\\$\\{${name}(?:(:?[-?+])([^}]*))?\\}`, 'g'))].some(([, op, rest]) => !op || !op.endsWith('-') || rest === '');
+}
+
+/** Whether the clone has ended: git writes the index last, so one in progress or cut short has none. */
+export const cloneEnded = (repoPath: string): boolean => fs.existsSync(path.join(repoPath, '.git', 'index'));
+
+/** What the compose of a clone sets. Throws when that file or .env.example is there and does not read. */
+export function repoComposeEnv(repoPath: string): ComposeEnv {
+  // The list builder reads an unreadable .env.example as an empty one.
+  const example = path.join(repoPath, '.env.example');
+  if (fs.existsSync(example)) fs.readFileSync(example);
+  const composePath = hasExistingCompose(repoPath);
+  return composeEnv(composePath ? fs.readFileSync(composePath, 'utf-8') : '');
+}
+
+/** The names that the compose of a clone gives a value; none when the files of the clone do not read. */
+function setByCompose(repoPath: string): string[] {
+  let env: ComposeEnv;
+  try {
+    env = repoComposeEnv(repoPath);
+  } catch {
+    return [];
+  }
+  return [...env.app, ...env.others].filter(([key, raw]) => settledValue(key, raw) !== '' && !asksForItself(key, raw)).map(([key]) => key);
+}
+
+const TOKEN_ROW = /^(DISCORD_)?(BOT_|CLIENT_)?TOKEN$/i;
+
+/**
+ * The rows of the form that adds a bot from this source, for the screen that draws it and for the check of what was typed.
+ * An image has the curated ones alone. `composeSets`: every name that the source's compose gives a value.
+ */
+export function formRows(source: SourceMeta, mode: DeploymentMode, { scan = false }: { scan?: boolean } = {}): { vars: WizardEnvVar[]; detection?: DetectionResult; sourceScan?: { scanned: number; total: number }; composeSets: string[] } {
+  if (source.sourceType === 'docker-image') return { vars: [...findImageEnvHints(source.imageRef || '')], composeSets: [] };
+  const repoPath = sourceManager.getSourceRepoPath(source.id);
+  // A new bot starts with the default Auth mode.
+  const gateway = { dropped: frontingGatewayDropped(mode, undefined), publicUrl: !!process.env.BOT_DOMAIN_BASE };
+  const { vars, detection, sourceScan } = buildWizardEnvList(repoPath, { scanSource: scan, sourceUrl: source.url, gateway, devSite: devSitePlace(mode) });
+
+  // A token field of a guided settings file is where the token goes; the setting is read only with tokenFromENV.
+  const inFileToken = (detection.configFiles || []).some((cf) => {
+    const manifest = findManifest(source.url, cf.targetName);
+    return !!manifest && manifestHasInFileToken(manifest);
+  });
+  const composeSets = setByCompose(repoPath);
+  const marked = vars.map((v): WizardEnvVar => {
+    if (inFileToken && TOKEN_ROW.test(v.key)) return { ...v, required: false };
+    if (!(v.required || v.requiredWhen) || !composeSets.includes(v.key)) return v;
+    const { requiredWhen: _settled, ...row } = v;
+    return { ...row, required: false, composeSets: true };
+  });
+  return { vars: marked, detection, ...(sourceScan ? { sourceScan } : {}), composeSets };
+}
+
 interface RepoRows {
   stamp: string;
   detected: WizardEnvVar[];
@@ -462,11 +537,7 @@ function readRepoRows(repoPath: string, options: { sourceUrl?: string; gateway?:
   }).join('|');
   const held = repoRows.get(key);
   if (held?.stamp === stamp) return held;
-  // The list builder reads an unreadable .env.example as an empty one.
-  const example = path.join(repoPath, '.env.example');
-  if (fs.existsSync(example)) fs.readFileSync(example);
-  const composePath = hasExistingCompose(repoPath);
-  const read = { stamp, compose: composeEnv(composePath ? fs.readFileSync(composePath, 'utf-8') : ''), detected: buildWizardEnvList(repoPath, options).vars };
+  const read = { stamp, compose: repoComposeEnv(repoPath), detected: buildWizardEnvList(repoPath, options).vars };
   repoRows.set(key, read);
   return read;
 }
@@ -479,8 +550,7 @@ export function requiredEnvView(deployed: string | null, ...args: Parameters<typ
   const cant = (why: string): RequiredEnvView => ({ missing: [], unread: [...lost, why].join('; ') });
   if (corrupt) return cant("the bot's env store could not be read");
   if (!repoPath || !fs.existsSync(repoPath)) return cant("the bot's source is not on this machine");
-  // git writes the index last, so a clone in progress or cut short has none.
-  if (!fs.existsSync(path.join(repoPath, '.git', 'index'))) return cant("the bot's source is not complete on this machine");
+  if (!cloneEnded(repoPath)) return cant("the bot's source is not complete on this machine");
   let repo: RepoRows;
   try {
     repo = readRepoRows(repoPath, { sourceUrl, gateway, devSite });
@@ -495,8 +565,7 @@ export function requiredEnvView(deployed: string | null, ...args: Parameters<typ
   }
   const rows = botRows(repo.detected, botId, tokenVarName);
   const valueOf = (key: string) => stored[key]?.trim() ?? settledValue(key, env.get(key) ?? repo.compose.others.get(key) ?? '');
-  const holds = (when: { key: string; equals: string | string[] }) => [when.equals].flat().includes((stored[when.key] ?? rows.find(r => r.key === when.key)?.value ?? '').trim());
-  const required = rows.filter(r => !r.inactive && (!r.showWhen || holds(r.showWhen)) && (r.requiredWhen ? holds(r.requiredWhen) : r.required));
+  const required = neededRows(rows, key => stored[key] ?? rows.find(r => r.key === key)?.value ?? '');
   const readable = required.filter(r => !r.undecryptable).map(r => r.key);
   const open = readable.filter(key => valueOf(key) === null);
   const unread = [

@@ -73,11 +73,14 @@ export function detectBotType(repoPath: string): DetectionResult {
   result.hasWebDashboard = caps.hasWebDashboard;
   result.systemDeps = caps.systemDeps;
 
-  const token = detectTokenVarName(repoPath);
+  const unread: string[] = [];
+  const token = detectTokenVarName(repoPath, unread);
   result.tokenVarName = token.name;
   result.tokenVarDetected = token.detected;
   if (token.unchecked) result.tokenVarUnchecked = token.unchecked;
-  result.configFiles = detectConfigFiles(repoPath);
+  // A key of a config file is the token only by the name found above, or by the fallback guess.
+  result.configFiles = detectConfigFiles(repoPath, token.detected ? [] : unread);
+  if (unread.length > 0) result.tokenFilesUnread = true;
   result.interactiveSetup = detectManualSetup(repoPath, result.configFiles);
 
   console.log(`[Detection] hints (guessed from the repo files): type=${result.type} pm=${result.packageManager || '-'} databases=[${result.databases.join(',')}] music=${result.hasMusic} lavalink=${result.needsLavalink} web=${result.hasWebDashboard} token=${result.tokenVarName}${result.tokenVarUnchecked ? ` (not checked: the source scan read ${result.tokenVarUnchecked.scanned} of ${result.tokenVarUnchecked.total} files)` : ''} configFiles=[${result.configFiles.map(c => c.targetName).join(',')}]`);
@@ -300,12 +303,13 @@ function pickLooseTokenVar(keys: string[]): string | null {
  * Detect the Discord token env var name (PLAN 3.5 scan order).
  * Returns detected=false when nothing matched and the name is just the fallback
  * guess, so callers can avoid surfacing a token field the bot never reads.
+ * `unread` gets what was asked before the answer, is there and did not read.
  */
-function detectTokenVarName(repoPath: string): { name: string; detected: boolean; unchecked?: { scanned: number; total: number } } {
+function detectTokenVarName(repoPath: string, unread: string[]): { name: string; detected: boolean; unchecked?: { scanned: number; total: number } } {
   const TOKEN_RE = /^(DISCORD_)?(BOT_|CLIENT_)?TOKEN$/i;
 
   for (const f of ['.env.example', '.env.sample', 'example.env']) {
-    const text = readFileSafe(path.join(repoPath, f));
+    const text = readFileSafe(path.join(repoPath, f), unread);
     if (!text) continue;
     for (const line of text.split('\n')) {
       const m = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=/i);
@@ -314,7 +318,7 @@ function detectTokenVarName(repoPath: string): { name: string; detected: boolean
   }
 
   for (const f of ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml']) {
-    const text = readFileSafe(path.join(repoPath, f));
+    const text = readFileSafe(path.join(repoPath, f), unread);
     if (!text) continue;
     const m = text.match(/\b((?:DISCORD_)?(?:BOT_|CLIENT_)?TOKEN)\b/);
     if (m) return { name: m[1], detected: true };
@@ -322,7 +326,7 @@ function detectTokenVarName(repoPath: string): { name: string; detected: boolean
   }
 
   for (const f of ['config.example.json', 'config.json.example']) {
-    const text = readFileSafe(path.join(repoPath, f));
+    const text = readFileSafe(path.join(repoPath, f), unread);
     if (!text) continue;
     try {
       const cfg = JSON.parse(text);
@@ -337,6 +341,7 @@ function detectTokenVarName(repoPath: string): { name: string; detected: boolean
   // Source scan: a strictly-named token var wins; otherwise fall back to a loosely
   // named one the code actually reads (e.g. MUSICBOT_TOKEN) before defaulting.
   const scan = scanSourceForEnvVars(repoPath);
+  if (scan.unread) unread.push('the source files');
   for (const key of scan.vars) {
     if (TOKEN_RE.test(key)) return { name: key, detected: true };
   }
@@ -381,10 +386,12 @@ function readDependencies(repoPath: string): { deps: string[]; rawText: string }
   return { deps: [...deps], rawText };
 }
 
-function readFileSafe(p: string): string {
+/** `unread` gets the path of a file that is there and did not read. */
+function readFileSafe(p: string, unread?: string[]): string {
   try {
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf-8') : '';
   } catch {
+    unread?.push(p);
     return '';
   }
 }
@@ -466,7 +473,7 @@ function findInContainerPath(repoPath: string, targetName: string): string | nul
  * template and surface its content, keyed to the bind's in-container target. This
  * ties the wizard's editable config directly to what volume-delivery delivers.
  */
-function detectComposeConfigFiles(repoPath: string): DetectedConfigFile[] {
+function detectComposeConfigFiles(repoPath: string, unread: string[]): DetectedConfigFile[] {
   const out: DetectedConfigFile[] = [];
   for (const f of ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml']) {
     const text = readFileSafe(path.join(repoPath, f));
@@ -508,7 +515,7 @@ function detectComposeConfigFiles(repoPath: string): DetectedConfigFile[] {
         }
         if (!repoFile) continue;
 
-        const rawBody = readFileSafe(repoFile).slice(0, 65536);
+        const rawBody = readFileSafe(repoFile, unread).slice(0, 65536);
         if (!rawBody.trim()) continue;
         if (out.some(o => o.inContainerPath === dest)) continue;
         const format = configFileFormat(targetName);
@@ -563,7 +570,7 @@ function detectDockerfileWorkdir(repoPath: string): string {
  * baked into the image with placeholder values the user must replace. Keyed to
  * the Dockerfile WORKDIR so volume-delivery binds them over the baked copies.
  */
-function detectDirConfigFiles(repoPath: string, workdir: string, seen: Set<string>): DetectedConfigFile[] {
+function detectDirConfigFiles(repoPath: string, workdir: string, seen: Set<string>, unread: string[]): DetectedConfigFile[] {
   const out: DetectedConfigFile[] = [];
   for (const sub of CONFIG_DIRS) {
     let entries: fs.Dirent[];
@@ -579,7 +586,7 @@ function detectDirConfigFiles(repoPath: string, workdir: string, seen: Set<strin
       if (/^\.env/i.test(name) || /compose/i.test(name) || /dockerfile/i.test(name)) continue;
       if (seen.has(name)) continue;
 
-      const rawBody = readFileSafe(path.join(repoPath, sub, name)).slice(0, 65536);
+      const rawBody = readFileSafe(path.join(repoPath, sub, name), unread).slice(0, 65536);
       if (!rawBody.trim()) continue;
 
       const relTarget = `${sub}/${name}`;
@@ -603,8 +610,9 @@ function detectDirConfigFiles(repoPath: string, workdir: string, seen: Set<strin
  * the repo root and a top-level config/ dir for *.example / *.sample files that
  * resolve to a config-looking target name. Also surfaces real (non-template)
  * data config files in a config/ dir (baked-in configs with placeholder values).
+ * `unread` gets those that are there and did not read.
  */
-function detectConfigFiles(repoPath: string): DetectedConfigFile[] {
+function detectConfigFiles(repoPath: string, unread: string[]): DetectedConfigFile[] {
   const out: DetectedConfigFile[] = [];
   const seen = new Set<string>();
   const workdir = detectDockerfileWorkdir(repoPath);
@@ -628,7 +636,7 @@ function detectConfigFiles(repoPath: string): DetectedConfigFile[] {
       if (!CONFIG_TARGET_RE.test(targetName) && !CONFIG_NAME_RE.test(targetName)) continue;
       if (seen.has(targetName)) continue;
 
-      const rawBody = readFileSafe(path.join(dir, name)).slice(0, 65536);
+      const rawBody = readFileSafe(path.join(dir, name), unread).slice(0, 65536);
       if (!rawBody.trim()) continue;
 
       const format = configFileFormat(targetName);
@@ -647,7 +655,7 @@ function detectConfigFiles(repoPath: string): DetectedConfigFile[] {
 
   // Also surface configs the compose bind-mounts from a (possibly subdir) relative
   // path, which the root/config scan above does not reach.
-  for (const cf of detectComposeConfigFiles(repoPath)) {
+  for (const cf of detectComposeConfigFiles(repoPath, unread)) {
     if (seen.has(cf.targetName)) continue;
     seen.add(cf.targetName);
     out.push(cf);
@@ -655,7 +663,7 @@ function detectConfigFiles(repoPath: string): DetectedConfigFile[] {
 
   // Finally, real (non-template) data config files in a config/ dir - baked into
   // the image with placeholders, the only way to configure some bots.
-  for (const cf of detectDirConfigFiles(repoPath, workdir, seen)) out.push(cf);
+  for (const cf of detectDirConfigFiles(repoPath, workdir, seen, unread)) out.push(cf);
 
   return out;
 }

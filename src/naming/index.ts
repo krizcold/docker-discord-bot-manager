@@ -199,6 +199,11 @@ export function validateName(
   return { valid: errors.length === 0, errors };
 }
 
+/** Whether a bot can have this name, with a number behind it when it is taken: it has a letter or digit and is not "Unnamed". */
+export function isUsableName(displayName: string): boolean {
+  return sanitizeName(displayName) !== 'unnamed';
+}
+
 /**
  * Return a display name guaranteed to pass validateName, appending an
  * incrementing numeric suffix ("Bot" -> "Bot 2" -> "Bot 3") when the requested
@@ -215,8 +220,7 @@ export function makeUniqueName(
   if (!base) {
     throw new Error('Name cannot be empty');
   }
-  const baseSanitized = sanitizeName(base);
-  if (!baseSanitized || baseSanitized === 'unnamed') {
+  if (!isUsableName(base)) {
     throw new Error('Name must contain at least one letter or digit');
   }
 

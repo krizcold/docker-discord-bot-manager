@@ -9,14 +9,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as sourceManager from '../../source/sourceManager';
 import { broadcastToClients } from '../server';
-import { buildWizardEnvList, repoBindModes } from '../../env/envList';
+import { formRows, repoBindModes } from '../../env/envList';
 import { getDeploymentMode } from '../../casaos/detector';
-import { frontingGatewayDropped } from '../../templates/pcsProcessing';
 import { applyTemplateModifiers } from '../../config/templateModifiers';
 import { textHash } from '../../config/configFileManager';
 import { findAppCapabilities } from '../../config/appCapabilities';
-import { devSitePlace } from '../../instance/devSite';
-import { findManifest, sanitizeSeedRows, manifestHasInFileToken } from '../../config/installManifests';
+import { findManifest, sanitizeSeedRows } from '../../config/installManifests';
 import { parseConfig } from '../../config/configSerializer';
 import { envVarsFromImageConfig, DetectedEnvVar } from '../../env/manager';
 import { findImageEnvHints } from '../../source/imageHints';
@@ -221,17 +219,14 @@ export function createSourceRoutes(wss: WebSocketServer): Router {
 
       const scanSource = req.query.scan === 'true';
       const hasEnvExample = fs.existsSync(path.join(repoPath, '.env.example'));
-      // A new bot starts with the default Auth mode.
-      const mode = await getDeploymentMode();
-      const gateway = { dropped: frontingGatewayDropped(mode, undefined), publicUrl: !!process.env.BOT_DOMAIN_BASE };
-      const { vars, detection, sourceScan } = buildWizardEnvList(repoPath, { scanSource, sourceUrl: source.url, gateway, devSite: devSitePlace(mode) });
+      const { vars, detection, sourceScan } = formRows(source, await getDeploymentMode(), { scan: scanSource });
 
       // Apply any per-source template modifier to the prefilled config defaults
       // (data-driven; the user can still tweak/revert in the wizard). When a
       // source has a guided install manifest for this file, attach it plus the
       // parsed body so the wizard can render the guided form.
-      const repoModes = repoBindModes(repoPath, (detection.configFiles || []).map(cf => cf.inContainerPath));
-      const configFiles = (detection.configFiles || []).map(cf => {
+      const repoModes = repoBindModes(repoPath, (detection?.configFiles || []).map(cf => cf.inContainerPath));
+      const configFiles = (detection?.configFiles || []).map(cf => {
         let rawBody = applyTemplateModifiers(source.url, cf.targetName, cf.format, cf.rawBody);
         const manifest = findManifest(source.url, cf.targetName) || null;
         let parsed: unknown = null;
@@ -244,18 +239,11 @@ export function createSourceRoutes(wss: WebSocketServer): Router {
         return { ...cf, rawBody, defaultHash: textHash(rawBody), manifest, parsed, ...(repoReadOnly !== undefined ? { repoReadOnly } : {}) };
       });
 
-      // When the token is configured via a guided in-file field, the bot's env
-      // TOKEN (if any) is optional (only used with tokenFromENV); don't show it as
-      // a required field competing with the guided token.
-      const TOKEN_RE = /^(DISCORD_)?(BOT_|CLIENT_)?TOKEN$/i;
-      const inFileToken = configFiles.some(cf => cf.manifest && manifestHasInFileToken(cf.manifest));
-      const outVars = inFileToken ? vars.map(v => (TOKEN_RE.test(v.key) ? { ...v, required: false } : v)) : vars;
-
       res.json({
         success: true,
-        vars: outVars,
+        vars,
         configFiles,
-        interactiveSetup: detection.interactiveSetup || null,
+        interactiveSetup: detection?.interactiveSetup || null,
         tier2Ran: scanSource || !hasEnvExample,
         hasEnvExample,
         sourceScan: sourceScan || null,

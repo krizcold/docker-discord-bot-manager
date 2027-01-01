@@ -5,6 +5,7 @@ import {
 } from '../api';
 import { question } from '../boxes';
 import type { Style } from '../canvas';
+import type { ConfigFile } from '../configfiles';
 import { button, ButtonItem, list, wrapText } from '../controls';
 import { check, field } from '../fields';
 import { form, formColumns } from '../form';
@@ -290,6 +291,7 @@ export class Add {
       id, bot, away: false, address: '', branch: MAIN, name: '', nameTyped: false, code: NOT_READ, check: null, rows: [], values: new Map(), own: [], off: [], given: { address: '', paths: [] }, parts: new AddParts(this.session.client, () => this.session.changed()),
       takesRepos: false, more: false, earlier: null, wasFilled: false, notPut: null, readying: false, sent: [], untold: false,
     };
+    made.parts.files.problemOf = (cf) => this.fileProblem(made, cf);
     if (!bot) this.setRows(made, USUAL);
     return made;
   }
@@ -656,18 +658,16 @@ export class Add {
 
   private bodyOf(f: Form): AddForm {
     const vars: Record<string, string> = {};
-    const keep: string[] = [];
     const guessed = USUAL.filter((v) => f.rows.includes(v)).map((v) => v.key);
     const own = f.own.map((o) => ({ v: { ...o.v, key: o.v.key.trim() }, value: o.field.text().trim() })).filter((o) => o.v.key);
     for (const { v, value } of [...this.asks(f).map((row) => ({ v: row, value: f.values.get(row.key)!.field.text().trim() })), ...own]) {
       if (value || !(v.sensitive || guessed.includes(v.key))) vars[v.key] = value;
-      else if (v.isSet && !v.undecryptable) keep.push(v.key);
     }
     const files = f.parts.files.collect();
-    const repositories = f.parts.repos.entries();
+    const repositories = f.parts.repos.entries().map(({ keepToken: _kept, ...repo }) => repo);
     return {
       form: f.id, sourceId: this.codeOf(f).source?.id ?? '', name: f.name.trim() || f.bot?.name || '', vars, ...(files.length ? { files } : {}),
-      ...(f.takesRepos && (repositories.length || f.bot) ? { repositories } : {}), ...(keep.length ? { keep } : {}),
+      ...(f.takesRepos && (repositories.length || f.bot) ? { repositories } : {}),
     };
   }
 
@@ -835,7 +835,7 @@ export class Add {
     const notSent = typed(`The form for ${this.nameOf(f)} is not sent, and lost when you leave.`);
     const isAdded = f.bot ? undefined : false;
     if (now.is === 'unsent') {
-      const text = f.bot ? 'Adding it again saves this form in place of the one before, and builds and starts the bot.' : 'The manager goes on with it when you close this window. It can take some minutes.';
+      const text = f.bot ? 'The manager does not take a changed form of a bot that was added. Change the bot under Settings (2), then press Start (S), or Restart (E) when it runs.' : 'The manager goes on with it when you close this window. It can take some minutes.';
       return { line: { text }, away: '', quit: notSent, leave: typed(LOST), isAdded };
     }
     if (now.is === 'out') {
@@ -858,7 +858,7 @@ export class Add {
       // A refusal can also mean that the bot is there, or that a part was saved, so only the manager's own words say what it did.
       const away = waits(text.startsWith(name) ? text : `${name}: ${text}`, id && this.session.bot(id) ? 'The bot is in the list of your bots.' : '');
       if (f.bot || id) return { line, away, quit: typed(`What you typed for ${name} is lost when you leave. The manager answered: ${text}`), leave: typed(`The manager answered: ${text} ${LOST}`) };
-      return f.sent.some(isLost) ? { line, away, quit: unsureQuit, leave: unsureLeave } : { line, away, quit: notSent, leave: typed(LOST), isAdded };
+      return f.sent.some(isLost) ? { line, away, quit: unsureQuit, leave: unsureLeave } : { line, away, quit: typed(`What you typed for ${this.nameOf(f)} is lost when you leave. The manager answered: ${text}`), leave: typed(LOST), isAdded };
     }
     if (now.is === 'stored') return { line: { text: `${name} was added with what stands here.`, style: 'accent' }, away: waits(`${name} was added.`), quit: '', leave: '' };
     // The home has one row for its line, so what a narrow window cuts off there must not change what is left.
@@ -872,12 +872,21 @@ export class Add {
     return { line: { text: lacks, style: 'warn' }, away: waits(`Your last changes are not in ${name}, which was added with what you sent before.`), quit: `${before} What you changed since then is lost when you leave.`, leave: `${before} If you leave, what you changed since then is lost.` };
   }
 
-  /** What the manager found wrong with the value of a setting, while that value stands here. */
-  private problemOf(f: Form, key: string, value: string): string | undefined {
+  /** What the manager found wrong with the setting or the settings file of this key, while that stands here as it was sent. */
+  private problemOf(f: Form, key: string, isAsSent: (form: AddForm) => boolean): string | undefined {
     const last = f.sent.at(-1);
     if (!last?.answer || !('refused' in last.answer)) return undefined;
-    const sent = (JSON.parse(last.body) as AddForm).vars[key] ?? '';
-    return sent === value.trim() ? last.answer.problems.find((p) => p.key === key)?.text : undefined;
+    const problem = last.answer.problems.find((p) => p.key === key);
+    return problem && isAsSent(JSON.parse(last.body) as AddForm) ? problem.text : undefined;
+  }
+
+  private valueProblem(f: Form, key: string, value: ValueField): string | undefined {
+    return this.problemOf(f, key, ({ vars }) => (vars[key] ?? '') === value.text().trim());
+  }
+
+  private fileProblem(f: Form, { path, body }: ConfigFile): string | undefined {
+    const at = path.text.trim();
+    return this.problemOf(f, at, ({ files }) => !!files?.some((x) => x.path === at && x.body === body));
   }
 
   // What is drawn
@@ -984,6 +993,7 @@ export class Add {
     const { files, repos } = f.parts;
     const names = files.files.map((cf) => `${cf.path.text.trim().split('/').pop() || 'one without a path'}${cf.enabled ? '' : ' (off)'}`);
     line('files', `${'+ Settings files'.padEnd(FOLD_COLUMNS - 2)}${names.length ? `${names.length}: ${names.join(', ')}` : 'none'}`, open('files'));
+    for (const problem of files.files.map((cf) => this.fileProblem(f, cf))) if (problem) say(problem, 'warn');
     if (f.takesRepos) line('collections', `${'+ Module collections'.padEnd(FOLD_COLUMNS - 2)}${repos.rows.length ? `${repos.rows.length}: ${repos.entries().map((r) => r.name || 'one without a name').join(', ')}` : 'none, and none is needed'}`, open('collections'));
     return out;
   }
@@ -1024,7 +1034,7 @@ export class Add {
     const tookOut = secret && !v.sensitive ? wrapText(tookOutText(secret.of), w) : [];
     const about = v.undecryptable ? "The saved value can't be read any more. Enter it again, or it is taken off." : shortFind(name) ?? v.description ?? '';
     const stored = !!v.sensitive && !!v.isSet && !v.undecryptable;
-    const problem = this.problemOf(f, v.key, value.text());
+    const problem = this.valueProblem(f, v.key, value);
     const under = wrapText(stored ? 'What you type takes the place of the saved one.' : sentence(about || `The bot reads it as ${v.key}`), w);
     const plain = value.takesSecret;
     // The line under a field says how to paste while it is in use, so a longer text gets rows of its own.
@@ -1070,7 +1080,7 @@ export class Add {
       });
     }
     for (const v of rows) this.valueBlock(ui, f, v, w, out);
-    for (const own of f.own) this.ownBlock(ui, own, w, out);
+    for (const own of f.own) this.ownBlock(ui, f, own, w, out);
     const target = f.own.find((o) => ui.focused?.startsWith(`own ${o.id} `)) ?? f.own.at(-1);
     const inUse = f.own.length === 1 || !!target && !!ui.focused?.startsWith(`own ${target.id} `);
     const items: ButtonItem[] = [
@@ -1083,8 +1093,9 @@ export class Add {
     out.push({ rows: 1, draw: (_ui, x, y) => { items.reduce((at, item) => at + 1 + button(ui, item.id!, x + at, y, item.label, item, w - at), 0); } });
   }
 
-  private ownBlock(ui: Ui, own: Own, w: number, out: Block[]): void {
+  private ownBlock(ui: Ui, f: Form, own: Own, w: number, out: Block[]): void {
     const { v, field: value } = own;
+    const problem = this.valueProblem(f, v.key.trim(), value);
     const isStored = !!v.isSet;
     out.push({
       rows: isStored || v.sensitive ? 5 : 6,
@@ -1092,7 +1103,7 @@ export class Add {
         ui.canvas.text(x, y, !isStored ? 'Name of a setting of your own' : v.sensitive && !value.text() ? `${v.key}: saved, hidden` : v.key, 'title', w);
         if (isStored) ui.canvas.text(x, y + 1, 'It was added by a person.', 'muted', w);
         else field(ui, `own ${own.id} name`, x, y + 1, w, { value: v.key, hint: false, noPaste: PASTE_NAME, onChange: (key) => { v.key = key; } });
-        ui.canvas.text(x, y + 2, 'Its value', 'title', w);
+        ui.canvas.text(x, y + 2, problem ? `Its value: ${problem}` : 'Its value', problem ? 'warn' : 'title', w);
         value.covered = !own.shows;
         value.draw(ui, `own ${own.id} value`, x, y + 3, w, undefined, v.sensitive && isStored ? 'What you type takes the place of the saved one.' : undefined);
         if (!isStored && !v.sensitive) check(ui, `own ${own.id} show`, x, y + 5, 'Show the value', { checked: own.shows, onChange: (on) => { own.shows = on; } }, w);

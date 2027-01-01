@@ -921,17 +921,16 @@ describe('M10-14 58 with rulings 5 and 9: a stopped bot', () => {
     await expectOnline(STARTED, `save:done ${state === 'Running' ? '' : 'ready:done '}start:done`);
   }, LONG);
 
-  it('ruling 7. the manager is told to stop before the order Running: bad with the reason, the bot stays down as it was, and no sentence says that nothing was changed', async () => {
+  it('ruling 7. the manager is told to stop before the order Running: the order of the open chain goes on, and the bot is started', async () => {
     await down('Off', { ...siteBot(), database: true });
-    const { maintenance } = stored();
-    vi.spyOn(containerManager, 'isShuttingDown').mockImplementation(() => stored().chain?.step === 'start');
+    const stopping = vi.spyOn(containerManager, 'isShuttingDown').mockImplementation(() => stored().chain?.step === 'start');
     await saved({ devSite: 'on', ...PLAIN });
-    untouched();
-    expect(stored().maintenance).toEqual(maintenance);
-    expect(stored().envVars.LOG_LEVEL).toBe('debug');
-    expect(marked()).toBe(true);
-    expectEnded('bad', /^Your changes are saved, but B1 was not started: .*shutting down/, 'save:done ready:failed start:not-reached');
-    expect(stored().lastWork.text).not.toMatch(/nothing was (changed|saved)/i);
+    expect(stopping.mock.results.map(r => r.value)).toContain(true);
+    replacedOnce();
+    expect(stepNames()).toEqual(['save', 'start']);
+    expectOrdered('Off');
+    expect(envOfApp().LOG_LEVEL).toBe('debug');
+    await expectOnline(STARTED, 'save:done ready:done start:done');
   }, LONG);
 });
 

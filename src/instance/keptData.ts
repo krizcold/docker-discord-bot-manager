@@ -428,8 +428,8 @@ async function appRunsText(inst: InstanceConfig): Promise<string> {
   return typeof id === 'string' ? KEPT_TEXT.nRuns(id) : KEPT_TEXT.nRunsUnnamed(inst.sanitizedName);
 }
 
-/** A15: the other bots on this database, stopped and not busy; the refusal otherwise. */
-async function sharersRefusal(inst: InstanceConfig, url: string): Promise<string | null> {
+/** A15: the other bots on this database, stopped and not busy; the refusal otherwise. `willStop`: the caller stops them itself later, so only the ones docker says nothing of refuse. */
+async function sharersRefusal(inst: InstanceConfig, url: string, willStop = false): Promise<string | null> {
   const name = (id: string) => containerManager.getBot(id)?.displayName ?? id;
   const search = await fleetBackup.runningDatabaseSharers(inst, url);
   if (search.unlisted) return `${search.unlisted}${NOTHING}`;
@@ -443,7 +443,7 @@ async function sharersRefusal(inst: InstanceConfig, url: string): Promise<string
     if (live === null) unknown.push(b.displayName);
     else if (live.length > 0) running.push(b.displayName);
   }
-  if (running.length) return KEPT_TEXT.aSharers(running);
+  if (running.length && !willStop) return KEPT_TEXT.aSharers(running);
   if (unknown.length && !containerManager.listedBots()) return `${containerManager.unlistedReason()}${NOTHING}`;
   if (unknown.length) return KEPT_TEXT.aSharersUnknown(unknown);
   return null;

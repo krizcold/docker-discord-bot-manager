@@ -423,11 +423,11 @@ const ROWS: Row[] = [
     },
   },
   {
-    id: 'A33 under pushBroken a v3 restore: raise, generation, state clear, pushBroken clear, mark clear', setup: () => { brokenPush(); v3(); },
+    id: 'A33 under pushBroken a v3 restore: raise, generation, state clear, mark clear, and pushBroken ends with the notice in no save of its own', setup: () => { brokenPush(); v3(); },
     check: r => {
       succeeded(r);
       shardSteps(r, 2, 3);
-      expect(claimDb.genEvents.filter(e => ['raise', 'gen-write', 'state-clear', 'switch:pushBroken', 'mark-clear'].includes(e))).toEqual(['raise', 'gen-write', 'state-clear', 'switch:pushBroken', 'mark-clear']);
+      expect(claimDb.genEvents.filter(e => ['raise', 'gen-write', 'state-clear', 'switch:pushBroken', 'mark-clear'].includes(e))).toEqual(['raise', 'gen-write', 'state-clear', 'mark-clear']);
       expect(registryA().fleetDb.pushBroken).toBeUndefined();
     },
   },
@@ -619,7 +619,7 @@ describe('NM9 A35 to A39, A41: a restore can be undone, and the pre-receive- dum
     expect(r.steps.claimFloor).toBeNull();
     expect(dropped()).toBe(true);
     expect(registryA().fleetDb.pushBroken).toBeUndefined();
-    expect(claimDb.genEvents.filter(e => ['gen-write', 'state-clear', 'switch:pushBroken', 'mark-clear'].includes(e))).toEqual(['gen-write', 'state-clear', 'switch:pushBroken', 'mark-clear']);
+    expect(claimDb.genEvents.filter(e => ['gen-write', 'state-clear', 'switch:pushBroken', 'mark-clear'].includes(e))).toEqual(['gen-write', 'state-clear', 'mark-clear']);
     settled();
   };
 

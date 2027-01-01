@@ -32,9 +32,9 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
     runningInstanceContainers: async () => [],
     deployedComposeExists: () => true,
     startFleetDbSidecar: async () => ({ success: true }),
-    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string; at: string; doubt: boolean } | null) => {
+    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string; at: string; doubt: boolean } | null, also?: any) => {
       if (tmp.saveFails && notice?.text.includes(' failed: ')) throw new Error('ENOSPC: no space left on device');
-      return real.updateInstanceFleetRestoreError(botId, notice);
+      return real.updateInstanceFleetRestoreError(botId, notice, also);
     },
     retireFleetDbSidecar: async () => {
       if (tmp.retireFail) return { success: false, error: 'docker rm refused' };

@@ -114,11 +114,11 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
       if (pg.switchWriteFails) throw new Error(pg.switchWriteFails);
       return real.updateInstanceFleetDbSwitch(botId, patch);
     },
-    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string } | null) => {
+    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string } | null, also?: any) => {
       if (notice === null) pg.at.clear?.();
       if (notice && pg.saveFails) throw new Error('ENOSPC: no space left on device');
       if (!notice && pg.clearFails) throw new Error('EACCES: permission denied');
-      real.updateInstanceFleetRestoreError(botId, notice as any);
+      real.updateInstanceFleetRestoreError(botId, notice as any, also);
       if (notice) pg.at.notice?.();
     },
   };
@@ -346,6 +346,8 @@ describe('NM151: a restore while another main is recorded as the one that replac
     expect(recorded()).toMatchObject({ generation: 9 });
   });
   it('the yes: above the recorded generation, the record cleared after the fence, and a switch notice is owed', async () => {
+    let atClear: any;
+    pg.at.clear = () => { atClear = { record: recorded(), events: [...claimDb.genEvents] }; };
     const r = await yes();
     expect(r.success, r.error).toBe(true);
     expect(claimDb.genWrites).toHaveLength(1);
@@ -353,9 +355,12 @@ describe('NM151: a restore while another main is recorded as the one that replac
     expect(r.steps).toMatchObject({ generation: 10, replacedEnded: 'new.example' });
     expect(recorded()).toBeUndefined();
     expect(notice()).toBeUndefined();
-    const ev = claimDb.genEvents;
-    expect(ev.indexOf('switch:replacedBy')).toBeGreaterThan(ev.indexOf('gen-write'));
-    expect(ev.indexOf('switch:replacedBy')).toBeGreaterThan(ev.indexOf('state-clear'));
+    // The save that clears the notice ends the record too.
+    expect(claimDb.genEvents).not.toContain('switch:replacedBy');
+    expect(atClear.record).toMatchObject({ generation: 9 });
+    expect(atClear.events).toContain('gen-write');
+    expect(atClear.events).not.toContain('state-clear');
+    expect(claimDb.genEvents).toContain('state-clear');
   });
   it('this database or the dump above the recorded generation: above that', async () => {
     claimDb.generation = { ...LIVE, generation: 12 };
@@ -483,12 +488,16 @@ describe('NM151: a restore while another main is recorded as the one that replac
     expect(r).toMatchObject({ success: true, warning: `the notice that this restore had not finished could not be cleared (dismiss it on the Database screen)${STAYS}` });
     expect(recorded()).toBeDefined();
   });
-  it('the record itself could not be cleared: the warning names Keep', async () => {
+  it('the save that ends the record is the one that clears the notice: refused, both stay, and the warning is that of the notice, which names Keep', async () => {
     const asked = (await go()).confirm!.text;
-    pg.switchWriteFails = 'ENOSPC';
+    pg.clearFails = true;
     const r = await go(asked);
-    expect(r).toMatchObject({ success: true, warning: 'new.example stays recorded as the main that replaced this database (ENOSPC), so Running stays refused: press Keep this machine as the main' });
+    expect(r).toMatchObject({ success: true, warning: `the notice that this restore had not finished could not be cleared (dismiss it on the Database screen)${STAYS}` });
+    expect(STAYS).toContain('press Keep this machine as the main');
+    expect(r.steps?.replacedEnded).toBeUndefined();
     expect(recorded()).toBeDefined();
+    expect(registryA().fleetRestoreError).toMatchObject({ file: 'old.dump' });
+    expect(claimDb.genEvents).not.toContain('switch:replacedBy');
   });
   it('a database that no other one replaced asks nothing and reads no other machine', async () => {
     writeRegistry();
@@ -686,7 +695,8 @@ describe('S18 to S20: the copies of a moved- restore, and an unfinished push (D4
     claimDb.generation = LIVE;
     expect((await restore()).success).toBe(true);
     const ev = claimDb.genEvents;
-    expect(ev.indexOf('mark-clear')).toBeGreaterThan(ev.indexOf('switch:pushBroken'));
+    expect(ev).toContain('state-clear');
+    expect(ev.indexOf('mark-clear')).toBeGreaterThan(ev.indexOf('state-clear'));
     expect(claimDb.markClears).toHaveLength(1);
     expect(claimDb.markClears[0]).toContain("to_regclass('smdb_manager.receive_mark')");
     expect(claimDb.markClears[0]).toContain('-d postgres');
@@ -697,14 +707,15 @@ describe('S18 to S20: the copies of a moved- restore, and an unfinished push (D4
     expect((await restore()).success).toBe(true);
     expect(claimDb.genEvents).not.toContain('mark-clear');
   });
-  it('S23: the pushBroken save threw: no removal', async () => {
+  it('S23: the save that ends pushBroken with the notice threw: no removal', async () => {
     BROKEN();
     claimDb.generation = LIVE;
-    pg.switchWriteFails = 'EACCES: permission denied';
+    pg.clearFails = true;
     const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     await restore();
     err.mockRestore();
-    expect(claimDb.genEvents).toContain('switch:pushBroken');
+    expect(registryA().fleetDb.pushBroken).toBeDefined();
+    expect(claimDb.genEvents).not.toContain('switch:pushBroken');
     expect(claimDb.genEvents).not.toContain('mark-clear');
   });
   it('S23: the removal fails: RS-LOG-MARK, the restore stands', async () => {

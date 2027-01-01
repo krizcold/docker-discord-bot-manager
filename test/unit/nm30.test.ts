@@ -52,9 +52,9 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
     startBot: async (id: string) => { ev(`start:${id}`); return { success: true }; },
     stopBotInOp: async (id: string) => { ev(`stopInOp:${id}`); pg.live[id] = []; pg.sidecar = false; return { success: true }; },
     startBotInOp: async (id: string) => { ev(`startInOp:${id}`); return { success: true }; },
-    updateInstanceFleetRestoreError: (botId: string, notice: { text: string } | null) => {
+    updateInstanceFleetRestoreError: (botId: string, notice: { text: string } | null, also?: any) => {
       if (notice && pg.failSave?.test(notice.text)) throw new Error('ENOSPC: no space left on device');
-      real.updateInstanceFleetRestoreError(botId, notice as any);
+      real.updateInstanceFleetRestoreError(botId, notice as any, also);
     },
   };
 });

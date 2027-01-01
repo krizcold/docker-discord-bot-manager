@@ -1464,14 +1464,17 @@ export function openChainIf(botId: string, record: ChainRecord): string | null {
   return null;
 }
 
+/** Whether the chain on this record is the one with this id and has not ended. */
+export const isOpenChain = (inst: InstanceConfig, id: string): boolean => inst.chain?.id === id && chainOpen(inst);
+
 /** Applies patch to the open chain with this id, and `also` to the bot's record in the same save; answers KEPT_RECORD_CLOSED when there is none. Throws when the registry cannot be written. */
 export function saveChainIf(botId: string, id: string, patch: ChainPatch, also?: (inst: InstanceConfig) => void): string | null {
   const registry = loadRegistry();
   refuseBrokenRegistry(registry);
   const instance = registry.instances[botId];
   if (!instance) throw new Error('the bot is no longer in the registry');
-  if (instance.chain?.id !== id || !chainOpen(instance)) return KEPT_RECORD_CLOSED;
-  instance.chain = { ...instance.chain, ...patch };
+  if (!isOpenChain(instance, id)) return KEPT_RECORD_CLOSED;
+  instance.chain = { ...instance.chain!, ...patch };
   also?.(instance);
   saveRegistry(registry);
   return null;
@@ -2089,12 +2092,13 @@ export function deployedComposeEnvValues(botId: string, keys: string[], activeOn
   return copies > 0 ? found : null;
 }
 
-/** Set or clear a failed restore's notice. Throws when the registry cannot be saved. */
-export function updateInstanceFleetRestoreError(botId: string, notice: InstanceConfig['fleetRestoreError'] | null): void {
+/** Set or clear a failed restore's notice, and `also` changes the bot's record in the same save, which is then made without a notice too. Throws when the registry cannot be saved. */
+export function updateInstanceFleetRestoreError(botId: string, notice: InstanceConfig['fleetRestoreError'] | null, also?: (inst: InstanceConfig) => void): void {
   const registry = loadRegistry();
-  const instance = recordToUpdate(registry, botId, !!notice);
+  const instance = recordToUpdate(registry, botId, !!notice || !!also);
   if (!instance) return;
-  if (!notice && !instance.fleetRestoreError) return;
+  if (!notice && !also && !instance.fleetRestoreError) return;
+  also?.(instance);
   if (notice) instance.fleetRestoreError = notice;
   else delete instance.fleetRestoreError;
   instance.updatedAt = new Date().toISOString();

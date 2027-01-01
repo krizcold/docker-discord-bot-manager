@@ -33,10 +33,11 @@ export type OrderResult = { settled: boolean; text: string };
  */
 export type OrderEnd = { why?: string; warning?: string; ran: boolean; runs: boolean | null; stays?: string; start?: containerManager.LaneResult };
 /**
- * How the holder of the lock wants its order run. `app` 'start': the order starts a bot that is down, from Maintenance too.
- * `commit`: what the builds of the order build. `at`: the time the record gets as orderedAt.
+ * How the holder of the lock wants its order run. `app` 'start': the order starts a bot that is down, from Maintenance too;
+ * 'leave': it starts none, from Off neither, and does not wait for the hook of one that is down. `commit`: what the builds
+ * of the order build. `at`: the time the record gets as orderedAt.
  */
-export interface OrderInOp { app?: 'start'; commit?: string; at?: string }
+export interface OrderInOp { app?: 'start' | 'leave'; commit?: string; at?: string }
 export type Admission = { accepted: true } | { accepted: false; status: number; error: string };
 export type MaintenanceProof =
   | { ok: true; state: 'maintenance' | 'off'; enforcement: 'database' | 'hook' | 'stopped'; botConfirmed: boolean; held?: MaintenanceHeld }
@@ -768,7 +769,8 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
   }
   const to = mode === 'order' ? ordered : current.state;
   const message = mode === 'order' ? orderedMessage : current.message;
-  if (containerManager.isShuttingDown()) return refuse(503, containerManager.SHUTDOWN_REFUSAL);
+  // The order back of an open chain goes on while the manager stops; without it the bot would stay down.
+  if (containerManager.isShuttingDown() && !(inOp !== undefined && inst.chain?.kind === inOp && to !== 'off')) return refuse(503, containerManager.SHUTDOWN_REFUSAL);
   const hold = containerManager.databaseHoldRefusal(botId, 'the state change');
   if (hold) return refuse(409, hold.error);
   const deleting = containerManager.deleteLaneRefusal(botId, 'a state change');
@@ -807,8 +809,9 @@ async function runCore(botId: string, ordered: BotRunState, orderedMessage: stri
     } else if (fence.ok && fence.on) return refuse(409, R13_FENCE(fence));
   }
 
-  const fromOff = startsFromOff(current);
-  const laneStopped = inOp ? starts : inst.laneStoppedAt !== undefined;
+  const leave = withApp === 'leave';
+  const fromOff = !leave && startsFromOff(current);
+  const laneStopped = !leave && (inOp ? starts : inst.laneStoppedAt !== undefined);
   const planned = orderPlan({ kind, to, fromOff, app, savedByBot: current.savedByBot, hooks, saveOrder, laneStopped });
   if ('refusal' in planned && mode === 'order') return refuse(409, planned.refusal === 'R7' ? R7 : planned.refusal === 'R9' ? R9 : R10);
   const fullPlan = 'steps' in planned ? planned.steps : [];

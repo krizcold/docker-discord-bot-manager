@@ -110,11 +110,11 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
       if (pg.switchWriteFails) throw new Error(pg.switchWriteFails);
       return real.updateInstanceFleetDbSwitch(botId, patch);
     },
-    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string } | null) => {
+    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string } | null, also?: any) => {
       if (notice === null) pg.at.clear?.();
       if (notice && pg.saveFails) throw new Error('ENOSPC: no space left on device');
       if (!notice && pg.clearFails) throw new Error('EACCES: permission denied');
-      real.updateInstanceFleetRestoreError(botId, notice as any);
+      real.updateInstanceFleetRestoreError(botId, notice as any, also);
       if (notice) pg.at.notice?.();
     },
   };
@@ -314,12 +314,12 @@ describe('the restore lane logs only what failed', () => {
     const seen = await errors(async () => expect((await restore()).success).toBe(true));
     expect(seen.filter(m => m.includes('Could not mark the restore') || m.includes('the restore finished, but'))).toEqual([]);
   });
-  it('the pushBroken clear throws: the operator reads why in the log', async () => {
+  it('the save that clears the notice and pushBroken throws: the operator reads why in the log', async () => {
     writeRegistry({ ...MAINTAINED, fleetDb: { ...primary, ...BROKEN } });
     claimDb.generation = LIVE;
-    pg.switchWriteFails = 'EACCES: permission denied';
+    pg.clearFails = true;
     const seen = await errors(() => restore());
-    expect(seen).toContain('[Switch] a: the restore finished, but the mark of an unfinished push could not be cleared (EACCES: permission denied)');
+    expect(seen).toContain('[FleetBackup] Could not clear the restore notice for a: Error: EACCES: permission denied');
     expect(claimDb.genEvents).not.toContain('mark-clear');
   });
 });

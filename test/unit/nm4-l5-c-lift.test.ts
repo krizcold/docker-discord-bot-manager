@@ -105,11 +105,11 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
       return { success: true };
     },
     startBotInOp: async (id: string) => { ev(`startInOp:${id}`); return { success: true }; },
-    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string } | null) => {
+    updateInstanceFleetRestoreError: (botId: string, notice: { file: string; text: string } | null, also?: any) => {
       if (notice === null) pg.at.clear?.();
       if (notice && pg.saveFails) throw new Error('ENOSPC: no space left on device');
       if (!notice && pg.clearFails) throw new Error('EACCES: permission denied');
-      real.updateInstanceFleetRestoreError(botId, notice as any);
+      real.updateInstanceFleetRestoreError(botId, notice as any, also);
       if (notice) pg.at.notice?.();
     },
   };

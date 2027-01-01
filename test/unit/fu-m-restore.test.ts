@@ -44,9 +44,9 @@ vi.mock('../../src/docker/containerManager', async (importOriginal) => {
     runningInstanceContainers: async (id: string) => (id in pg.live ? pg.live[id] : []),
     startFleetDbSidecar: async () => { pg.events.push('sidecar-up'); return { success: true }; },
     stopBot: async (id: string) => { pg.events.push(`stop:${id}`); pg.live[id] = []; return { success: true }; },
-    updateInstanceFleetRestoreError: (id: string, notice: { file: string; text: string; at: string; doubt: boolean } | null) => {
+    updateInstanceFleetRestoreError: (id: string, notice: { file: string; text: string; at: string; doubt: boolean } | null, also?: any) => {
       if (pg.refuseFailedNotice && notice && / failed: /.test(notice.text)) throw new Error("EACCES: instances.json");
-      return real.updateInstanceFleetRestoreError(id, notice);
+      return real.updateInstanceFleetRestoreError(id, notice, also);
     },
     startBot: async (id: string) => { pg.events.push(`start:${id}`); return { success: true }; },
   };

@@ -758,6 +758,12 @@ export interface BackupRunning { id: string; startedAt: string; after?: string; 
 /** A question of the manager, which a person answers with yes before it goes on. */
 export interface Question { kind: string; text: string }
 
+/** The bot before a chain began: its State, whether docker ran its app, and whether docker ran its database. */
+export interface ChainBefore { state: BotRunState; ran: boolean; db?: boolean }
+
+/** Of a restore: the backup, the backup made before it (null: there was no database), and the bots stopped for it, in `copies` those of which only the live copy ran. */
+export interface RestoreOf { file: string; safety?: string | null; stopped?: string[]; copies?: string[] }
+
 /** A work of several steps, from its opening to its end; the save that stores its outcome removes it. */
 export interface ChainRecord {
   /** The id of its work. */
@@ -766,7 +772,7 @@ export interface ChainRecord {
   /** The step under way, written before that step begins. */
   step: string;
   startedAt: string;
-  before: { state: BotRunState; ran: boolean };
+  before: ChainBefore;
   commit?: string;
   /** A start of the manager handed it to its rule, which it does once. */
   resumed?: true;
@@ -776,6 +782,7 @@ export interface ChainRecord {
   orderedAt?: string;
   /** Another work than a backup began on the bot while the chain waited. */
   passed?: true;
+  restore?: RestoreOf;
 }
 
 /** What the form that added a bot stored: names and paths, never a value. */

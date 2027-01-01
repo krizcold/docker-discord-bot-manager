@@ -21,7 +21,7 @@ import {
   DetectionResult, FleetDbHandover, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry, UpdateOutcome,
-  WorkStepState, BackupRunning, ChainRecord, DatabaseUp, FailedWork, FilesInUse, GoneWork, LastWork, OnlineWait, WorkBy,
+  WorkStepState, AddingRecord, BackupRunning, ChainRecord, DatabaseUp, FailedWork, FilesInUse, GoneWork, LastWork, OnlineWait, WorkBy,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
@@ -132,7 +132,7 @@ import { substituteComposeNames } from '../compose/nameSubstitution';
 import YAML from 'yaml';
 import { capServiceLogs } from '../templates/logCaps';
 import * as dbPin from '../instance/dbImagePin';
-import { storeFileState, preserveCorruptCopy, corruptCopyNote, listCorruptCopies, makeFolder, writeFileAtomic, writeFileKeepingOwner } from '../config/storeFile';
+import { botStores, storeFileState, preserveCorruptCopy, corruptCopyNote, listCorruptCopies, makeFolder, writeFileAtomic, writeFileKeepingOwner } from '../config/storeFile';
 
 const DATA_DIR = process.env.DATA_DIR || '/data/data';
 const REGISTRY_FILE = path.join(DATA_DIR, 'instances.json');
@@ -162,6 +162,17 @@ const brokenRegistryLoads = new WeakSet<InstanceRegistry>();
 /** The loads that found no file. */
 const absentRegistryLoads = new WeakSet<InstanceRegistry>();
 let warnedBrokenRegistry = false;
+/** What `adding` is once its mark `partly` is settled, by the id of that mark. Each save puts it in the place of the mark, so a record that was loaded before does not bring the mark back. */
+const settledForms = new Map<string, AddingRecord>();
+/** The bots that had such a mark when the list of bots last read; null while it has not read since the manager's start. */
+let unsettledBots: Set<string> | null = null;
+
+function putSettledForms(registry: InstanceRegistry): void {
+  for (const inst of Object.values(registry.instances || {})) {
+    const settled = inst.adding?.partly && settledForms.get(inst.adding.partly.id);
+    if (settled) inst.adding = structuredClone(settled);
+  }
+}
 
 /**
  * Load instance registry from disk. Only a definitely missing file is an
@@ -181,6 +192,7 @@ function loadRegistry(): InstanceRegistry {
     const registry: InstanceRegistry = JSON.parse(content);
     if (!registry || typeof registry !== 'object' || Array.isArray(registry)) throw new Error('instances.json is not a registry');
     for (const inst of Object.values(registry.instances || {})) decryptRecordSecrets(inst);
+    unsettledBots = new Set(Object.values(registry.instances || {}).filter(inst => inst.adding?.partly).map(inst => inst.id));
     warnedBrokenRegistry = false;
     return registry;
   } catch (error) {
@@ -480,7 +492,7 @@ function withRecordSecretsEncrypted(inst: InstanceConfig): InstanceConfig {
 }
 
 /** A record as it is sent. `onlineWait`: the wait of this process, with the times it began and ends at the latest. */
-type ServedRecord = Omit<InstanceConfig, 'onlineWait'> & { cutOp: CutOp | null; onlineWait: { id: string; since: string; until: string } | null };
+type ServedRecord = Omit<InstanceConfig, 'onlineWait' | 'adding'> & { adding: FormNames | null; cutOp: CutOp | null; onlineWait: { id: string; since: string; until: string } | null };
 
 /**
  * Response-boundary copy of a record with the registry-held secrets
@@ -488,7 +500,7 @@ type ServedRecord = Omit<InstanceConfig, 'onlineWait'> & { cutOp: CutOp | null; 
  */
 export function withoutRecordSecrets(inst: InstanceConfig | null): ServedRecord | null {
   if (!inst) return inst;
-  const out: ServedRecord = { ...inst, cutOp: cutOpOf(inst.id), onlineWait: servedWait(inst.id) };
+  const out: ServedRecord = { ...inst, adding: formNames(inst), cutOp: cutOpOf(inst.id), onlineWait: servedWait(inst.id) };
   delete out.updateToken;
   delete out.fleetServerCert;
   // Explicit either way: the browser merges pushed records over what it holds,
@@ -506,7 +518,6 @@ export function withoutRecordSecrets(inst: InstanceConfig | null): ServedRecord 
   out.backupRunning = backup ? { id: backup.id, startedAt: backup.startedAt } : null;
   delete out.ranBeside;
   out.chain = inst.chain && chainOpen(inst) ? inst.chain : null;
-  out.adding = inst.adding ? { vars: inst.adding.vars, files: inst.adding.files, source: inst.adding.source } : null;
   out.devSiteChoice = inst.devSiteChoice ?? null;
   delete out.filesInUse;
   if (out.fleetDb?.replication) {
@@ -609,6 +620,7 @@ function recordToUpdate(registry: InstanceRegistry, botId: string, isSet: boolea
 function saveRegistrySync(registry: InstanceRegistry, { quiet = false }: { quiet?: boolean } = {}): void {
   const state = storeFileState(REGISTRY_FILE);
   if (brokenRegistryLoads.has(registry) || state.kind === 'broken') throw brokenRegistryError();
+  putSettledForms(registry);
   try {
     const instances: InstanceRegistry['instances'] = {};
     for (const [id, inst] of Object.entries(registry.instances)) {
@@ -884,6 +896,85 @@ function removeAddMark(botId: string): void {
 
 const ADD_STORES = ['storage.json', 'configFiles.json'].flatMap(name => [name, `${name}.tmp`]);
 
+/** A hash of the bot's values and one of its settings files, as they are stored; `absent` for a store that is not there, null for one that is there and does not read. */
+function storedStamps(botId: string): { env: string | null; files: string | null } {
+  const stampOf = (name: string, corrupt: boolean): string | null => {
+    if (corrupt) return null;
+    const file = path.join(getEnvPath(botId), name);
+    try {
+      return storeFileState(file).kind === 'absent' ? 'absent' : crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    } catch {
+      return null;
+    }
+  };
+  return { env: stampOf('storage.json', envManager.getEnvVarsWithStatus(botId).corrupt), files: stampOf('configFiles.json', configFileManager.getConfigFilesWithStatus(botId).corrupt) };
+}
+
+/** The names that the form of a bot stored. `mixed`: a form sent again began to replace the stores, so they can hold settings of two forms, and the names of a store that it changed are those of both. */
+export interface FormNames { vars: string[]; files: string[]; source: string; mixed: boolean }
+
+/** Null for a bot without an add that waits for its good end. */
+export function formNames({ id, adding }: InstanceConfig): FormNames | null {
+  if (!adding) return null;
+  const { partly, vars, files, source, mixed = false } = adding;
+  if (!partly) return { vars, files, source, mixed };
+  // In a store that is as it was nothing was replaced, and a name of the later form alone can be a setting of another screen.
+  const now = storedStamps(id);
+  const [sameEnv, sameFiles] = [now.env === partly.env, now.files === partly.files];
+  return {
+    vars: sameEnv ? partly.names.vars : now.env === null ? vars : vars.filter(key => storedKeys(id).includes(key)),
+    files: sameFiles ? partly.names.files : now.files === null ? files : files.filter(p => configFileManager.getConfigFiles(id).some(f => f.path === p)),
+    source, mixed: mixed || !sameEnv || !sameFiles,
+  };
+}
+
+/** A name that no store has is none of the form's: whoever stores it later owns it. */
+function storedKeys(botId: string): string[] {
+  const { vars, undecryptable } = envManager.getEnvVarsWithStatus(botId);
+  return [...Object.keys(vars), ...undecryptable];
+}
+
+/**
+ * Ends `partly` of a form that did not replace the stores whole, before another screen or a work writes one of them: the
+ * stamps tell what the form did only until then. Answers null when nothing is left to settle on the disk, the store that
+ * does not read, so that this can't be told, or `unsaved` when the list of bots refused the save.
+ */
+function settleForm(registry: InstanceRegistry, botId: string, clean?: (text: string) => string): { unread: string } | 'unsaved' | null {
+  const bot = registry.instances[botId];
+  const partly = bot?.adding?.partly;
+  if (!partly) return null;
+  const now = storedStamps(botId);
+  if (now.env === null) return { unread: 'storage.json' };
+  if (now.files === null) return { unread: 'configFiles.json' };
+  const { vars, files, source, mixed } = formNames(bot)!;
+  settledForms.set(partly.id, { vars, files, source, ...(mixed ? { mixed } : {}) });
+  try {
+    saveRegistry(registry);
+  } catch (err) {
+    console.error(`[Error] ${botId}: how far a form sent again replaced its stores could not be saved; the manager keeps it in memory, and its next save of the list of bots stores it: ${errorText(err, clean)}`);
+    return 'unsaved';
+  }
+  return null;
+}
+
+/** The bot whose stores a form sent again replaces in this turn. */
+let replacing: string | null = null;
+
+// A settling that is in memory alone is lost by a restart, and this write would then count as one of the cut form.
+botStores.beforeWrite = (botId) => {
+  if (botId === replacing) return;
+  const registry = loadRegistry();
+  if (!unsettledBots || unsettledBots.has(botId)) refuseBrokenRegistry(registry);
+  const unsettled = settleForm(registry, botId);
+  if (!unsettled) return;
+  const [why, until] = unsettled === 'unsaved'
+    ? ['the list of bots could not be saved', 'instances.json can be saved again. Check the free space and the permissions of the manager\'s data folder first.']
+    : [`${unsettled.unread} cannot be read`, `it reads again. Repair or replace ${unsettled.unread} first.`];
+  throw new Error(`A changed form of bot ${botId} was cut off while it was being saved, and can't confirm how far it got, because ${why}; refusing to change the bot's stored settings or settings files until ${until}`);
+};
+
+const formMixed = (inst: InstanceConfig): boolean => formNames(inst)?.mixed === true;
+
 /** Whether a folder holds nothing but what an add writes before it saves the bot, or why that could not be read. */
 function holdsOnlyAnAdd(botId: string): boolean | { unread: string } {
   try {
@@ -925,10 +1016,11 @@ function afterFailedRemoval(botId: string): string {
   return 'its mark is gone, so an empty or partly removed folder stayed that no later start removes';
 }
 
-/** Boot pass: removes the folders of adds whose bot was never saved, and the mark in the folder of a bot. */
+/** Boot pass, before anything can write a store: removes the folders of adds whose bot was never saved and the mark in the folder of a bot, and settles the forms that a cut left half stored. */
 export function removeCutAdds(): void {
   const registry = loadRegistry();
   const root = path.dirname(getBotDir('any'));
+  for (const inst of Object.values(registry.instances)) settleForm(registry, inst.id);
   if (brokenRegistryLoads.has(registry) || !fs.existsSync(root)) return;
   const folders = fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
   if (absentRegistryLoads.has(registry)) {
@@ -1105,7 +1197,7 @@ export function updateInstanceAutoUpdate(botId: string, autoUpdate: boolean, aut
   return instance;
 }
 
-const firstRepoEntries = (repos: ModuleRepoEntry[]): FirstRepo[] =>
+export const firstRepoEntries = (repos: ModuleRepoEntry[]): FirstRepo[] =>
   repos.map(r => ({ id: uuidv4(), name: r.name, url: r.url, branch: r.branch, ...(r.githubToken ? { token: r.githubToken } : {}) }));
 
 /** Keeps the module repositories of the install form on the record until the bot has them; a second call replaces the first one's. */
@@ -1446,9 +1538,9 @@ export function saveKeptOpIf(botId: string, key: Pick<KeptOpRecord, 'op' | 'set'
 
 /**
  * Writes chain only while none is open; answers chainOpenText when one is. In the place of a chain whose end could not be
- * saved, the same save stores the outcome held for it. Throws when the registry cannot be written.
+ * saved, the same save stores the outcome held for it. `also` changes the bot's record in that save. Throws when the registry cannot be written.
  */
-export function openChainIf(botId: string, record: ChainRecord): string | null {
+export function openChainIf(botId: string, record: ChainRecord, also?: (inst: InstanceConfig) => void): string | null {
   const registry = loadRegistry();
   refuseBrokenRegistry(registry);
   const instance = registry.instances[botId];
@@ -1456,10 +1548,11 @@ export function openChainIf(botId: string, record: ChainRecord): string | null {
   if (instance.chain && chainOpen(instance)) return chainOpenText(instance.chain);
   const held = instance.chain && heldWorks.get(botId);
   if (held) {
-    saveLastWork(botId, held.work, held.failed, record);
+    saveLastWork(botId, held.work, held.failed, record, also);
     return null;
   }
   instance.chain = record;
+  also?.(instance);
   saveRegistry(registry);
   return null;
 }
@@ -3320,10 +3413,10 @@ export function reassignSource(botId: string, newSourceId: string): InstanceConf
 
 // ─── A save of several changes ───
 
-/** What a save writes. `composeKeys`: the settings that go out of the deployed compose files. `files`, `env`: absent when nothing changes there. `secrets`: the names in `set` that become chosen secrets. `mark`: the bot has to be started again for it. */
+/** What a save writes. `composeKeys`: the settings that go out of the deployed compose files. `files`, `env`: absent when nothing changes there. `whole`: as in mergeConfigFiles. `secrets`: the names in `set` that become chosen secrets. `mark`: the bot has to be started again for it. */
 export interface ChangesToStore {
   composeKeys: string[];
-  files?: { changed: configFileManager.ConfigFileChange[]; removed: string[] };
+  files?: { changed: configFileManager.ConfigFileChange[]; removed: string[]; whole?: boolean };
   env?: { set: Record<string, string>; removed: string[]; secrets: string[] };
   record: (inst: InstanceConfig) => void;
   mark: boolean;
@@ -3360,6 +3453,11 @@ export function markUnconfirmed(botId: string): void {
  * `why` says what refused, cleaned. A key that is out of a compose file and still stored is written there by the next start.
  */
 export function storeChanges(botId: string, chainId: string, step: string, parts: ChangesToStore, patch: ChainPatch = {}): StoreEnd {
+  return storeParts(botId, parts, change => chainStep(botId, chainId, step, patch, change), text => cleanNow(botId, text));
+}
+
+/** What storeChanges does, with `save` for the last write: it changes the bot's record in one save. `clean`: takes the secrets out of an error. */
+function storeParts(botId: string, parts: ChangesToStore, save: (change: (inst: InstanceConfig) => void) => void, clean: (text: string) => string): StoreEnd {
   const end: StoreEnd = { files: 'before', env: 'before', record: 'before' };
   const unedited = removeEnvKeyFromDeployedCompose(botId, parts.composeKeys);
   if (unedited.length > 0) return { ...end, why: `${unedited.join(' and ')} could not be changed` };
@@ -3368,15 +3466,14 @@ export function storeChanges(botId: string, chainId: string, step: string, parts
     putBack.unshift({ store, undo });
     end[store] = 'new';
   };
-  const clean = (text: string) => cleanNow(botId, text);
   try {
     if (parts.files) {
       const undo = configFileManager.snapshotConfigFiles(botId);
-      configFileManager.mergeConfigFiles(botId, parts.files.changed, parts.files.removed);
+      configFileManager.mergeConfigFiles(botId, parts.files.changed, parts.files.removed, { whole: parts.files.whole });
       wrote('files', undo);
     }
     if (parts.env) wrote('env', envManager.changeEnvVars(botId, parts.env.set, parts.env.removed, parts.env.secrets));
-    chainStep(botId, chainId, step, patch, (inst) => {
+    save((inst) => {
       parts.record(inst);
       if (parts.mark) inst.pendingApply = true;
       inst.updatedAt = new Date().toISOString();
@@ -3399,6 +3496,56 @@ export function storeChanges(botId: string, chainId: string, step: string, parts
     console.error(`[Error] ${botId}: a save was refused: ${why}${back.length > 0 ? `; put back as before: ${back.join(' and ')}` : ''}`);
     return { ...end, why };
   }
+}
+
+/** Replaces the record of the form in a save of its own. */
+function saveAdding(botId: string, adding: InstanceConfig['adding']): void {
+  const registry = loadRegistry();
+  refuseBrokenRegistry(registry);
+  const inst = registry.instances[botId];
+  if (!inst) throw new Error('the bot is no longer in the registry');
+  inst.adding = adding;
+  saveRegistry(registry);
+}
+
+/**
+ * Puts a form that is sent again in the place of the one before, without a pause. The first save records the names of both
+ * forms and the stamps of the stores, by which a stop of the manager before the last one shows; the last one opens the
+ * chain `rec` with the record of this form alone, `adding`. When a store refuses, those before it are put back.
+ */
+export function storeFormAgain(botId: string, rec: ChainRecord, parts: ChangesToStore, adding: AddingRecord, clean: (text: string) => string): StoreEnd {
+  const refused = (why: string): StoreEnd => ({ files: 'before', env: 'before', record: 'before', why });
+  const bot = getBot(botId);
+  const names = bot && formNames(bot);
+  const { env, files } = storedStamps(botId);
+  if (!names || env === null || files === null) return refused('its stores cannot be read');
+  const replaces = !!parts.files || !!parts.env;
+  if (replaces) {
+    const both = (one: string[], other: string[]) => [...new Set([...one, ...other])];
+    try {
+      saveAdding(botId, {
+        vars: both(names.vars, adding.vars), files: both(names.files, adding.files), source: names.source,
+        partly: { id: uuidv4(), env, files, names: { vars: names.vars, files: names.files } }, ...(names.mixed ? { mixed: true } : {}),
+      });
+    } catch (err) {
+      return refused(errorText(err, clean));
+    }
+  }
+  let end: StoreEnd;
+  replacing = botId;
+  try {
+    end = storeParts(botId, parts, (change) => {
+      const open = openChainIf(botId, rec, (inst) => {
+        change(inst);
+        inst.adding = adding;
+      });
+      if (open) throw new Error(open);
+    }, clean);
+  } finally {
+    replacing = null;
+  }
+  if (replaces && end.why !== undefined) settleForm(loadRegistry(), botId, clean);
+  return end;
 }
 
 /** The settings that an open data migration, Start on a new database or Put back holds; no save touches them. */
@@ -3816,8 +3963,8 @@ interface WaitedWork {
 }
 /** The waits for "online" of this process, by bot. They hold no lock. */
 const onlineWaits = new Map<string, WaitedWork>();
-/** The outcomes whose save was refused, by bot: dropped by the next one of the bot that is saved. `failed`: the failedWork that its save sets too. */
-const heldWorks = new Map<string, { work: LastWork; failed?: FailedWork }>();
+/** The outcomes whose save was refused, by bot: dropped by the next one of the bot that is saved. `failed`: the failedWork that its save sets too. `added`: it, or one held before it, ended the add of the bot, by the record of that moment. */
+const heldWorks = new Map<string, { work: LastWork; failed?: FailedWork; added: boolean }>();
 /** The ids of the chains whose work ended and whose record still stands on the disk, by bot. Each has its end, or that of a later work, in heldWorks. */
 const endedChains = new Map<string, string>();
 /** The ids of the chains whose outcome gave way at the manager's start and is in its log, while their record still stands. */
@@ -3987,17 +4134,30 @@ function tellRemovedChain(inst: InstanceConfig, chain: ChainRecord, held: LastWo
   if (text) tellAlone(inst.id, text);
 }
 
-/** Whether this outcome ends the add of the bot: it was started with everything that is stored, whatever kind of work did it. */
+/** Whether this outcome ends the add of the bot: it was started with everything that is stored, which is one form, whatever kind of work did it. */
 const endsAdd = (inst: InstanceConfig, { outcome, waits, steps }: LastWork): boolean =>
-  outcome === 'good' && !waits && steps.some(s => (s.id === 'start' || s.id === 'ready') && s.state === 'done') && !isMarked(inst);
+  outcome === 'good' && !waits && steps.some(s => (s.id === 'start' || s.id === 'ready') && s.state === 'done') && !isMarked(inst) && !formMixed(inst);
 
-/** `next`: a chain that opens in the place of one that ended. Throws when the registry cannot be written; the outcome that stood before then still stands, with its files. */
-function saveLastWork(botId: string, work: LastWork, failed?: FailedWork, next?: ChainRecord): void {
+function holdWork(botId: string, work: LastWork, failed?: FailedWork): void {
+  const inst = getBot(botId);
+  heldWorks.set(botId, { work, failed, added: heldWorks.get(botId)?.added === true || (!!inst && endsAdd(inst, work)) });
+}
+
+/** Whether the add of the bot is not done: no good end of it is stored, nor held in memory because the disk refused it. */
+export function addIsOpen(inst: InstanceConfig): boolean {
+  return !!inst.adding && heldWorks.get(inst.id)?.added !== true;
+}
+
+/** `next`: a chain that opens in the place of one that ended. `also` changes the bot's record in the same save. Throws when the registry cannot be written; the outcome that stood before then still stands, with its files. */
+function saveLastWork(botId: string, work: LastWork, failed?: FailedWork, next?: ChainRecord, also?: (inst: InstanceConfig) => void): void {
   const registry = loadRegistry();
   const inst = recordToUpdate(registry, botId, true);
   if (!inst) return;
   inst.lastWork = work;
-  if (inst.adding && endsAdd(inst, work)) delete inst.adding;
+  const held = heldWorks.get(botId)?.work;
+  // A held outcome was judged when it ended; its bot can have another form or a mark since. The end of a wait has the id of the work that waited.
+  const judged = held?.id === work.id && held.waits === work.waits;
+  if (inst.adding && (!addIsOpen(inst) || (!judged && endsAdd(inst, work)))) delete inst.adding;
   const beside = [...worksOf(botId).map(w => w.id), onlineWaits.get(botId)?.work.id].filter((id): id is string => !!id && id !== work.id);
   if (beside.length > 0) inst.ranBeside = beside;
   else delete inst.ranBeside;
@@ -4009,9 +4169,10 @@ function saveLastWork(botId: string, work: LastWork, failed?: FailedWork, next?:
   if (removed) delete inst.chain;
   if (inst.chain && unsavedPassed.get(botId) === inst.chain.id) inst.chain = { ...inst.chain, passed: true };
   if (next) inst.chain = next;
+  also?.(inst);
   saveRegistry(registry);
   unsavedPassed.delete(botId);
-  if (removed && removed.id !== work.id) tellRemovedChain(inst, removed, heldWorks.get(botId)?.work);
+  if (removed && removed.id !== work.id) tellRemovedChain(inst, removed, held);
   heldWorks.delete(botId);
   owedWorks.delete(botId);
   endedChains.delete(botId);
@@ -4069,7 +4230,7 @@ function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector, b
     else saveLastWork(botId, outcome, failed);
   } catch (err) {
     if (gone) heldGoneWorks.set(botId, goneList[0]);
-    else heldWorks.set(botId, { work: outcome, failed });
+    else holdWork(botId, outcome, failed);
     console.error(`[Error] ${botId}: how its ${kind} ended could not be saved, so a restart of the manager drops it: ${errorText(err)}`);
   }
   if (waited) void listenForOnline(waited);
@@ -4154,7 +4315,7 @@ function endWait(waited: WaitedWork, end: workEnds.WaitEnd): void {
   try {
     saveLastWork(botId, outcome, failed);
   } catch (err) {
-    heldWorks.set(botId, { work: outcome, failed });
+    holdWork(botId, outcome, failed);
     console.error(`[Error] ${botId}: how the wait after its ${kind} ended could not be saved: ${errorText(err)}`);
   }
   if (getBot(botId)) broadcastBotUpdated(botId);
@@ -4276,7 +4437,7 @@ function cutEndOf(inst: InstanceConfig, mark: CutMark): Omit<CutEnd, 'before'> |
     const base = source ? workEnds.baseOfWaiting(source.text) : startedText(mark.kind, name);
     const end = workEnds.waitCutOff();
     const work = ended({ outcome: end.outcome, text: '' }, !('missing' in read));
-    return { work: { ...work, text: workEnds.cutJoined(cleanNow(inst.id, base), end.tail), steps: workEnds.endOnlineStep(source?.steps ?? [], end.step, work.endedAt) }, cut: true };
+    return { work: { ...work, ...(source?.request ? { request: source.request } : {}), text: workEnds.cutJoined(cleanNow(inst.id, base), end.tail), steps: workEnds.endOnlineStep(source?.steps ?? [], end.step, work.endedAt) }, cut: true };
   }
   if ('fault' in read) return { work: ended(workEnds.unreadEnd(word, name), true), cut: false };
   if ('lines' in read) {
@@ -4372,7 +4533,7 @@ export function settleCutWork(): void {
         if (chain && last?.work.id !== chain.id) toldChains.add(chain.id);
         const failed = ends.find(end => end.failed)?.failed;
         if (last) {
-          heldWorks.set(botId, { work: last.work, failed });
+          holdWork(botId, last.work, failed);
           saveLastWork(botId, last.work, failed);
         }
       } catch (err) {
@@ -5659,6 +5820,11 @@ function startDeploys({ id: botId, sanitizedName: appName }: InstanceConfig, mod
     // A file that cannot be read is there.
     return true;
   }
+}
+
+/** Whether a start alone brings into use what is stored: there is a compose file to deploy, and nothing needs a build. Docker is not asked. */
+export function startIsEnough(stores: BotStores, mode: DeploymentMode): boolean {
+  return startDeploys(stores.instance, mode) && buildReasons(buildFactsOf(stores, mode)).length === 0;
 }
 
 /** What docker says of a bot before a save: the running container of its app, and whether an image that the manager built for the deployed compose file is gone. */
@@ -7034,7 +7200,9 @@ async function orderRunning(botId: string, op: string, word: 'start' | 'restart'
   if (order.settled) {
     const now = getBot(botId);
     if (chain) return { ran, end: { ...orderSettledEnd(name, { ran: false, runs: null, took: true, stays: order.stays, waits: false, warning: order.warning }), ...chainOrderEnd({ runs: order.runs ?? null, start: order.start }) } };
-    return { ran, end: orderSettledEnd(name, { ran, runs: order.runs ?? null, took: now?.maintenance?.hook === 'confirmed', stays: order.stays, waits: isMarked(now), warning: order.warning }) };
+    // An app that ran was not started, so no start has told it. A Restart goes on with a start of its own.
+    const warning = ran && order.runs && word === 'start' && now && formMixed(now) ? joinTexts(order.warning, STARTED_MIXED) : order.warning;
+    return { ran, end: orderSettledEnd(name, { ran, runs: order.runs ?? null, took: now?.maintenance?.hook === 'confirmed', stays: order.stays, waits: isMarked(now), warning }) };
   }
   const why = cleanNow(botId, order.why ?? order.text);
   if (chain) return { ran, end: chainOrderEnd({ why, runs: order.runs ?? null, start: order.start, warning: order.warning }) };
@@ -7067,6 +7235,7 @@ function startRefusal(botId: string, { migrateLane, ordered }: { migrateLane?: b
 interface StartOptions { migrateLane?: boolean; updateLane?: boolean; cleared?: () => void; commit?: string; replaced?: true }
 
 const NO_BUILD_RECORD = "can't confirm that every saved change is in use: no build has recorded what it used (press Build, then Restart)";
+const STARTED_MIXED = "Can't confirm that all of the changed form was saved, so it can run with settings of both forms. Send the form again";
 /** Whether the end of an Apply may say how it went with the waiting changes. */
 const tellsApplied = (result: LaneResult): boolean => !result.unconfirmed || !!result.notApplied;
 const FILES_UNSEEN = "can't confirm that the changed settings files are in use: docker did not answer";
@@ -7215,6 +7384,11 @@ async function startBotImpl(botId: string, opts: StartOptions = {}): Promise<Lan
         logCollectors.get(botId).addLog(`[Start] ${narrowed}`, 'warning');
         result.warning = result.warning ? `${result.warning}; ${narrowed}` : narrowed;
       }
+    }
+    // Before the write fence is read, whose warning has to be the end of the whole.
+    if (formMixed(getBot(botId) ?? instance)) {
+      logCollectors.get(botId).addLog(`[Start] Warning: ${STARTED_MIXED}`, 'warning');
+      result.warning = joinTexts(result.warning, STARTED_MIXED);
     }
     const startedDb = getBot(botId)?.fleetDb;
     const deadline = Date.now() + START_DB_READY.deadlineMs;

@@ -14,7 +14,7 @@ import { getEnvPath, getDataDir } from '../git/repoManager';
 import { APP_CAPABILITIES } from '../config/appCapabilities';
 import { writePrivateFile } from '../config/fileModes';
 import { frontingGateway } from '../templates/pcsProcessing';
-import { storeFileState, preserveCorruptCopy, makeFolder, snapshotFile, writeFileAtomic } from '../config/storeFile';
+import { botStores, storeFileState, preserveCorruptCopy, makeFolder, snapshotFile, writeFileAtomic } from '../config/storeFile';
 
 /**
  * Why secret writes are refused, or null when the key material is healthy.
@@ -254,6 +254,7 @@ export const hasEnvStore = (botId: string): boolean => fs.existsSync(storagePath
  * (the same hazard the registry save guards against).
  */
 function saveEnvStorage(botId: string, { vars, encrypted, secret }: EnvStorage): void {
+  botStores.beforeWrite(botId);
   writeFileAtomic(storagePathOf(botId), JSON.stringify({ vars, encrypted, ...(secret.length > 0 ? { secret } : {}) }, null, 2), 0o600);
 }
 
@@ -295,6 +296,7 @@ export function getEnvVars(botId: string): Record<string, string> {
 export function setEnvVars(botId: string, vars: Record<string, string>, chosen: readonly string[] = []): string[] {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
+  botStores.beforeWrite(botId);
 
   putVars(storage, vars, chosen);
   saveEnvStorage(botId, storage);
@@ -333,12 +335,16 @@ function dropKey(storage: EnvStorage, key: string): void {
 export function changeEnvVars(botId: string, set: Record<string, string>, removed: string[], chosen: readonly string[] = []): () => void {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
+  botStores.beforeWrite(botId);
   const putBack = snapshotFile(storagePathOf(botId), bytes => writeFileAtomic(storagePathOf(botId), bytes, 0o600));
   putVars(storage, set, chosen);
   for (const key of removed) dropKey(storage, key);
   saveEnvStorage(botId, storage);
   console.log(`[EnvManager] Saved ${Object.keys(set).length} env vars for bot ${botId} and removed ${removed.length}`);
-  return putBack;
+  return () => {
+    botStores.beforeWrite(botId);
+    putBack();
+  };
 }
 
 /**
@@ -408,6 +414,7 @@ export function addBackingPasswords(botId: string, add: Record<string, string>):
 export function deleteEnvVar(botId: string, key: string): void {
   const { storage, corrupt } = loadEnvStorage(botId);
   refuseCorrupt(botId, corrupt);
+  botStores.beforeWrite(botId);
   dropKey(storage, key);
   saveEnvStorage(botId, storage);
 }

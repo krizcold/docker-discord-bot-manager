@@ -73,6 +73,9 @@ const isHash: Check = value => value === null || isText(value);
 const oneOf = (...choices: string[]): Check => value => choices.includes(value as string);
 const listWith = (item: Check): Check => value => Array.isArray(value) && value.every(item);
 
+/** The mark that a window makes up for its request. */
+export const isRequestMark: Check = value => typeof value === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(value);
+
 const FIELDS: Record<keyof BotChanges, [Check, string]> = {
   settings: [value => isObject(value) && Object.values(value).every(isText), 'names with a text each'],
   removed: [listWith(isText), 'a list of names'],
@@ -83,7 +86,7 @@ const FIELDS: Record<keyof BotChanges, [Check, string]> = {
   devSite: [oneOf('on', 'off', 'none'), 'on, off or none'],
   source: [isText, 'the id of a source'],
   accept: [listWith(oneOf('version', 'unsaved')), 'a list of version and unsaved'],
-  request: [value => typeof value === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(value), '8 to 64 letters, digits or hyphens'],
+  request: [isRequestMark, '8 to 64 letters, digits or hyphens'],
 };
 const REMOVED_FILE_FIELDS: Record<string, [Check, string]> = { path: [isText, 'a text'], was: [isHash, 'a hash or null'] };
 const FILE_FIELDS: Record<string, [Check, string]> = {
@@ -166,6 +169,12 @@ export function unfitFiles(files: Array<{ path: string; body?: string }>): Probl
   return files.filter(f => f.body !== undefined && HALF.test(f.body)).map(f => ({ key: f.path, text: `The text of the settings file ${f.path} has half of a character in it.` }));
 }
 
+/** The settings files that come with an empty text while their stored one does not decrypt: the program shows such a text as empty. */
+export function emptyForLost(files: Array<{ path: string; body?: string }>, unreadable: string[]): Problem[] {
+  return files.filter(f => f.body === '' && unreadable.includes(f.path))
+    .map(f => ({ key: f.path, text: `The stored text of the settings file ${f.path} cannot be read, so an empty text does not replace it. Send its text again, or remove the file.` }));
+}
+
 function checkValues({ settings = {}, files = [] }: BotChanges, sourceUrl: string | null): void {
   const unfit = unfitValues(settings);
   const wrong = valueProblems(findAppCapabilities(sourceUrl)?.wizardFields ?? [], settings).filter(p => !unfit.some(n => n.key === p.key));
@@ -208,8 +217,7 @@ function checkFiles({ files = [], removedFiles = [] }: BotChanges, stores: BotSt
   const stands = (p: string, body?: string) => body !== undefined && !stores.unreadable.includes(p) && stored.get(p) === configFileManager.textHash(body);
   const elsewhere = [...files.filter(f => !stands(f.path, f.body)), ...removedFiles.filter(f => stored.has(f.path))].find(f => f.was !== (stored.get(f.path) ?? null));
   if (elsewhere) refuse(409, `The settings file ${elsewhere.path} was changed elsewhere since you opened it`);
-  const lost = files.filter(f => f.body === '' && stores.unreadable.includes(f.path))
-    .map(f => ({ key: f.path, text: `The stored text of the settings file ${f.path} cannot be read, so an empty text does not replace it. Send its text again, or remove the file.` }));
+  const lost = emptyForLost(files, stores.unreadable);
   if (lost.length > 0) refuse(400, lost.map(p => p.text).join(' '), lost);
   const empty = files.find(f => f.body === undefined && !stored.has(f.path));
   if (empty) refuse(400, `The settings file ${empty.path} is not stored yet, so it needs a text`);
@@ -274,13 +282,13 @@ function filesAfter(changes: BotChanges, stores: BotStores, source: InstanceConf
 }
 
 /** The settings that the record alone has because the bot has no env store: no save took them away, so the next one gives them to the new store. */
-const onlyOnRecord = ({ instance }: Pick<BotStores, 'instance'>): Record<string, string> => (envManager.hasEnvStore(instance.id) ? {} : { ...instance.envVars });
+export const onlyOnRecord = ({ instance }: Pick<BotStores, 'instance'>): Record<string, string> => (envManager.hasEnvStore(instance.id) ? {} : { ...instance.envVars });
 
 /**
  * The stores as a save of these changes leaves them, a setting that stood apart brought in line with the env store; one that
  * an open migration holds stays as it is. `settings`: a value changes. `secrets`: the names that become chosen.
  */
-function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores; settings: boolean; secrets: string[] } {
+export function storesAfter(changes: BotChanges, stores: BotStores): { after: BotStores; settings: boolean; secrets: string[] } {
   const { typed, secrets, set, removed } = changedSettings(changes, stores);
   const chosen = [...stores.chosen.filter(key => !removed.includes(key)), ...secrets];
   const vars = Object.fromEntries(Object.entries({ ...onlyOnRecord(stores), ...stores.vars, ...set }).filter(([key]) => !removed.includes(key)));

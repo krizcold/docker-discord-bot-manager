@@ -793,8 +793,10 @@ export interface AddingRecord {
   files: string[];
   /** The id of the source that the form named; the record of a bot from an image names none. */
   source: string;
-  /** A form sent again began to replace the stores, and its end is not stored: their stamp before that. */
-  partly?: string;
+  /** A form sent again began to replace the stores, and its end is not stored: a hash of each store before that, and the names of the form that they held then. The next start of the manager takes it away, or the next write of a store when that start could not read all of it. */
+  partly?: { id: string; env: string; files: string; names: { vars: string[]; files: string[] } };
+  /** The stores can hold settings of two forms. */
+  mixed?: true;
 }
 
 /** The outcome of a work that ended after its bot was deleted. */

@@ -2680,7 +2680,12 @@ export interface AddForm {
   /** The names in `vars` that are kept as secrets, whatever they are called. */
   secrets?: string[];
   files?: ConfigFileBody[];
-  repositories?: ModuleRepoEntry[];
+  /** `keepToken`: the stored token of the collection with the same address and branch stays. Absent in a form sent again: the collections that wait stay. */
+  repositories?: Array<ModuleRepoEntry & { keepToken?: true }>;
+  /** In a form sent again: the names of stored values that stay as they are. */
+  keep?: string[];
+  /** A mark that the window makes up for its request, 8 to 64 letters, digits or hyphens; the chain and the outcome of the work have it. */
+  request?: string;
 }
 
 export interface Added {
@@ -2703,7 +2708,7 @@ export type AddAnswer = { ok: true; value: Added } | AddRefusal | { ok: null; te
 
 const ADD_MS = 60_000;
 
-async function postAdd(client: Client, path: string, body?: AddForm): Promise<AddAnswer> {
+async function postAdd(client: Client, path: string, body?: AddForm | { request: string }): Promise<AddAnswer> {
   const { status, outcome } = await send(client, 'POST', path, body, ADD_MS);
   if (outcome.ok !== true) return { ok: null, text: outcome.text };
   const b = outcome.value;
@@ -2711,12 +2716,12 @@ async function postAdd(client: Client, path: string, body?: AddForm): Promise<Ad
   return { ok: false, status: status ?? 0, text: bodyError(b, 'the manager gave no reason'), problems: Array.isArray(b.problems) ? b.problems : [], ...(typeof b.id === 'string' ? { id: b.id } : {}) };
 }
 
-/** POST /api/bots/add: stores the whole form, answers, and then builds and starts the bot. The same form again makes no second bot. */
+/** POST /api/bots/add: stores the whole form, answers, and then builds and starts the bot. The same form again makes no second bot: while the add is not done it takes the place of the one before. */
 export function addBot(client: Client, form: AddForm): Promise<AddAnswer> {
   return postAdd(client, '/api/bots/add', form);
 }
 
-/** POST /api/bots/:id/add/again: goes on with an add that did not end well. */
-export function addAgain(client: Client, botId: string): Promise<AddAnswer> {
-  return postAdd(client, `/api/bots/${botId}/add/again`);
+/** POST /api/bots/:id/add/again: goes on with an add that did not end well. `request`: as in AddForm. */
+export function addAgain(client: Client, botId: string, request?: string): Promise<AddAnswer> {
+  return postAdd(client, `/api/bots/${botId}/add/again`, request === undefined ? undefined : { request });
 }

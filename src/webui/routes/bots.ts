@@ -55,7 +55,7 @@ import { devSitePlace } from '../../instance/devSite';
 import { tryDevSite } from '../../instance/devSiteTry';
 import { CHANGES_BODY, checkChanges } from '../../instance/changes';
 import { saveChanges } from '../../instance/changeChain';
-import { ADD_BODY, addChecked } from '../../instance/addBot';
+import { ADD_BODY, AddAnswer, addChecked, goOnWithAdd } from '../../instance/addBot';
 import { readFirstRepos } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
 import { updateCheck, UPDATE_BUILT_UNKNOWN, UPDATE_HEAD_UNREAD, UPDATE_SOURCE_MISSING } from './hooks';
@@ -377,12 +377,23 @@ export function createBotRoutes(wss: WebSocketServer): Router {
     }
   });
 
-  /** POST /api/bots/add - A whole form: checked, stored at once as a new bot, answered, and then built and started (instance/addBot.ts). */
-  router.post('/add', largeJsonBody(ADD_BODY), async (req: Request, res: Response) => {
-    const { status, body } = await addChecked(req.body);
+  function answerAdd(res: Response, { status, body }: AddAnswer): void {
     res.status(status).json(body);
     const bot = body.success ? containerManager.getBot(body.id) : null;
-    if (bot) broadcastToClients(wss, 'bot:created', withActiveOp(publicBot(bot)));
+    if (bot && body.success) broadcastToClients(wss, body.again ? 'bot:updated' : 'bot:created', withActiveOp(publicBot(bot)));
+  }
+
+  /**
+   * POST /api/bots/add - A whole form: checked, stored at once as a new bot, answered, and then built and started
+   * (instance/addBot.ts). The form of a bot whose add is not done takes the place of the one before.
+   */
+  router.post('/add', largeJsonBody(ADD_BODY), async (req: Request, res: Response) => {
+    answerAdd(res, await addChecked(req.body));
+  });
+
+  /** POST /api/bots/:id/add/again { request? } - Goes on with an add that is not done, with what is stored. */
+  router.post('/:id/add/again', async (req: Request, res: Response) => {
+    answerAdd(res, await goOnWithAdd(req.params.id, req.body));
   });
 
   /**

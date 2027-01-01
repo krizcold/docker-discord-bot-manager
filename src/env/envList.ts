@@ -413,16 +413,23 @@ export function valueProblems(rows: Array<Pick<WizardEnvVar, 'key' | 'displayLab
   });
 }
 
+const holds = (when: { key: string; equals: string | string[] }, valueOf: (key: string) => string): boolean => [when.equals].flat().includes(valueOf(when.key).trim());
+
 /** The rows that are needed with these values. */
 function neededRows<T extends EnvFieldMeta & { required: boolean }>(rows: T[], valueOf: (key: string) => string): T[] {
-  const holds = (when: { key: string; equals: string | string[] }) => [when.equals].flat().includes(valueOf(when.key).trim());
-  return rows.filter(r => !r.inactive && (!r.showWhen || holds(r.showWhen)) && (r.requiredWhen ? holds(r.requiredWhen) : r.required));
+  return rows.filter(r => !r.inactive && (!r.showWhen || holds(r.showWhen, valueOf)) && (r.requiredWhen ? holds(r.requiredWhen, valueOf) : r.required));
 }
 
-/** What is wrong with the values of an add: a needed row without one, and what valueProblems finds. A default of a row is no value. */
-export function formProblems(rows: WizardEnvVar[], vars: Record<string, string>): Array<{ key: string; text: string }> {
-  const typed = new Map(Object.entries(vars));
-  const valueOf = (key: string) => typed.get(key) ?? '';
+/** The names of the rows that the form does not show with these values. */
+export function hiddenRows(rows: WizardEnvVar[], values: Record<string, string>): string[] {
+  const given = new Map(Object.entries(values));
+  return rows.filter(r => r.showWhen && !holds(r.showWhen, key => given.get(key) ?? '')).map(r => r.key);
+}
+
+/** What is wrong with the values of an add: a needed row without one, and what valueProblems finds. A default of a row is no value. `stored`: values that stand without being typed; they fill a row and are not judged. */
+export function formProblems(rows: WizardEnvVar[], vars: Record<string, string>, stored: Record<string, string> = {}): Array<{ key: string; text: string }> {
+  const given = new Map([...Object.entries(stored), ...Object.entries(vars)]);
+  const valueOf = (key: string) => given.get(key) ?? '';
   const missing = neededRows(rows.filter(r => !r.autoWired), valueOf).filter(r => valueOf(r.key).trim() === '');
   return [...missing.map(r => ({ key: r.key, text: `${r.displayLabel || r.key} is needed.` })), ...valueProblems(rows, vars)];
 }

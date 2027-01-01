@@ -540,7 +540,7 @@ describe('M10-16B addBot of the terminal program', () => {
     await idle(id);
     const { bots: listed } = await api.readBotList(client);
     expect(listed.map(b => [b.id, b.addForm])).toEqual([[id, FORM]]);
-    expect(listed[0].adding).toEqual({ vars: ['TOKEN', 'PREFIX', 'GREETING'], files: ['/data/a.json'], source: 'img1' });
+    expect(listed[0].adding).toEqual({ vars: ['TOKEN', 'PREFIX', 'GREETING'], files: ['/data/a.json'], source: 'img1', mixed: false });
     expect(`${JSON.stringify(listed)}${JSON.stringify(got)}${printed.join('\n')}`).not.toMatch(new RegExp(`${TOKEN}|hello there`));
   }, LONG);
 
@@ -554,15 +554,16 @@ describe('M10-16B addBot of the terminal program', () => {
     });
   });
 
-  it('against the route: the same form again is refused with the id of its bot and makes no second one', async () => {
+  it('against the route: the same form again goes on with its bot and makes no second one; one that is refused names the bot', async () => {
     fake.offline = true;
     await api.addBot(client, form());
     const [id] = Object.keys(bots());
     expect(id).toMatch(UUID);
     await idle(id);
-    const got = await untouched(() => api.addBot(client, form()));
-    expect(got).toEqual({ ok: false, status: 409, text: (last!.body as { error: string }).error, problems: [], id });
-    expect((got as api.AddRefusal).text).toMatch(/^Red Bot was added, but it could not be built: .* Open the bot and press Start\.$/s);
+    const got = await untouched(() => api.addBot(client, form({ sourceId: 'gone' })));
+    expect(got).toEqual({ ok: false, status: 409, text: 'This form belongs to Red Bot, whose code comes from another address. Open a new form for the other address. Nothing was changed.', problems: [], id });
+    expect(await api.addBot(client, form())).toMatchObject({ ok: true, value: { id, name: 'Red Bot', again: true } });
+    await idle(id);
     expect(Object.keys(bots())).toEqual([id]);
   }, LONG);
 

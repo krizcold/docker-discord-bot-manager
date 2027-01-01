@@ -159,6 +159,13 @@ async function added(form: Form = whole()): Promise<any> {
   expect(answer).toEqual({ success: true, id: expect.stringMatching(UUID), name: expect.any(String), opId: expect.stringMatching(UUID), again: false });
   return answer;
 }
+/** The form, sent again, goes on with its bot: no second one is made. */
+async function goesOn(form: Form, id: string): Promise<any> {
+  const answer = await add(form);
+  expect(answer).toEqual({ success: true, id, name: NAME, opId: expect.stringMatching(UUID), again: true });
+  expect(Object.keys(bots())).toEqual([id]);
+  return answer;
+}
 const idle = (id: string) => vi.waitFor(() => expect(containerManager.isBotBusy(id)).toBeNull(), { timeout: 60_000, interval: 5 });
 /** The add and the end of its work; a wait for "online" can stand then. */
 async function ran(form: Form = whole()): Promise<{ id: string; opId: string }> {
@@ -385,7 +392,7 @@ describe('M10-16 1. what the add stores, and in which order', () => {
 
     const now = await row(id);
     expect(now).toMatchObject({ addForm: FORM, activeOp: 'add', chain: { id: opId, kind: 'add', step: 'build' }, firstRepos: [{ name: 'Extras', url: REPO.url, branch: 'main', hasToken: true }] });
-    expect(now.adding).toEqual({ vars: ['LOG_LEVEL', 'DISCORD_TOKEN'], files: [P], source: 'src1' });
+    expect(now.adding).toEqual({ vars: ['LOG_LEVEL', 'DISCORD_TOKEN'], files: [P], source: 'src1', mixed: false });
   }, LONG);
 
   it('a form without settings files and module collections, with the mode of the database typed: no files store, and the name is of the form', async () => {
@@ -1109,24 +1116,20 @@ describe('M10-16 16 and ruling 15. one form makes one bot, and a form sent again
     expect(Object.keys(bots())).toEqual([id]);
   }, LONG);
 
-  it('while the bot is waited for: refused with its id, not told as done, and the wait stands', async () => {
+  it('while the bot is waited for: the wait is no lock, so the form goes on with the same bot', async () => {
     const { id } = await ran();
-    const before = { registry: textOf(registryFile), bots: tree(botsDir) };
-    const again = await add(whole());
-    expect(again).toEqual({ success: false, id, error: expect.stringContaining(NAME) });
-    expect(again.error).not.toBe(ADDED);
-    expect({ registry: textOf(registryFile), bots: tree(botsDir) }).toEqual(before);
     expect(waits(id)).toBe(true);
+    const { opId } = await goesOn(whole(), id);
+    await idle(id);
+    expect(stored(id).lastWork).toMatchObject({ id: opId, waits: true });
   }, LONG);
 
-  it('after the add failed: refused with its id and the way on, and nothing is stored', async () => {
+  it('after the add failed: the same bot gets the form of now', async () => {
     buildBreaks();
     const { id } = await ran();
-    const before = { registry: textOf(registryFile), bots: tree(botsDir) };
-    const again = await add(whole({ vars: { DISCORD_TOKEN: 'another' } }));
-    expect(again).toEqual({ success: false, id, error: expect.stringMatching(/Open the bot and press Start\.$/) });
-    expect(again.error).toContain(NAME);
-    expect({ registry: textOf(registryFile), bots: tree(botsDir) }).toEqual(before);
+    await goesOn(whole({ vars: { DATA_BACKEND: 'file', DISCORD_TOKEN: 'another' } }), id);
+    expect(envManager.getEnvVars(id)).toEqual({ DATA_BACKEND: 'file', DISCORD_TOKEN: 'another' });
+    await idle(id);
   }, LONG);
 
   it('after the add ended well', async () => {
@@ -1406,14 +1409,15 @@ describe('M10-16A, the cells of the table in builder.md that no case above has',
   const NOTHING = 'Nothing was added.';
   const disk = () => ({ registry: textOf(registryFile), bots: tree(botsDir) });
 
-  it('docker does not list its projects: a new form stores nothing, and a form that has a bot is told so all the same', async () => {
+  it('docker does not list its projects: a new form stores nothing, and a form that has a bot goes on with it, since its name is not read', async () => {
     buildBreaks();
     const { id } = await ran();
     const before = disk();
     h.listing = async () => { throw new Error('the daemon is gone'); };
     expect(await add(whole({ form: OTHER_FORM }))).toEqual({ success: false, error: `docker did not list its compose projects (the daemon is gone), so the name could not be checked against them. ${NOTHING}` });
-    expect(await add(whole())).toEqual({ success: false, id, error: `${stored(id).lastWork.text} Open the bot and press Start.` });
     expect(disk()).toEqual(before);
+    await goesOn(whole(), id);
+    await idle(id);
   }, LONG);
 
   it('two requests with one form of an image that both wait for docker: one bot', async () => {
@@ -1455,7 +1459,7 @@ describe('M10-16A, the cells of the table in builder.md that no case above has',
   it.each<[string, Record<string, unknown>, string]>([
     ['the form', { chosen: ['CLIENT_ID'] }, 'chosen'],
     ['a settings file', { files: [{ ...FILE, mode: 'rw' }] }, 'files.mode'],
-    ['a module collection', { repositories: [{ ...REPO, keepToken: true }] }, 'repositories.keepToken'],
+    ['a module collection', { repositories: [{ ...REPO, token: 'x' }] }, 'repositories.token'],
   ])('ruling 2. an unknown field of %s: refused, and nothing is stored', async (_of, over, field) => {
     expect(await add(whole(over as Partial<Form>))).toEqual({ success: false, error: `The form could not be read: the manager does not know its field ${field}. ${NOTHING}` });
     expect([textOf(registryFile), tree(botsDir)]).toEqual([null, {}]);
@@ -1469,24 +1473,27 @@ describe('M10-16A, the cells of the table in builder.md that no case above has',
     expect(build.mock.calls).toEqual([[id, 'add', { forStart: true }]]);
   }, LONG);
 
-  it('the form again while the bot is waited for: the outcome of now, and no word of pressing Start', async () => {
-    const { id } = await ran();
-    expect(await add(whole())).toEqual({ success: false, id, error: `${NAME} was added and started. ${WAITS}` });
-  }, LONG);
-
-  it('the form again after the add ended badly while the bot runs with everything: Restart, since Start refuses a bot that runs', async () => {
+  it('the form again after the add ended badly while the bot runs with everything: it goes on, where Start refuses a bot that runs', async () => {
     const { id } = await ran();
     await says(id, 'held', 'the token was refused');
     expect(stored(id).status).toBe('running');
-    expect(await add(whole())).toEqual({ success: false, id, error: `${stored(id).lastWork.text} Open the bot and press Restart.` });
     expect(await containerManager.startBot(id)).toMatchObject({ success: false, error: 'Bot is already running' });
+    await goesOn(whole(), id);
+    await idle(id);
+    await says(id, 'online');
+    expect(stored(id)).not.toHaveProperty('adding');
   }, LONG);
 
-  it('the form again after a start that left something out: Start, which applies it to the bot that runs', async () => {
+  it('the form again after a start that left something out: it is built, so that the file which the start left out is in use, and the add is done', async () => {
     atStep('start', () => { configFileManager.setConfigFiles(Object.keys(bots())[0], [FILE, { path: '/app/late.conf', body: 'late' }]); });
     const { id } = await ran();
     expect(stored(id)).toMatchObject({ status: 'running', pendingApply: true });
-    expect(await add(whole())).toEqual({ success: false, id, error: `${stored(id).lastWork.text} Open the bot and press Start.` });
+    h.onWrite = null;
+    await goesOn(whole(), id);
+    await idle(id);
+    await says(id, 'online');
+    expect(JSON.stringify(services(id).app.volumes)).toContain('/app/late.conf');
+    expect(stored(id)).not.toHaveProperty('adding');
   }, LONG);
 
   it('a request with a used form whose bot cannot be read any more: told so, with the id', async () => {
@@ -1591,13 +1598,14 @@ describe('M10-16A, the cells of the table in builder.md that no case above has',
     for (const gone of ['adding', 'chain']) expect(stored(id)).not.toHaveProperty(gone);
   }, LONG);
 
-  it('the form again after a failed add and a failed Start: told that the add has not ended well, and how the Start ended', async () => {
+  it('the form again after a failed add and a failed Start: it goes on with the same bot', async () => {
     buildBreaks();
     const { id } = await ran();
     expect(await containerManager.startBot(id)).toMatchObject({ success: false });
-    const { kind, text } = stored(id).lastWork;
-    expect(kind).toBe('start');
-    expect(await add(whole())).toEqual({ success: false, id, error: `${NAME} was added, and no start with everything from the form has ended well since. ${text} Open the bot and press Start.` });
+    expect(stored(id).lastWork.kind).toBe('start');
+    const { opId } = await goesOn(whole(), id);
+    await idle(id);
+    expect(stored(id).lastWork).toMatchObject({ id: opId, kind: 'add', outcome: 'bad' });
   }, LONG);
 
   it('the settings in the folder of a refused add cannot be removed: the mark stays with them, and the next start removes both', async () => {

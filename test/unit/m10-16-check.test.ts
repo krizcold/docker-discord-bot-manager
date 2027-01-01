@@ -375,8 +375,6 @@ describe('27, K1: the shape of the form', () => {
     ['of the form', { bogus: SECRET }, 'bogus'],
     ['of a file', file({ mode: 'x' }), 'files.mode'],
     ['of a repository', repository({ token: SECRET }), 'repositories.token'],
-    ['that comes with M10-16C, keep', { keep: ['DISCORD_TOKEN'] }, 'keep'],
-    ['that comes with M10-16C, keepToken', repository({ keepToken: true }), 'repositories.keepToken'],
   ])('a field that the manager does not know, %s', async (_where, over, field) => {
     await refused(whole(over), 400, `The form could not be read: the manager does not know its field ${field}. ${NOTHING}`);
   }, LONG);
@@ -931,11 +929,10 @@ describe('33: a form that has a bot', () => {
     h.onMode = null;
     const { id } = await added();
     await idle(id);
-    const told = `${stored(id).lastWork.text} Open the bot and press Start.`;
     fs.writeFileSync(sourcesFile, JSON.stringify({ sources: {} }));
     open();
     const r = await copy;
-    expect([r.status, r.body]).toEqual([409, { success: false, id, error: told }]);
+    expect([r.status, r.body]).toEqual([409, { success: false, id, error: "The address of the code is not in the manager's list any more. Nothing was changed." }]);
     expect(Object.keys(bots())).toEqual([id]);
   }, LONG);
 
@@ -951,12 +948,12 @@ describe('33: a form that has a bot', () => {
     expect(Object.keys(bots())).toEqual([again.id]);
   }, LONG);
 
-  it('after a failed add: told how it ended, whatever else the request holds and whatever does not answer', async () => {
+  it('after it ended well: told so, whatever else the request holds and whatever does not answer', async () => {
+    buildWorks();
     const { id } = await added();
     await idle(id);
-    const told = `${stored(id).lastWork.text} Open the bot and press Start.`;
-    expect(told).toMatch(new RegExp(`^${NAME} was added, but it could not be built: `));
-    await taken(whole(), id, told);
+    await online(id);
+    const told = `${NAME} was added already. Change it in its settings.`;
     await taken(whole({ keep: ['DISCORD_TOKEN'], repositories: [{ ...REPO, keepToken: true }] }), id, told);
     await taken(whole({ sourceId: '' }), id, told);
     await taken({ form: FORM, name: 5, vars: [], files: 'none', bogus: SECRET }, id, told);
@@ -1161,8 +1158,8 @@ describe('the made-up manager of the one screen, test/unit/one-manager.ts', () =
     ['a value that is a number', 400, form({ GUILD_ID: 5 })],
     ['a file without a text', 400, form({}, { files: [{ path: P }] })],
     ['a token that is no text', 400, form({}, { repositories: [{ ...REPO, githubToken: 5 }] })],
-    ['keep, a field that it does not know', 400, form({}, { keep: ['DISCORD_TOKEN'] })],
-    ['keepToken, a field that it does not know', 400, form({}, { repositories: [{ ...REPO, keepToken: true }] })],
+    ['a field that it does not know', 400, form({}, { bogus: 'x' })],
+    ['a field of a collection that it does not know', 400, form({}, { repositories: [{ ...REPO, token: 'x' }] })],
     ['a name in secrets that is not in vars', 400, form({}, { secrets: ['PIN'] })],
     ['a secret that the manager reads itself', 400, form({ WEBUI_PORT: '8080' }, { secrets: ['WEBUI_PORT'] })],
     ['a source that is not in the list', 409, form({}, { sourceId: 'gone' })],
@@ -1222,8 +1219,9 @@ describe('the made-up manager of the one screen, test/unit/one-manager.ts', () =
     while (manager.bots[0].list.chain) manager.advance(made.id);
     const addingOf = (list: unknown) => (list as { bots: Array<{ adding: unknown }> }).bots[0].adding;
     const adding = addingOf((await request('GET', '/api/bots')).body);
-    expect(adding).toEqual({ vars: [...Object.keys(VARS), ...Object.keys(NEEDS), 'NOTE'], files: [P], source: 'src1' });
-    expect(addingOf((await manager.client.request('GET', '/api/bots')).body)).toEqual(adding);
+    expect(adding).toEqual({ vars: [...Object.keys(VARS), ...Object.keys(NEEDS), 'NOTE'], files: [P], source: 'src1', mixed: false });
+    // The made-up manager leaves `mixed` out for a bot that is whole.
+    expect({ mixed: false, ...addingOf((await manager.client.request('GET', '/api/bots')).body) as object }).toEqual(adding);
     await online(real.id);
     manager.online(made.id);
     expect(await same()).toBe(`${NAME} was added already. Change it in its settings.`);

@@ -753,6 +753,13 @@ describe('M10-16A, ruling 15: the same form sent again never makes a second bot,
     expect(other.error).toBe(same.error);
     return same.error!;
   }
+  /** Sends the form once more, a value changed, which is stored on the one bot and built. */
+  async function goesOn(): Promise<void> {
+    expect(await sendAgain(form({ vars: { ...form().vars as object, LOG_LEVEL: 'trace' } }))).toEqual({ success: true, id: botId, name: 'B1', opId: expect.any(String), again: true });
+    expect([Object.keys(records()), folders()]).toEqual([[botId], [botId]]);
+    expect(stored().envVars.LOG_LEVEL).toBe('trace');
+    await idle();
+  }
 
   it.each<[string, 'onFetch' | 'onCheck']>([['its build', 'onFetch'], ['its start', 'onCheck']])('under way, in %s', async (_what, at) => {
     let reached!: () => void;
@@ -774,10 +781,10 @@ describe('M10-16A, ruling 15: the same form sent again never makes a second bot,
     await expectWaited();
   }, LONG);
 
-  it('under way, in its wait for "online": told that it was started and is waited for, and the wait goes on', async () => {
+  it('under way, in its wait for "online": it goes on with the one bot, which is waited for again', async () => {
     await add();
     await idle();
-    expect(await twiceMore()).toContain(`${DONE}${WAITS}`);
+    await goesOn();
     await expectWaited();
   }, LONG);
 
@@ -798,7 +805,7 @@ describe('M10-16A, ruling 15: the same form sent again never makes a second bot,
     expect(await twiceMore()).toBe('B1 was added already. Change it in its settings.');
   }, LONG);
 
-  it('ended bad: told how, and what to do', async () => {
+  it('ended bad: it goes on with the one bot', async () => {
     fake.buildFail = () => 'the build broke';
     await add();
     await idle();
@@ -806,16 +813,18 @@ describe('M10-16A, ruling 15: the same form sent again never makes a second bot,
     const { outcome, text } = stored().lastWork;
     expect(outcome).toBe('bad');
     expect(text).toMatch(/^B1 was added, but it could not be built: .*the build broke/s);
-    expect(await twiceMore()).toBe(`${text} Open the bot and press Start.`);
+    await goesOn();
+    await expectWaited();
   }, LONG);
 
-  it('ended unsure, after a second cut: told so, and what to do', async () => {
+  it('ended unsure, after a second cut: it goes on with the one bot', async () => {
     await cutAdd('right after the answer');
     stops['in the build']();
     await boot();
     putBack();
     await boot();
     expect(stored().lastWork).toMatchObject({ kind: 'add', outcome: 'unsure', text: CUT_OFF });
-    expect(await twiceMore()).toBe(`${CUT_OFF} Open the bot and press Start.`);
+    await goesOn();
+    await expectWaited();
   }, LONG);
 });

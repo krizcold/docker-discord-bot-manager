@@ -11,7 +11,7 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import { getEnvPath } from '../git/repoManager';
 import { encrypt, decryptOrNull, fingerprint } from '../env/manager';
-import { storeFileState, preserveCorruptCopy, makeFolder, snapshotFile, writeFileAtomic } from './storeFile';
+import { botStores, storeFileState, preserveCorruptCopy, makeFolder, snapshotFile, writeFileAtomic } from './storeFile';
 
 export interface BotConfigFile {
   path: string;       // in-container mount path, e.g. /app/config.json
@@ -185,10 +185,12 @@ function loadToChange(botId: string): ConfigFileStorage {
   if (corrupt) {
     throw new Error(`The config-file store for bot ${botId} exists but cannot be read; refusing to overwrite it. Repair or replace configFiles.json (a copy of the damaged file is kept beside it as configFiles.json.corrupt-<time> when it could be read), or delete configFiles.json to deliberately start with an empty store and re-enter the files.`);
   }
+  botStores.beforeWrite(botId);
   return storage;
 }
 
 function save(botId: string, storage: ConfigFileStorage): void {
+  botStores.beforeWrite(botId);
   // Atomic: this file is the only home of the bodies, so a kill mid-save must
   // not leave it truncated.
   writeFileAtomic(storageFile(botId), JSON.stringify(storage, null, 2));
@@ -197,7 +199,11 @@ function save(botId: string, storage: ConfigFileStorage): void {
 
 /** Answers the call that puts the stored files back as they are now, byte for byte, or removes the store when there is none. */
 export function snapshotConfigFiles(botId: string): () => void {
-  return snapshotFile(storageFile(botId), bytes => writeFileAtomic(storageFile(botId), bytes));
+  const putBack = snapshotFile(storageFile(botId), bytes => writeFileAtomic(storageFile(botId), bytes));
+  return () => {
+    botStores.beforeWrite(botId);
+    putBack();
+  };
 }
 
 /** What a save sends of one file: a field that is absent stays as it is stored. */
@@ -206,22 +212,24 @@ export type ConfigFileChange = Partial<BotConfigFile> & { path: string };
 /**
  * Changes, adds and removes the files named, in one write. Every other file keeps its entry, and so does the text of one
  * that is changed without a `body`, also when it no longer decrypts. A named one is removed whether it decrypts or not.
+ * `whole`: each changed file takes the place of its entry, of which the hash of the repository's text alone stays when none is sent.
  */
-export function mergeConfigFiles(botId: string, changed: ConfigFileChange[], removed: string[]): void {
+export function mergeConfigFiles(botId: string, changed: ConfigFileChange[], removed: string[], { whole = false } = {}): void {
   const { files } = loadToChange(botId);
+  const kept = (f: ConfigFileStorage['files'][number]) => (whole ? { path: f.path, body: f.body, enabled: true, ...offeredHash(f.defaultHash) } : f);
   const change = (f: ConfigFileStorage['files'][number], { body, readOnly, enabled, defaultHash }: ConfigFileChange) => ({
     ...f, ...(body === undefined ? {} : { body: encrypt(body) }), ...writableChoice({ readOnly }), ...(enabled === undefined ? {} : { enabled }), ...offeredHash(defaultHash),
   });
   const known = new Set(files.map(f => f.path));
-  const kept = files.filter(f => !removed.includes(f.path)).map((f) => {
+  const left = files.filter(f => !removed.includes(f.path)).map((f) => {
     const sent = changed.find(c => c.path === f.path);
-    return sent ? change(f, sent) : f;
+    return sent ? change(kept(f), sent) : f;
   });
   const added = changed.filter(c => !known.has(c.path)).map((c) => {
     if (c.body === undefined) throw new Error(`The settings file ${c.path} is not stored, so it cannot be changed without a text`);
     return change({ path: c.path, body: '', enabled: true }, c);
   });
-  save(botId, { files: [...kept, ...added] });
+  save(botId, { files: [...left, ...added] });
 }
 
 function builtMountsFile(botId: string): string {

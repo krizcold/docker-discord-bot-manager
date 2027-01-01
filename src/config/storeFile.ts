@@ -24,6 +24,9 @@ export function storeFileState(filePath: string): StoreFileState {
   }
 }
 
+/** `beforeWrite` refuses by a throw. Whatever writes a bot's storage.json or configFiles.json, or puts one back, calls it right before the write. */
+export const botStores: { beforeWrite: (botId: string) => void } = { beforeWrite: () => {} };
+
 const COPY_INFIX = '.corrupt-';
 
 /** The incident copies kept beside a store, oldest first (basenames). */

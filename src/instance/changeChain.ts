@@ -8,7 +8,7 @@ import * as containerManager from '../docker/containerManager';
 import type { LaneResult } from '../docker/containerManager';
 import * as envManager from '../env/manager';
 import type { ChainRecord, WorkOutcome } from '../types';
-import { chainRules, workedSince } from './chain';
+import { chainRules, reasonOf, workedSince } from './chain';
 import { asSentence } from './work';
 import type { SaveNeeds } from './changeNeeds';
 import { Answers, BotChanges, filesLost, inLine, inTurn, Judged, lostFilesText, NamedChanges, namesOf, readChanges, Refusal, RefusedChanges, refusedSave, refuseUnasked, secretsOf, toStore } from './changes';
@@ -98,13 +98,6 @@ function endOf(use: Use): LaneResult {
   if (use.open !== undefined) return end('unsure', `${uses}, but can't confirm that it runs normally: ${use.open}.`, { warning });
   const site = !use.site ? '' : use.site === 'off' ? ' Its dev site is off.' : ` The address of its dev site is ${use.site.on}.`;
   return end('good', `${uses}.${kept ? ' It did not need a restart.' : ''}${site}`, { online: true, warning, stays });
-}
-
-/** An error as the end of a sentence behind "Your changes are saved": cleaned, on one line, and without the words of a refusal that nothing was changed. */
-export function reasonOf(botId: string, err: unknown): string {
-  return containerManager.cleanNow(botId, err instanceof Error ? err.message : String(err ?? 'unknown error'))
-    .replace(/^Error: /, '').replace(/(?:,? so|,? and|[;,.])? nothing was (?:changed|saved|written)(?=[.;:,]|$)/gi, '')
-    .replace(/\s*[\r\n]+\s*/g, ' ').trim().replace(/\.+$/, '');
 }
 
 // ─── The save ───

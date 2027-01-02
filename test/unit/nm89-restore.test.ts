@@ -143,6 +143,14 @@ beforeEach(async () => {
 afterEach(() => { vi.restoreAllMocks(); });
 afterAll(() => { fs.rmSync(h.dir, { recursive: true, force: true }); });
 
+/** The registry without what every restore under the lock leaves: its outcome, and the passwords encrypted anew at each save. */
+const recordsIn = (text: string): any => {
+  const { instances } = JSON.parse(text, (_key, value) => (typeof value === 'string' && value.startsWith('v2:') ? 'encrypted' : value));
+  return Object.fromEntries(Object.entries<any>(instances).map(([id, { lastWork: _work, failedWork: _failed, ...rest }]) => [id, rest]));
+};
+/** The save that records the volume under Kept data, behind those of the restore's chain. */
+const setsAside = (from: string, to: string) => to.endsWith('instances.json') && fs.readFileSync(from, 'utf-8').includes('"keptSets"');
+
 describe('NM89 H7: a restore over a database that cannot start', () => {
   beforeEach(() => { damaged = true; });
 
@@ -162,7 +170,8 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
     expect(r.confirm.text).toContain(FILE);
     expect(r.confirm.text).toContain('could not locate a valid checkpoint record');
     expect(r.confirm.text).toContain('Kept data');
-    expect(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).toBe(before);
+    expect(recordsIn(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8'))).toEqual(recordsIn(before));
+    expect(stored().lastWork).toMatchObject({ kind: 'restore', outcome: 'bad', text: expect.stringContaining('the manager has a question first') });
     expect(composeVolume()).toBe(oldVolume);
     expect(docker.calls.filter(a => a[0] === 'stop' || (a[0] === 'sh' && / up /.test(a[1])))).toEqual([]);
   });
@@ -396,10 +405,11 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
 
   it('a registry that cannot be saved leaves the old volume in use', async () => {
     const compose = fs.readFileSync(composePathOf('a'), 'utf-8');
-    run.beforeRename = (_from, to) => { if (to.endsWith('instances.json')) throw new Error('ENOSPC: no space left on device'); };
+    run.beforeRename = (from, to) => { if (setsAside(from, to)) throw new Error('ENOSPC: no space left on device'); };
     const r = await restore({ setAside: true });
     run.beforeRename = null;
     expect(r.success).toBe(false);
+    expect(r.error).toContain('The volume could not be recorded under Kept data');
     expect(r.error).toContain('ENOSPC');
     expect(r.error).not.toContain('written back');
     expect(stored().fleetDb.volume).toBe(oldVolume);
@@ -409,8 +419,8 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
 
   it('a registry that cannot be saved and a compose that cannot be put back are both told', async () => {
     let writes = 0;
-    run.beforeRename = (_f, to) => {
-      if (to.endsWith('instances.json')) throw new Error('ENOSPC: no space left on device');
+    run.beforeRename = (from, to) => {
+      if (setsAside(from, to)) throw new Error('ENOSPC: no space left on device');
       if (to.endsWith('docker-compose.yml') && ++writes === 2) throw new Error('EACCES: permission denied');
     };
     const r = await restore({ setAside: true });
@@ -1558,7 +1568,9 @@ describe('NM89 H7: a restore over a database that cannot start', () => {
       expect(run.execCalls).toEqual([]);
       expect(claimDb.dropSeen).toBe(false);
       mendRegistry();
-      expect(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).toBe(before);
+      const { chain, ...rest } = recordsIn(fs.readFileSync(path.join(h.dir, 'instances.json'), 'utf-8')).a;
+      expect({ a: rest }).toEqual(recordsIn(before));
+      expect(chain).toMatchObject({ kind: 'restore', step: 'check' });
       run.execOverrides.length = 0;
       claimDb.tables = 'f|f|f|f|f';
       expect((await restore()).success).toBe(true);

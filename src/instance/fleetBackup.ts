@@ -43,6 +43,8 @@ import {
 } from './switchSql';
 import { readDatabaseUrl } from '../config/databaseUrl';
 import { chainRefusal } from './chain';
+// It imports this module too, so neither uses the other while it loads. Its load sets the rule without which no chain of a restore begins.
+import { restoreAsWork } from './restoreChain';
 import * as maintenance from './maintenance';
 import { READ_ONLY_REASON } from './dbImagePin';
 import { databaseDown, watchDatabase, watchTiming } from './dbWatch';
@@ -3096,7 +3098,8 @@ function readRestoreMeta(botId: string, file: string, lane = false): { ok: true;
 const totalsOf = (counts: Record<string, number>) => ({ tables: Object.keys(counts).length, rows: Object.values(counts).reduce((a, b) => a + b, 0) });
 
 /**
- * Restore a dump of the whole bot into its sidecar, under the bot's op lock 'restore'. It runs in parts, which a caller
+ * Restore a dump of the whole bot into its sidecar, under the bot's op lock 'restore', as a work whose chain is open from
+ * the first check under that lock to its end. It runs in parts, which a caller
  * that takes the bot offline between them uses too: admitRestore (the records), replacedQuestion, databaseUp, readBackup
  * (nothing is stopped yet) and replaceData (from the first stop to the end). Refused while another lane
  * holds the database (a seed run, an op lock on an instance that shares it) or a chain of the bot is open. In order: the
@@ -3155,7 +3158,7 @@ export type RestoreQuestion = { kind: 'set-aside' | 'other-store' | 'replaced'; 
  * or 'dumpRead': docker or pg_restore failed to read the dump's table of contents or smdb_manager rows. saysAgain: the
  * error already says that the next press of Run the main here again restores the dump again.
  */
-type RestoreResult = { success: boolean; error?: string; warning?: string; steps: RestoreSteps; confirm?: RestoreQuestion; refusedAs?: 'read' | 'shape'; failedAt?: 'pg_restore' | 'dumpRead'; saysAgain?: true };
+export type RestoreResult = { success: boolean; error?: string; warning?: string; steps: RestoreSteps; confirm?: RestoreQuestion; refusedAs?: 'read' | 'shape'; failedAt?: 'pg_restore' | 'dumpRead'; saysAgain?: true };
 
 /**
  * The restore of Run the main here again, under the op lock `op` and the backup slot its caller holds: the plain
@@ -3259,7 +3262,7 @@ export function restoreRefusal(instance: InstanceConfig): string | null {
 }
 
 /** What a restore answers of a run that did nothing yet. */
-const noSteps = (): RestoreSteps => ({
+export const noSteps = (): RestoreSteps => ({
   stopped: [], preRestoreDump: null, restored: false, claimFloor: null, guildsRaised: null, claimRaisedTo: null, shardClaimsRaised: null, shardClaimsExpired: null,
   botState: null, restarted: [], generation: null, counts: null,
 });
@@ -3308,6 +3311,16 @@ export interface RestoreRun extends RestoreAdmission, RunRecord {
   /** The id of the chain whose record this restore keeps. */
   chain?: string;
   choices: RestoreChoices;
+  /** Told of a step of the chain that this restore comes to by itself, once the record has it. */
+  onStep?: (step: 'aside' | 'backup' | 'restore' | 'return') => void;
+  /** The caller stops a database that was down before, so an undo leaves it running. */
+  leavesDatabase?: true;
+  /** The caller ordered the bot Off for it, so no exit says that nothing was changed. */
+  orderedOff?: boolean;
+  /** When the new database that this restore made got the bot's Off. */
+  offAt?: string;
+  /** The short reason why it did not end well, for the outcome of its chain; the answer has the long text alone. */
+  why?: string;
   steps: RestoreSteps;
   /** The live copies of stopped sharers, stopped by name for this restore. */
   copiesStopped: Array<{ id: string; container: string }>;
@@ -3389,7 +3402,7 @@ function runRecord(instance: InstanceConfig, fleetDb: RestoreFleetDb, lane: bool
 }
 
 /** A restore that the records admitted, begun: nothing is held or changed yet. */
-export function restoreRun(admitted: RestoreAdmission, how: { op: string; lane: boolean; chain?: string; choices: RestoreChoices }): RestoreRun {
+export function restoreRun(admitted: RestoreAdmission, how: Pick<RestoreRun, 'op' | 'lane' | 'chain' | 'choices' | 'onStep' | 'leavesDatabase'>): RestoreRun {
   return {
     ...admitted, ...runRecord(admitted.instance, admitted.fleetDb, how.lane), ...how,
     steps: noSteps(), copiesStopped: [], held: [], dropped: false, rebuilt: false, above: 0, readAgain: null,
@@ -3422,19 +3435,42 @@ function listOthers(run: RestoreRun): string | null {
   return null;
 }
 
-/** Holds the bot and every other one of the database that the run does not hold yet. */
-function holdAll(run: RestoreRun): void {
-  const ids = run.sharing.map(b => b.id).filter(id => !run.held.includes(id));
+/** Holds the bots that the run does not hold yet: the bot and every other one of the database. */
+function holdAll(run: RestoreRun, bots = run.sharing): void {
+  const ids = bots.map(b => b.id).filter(id => !run.held.includes(id));
   if (ids.length === 0) return;
   containerManager.holdForDatabaseLane(ids, 'A database restore');
   run.held.push(...ids);
+}
+
+/** listOthers, and holds the others alone: the bot itself still gets orders of the restore's chain. */
+export function holdOthers(run: RestoreRun): string | null {
+  const refused = listOthers(run);
+  if (!refused) holdAll(run, run.sharing.filter(b => b.id !== run.instance.id));
+  return refused;
+}
+
+export function releaseHeld(run: RestoreRun): void {
+  if (run.held.length > 0) containerManager.releaseDatabaseLane(run.held.splice(0));
+}
+
+/** Stops the bot's database alone. Why it could not, else null. */
+export async function stopDatabase(run: RestoreRun): Promise<string | null> {
+  const stop = await execDocker(['stop', run.fleetDb.containerName]);
+  return stop.ok ? null : scrubbed(run.instance.id, lastLine(stop.stderr));
+}
+
+/** The short reason out of the two halves of a refusal. */
+function shortWhy(refused: string, detail: string): string {
+  const lead = refused === BEFORE_STOPS || /was not restored$/.test(refused) ? '' : refused.replace(/, (?:so (?:the restore|it) was|restore) refused$/, '');
+  return lead ? `${lead}${refused === STOPPING ? ';' : ':'} ${detail}` : detail;
 }
 
 /** The words of a restore and its ends before and after the drop, which its parts share. */
 const endsOf = (run: RestoreRun) => {
   const { instance: { id: botId }, fleetDb, file, steps, owner, layersHeld, lane: isLane, replaced } = run;
   // With a volume set aside, the caller adds that to the answer instead.
-  const unchangedText = (words: string) => (run.aside ? '' : words);
+  const unchangedText = (words: string) => (run.aside || run.orderedOff ? '' : words);
   const laneFile = isLane ? file : null;
   const retryLift = isLane ? LANE_RETRY_LIFT : RESTORE_RETRY_LIFT;
   const againText = `press Run the main here again, which restores ${file} again`;
@@ -3463,9 +3499,7 @@ const endsOf = (run: RestoreRun) => {
     return `${asWasText(was, inst)}${left}${partial}, and ${own}`;
   };
   const startDatabase = () => asResult(isLane ? containerManager.startFleetDbSidecar(botId, { handedOver: true }) : containerManager.startFleetDbSidecar(botId));
-  const release = () => {
-    if (run.held.length > 0) containerManager.releaseDatabaseLane(run.held.splice(0));
-  };
+  const release = () => releaseHeld(run);
   // The answer names the state after the second attempt, so the finally has no lift left to change it.
   const finalLift = async (): Promise<FenceLift> => {
     let result = await liftAndTrack(botId, fleetDb, owner, 'a restore', retryLift, BOTH_LAYERS, layersHeld);
@@ -3509,9 +3543,9 @@ const endsOf = (run: RestoreRun) => {
       if (start.success) steps.restarted.push(id);
       else unstarted.push(nameOf(id));
     }
-    if (run.sidecarStartedAlone && !steps.stopped.includes(botId)) {
-      const stop = await execDocker(['stop', fleetDb.containerName]);
-      if (!stop.ok) console.error(`[FleetBackup] Could not stop the database the refused restore started for ${botId}: ${scrubbed(botId, lastLine(stop.stderr))}`);
+    if (run.sidecarStartedAlone && !run.leavesDatabase && !steps.stopped.includes(botId)) {
+      const left = await stopDatabase(run);
+      if (left !== null) console.error(`[FleetBackup] Could not stop the database the refused restore started for ${botId}: ${left}`);
     }
     const stay = run.aside ? othersDown().filter(id => !run.notDown?.includes(id)).map(nameOf) : [];
     return (unstarted.length > 0
@@ -3569,12 +3603,14 @@ const endsOf = (run: RestoreRun) => {
     }
     // Not stopped here: a start that only takes long, such as one after a power cut, would begin anew each time.
     const left = began && await dbLogin.sidecarState(fleetDb.containerName) !== 'stopped';
-    if ('why' in offer) return { success: false, error: `${error}. ${left ? (await import('./fleetSwitch')).withoutNothing(offer.why) : offer.why}`, steps };
-    return { success: false, error: `${error}. ${left ? 'Its container, which the manager started for this, was not stopped' : 'Nothing was changed'}`, steps, confirm: { kind: 'set-aside', text: offer.question } };
+    if ('why' in offer) return { success: false, error: `${error}. ${left || run.orderedOff ? (await import('./fleetSwitch')).withoutNothing(offer.why) : offer.why}`, steps };
+    const tail = left ? '. Its container, which the manager started for this, was not stopped' : unchangedText('. Nothing was changed');
+    return { success: false, error: `${error}${tail}`, steps, confirm: { kind: 'set-aside', text: offer.question } };
   };
 
   // A refusal before the fence: nothing but stopped instances and a sidecar started alone to bring back.
   const refuseBeforeFence = async (refused: string, detail: string, refusedAs?: 'read' | 'shape' | 'dumpRead'): Promise<RestoreResult> => {
+    run.why = shortWhy(refused, detail);
     const note = await undo();
     const cls = !isLane || !refusedAs ? {} : refusedAs === 'dumpRead' ? { failedAt: 'dumpRead' as const } : { refusedAs };
     return { success: false, error: `${refused}${note ? '' : unchangedText(', and nothing was changed')}: ${detail}${note}`, steps, ...cls };
@@ -3583,6 +3619,7 @@ const endsOf = (run: RestoreRun) => {
   // Past the drop the database may be missing or partial: the read-only layer stays on and the stopped instances stay
   // down. The pg_hba layer goes, so the database is not left refusing every connection for as long as nobody restores.
   const keepFenced = async (reason: string, guards = 'a database that may be missing or partial', runningNow: string[] = []) => {
+    run.why = reason;
     run.fenced = false;
     const copiesLeft = await startCopies();
     release();
@@ -3607,12 +3644,18 @@ const endsOf = (run: RestoreRun) => {
     return `${reason}. ${runs}The write fence stays on${kept}, so nothing writes to ${guards}${access}; ${again}: ${back}${copiesLeft}`;
   };
 
+  // The restore record as it stood before this restore, for an exit that dropped nothing.
+  const putRecordBack = async (): Promise<void> => {
+    if (!run.recordToPutBack) return;
+    const back = await clusterCall(fleetDb, restoreStateBackSql(run.recordToPutBack.before), true, undefined);
+    if (!back.ok) console.error(`[FleetBackup] Could not put back the restore record of ${botId} after a refused restore of ${file} (${scrubbed(botId, lastLine(back.stderr))}); a retry may read it as a restore that did not finish`);
+    run.recordToPutBack = null;
+  };
+
   // A refusal past the fence lifts it and brings back what was stopped; only then has it changed nothing.
   const refuse = async (refused: string, detail: string) => {
-    if (run.recordToPutBack) {
-      const back = await clusterCall(fleetDb, restoreStateBackSql(run.recordToPutBack.before), true, undefined);
-      if (!back.ok) console.error(`[FleetBackup] Could not put back the restore record of ${botId} after a refused restore of ${file} (${scrubbed(botId, lastLine(back.stderr))}); a retry may read it as a restore that did not finish`);
-    }
+    run.why = shortWhy(refused, detail);
+    await putRecordBack();
     const cleared = await finalLift();
     const note = await undo();
     const noticeNote = settleNotice(cleared);
@@ -3622,9 +3665,30 @@ const endsOf = (run: RestoreRun) => {
 
   return {
     unchangedText, retryLift, laneFile, againText, saysAgain, liftSaysAgain, nameOf, stillReplaced, asWas, backText, startDatabase,
-    release, finalLift, startCopies, othersDown, undo, settleNotice, cannotStart, refuseBeforeFence, keepFenced, refuse,
+    release, finalLift, startCopies, othersDown, undo, settleNotice, cannotStart, refuseBeforeFence, keepFenced, putRecordBack, refuse,
   };
 };
+
+/** For the caller of the parts, before the first stop of another bot: refuses, with everything undone that the restore did so far. */
+export const refuseRestore = (run: RestoreRun, refused: string, detail: string): Promise<RestoreResult> => endsOf(run).refuseBeforeFence(refused, detail);
+/** What refuseRestore undoes, for an exception. */
+export const undoRestore = (run: RestoreRun): Promise<string> => endsOf(run).undo();
+export const refuseStopping = (run: RestoreRun): Promise<RestoreResult> => refuseRestore(run, STOPPING, AFTER_STOP);
+
+/** Why the backup made before the drop has too little space; null when it has enough, or the free space does not read. */
+export const spaceRefusal = (run: RestoreRun): string | null => diskRefusal(run.instance.id, 'main', backupDir(run.instance.id));
+
+/** Records the step `backup` of the chain that this restore keeps, before anything of it begins; the refusal when that cannot be saved. */
+export async function beginBackupStep(run: RestoreRun): Promise<RestoreResult | null> {
+  if (run.chain === undefined) return null;
+  try {
+    containerManager.chainStep(run.instance.id, run.chain, 'backup', run.offAt ? { orderedAt: run.offAt } : {});
+  } catch (err) {
+    return refuseRestore(run, 'The restore could not be recorded before the database was fenced, so the restore was refused', err instanceof Error ? err.message : String(err));
+  }
+  run.onStep?.('backup');
+  return null;
+}
 
 /** The question about the machine that replaced this database, and the refusals before it; null when the restore goes on, with what it found in the run. */
 export async function replacedQuestion(run: RestoreRun): Promise<{ end: RestoreResult } | null> {
@@ -3668,15 +3732,21 @@ export async function databaseUp(run: RestoreRun): Promise<{ end: RestoreResult 
 
 type Proven = Extract<maintenance.MaintenanceProof, { ok: true }>;
 
+/** After a call to the database that failed: the end of the restore when it ends at every start, else null. */
+export async function databaseEnds(run: RestoreRun): Promise<{ end: RestoreResult } | null> {
+  const { release, cannotStart } = endsOf(run);
+  if (run.lane || !await (await import('./setAside')).endsAtEveryStart(run.fleetDb)) return null;
+  release();
+  return { end: await cannotStart('The database keeps restarting, so nothing was restored', run.sidecarStartedAlone) };
+}
+
 /** The bot is in maintenance, read under this lane's op lock, so no state change runs until the restore ends. */
 async function proveMaintenance(run: RestoreRun): Promise<{ end: RestoreResult } | { proof: Proven }> {
-  const { release, cannotStart, refuseBeforeFence } = endsOf(run);
+  const { refuseBeforeFence } = endsOf(run);
   const proof = await maintenance.requireMaintenance(run.instance.id, 'database');
   if (!proof.ok) {
-    if (!run.lane && await (await import('./setAside')).endsAtEveryStart(run.fleetDb)) {
-      release();
-      return { end: await cannotStart('The database keeps restarting, so nothing was restored', run.sidecarStartedAlone) };
-    }
+    const ends = await databaseEnds(run);
+    if (ends) return ends;
     return { end: await refuseBeforeFence('A restore runs only in maintenance, so it was refused', proof.error) };
   }
   run.steps.botState = proof.state;
@@ -3822,6 +3892,7 @@ async function stopOthers(run: RestoreRun): Promise<RestoreResult | null> {
   for (const b of run.sharing) {
     const live = await containerManager.runningInstanceContainers(b.id);
     if (live === null) {
+      run.why = `docker could not say whether ${b.displayName} is running`;
       const note = await undo();
       return { success: false, error: `Docker could not say whether instance ${b.displayName} is running, so the restore was refused${note ? '' : unchangedText(' and nothing was changed')}${note}`, steps };
     }
@@ -3831,7 +3902,11 @@ async function stopOthers(run: RestoreRun): Promise<RestoreResult | null> {
     const copy = self ? undefined : b.fleetDbReplica?.containerName;
     const unsaved = self ? null : recordStop(run, b.id, copy && live.every(name => name === copy) ? 'copies' : 'stopped');
     if (unsaved) {
+      run.why = `the manager could not record that it stops ${b.displayName}: ${unsaved}`;
+      // With a list of bots that does not read, the stop itself would be refused.
+      const unread = containerManager.registryFault();
       const note = await undo();
+      if (unread) return { success: false, error: `Could not stop instance ${b.displayName}: ${unread.replace(/\.$/, '')}${note}`, steps };
       return { success: false, error: `The manager could not record that it stops instance ${b.displayName}, so it did not stop it and the restore was refused${note ? '' : unchangedText(' and nothing was changed')}: ${unsaved}${note}`, steps };
     }
     const stop = await asResult(self ? containerManager.stopBotInOp(botId, run.op) : containerManager.stopBot(b.id, { step: true }));
@@ -3842,12 +3917,14 @@ async function stopOthers(run: RestoreRun): Promise<RestoreResult | null> {
       else steps.stopped.push(b.id);
       if (left !== null) {
         run.notDown = [b.id];
+        run.why = `could not stop ${b.displayName}: ${left}`;
         const note = await undo();
         return { success: false, error: `Could not stop instance ${b.displayName}: its record says stopped while docker ran ${live.join(', ')}, and ${left}; the restore was refused${note}`, steps };
       }
       continue;
     }
     if (!stop.success) {
+      run.why = `could not stop ${b.displayName}: ${stop.error || 'no reason given'}`;
       const note = await undo();
       return { success: false, error: `Could not stop instance ${b.displayName}: ${(stop.error || 'no reason given').replace(/\.$/, '')}${note}`, steps };
     }
@@ -3859,6 +3936,7 @@ async function stopOthers(run: RestoreRun): Promise<RestoreResult | null> {
   if (!await isContainerRunning(fleetDb.containerName)) {
     const started = await startDatabase();
     if (!started.success) {
+      run.why = `could not start the database for the restore: ${started.error}`;
       const note = await undo();
       return { success: false, error: `Could not start the database for the restore: ${started.error}${note}`, steps };
     }
@@ -3888,7 +3966,7 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
   const botId = run.instance.id;
   const {
     retryLift, laneFile, againText, saysAgain, liftSaysAgain, nameOf, stillReplaced, asWas, backText,
-    release, finalLift, startCopies, othersDown, undo, settleNotice, refuseBeforeFence, keepFenced, refuse,
+    release, finalLift, startCopies, othersDown, undo, settleNotice, refuseBeforeFence, keepFenced, putRecordBack, refuse,
   } = endsOf(run);
   const { toc, shape, shards, lists, meta, metaRows, otherStores, cert } = prepared;
 
@@ -3921,6 +3999,7 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
     // a throw mid-fence still reaches the finally lift.
     run.fenced = true;
     const fence = await applyWriteFence(fleetDb, owner, 'any');
+    if (!fence.changed || !fence.ok) run.why = `could not fence the database for the restore: ${lastLine(fence.stderr)}`;
     if (!fence.changed) {
       run.fenced = false;
       const note = await undo();
@@ -4061,6 +4140,7 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
     unclearedRecords.delete(botId);
     run.noticeOwed = false;
     run.dropped = true;
+    run.onStep?.('restore');
 
     // 7. Drop and recreate the database under the fence. pg_restore --clean
     // cannot restore this schema (the partition PK drops it emits are refused
@@ -4322,6 +4402,7 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
         });
       } catch (err) {
         cleared = false;
+        run.why = `the notice that this restore had not finished could not be cleared: ${err instanceof Error ? err.message : String(err)}`;
         console.error(`[FleetBackup] Could not clear the restore notice for ${botId}: ${err}`);
         noticeWarning = '; the notice that this restore had not finished could not be cleared (dismiss it on the Database screen)';
         if (pushUndone.pushUndone !== undefined) {
@@ -4330,6 +4411,7 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
         }
       }
       if (cleared) {
+        run.onStep?.('return');
         const done = await clusterCall(fleetDb, RESTORE_STATE_CLEAR);
         if (done.ok) unclearedRecords.delete(botId);
         else {
@@ -4344,6 +4426,8 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
       keepNotice(botId, file, `${restoreLiftNotice(`Restore of ${file} ran`, lift, layersHeld, fleetDb.volume, true, false, undefined, laneFile)}${stillReplaced}`, lift === 'gone', lift === 'gone' ? { asWas: asWas() } : pushUndone);
     }
 
+    const liftWhy = lift === 'lifted' ? '' : restoreLiftClause(lift, layersHeld, fleetDb.volume, true, retryLift);
+    if (liftWhy || doubtful) run.why = [countsText, liftWhy].filter(Boolean).join(', and ');
     if (doubtful) {
       const handStart = `${stayStopped.length > 0 ? `. The other instances stopped for the restore stay stopped (${stayStopped.join(', ')}); start them by hand once the data is settled` : ''}${copiesLeft}`;
       if (lift === 'lifted') {
@@ -4378,6 +4462,7 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
     return { success: true, ...(warning ? { warning: warning.slice(2) } : {}), steps };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    run.why = scrubbed(botId, message);
     const orLogged = (step: Promise<string>, what: string) => step.catch((again): null => {
       console.error(`[FleetBackup] ${what}: ${scrubbed(botId, String(again))}`);
       return null;
@@ -4390,6 +4475,7 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
       const kept = await orLogged(keepFenced(reason), `The database of ${botId} stays READ-ONLY after a restore that broke off, and its pg_hba lines could not be removed`);
       left = kept === null ? stillDown() : kept.slice(reason.length);
     } else {
+      if (!run.dropped) await orLogged(putRecordBack().then(() => ''), `The restore record of ${botId} could not be put back after a restore that broke off`);
       // The leftover-lift attempt must finish before the busy gate opens, or a
       // retry's fresh fence could be dissolved by this stale lift mid-restore.
       const lifted = await orLogged((async () => {
@@ -4407,41 +4493,60 @@ export async function replaceData(run: RestoreRun, prepared: PreparedRestore, pr
 }
 
 async function runFleetRestore(botId: string, file: string, lane: string | null = null, choices: RestoreChoices = {}): Promise<RestoreResult> {
-  const admitted = admitRestore(botId, file, lane);
-  if ('end' in admitted) return admitted.end;
-  if (lane !== null) return restoreLocked(restoreRun(admitted, { op: lane, lane: true, choices: {} }));
-  // No await between this check and the lock, so no other op can take the bot in between.
+  if (lane !== null) {
+    const ofLane = admitRestore(botId, file, lane);
+    return 'end' in ofLane ? ofLane.end : restoreLocked(restoreRun(ofLane, { op: lane, lane: true, choices: {} }));
+  }
   const op = containerManager.isBotBusy(botId);
+  // The chain of a restore that runs now is no reason of its own: the lock below names it.
+  const admitted = admitRestore(botId, file, null, op === RESTORE_OP ? containerManager.getBot(botId)?.chain?.id : undefined);
+  if ('end' in admitted) return admitted.end;
+  // No await between this check and the lock, so no other op can take the bot in between.
   if (op) return { success: false, error: `Operation '${op}' is running on this bot; wait for it before restoring a dump (nothing was changed)`, steps: noSteps() };
-  return containerManager.withExternalBotOp(botId, RESTORE_OP, async () => {
-    const run = restoreRun({ ...admitted, instance: containerManager.getBot(botId) ?? admitted.instance }, { op: RESTORE_OP, lane: false, choices });
-    const { steps } = run;
-    const asked = await replacedQuestion(run);
-    if (asked) return asked.end;
-    // Imported here: setAside imports this module.
-    const setAside = await import('./setAside');
-    if (choices.setAside || run.aside) {
-      if (containerManager.isShuttingDown()) return { success: false, error: `${STOPPING}, and nothing was changed: ${AFTER_STOP}${run.aside ? `. ${setAside.asideText(run.instance)}` : ''}`, steps };
-      if (busy.has(botId)) return { success: false, error: 'A backup operation is already in progress', steps };
-      busy.add(botId);
-      let stopped: string | null;
-      try {
-        stopped = await setAside.prepareNewDatabase(botId, file, choices.setAside === true, RESTORE_OP);
-      } finally {
-        busy.delete(botId);
-      }
-      if (stopped) return { success: false, error: stopped, steps };
-      const bots = containerManager.listedBots();
-      if (!bots) return { success: false, error: `The list of bots stopped reading before the restore began, so nothing was restored: ${containerManager.faultReason('it reads again now')}. Restore a dump again to go on`, steps };
-      const fresh = bots.find(b => b.id === botId);
-      if (!fresh) return { success: false, error: 'The bot is no longer on record, so nothing was restored', steps };
-      takeRecord(run, fresh);
+  return restoreAsWork(admitted, choices, restoreInPlace);
+}
+
+/** The whole restore of the present route, under the lock of its chain: the bot gets no order. */
+async function restoreInPlace(run: RestoreRun): Promise<RestoreResult> {
+  const { steps, choices, file } = run;
+  const botId = run.instance.id;
+  const asked = await replacedQuestion(run);
+  if (asked) return asked.end;
+  // Imported here: setAside imports this module.
+  const setAside = await import('./setAside');
+  if (choices.setAside || run.aside) {
+    if (containerManager.isShuttingDown()) {
+      run.why = shortWhy(STOPPING, AFTER_STOP);
+      return { success: false, error: `${STOPPING}, and nothing was changed: ${AFTER_STOP}${run.aside ? `. ${setAside.asideText(run.instance)}` : ''}`, steps };
     }
-    const result = await restoreLocked(run);
-    // The notice loses its aside mark just before the drop, so it still stands only when nothing was restored.
-    const after = containerManager.getBot(botId);
-    return after && !result.success && setAside.asideOpen(after) ? { ...result, error: `${result.error}. ${setAside.asideText(after)}` } : result;
-  });
+    if (busy.has(botId)) return { success: false, error: 'A backup operation is already in progress', steps };
+    try {
+      containerManager.chainStep(botId, run.chain!, 'aside');
+    } catch (err) {
+      const unread = containerManager.operationFault();
+      if (unread) return { success: false, error: unread, steps };
+      return { success: false, error: `The restore could not be recorded, so nothing was changed: ${err instanceof Error ? err.message : String(err)}${run.aside ? `. ${setAside.asideText(run.instance)}` : ''}`, steps };
+    }
+    run.onStep?.('aside');
+    busy.add(botId);
+    let stopped: string | null;
+    try {
+      stopped = await setAside.prepareNewDatabase(botId, file, choices.setAside === true, RESTORE_OP, run.chain);
+    } finally {
+      busy.delete(botId);
+    }
+    if (stopped) return { success: false, error: stopped, steps };
+    const bots = containerManager.listedBots();
+    if (!bots) return { success: false, error: `The list of bots stopped reading before the restore began, so nothing was restored: ${containerManager.faultReason('it reads again now')}. Restore a dump again to go on`, steps };
+    const fresh = bots.find(b => b.id === botId);
+    if (!fresh) return { success: false, error: 'The bot is no longer on record, so nothing was restored', steps };
+    takeRecord(run, fresh);
+    run.offAt = fresh.maintenance?.orderedAt;
+  }
+  const result = await restoreLocked(run);
+  // The notice loses its aside mark just before the drop, so it still stands only when nothing was restored.
+  const after = containerManager.getBot(botId);
+  return after && !result.success && setAside.asideOpen(after) ? { ...result, error: `${result.error}. ${setAside.asideText(after)}` } : result;
 }
 
 /** The parts of a restore for a caller that gives the bot no order: the present route and the lane. */
@@ -4463,6 +4568,8 @@ async function restoreLocked(run: RestoreRun): Promise<RestoreResult> {
     if ('end' in guard) return guard.end;
     const read = await readBackup(run);
     if ('end' in read) return read.end;
+    const unrecorded = await beginBackupStep(run);
+    if (unrecorded) return unrecorded;
     return await replaceData(run, read.prepared, guard.proof);
   } finally {
     release();

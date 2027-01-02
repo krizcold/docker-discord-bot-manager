@@ -10,14 +10,14 @@ import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/fileModes';
 import { MIN_SECRET_LENGTH, redactSecrets } from '../config/secretText';
 import { writeFileAtomic } from '../config/storeFile';
 import type { ContainerRun } from '../docker/dockerClient';
-import type { LastWork, WorkOutcome, WorkStep, WorkStepState } from '../types';
+import type { ChainBefore, LastWork, WorkOutcome, WorkQuestion, WorkStep, WorkStepState } from '../types';
 import { BotReport, saysMaintenance, silentReason } from './botReport';
 import type { ChainRule } from './chain';
 
 // ─── The texts ───
 
 /** `onlineText`: the text without what an "online" of the bot disproves, when it holds such a part. */
-export interface WorkEnd { outcome: WorkOutcome; text: string; onlineText?: string }
+export interface WorkEnd { outcome: WorkOutcome; text: string; onlineText?: string; asks?: WorkQuestion; left?: ChainBefore }
 
 /** What the end of a start, stop, restart, build or update is told from. */
 export interface WorkResult { success: boolean; error?: string; warning?: string; notApplied?: string[]; applied?: true; unsure?: true; text?: string }

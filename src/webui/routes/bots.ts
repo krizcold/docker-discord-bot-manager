@@ -53,8 +53,9 @@ import { dataPlace } from '../../instance/dataPlace';
 import { findAppCapabilities, managerEnvKeys } from '../../config/appCapabilities';
 import { devSitePlace } from '../../instance/devSite';
 import { tryDevSite } from '../../instance/devSiteTry';
-import { CHANGES_BODY, checkChanges } from '../../instance/changes';
+import { CHANGES_BODY, checkChanges, isRequestMark } from '../../instance/changes';
 import { saveChanges } from '../../instance/changeChain';
+import { beginRestore } from '../../instance/restoreChain';
 import { ADD_BODY, AddAnswer, addChecked, goOnWithAdd } from '../../instance/addBot';
 import { readFirstRepos } from '../../config/moduleRepos';
 import { isAutoRebuilding } from '../../instance/instanceUpdater';
@@ -2007,6 +2008,27 @@ export function createBotRoutes(wss: WebSocketServer): Router {
         : { success: false, error: result.error, steps: result.steps, ...(result.confirm ? { confirm: result.confirm } : {}) });
     } catch (error) {
       res.status(500).json({ success: false, error: String(error) });
+    }
+  });
+
+  /**
+   * POST /api/bots/:id/restore - { file, request? }: restore a backup of the whole bot from any State. Answers { opId } before
+   * anything is stopped. The work checks the backup while the bot runs, takes it offline, backs up what it has, puts the
+   * backup back and gives the bot the State it had; its end is the bot's lastWork. `request`: the sender's mark, which
+   * the chain and the outcome carry.
+   */
+  router.post('/:id/restore', async (req: Request, res: Response) => {
+    const no = (error: string) => { res.status(400).json({ success: false, error }); };
+    try {
+      const { file, answers, request } = (req.body ?? {}) as { file?: unknown; answers?: unknown; request?: unknown };
+      if (!file || typeof file !== 'string') return no('file is required');
+      if (/[/\\]/.test(file)) return no('file must be a bare file name');
+      if (answers !== undefined) return no('The request could not be read: answers is not known');
+      if (request !== undefined && !isRequestMark(request)) return no('The request could not be read: request must be 8 to 64 letters, digits or hyphens');
+      const { status, body } = await beginRestore(req.params.id, file, request as string | undefined);
+      res.status(status).json(body);
+    } catch (error) {
+      res.status(500).json({ success: false, error: containerManager.cleanNow(req.params.id, String(error)) });
     }
   });
 

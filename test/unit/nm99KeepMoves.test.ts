@@ -777,6 +777,12 @@ describe('K10: a recorded second main beside a move that it blocks: Keep asks, r
   });
 });
 
+/** The registry without what every restore under the lock leaves: its outcome, and the passwords encrypted anew at each save. */
+const recordsIn = (text: string): any => {
+  const { instances } = JSON.parse(text, (_key, value) => (typeof value === 'string' && value.startsWith('v2:') ? 'encrypted' : value));
+  return Object.fromEntries(Object.entries<any>(instances).map(([id, { lastWork: _work, failedWork: _failed, ...rest }]) => [id, rest]));
+};
+
 describe('NM149: a restore on a replaced main reads the other databases it knows, too', () => {
   const SINCE = " Another machine can have taken over from b.example since, with a higher generation. If one did, answer no and rejoin this machine as a copy with that machine's join code: a restore here makes a second main beside it, without what the bot saved there.";
   const ask = async () => { const r = await replacedRestore('a', 'x.dump'); if (!r || !('ask' in r)) throw new Error(JSON.stringify(r)); return r; };
@@ -837,7 +843,7 @@ describe('NM149: a restore on a replaced main reads the other databases it knows
     expect(r.error).toMatch(new RegExp(`^The dump ${DUMP} was not restored, and nothing was changed: copy\\.example \\(copy\\.example:5434\\) accepts writes now with generation 7`));
     expect(r.confirm).toBeUndefined();
     expect(h.events.filter(e => e.startsWith('fence') || e.startsWith('stop-bot') || e.startsWith('dump'))).toEqual([]);
-    expect(registryText()).toBe(before);
+    expect(recordsIn(registryText())).toEqual(recordsIn(before));
   });
   it('NM179: the list does not read after the login check either: the yes, whose question said so, lets the restore go on', async () => {
     const d = fake.dbs['a-pg'];
@@ -904,7 +910,7 @@ describe('NM149: a restore on a replaced main reads the other databases it knows
       expect(r).toMatchObject({ success: false, error: `The dump ${DUMP} was not restored, and nothing was changed: ${TOOK_OVER}` });
       expect(r.confirm).toBeUndefined();
       expect(dbEvents()).toEqual(['db-start', 'require-maintenance']);
-      expect(registryText()).toBe(before);
+      expect(recordsIn(registryText())).toEqual(recordsIn(before));
     });
     it('b.example itself answers as the main, or this database has no replication: nothing is started', async () => {
       peers['b.example'] = accepts(5, 'b.example');
@@ -931,7 +937,7 @@ describe('NM149: a restore on a replaced main reads the other databases it knows
       expect(r.error).toBe(`${TOOK_OVER} (nothing was changed)`);
       expect(r.confirm).toBeUndefined();
       expect(dbEvents()).toEqual(['db-start:override', 'db-stop']);
-      expect(registryText()).toBe(before);
+      expect(recordsIn(registryText())).toEqual(recordsIn(before));
       peers = {};
       h.events.length = 0;
       h.proof = { ok: false, error: 'the login is open' };

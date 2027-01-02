@@ -742,6 +742,10 @@ export interface LastWork {
   waits?: true;
   /** The mark that the window gave its request, so that it knows its own work when the answer was lost. */
   request?: string;
+  /** The question at which it stopped. */
+  asks?: WorkQuestion;
+  /** The bot before it, when it left the bot in another state. */
+  left?: ChainBefore;
 }
 
 /** The work whose bot is waited for. It stands beside lastWork, which a backup that ends meanwhile replaces. */
@@ -758,7 +762,10 @@ export interface BackupRunning { id: string; startedAt: string; after?: string; 
 /** A question of the manager, which a person answers with yes before it goes on. */
 export interface Question { kind: string; text: string }
 
-/** The bot before a chain began: its State, whether docker ran its app, and whether docker ran its database. */
+/** A question of a restore on its outcome. `given`: the answers given to the questions before this one. */
+export interface WorkQuestion extends Question { kind: 'set-aside' | 'other-store' | 'replaced'; file: string; given: { setAside?: true; otherStore?: true; replaced?: string } }
+
+/** The bot before a chain began: its State, whether docker ran its app, and whether docker ran its database. Without `db` docker was not asked: `ran` is then what the record said, and the chain gives the bot no order. */
 export interface ChainBefore { state: BotRunState; ran: boolean; db?: boolean }
 
 /** Of a restore: the backup, the backup made before it (null: there was no database), and the bots stopped for it, in `copies` those of which only the live copy ran. */

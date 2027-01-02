@@ -250,7 +250,7 @@ afterAll(() => {
 });
 
 it('M10-8 60. the kinds of chain that the program has', () => {
-  expect([...kindsOfTheProgram].sort()).toEqual(['add', 'changes']);
+  expect([...kindsOfTheProgram].sort()).toEqual(['add', 'changes', 'restore']);
 });
 
 describe('M10-8 60. a chain from its opening to its end', () => {

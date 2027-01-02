@@ -39,6 +39,12 @@ const STEP_LABELS: Record<string, string> = {
   online: 'Waiting until it is online',
   save: 'Saving',
   back: 'Going back to the version before',
+  check: 'Checking the backup',
+  off: 'Stopping the bot',
+  aside: 'Making a new database',
+  backup: 'Backing up what it has now',
+  restore: 'Restoring the backup',
+  return: 'Putting the bot back as it was',
 };
 export const stepLabel = (id: string): string => STEP_LABELS[id] ?? id;
 
@@ -132,6 +138,14 @@ export class LogCollector extends EventEmitter {
   closeStep(state: 'done' | 'failed' | 'not-needed', id?: string): void {
     if (id && !this.workSteps.some(s => s.id === id && s.state === 'working')) return;
     if (this.endWorking(state)) this.emitSteps();
+  }
+
+  /** The step that works failed, and only the waiting ones of `next` can still come: those that put back what the operation did. */
+  failStep(next: string[]): void {
+    const closed = this.endWorking('failed');
+    const passed = this.workSteps.filter(s => s.state === 'waiting' && !next.includes(s.id));
+    for (const s of passed) s.state = 'not-reached';
+    if (closed || passed.length > 0) this.emitSteps();
   }
 
   getSteps(): WorkStep[] {

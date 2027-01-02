@@ -14,6 +14,8 @@ export interface ChainRule {
   text(outcome: WorkOutcome, name: string, reason?: string): string;
   /** Goes on with a chain that a restart of the manager cut. Runs under the bot's lock, once per chain; the step of the record may have begun, ended or neither. */
   resume(botId: string, rec: ChainRecord): Promise<LaneResult>;
+  /** The note of the cut stays on the bot's card while the rule runs and after it, until a person takes it away or another operation begins. */
+  keepsNote?: true;
 }
 
 export const chainRules = new Map<string, ChainRule>();
@@ -26,6 +28,13 @@ export function chainWord(kind: string): string {
 /** The refusal for a bot that the operation `op` holds; each caller puts its own ending behind it. */
 export function beingWorkedOn(name: string, op: string): string {
   return `${name} is being worked on (${chainWord(op)}).`;
+}
+
+/** An error as the end of a sentence: cleaned, on one line, and without the words of a refusal that nothing was changed. */
+export function reasonOf(botId: string, err: unknown): string {
+  return containerManager.cleanNow(botId, err instanceof Error ? err.message : String(err ?? 'unknown error'))
+    .replace(/^Error: /, '').replace(/(?:,? so|,? and|[;,.])? nothing was (?:changed|saved|written)(?=[.;:,]|$)/gi, '')
+    .replace(/\s*[\r\n]+\s*/g, ' ').trim().replace(/\.+$/, '');
 }
 
 export function chainOpenText(rec: ChainRecord): string {

@@ -17,8 +17,8 @@ import * as envManager from '../env/manager';
 import { isUsableName } from '../naming';
 import * as sourceManager from '../source/sourceManager';
 import type { AddingRecord, ChainRecord, DeploymentMode, InstanceConfig, SourceMeta, WorkOutcome } from '../types';
-import { beingWorkedOn, chainOpenText, chainRules, workedSince } from './chain';
-import { anotherVersion, appOf, doubtOf, reasonOf, unseenWhy, warningBeside } from './changeChain';
+import { beingWorkedOn, chainOpenText, chainRules, reasonOf, workedSince } from './chain';
+import { anotherVersion, appOf, doubtOf, unseenWhy, warningBeside } from './changeChain';
 import { emptyForLost, isRequestMark, nameFault, onlyOnRecord, secretProblems, secretsOf, storesAfter, toStore, unfitFiles, unfitValues } from './changes';
 import { asSentence, HiddenValues } from './work';
 

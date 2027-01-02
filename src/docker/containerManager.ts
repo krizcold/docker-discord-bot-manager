@@ -21,7 +21,7 @@ import {
   DetectionResult, FleetDbHandover, FleetDbRecord, FleetDbReplication, FleetDbReplicaRecord, FleetDbReplicaKeptEntry, FleetReplicaSeedRecord,
   ContainerInfo, FleetBackupConfig, InstanceLane, MaintenanceRecord, BackupFamily, FleetBackupTests, FleetBackupAlert,
   FleetJoinRecord, MigrateLast, MigrateRecord, KeptOpKind, KeptOpRecord, KeptDataSet, KeptLast, KeptStep, FleetRestoreNotice, FleetFenceStuckEntry, UpdateOutcome,
-  WorkStepState, AddingRecord, BackupRunning, ChainRecord, DatabaseUp, FailedWork, FilesInUse, GoneWork, LastWork, OnlineWait, WorkBy,
+  WorkStepState, AddingRecord, BackupRunning, ChainBefore, ChainRecord, DatabaseUp, FailedWork, FilesInUse, GoneWork, LastWork, OnlineWait, WorkBy, WorkQuestion,
 } from '../types';
 import { decodeJoinCode, isBackendUrlList, isJoinCode, splitBackendUrls } from '../config/joinCode';
 import { copyLogin, joinOwed, joinOwedText, switchDbStartRefusal, switchStartRefusal } from '../instance/switchSql';
@@ -396,6 +396,10 @@ export function recordSecrets(inst: InstanceConfig): string[] {
   return secrets.filter((s): s is string => !!s);
 }
 
+/** Its texts are not cut: a yes is compared with them. */
+const cleanedQuestion = (asks: WorkQuestion, clean: (text: string) => string): WorkQuestion =>
+  ({ ...asks, text: clean(asks.text), given: { ...asks.given, ...(asks.given?.replaced === undefined ? {} : { replaced: clean(asks.given.replaced) }) } });
+
 /**
  * A stored error can quote a command or a statement that carried a
  * credential, so every lastError and the restore notice are written with
@@ -403,7 +407,7 @@ export function recordSecrets(inst: InstanceConfig): string[] {
  */
 function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
   const has = typeof inst.fleetDbReplicaSeed?.lastError === 'string' && inst.fleetDbReplicaSeed.lastError !== '';
-  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.fleetJoin?.pending?.error && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text && !inst.lastWork?.text && !inst.firstRepos?.some(r => r.error)) return inst;
+  if (!has && !inst.fleetRestoreError && !inst.fleetBackupTests && !inst.fleetBackupAlerts && !inst.fleetCopyAlerts && !inst.fleetJoin?.addressesError && !inst.fleetJoin?.pending?.error && !inst.migrate?.text && !inst.migrateLast?.text && typeof inst.keptOp?.lastError !== 'string' && !inst.keptLast?.text && !inst.lastWork?.text && !inst.lastWork?.asks && !inst.firstRepos?.some(r => r.error)) return inst;
   const secrets = recordSecrets(inst);
   const scrub = <T extends { lastError?: string }>(r: T | undefined): T | undefined =>
     r && typeof r.lastError === 'string' ? { ...r, lastError: redactSecrets(r.lastError, secrets) } : r;
@@ -441,6 +445,7 @@ function withStoredErrorsScrubbed(inst: InstanceConfig): InstanceConfig {
   if (out.keptOp) out.keptOp = scrub(out.keptOp);
   if (out.keptLast?.text) out.keptLast = { ...out.keptLast, text: redactSecrets(out.keptLast.text, secrets) };
   if (out.lastWork?.text) out.lastWork = { ...out.lastWork, text: redactSecrets(out.lastWork.text, secrets) };
+  if (out.lastWork?.asks) out.lastWork = { ...out.lastWork, asks: cleanedQuestion(out.lastWork.asks, text => redactSecrets(text, secrets)) };
   if (out.firstRepos) out.firstRepos = out.firstRepos.map(r => (r.error ? { ...r, error: redactSecrets(r.error, secrets) } : r));
   return out;
 }
@@ -677,21 +682,22 @@ export function isBotWebUiReady(inst: InstanceConfig): boolean {
 
 /**
  * fenceRead: a start's write fence read, as the end of warning, or null when it found none; absent when no read ran.
- * `applied`, `unsure`, `text`, `refused`, `online` and `stays` tell the outcome of a work and never leave this file
+ * `applied`, `unsure`, `text`, `refused`, `online`, `stays`, `asks` and `left` tell the outcome of a work and never leave this file
  * (withoutInnerFields): a start applied a waiting change, docker gave no answer that confirms the end, the text the work made
  * of its end, why a stop had nothing to do, so that the outcome before it stands, that an update or a chain started the
- * bot and its report is to be waited for, and the warning without the bot's reason why it stays in maintenance. So do
+ * bot and its report is to be waited for, the warning without the bot's reason why it stays in maintenance, the question at
+ * which the work stopped, and the bot before it when the work left it in another state. So do
  * `stopped`, the stop inside a restart failed and nothing was started, `filesUnseen`, docker did not show an app
  * that has the settings files the start had to deliver: what it said of the app, 'another' when a file was not delivered,
  * `listed`, the sentences of `warning` that `notApplied` lists the changes of, and `unconfirmed`, what the start cannot confirm, a sentence for each: something that tells what only a build brings in does not
  * read now, or docker did not show the app, so a change that waited may not be in use; and `order`, why the order Running
  * before the start was refused, or was given and is not settled.
  */
-export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running'; online?: true; stays?: { besides?: string }; stopped?: false; filesUnseen?: AppSeen; listed?: string[]; unconfirmed?: string[]; order?: { refused: string } | { open: string } };
+export type LaneResult = { success: boolean; error?: string; warning?: string; notApplied?: string[]; fenceRead?: string | null; applied?: true; unsure?: true; text?: string; refused?: 'stopped' | 'running'; online?: true; stays?: { besides?: string }; stopped?: false; filesUnseen?: AppSeen; listed?: string[]; unconfirmed?: string[]; order?: { refused: string } | { open: string }; asks?: WorkQuestion; left?: ChainBefore };
 
 function withoutInnerFields<T extends LaneResult>(result: T): T {
-  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result || 'online' in result || 'stays' in result || 'stopped' in result || 'filesUnseen' in result || 'listed' in result || 'unconfirmed' in result || 'order' in result)) return result;
-  const { applied, unsure, text, refused, online, stays, stopped, filesUnseen, listed, unconfirmed, order, ...answer } = result;
+  if (!('applied' in result || 'unsure' in result || 'text' in result || 'refused' in result || 'online' in result || 'stays' in result || 'stopped' in result || 'filesUnseen' in result || 'listed' in result || 'unconfirmed' in result || 'order' in result || 'asks' in result || 'left' in result)) return result;
+  const { applied, unsure, text, refused, online, stays, stopped, filesUnseen, listed, unconfirmed, order, asks, left, ...answer } = result;
   return answer as T;
 }
 /** `commit` is the source commit the build pinned, also on a build that failed after it; `unfetched`: a required fetch failed; `composeChanged`: it failed, and the deployed compose could not be put back; `pulled`: it failed after the pull of the image of a bot from an image; `buildRan`: it failed after a docker build had run or files of the bot may have been written. */
@@ -3874,7 +3880,9 @@ function recordOpBegin(botId: string, op: string, work: RunningWork | null = nul
   // The second run of a cut lane, and the rule of a cut chain, end in the outcome that the first run owes.
   if (work?.lane || (work && owedWorks.get(botId)?.work === work.id)) owedWorks.delete(botId);
   if (cut && 'op' in cut && cut.work && !work?.lane && cut.work !== work?.id) owedWorks.set(botId, cut);
-  cutOps.delete(botId);
+  // The note says no more of the work then: how that ended is the rule's to tell.
+  if (cut && 'op' in cut && work && cut.work === work.id && chainRules.get(op)?.keepsNote) cutOps.set(botId, { op: cut.op, startedAt: cut.startedAt });
+  else cutOps.delete(botId);
   unreadableOpRecords.delete(botId);
   if (opRecordFault) faultClearedBots.add(botId);
   // A note that a stop with nothing to stop leaves must name no work: see recordOpWork.
@@ -4212,6 +4220,7 @@ function endWork(work: RunningWork, end: workEnds.WorkEnd, log?: LogCollector, b
   const outcome: LastWork = {
     id, kind, by, outcome: end.outcome, text: workEnds.cutText(text), startedAt, endedAt: new Date(now).toISOString(),
     seen: false, steps: log?.getSteps() ?? [], log: true, ...(work.request ? { request: work.request } : {}),
+    ...(end.asks ? { asks: cleanedQuestion(end.asks, said => work.hidden.clean(said)) } : {}), ...(end.left ? { left: end.left } : {}),
   };
   const registry = loadRegistry();
   const gone = !brokenRegistryLoads.has(registry) && !registry.instances[botId];
@@ -4242,7 +4251,8 @@ function beginWait(work: RunningWork, told: LastWork, base: string, onlineBase: 
   const unsure = told.outcome === 'unsure';
   told.outcome = 'unsure';
   told.text = workEnds.cutJoined(base, workEnds.waitsTail(boundMs));
-  told.steps = [...told.steps, { id: 'online', label: stepLabel('online'), state: 'working', startedAt: since }];
+  // A chain can have listed the step, which its own end then passed over.
+  told.steps = [...told.steps.filter(s => s.id !== 'online' || s.state !== 'not-needed'), { id: 'online', label: stepLabel('online'), state: 'working', startedAt: since }];
   told.waits = true;
   const record = getBot(work.botId)?.maintenance;
   const waited: WaitedWork = {
@@ -4389,7 +4399,7 @@ async function runWork<T extends LaneResult>(work: RunningWork, log: LogCollecto
   const asks = asksForOnline(kind, result);
   // The text of an update that docker did not confirm says so already.
   if (asks && !before.reports && !result.unsure) end = await endWithoutReports(work, end, before);
-  endWork(work, end, log, asks && before.reports ? before : undefined);
+  endWork(work, { ...end, asks: result.asks, left: result.left }, log, asks && before.reports ? before : undefined);
   return result;
 }
 

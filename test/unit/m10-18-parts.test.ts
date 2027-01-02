@@ -877,9 +877,11 @@ describe('M10-18A 7: the manager is told to stop', () => {
   it('ruling 3: after the yes to the set-aside and before it: the damaged volume stays in use', async () => {
     damaged = true;
     vi.mocked(containerManager.isShuttingDown).mockImplementation(() => containerManager.isBotBusy('a') !== null);
-    const before = fs.readFileSync(registryFile(), 'utf-8');
+    const before = stored();
     expect(await restore({ setAside: true })).toEqual({ success: false, error: STOPPING(', and nothing was changed'), steps: NO_STEPS });
-    expect(fs.readFileSync(registryFile(), 'utf-8')).toBe(before);
+    const { lastWork, failedWork: _failed, ...after } = stored();
+    expect({ ...after, fleetDb: { ...after.fleetDb, password: before.fleetDb.password } }).toEqual(before);
+    expect(lastWork).toMatchObject({ kind: 'restore', outcome: 'bad', text: 'Bot a was not restored: the manager is shutting down; restore again once it is back up.' });
     expect(h.log.filter(l => l.startsWith('stop '))).toEqual([]);
     expect(isFleetBackupBusy('a')).toBe(false);
   });
@@ -1051,10 +1053,12 @@ describe('M10-18A ruling 11: the id of each bot and each copy is saved before it
     expect(saves.filter(s => s.notice)).toEqual([]);
   });
 
-  it('the present route keeps no such list', async () => {
+  it('the present route keeps the same list on a chain of its own', async () => {
     othersUp();
+    let atStop: any;
+    onStop = (id) => { if (id === 'c') atStop = savedOf(registryFile()).chain; };
     expect((await restore()).success).toBe(true);
-    expect(saves.filter(s => s.chain)).toEqual([]);
+    expect(atStop).toMatchObject({ kind: 'restore', step: 'backup', restore: { file: FILE, stopped: ['b'], copies: ['c'] } });
   });
 });
 

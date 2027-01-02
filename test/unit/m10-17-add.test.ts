@@ -42,7 +42,10 @@ function codeWorld(envs: Parameters<typeof madeUpSource>[2], bots: MadeUpBot[] =
   return manager;
 }
 const posts = (manager: OneManager, to = '/api/bots/add') => manager.requests.filter((r) => r.method === 'POST' && r.path === to);
-const sent = (manager: OneManager) => posts(manager).map((r) => r.body as AddForm);
+/** The forms that were sent, each without its mark. */
+const withoutMark = ({ request: _request, ...form }: AddForm): AddForm => form;
+const sent = (manager: OneManager) => posts(manager).map((r) => withoutMark(r.body as AddForm));
+const MARK = expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/);
 const start = async (manager: OneManager, size: Size = BIG, how: How = 'keys') => {
   const w = await startWalker(how, size, manager);
   started.push([w, manager]);
@@ -131,7 +134,7 @@ for (const [from, bots, first] of [['the empty home', () => [], 'You have no bot
       noKeyTwice(w);
       await press(w, 'Add the bot');
       await says(w, 'It is online.');
-      expect(sent(manager)).toEqual([{ form: expect.stringMatching(UUID), sourceId: 'poll', name: 'poll-bot', vars: VARS }]);
+      expect(posts(manager).map((r) => r.body)).toEqual([{ form: expect.stringMatching(UUID), sourceId: 'poll', name: 'poll-bot', vars: VARS, request: MARK }]);
       expect(w.program.session.one!.chosen).toBe(manager.bots.at(-1)!.id);
       expect(flat(w)).toContain('Now: running and online.');
       neverShown(w, SECRET);
@@ -1514,7 +1517,35 @@ describe('m10-17 what becomes of the request', () => {
     expect(sent(manager).at(-1)).toMatchObject({ form: sent(manager)[0].form, vars: { GUILD_ID: '777' } });
   });
 
-  it('lost twice with a change between: says that it can not confirm which form the bot has, and leads to the bot', async () => {
+  it('lost twice with a change between: the mark tells which form the bot has', async () => {
+    for (const stored of ['first', 'second']) {
+      const manager = held(world([madeUp('community', 'Community Bot')]));
+      const w = await filledForm(manager);
+      manager.failNext('POST /api/bots/add', stored === 'first' ? 'lost' : 'no answer');
+      manager.listFails = 'busy';
+      await press(w, 'Add the bot');
+      await says(w, "Can't confirm whether poll-bot was added");
+      await fill(w, 'value GUILD_ID', '777');
+      manager.failNext('POST /api/bots/add', stored === 'second' ? 'lost' : 'no answer');
+      await press(w, 'Add the bot');
+      await pollUntil(() => sent(manager).length === 2);
+      await says(w, "Can't confirm whether poll-bot was added");
+      manager.listFails = null;
+      void w.program.session.refresh();
+      if (stored === 'second') {
+        await says(w, 'Adding poll-bot');
+        expect(w.text()).not.toMatch(/Address of its code|Change what was typed/);
+      } else {
+        await says(w, 'poll-bot was added with what was sent before. What you changed since then is not in it.');
+        await w.see('[777 ');
+      }
+      expect(flat(w)).not.toContain("can't confirm which of the forms");
+      expect(manager.bots).toHaveLength(2);
+      await endPrograms();
+    }
+  });
+
+  it('lost twice with a change between, and no work in the list has a mark: says that it can not confirm which form the bot has, and leads to the bot', async () => {
     for (const stored of ['first', 'second']) {
       const manager = held(world([madeUp('community', 'Community Bot')]));
       const w = await filledForm(manager);
@@ -1528,6 +1559,7 @@ describe('m10-17 what becomes of the request', () => {
       await press(w, 'Add the bot');
       await pollUntil(() => sent(manager).length === 2);
       await says(w, "Can't confirm whether poll-bot was added");
+      delete (manager.bots.at(-1)!.list.chain as { request?: string }).request;
       manager.listFails = null;
       void w.program.session.refresh();
       await says(w, 'poll-bot was added, but can\'t confirm which of the forms that you sent it has. "Go to that bot" shows its settings.');
@@ -1618,9 +1650,10 @@ describe('m10-17 what becomes of the request', () => {
 
   it.each(([
     ['lost, and the form changed since', 'lost', false, 'Your last changes are not in poll-bot, which was added with what you sent before.', 'poll-bot was added with what was sent before. What you changed since then is lost when you leave.', 'poll-bot was added with what was sent before. What you changed since then is not in it.'],
-    ['lost twice with a change between', 'lost', true, "Can't confirm which of the forms that you sent poll-bot was added with.", "poll-bot was added, but can't confirm which of the forms that you sent it has. What you typed is lost when you leave.", "poll-bot was added, but can't confirm which of the forms that you sent it has."],
+    ['lost twice with a change between', 'lost', true, 'Your last changes are not in poll-bot, which was added with what you sent before.', 'poll-bot was added with what was sent before. What you changed since then is lost when you leave.', 'poll-bot was added with what was sent before. What you changed since then is not in it.'],
+    ['lost twice with a change between, and no work has a mark', 'lost', true, "Can't confirm which of the forms that you sent poll-bot was added with.", "poll-bot was added, but can't confirm which of the forms that you sent it has. What you typed is lost when you leave.", "poll-bot was added, but can't confirm which of the forms that you sent it has."],
     ['refused with the id of the bot', null, true, `${BUSY} The bot is in the list of your bots.`, `What you typed for poll-bot is lost when you leave. The manager answered: ${BUSY}`, BUSY],
-  ] as const).flatMap((row) => [[row[0], WIDE, ...row.slice(1)] as const, [row[0], SMALL, ...row.slice(1)] as const]) as unknown as Array<[string, Size, 'lost' | null, boolean, string, string, string]>)('left while it was out, %s: the home and Quit say what is known, and the form waits, at %s', async (_name, size, failure, twice, home, quit, line) => {
+  ] as const).flatMap((row) => [[row[0], WIDE, ...row.slice(1)] as const, [row[0], SMALL, ...row.slice(1)] as const]) as unknown as Array<[string, Size, 'lost' | null, boolean, string, string, string]>)('left while it was out, %s: the home and Quit say what is known, and the form waits, at %s', async (name, size, failure, twice, home, quit, line) => {
     const manager = held(world([madeUp('community', 'Community Bot')]));
     const w = await filledForm(manager, size);
     manager.failNext('POST /api/bots/add', 'lost');
@@ -1636,6 +1669,7 @@ describe('m10-17 what becomes of the request', () => {
     if (!twice) await fill(w, 'value GUILD_ID', '777');
     await w.press('Cancel');
     await w.press('Leave');
+    if (name.includes('no work has a mark')) delete (manager.bots.at(-1)!.list.chain as { request?: string }).request;
     manager.listFails = null;
     await answer();
     // A window of 80 columns cuts the end of the line and nothing of the fact, which comes first.
@@ -1900,7 +1934,11 @@ describe('m10-17 what becomes of the request', () => {
       manager.failNext('POST /api/bots/add', { error: 'busy' });
       await press(w, 'Add the bot');
       await pollUntil(() => sent(manager).length === 3);
-      expect(sent(manager)[2].vars).toEqual({ ...VARS, GUILD_ID: '777', MY_OWN: 'other', LATER: 'new' });
+      const { vars, keep } = sent(manager)[2];
+      // What was typed and is stored now goes out by its name.
+      expect(keep).toContain('CLIENT_ID');
+      expect({ ...Object.fromEntries(keep!.map((key) => [key, VARS[key as keyof typeof VARS]])), ...vars }).toEqual({ ...VARS, GUILD_ID: '777', MY_OWN: 'other', LATER: 'new' });
+      expect(keep!.filter((key) => key in vars)).toEqual([]);
       if (readBefore) expect(sent(manager)[2].repositories).toEqual(sent(manager)[0].repositories);
       neverShown(w, SECRET);
       await endPrograms();
@@ -2035,8 +2073,6 @@ describe('m10-17 a bot whose add did not end well', () => {
     manager.failNext('POST /api/bots/add', { error: 'npm failed', atStep: 'build' });
     return manager;
   };
-  /** No field of the request keeps a stored secret yet, so a changed form takes it typed again. */
-  const tokenAgain = (w: Walker) => fill(w, 'value DISCORD_TOKEN', SECRET);
 
   it.each(WAYS)('tries again with T, on the same bot, by %s at %s', async (how, size) => {
     const manager = failing();
@@ -2047,7 +2083,7 @@ describe('m10-17 a bot whose add did not end well', () => {
     expect(w.buttons().map((b) => b.label)).toEqual(expect.arrayContaining(['Try again', 'Change what I typed', 'Close']));
     await w.press('Try again');
     await says(w, DONE);
-    expect(posts(manager, `/api/bots/${manager.bots[0].id}/add/again`)).toEqual([{ method: 'POST', path: `/api/bots/${manager.bots[0].id}/add/again`, body: undefined }]);
+    expect(posts(manager, `/api/bots/${manager.bots[0].id}/add/again`)).toEqual([{ method: 'POST', path: `/api/bots/${manager.bots[0].id}/add/again`, body: { request: MARK } }]);
     expect(posts(manager)).toHaveLength(1);
     expect(manager.bots).toHaveLength(1);
   });
@@ -2075,17 +2111,18 @@ describe('m10-17 a bot whose add did not end well', () => {
     await says(w, 'Change what was typed for poll-bot');
     expect(w.text()).not.toMatch(/Address of its code|> Name/);
     await pollUntil(() => w.ui.focused === 'value DISCORD_TOKEN');
-    await tokenAgain(w);
+    await says(w, 'Adding it again saves this form in place of the one before, and builds and starts the bot.');
     await fill(w, 'value GUILD_ID', '555');
     await press(w, 'Add the bot');
     await says(w, DONE);
     const [first, second] = sent(manager);
-    expect(second).toEqual({ ...first, vars: { ...VARS, GUILD_ID: '555' }, secrets: ['DISCORD_TOKEN'], files: expect.any(Array), repositories: [] });
+    expect({ ...second, keep: [...second.keep!].sort() }).toEqual({ ...first, vars: { GUILD_ID: '555' }, keep: ['CLIENT_ID', 'DISCORD_TOKEN', 'LANGUAGE'], files: expect.any(Array), repositories: [] });
+    expect(manager.typed.get(`${manager.bots[0].id} DISCORD_TOKEN`)).toBe(SECRET);
     expect(manager.bots).toHaveLength(1);
     neverShown(w, SECRET);
   });
 
-  it('C whose answer was lost is settled by no work that the list shows, since another window can have begun it, and keeps what was typed', async () => {
+  it('C whose answer was lost goes when it was stored, and is settled by no work of another window, which keeps what was typed', async () => {
     const UNSURE = "Can't confirm whether the changed form of poll-bot was saved: the manager did not answer (connect ENOENT). Adding it again sends the form once more.";
     for (const what of ['not stored', 'stored', 'another window tries again']) {
       const manager = failing();
@@ -2093,7 +2130,6 @@ describe('m10-17 a bot whose add did not end well', () => {
       await press(w, 'Add the bot');
       await says(w, FAILED);
       await w.press('Change what I typed');
-      await tokenAgain(w);
       await fill(w, 'value GUILD_ID', '555');
       const { client } = manager;
       const real = client.request.bind(client);
@@ -2106,6 +2142,14 @@ describe('m10-17 a bot whose add did not end well', () => {
         }) as typeof client.request;
       } else manager.failNext('POST /api/bots/add', what === 'stored' ? 'lost' : 'no answer');
       await press(w, 'Add the bot');
+      if (what === 'stored') {
+        await says(w, DONE);
+        expect(w.text()).not.toContain('Change what was typed for');
+        expect(sent(manager)).toHaveLength(2);
+        expect(manager.bots).toHaveLength(1);
+        await endPrograms();
+        continue;
+      }
       await says(w, UNSURE);
       const { list } = manager.bots[0];
       if (what !== 'not stored') await pollUntil(() => list.adding === null && list.activeOp !== 'add' && !(list.lastWork as { waits?: boolean }).waits);
@@ -2152,8 +2196,8 @@ describe('m10-17 a bot whose add did not end well', () => {
       await w.press('Keep editing');
     }
     expect(sent(manager)[2]).toEqual(sent(manager)[1]);
-    expect(sent(manager)[1].vars).toMatchObject({ GUILD_ID: '555', MY_OWN: 'mine' });
-    expect(sent(manager)[3].vars).not.toHaveProperty('MY_OWN');
+    expect([sent(manager)[1].vars, sent(manager)[1].keep]).toEqual([{ GUILD_ID: '555' }, expect.arrayContaining(['MY_OWN'])]);
+    expect([...Object.keys(sent(manager)[3].vars), ...sent(manager)[3].keep!]).not.toContain('MY_OWN');
   });
 
   it('C left while it was out tells of a part that was saved in the words of the manager', async () => {
@@ -2162,8 +2206,8 @@ describe('m10-17 a bot whose add did not end well', () => {
     await press(w, 'Add the bot');
     await says(w, FAILED);
     await w.press('Change what I typed');
-    await tokenAgain(w);
     await fill(w, 'value GUILD_ID', '555');
+    await says(w, 'Adding it again saves this form in place of the one before, and builds and starts the bot.');
     manager.keepsPart = 'disk full';
     const answer = holdAdd(manager);
     await press(w, 'Add the bot');
@@ -2255,7 +2299,7 @@ describe('m10-17 a bot whose add did not end well', () => {
     expect(need({})[0]).toBe('its adding is not done: not all that its form holds is in use.');
   });
 
-  it('after a closed window C fills the form from the bot, and sends no field for a stored secret or token that is not typed again', async () => {
+  it('after a closed window C fills the form from the bot, and keeps a stored secret and a token that are not typed again by their names', async () => {
     const manager = failing({ envs: { configFiles: [FILE], moduleRepos: true, vars: [hint('DISCORD_TOKEN', { sensitive: true, required: true }), hint('API_KEY', { displayLabel: 'Api key', sensitive: true, required: true }), hint('GUILD_ID')] } });
     manager.sources = [...manager.web];
     const form: AddForm = {
@@ -2278,17 +2322,16 @@ describe('m10-17 a bot whose add did not end well', () => {
     await says(w, 'Settings files 1: welcome.json');
     await fill(w, 'value API_KEY', 'new-key');
     await press(w, 'Add the bot');
-    // The manager names the secret that the request did not hold.
-    await says(w, 'DISCORD_TOKEN is needed. Nothing was changed.');
-    await tokenAgain(w);
-    await press(w, 'Add the bot');
     await says(w, DONE);
-    const again = { ...form, vars: { API_KEY: 'new-key', GUILD_ID: '1', MY_OWN: 'mine' }, repositories: [{ name: 'Polls', url: 'https://example.com/polls', branch: 'main' }] };
-    expect(sent(manager).slice(1)).toEqual([{ ...again, secrets: ['API_KEY'] }, { ...again, vars: { ...again.vars, DISCORD_TOKEN: SECRET }, secrets: ['DISCORD_TOKEN', 'API_KEY'] }]);
+    expect(sent(manager).slice(1)).toEqual([{
+      ...form, vars: { API_KEY: 'new-key' }, secrets: ['API_KEY'], keep: ['DISCORD_TOKEN', 'GUILD_ID', 'MY_OWN'], repositories: [{ name: 'Polls', url: 'https://example.com/polls', branch: 'main', keepToken: true }],
+    }]);
+    expect(manager.typed.get(`${manager.bots[0].id} DISCORD_TOKEN`)).toBe(SECRET);
+    expect(manager.bots[0].list.firstRepos).toEqual([expect.objectContaining({ name: 'Polls', hasToken: true })]);
     for (const secret of [SECRET, REPO_TOKEN]) neverShown(w, secret);
   });
 
-  it('C shows a stored setting of one\'s own that the manager calls a secret as saved and hidden, and does not send it', async () => {
+  it('C shows a stored setting of one\'s own that the manager calls a secret as saved and hidden, and keeps it by its name', async () => {
     const OWN = 'my-own-secret-that-nobody-may-see';
     const manager = failing();
     const w = await filledForm(manager);
@@ -2306,8 +2349,10 @@ describe('m10-17 a bot whose add did not end well', () => {
     await w.see('MY_TOKEN: saved, hidden');
     await press(w, 'Add the bot');
     await pollUntil(() => sent(manager).length === 2);
-    const { DISCORD_TOKEN: _token, ...vars } = VARS;
-    expect(sent(manager)[1]).toEqual({ ...sent(manager)[0], vars });
+    await says(w, DONE);
+    const { vars, ...first } = sent(manager)[0];
+    expect({ ...sent(manager)[1], keep: [...sent(manager)[1].keep!].sort() }).toEqual({ ...first, vars: {}, keep: Object.keys(vars).sort() });
+    expect(manager.typed.get(`${manager.bots[0].id} DISCORD_TOKEN`)).toBe(SECRET);
     expect(manager.typed.get(`${manager.bots[0].id} MY_TOKEN`)).toBe(OWN);
     neverShown(w, OWN);
   });
@@ -2328,21 +2373,16 @@ describe('m10-17 a bot whose add did not end well', () => {
     expect(ownIds(w, 'value')).toEqual([]);
   });
 
-  it('C of a manager that takes no form again says so before it is sent, shows its answer, keeps what was typed and leads to the bot', async () => {
+  it('C of a bot whose add is done by now shows the answer of the manager, keeps what was typed and leads to the bot', async () => {
     const manager = failing();
     const w = await filledForm(manager);
     await press(w, 'Add the bot');
     await says(w, FAILED);
     await w.press('Change what I typed');
     await fill(w, 'value GUILD_ID', '555');
-    await says(w, 'The manager does not take a changed form of a bot that was added. Change the bot under Settings (2), then press Start (S), or Restart (E) when it runs.');
-    expect(flat(w)).not.toMatch(/saves this form|builds and starts/);
-    const { client } = manager;
-    const real = client.request.bind(client);
-    const error = `${FAILED}. Open the bot and press Start.`;
-    client.request = (async (method: string, to: string, o?: object) => (to === '/api/bots/add' ? { status: 409, ok: false, body: { success: false, id: manager.bots[0].id, error } } : real(method as never, to, o as never))) as typeof client.request;
+    manager.bots[0].list.adding = null;
     await press(w, 'Add the bot');
-    await says(w, error);
+    await says(w, 'poll-bot was added already. Change it in its settings.');
     await w.see('[555 ');
     await w.press('Go to that bot');
     await w.press('Go there');

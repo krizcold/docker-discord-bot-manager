@@ -36,7 +36,9 @@ const world = (bots: MadeUpBot[] = []) => new OneManager({ bots, options: { bord
 /** One bot is there already, and a work goes on only when the case says so. */
 const held = () => Object.assign(world([madeUp('community', 'Community Bot')]), { stepMs: null, onlineMs: null });
 const codeWorld = (vars: EnvHint[]) => Object.assign(world(), { web: [madeUpSource('poll', POLL, { envs: { vars } })] });
-const sent = (manager: OneManager) => manager.requests.filter((r) => r.method === 'POST' && r.path === '/api/bots/add').map((r) => r.body as AddForm);
+/** The forms that were sent, each without its mark. */
+const withoutMark = ({ request: _request, ...form }: AddForm): AddForm => form;
+const sent = (manager: OneManager) => manager.requests.filter((r) => r.method === 'POST' && r.path === '/api/bots/add').map((r) => withoutMark(r.body as AddForm));
 
 const controls = (w: Walker) => (w.ui as unknown as { order: Array<Control & { id: string }> }).order;
 const controlOf = (w: Walker, id: string | undefined) => controls(w).find((c) => c.id === id);
@@ -214,12 +216,13 @@ describe('nm239t the add form: what is kept as a secret is hidden and sent with 
     // A new value of each hidden one goes out with its name: nothing tells which of them a person chose.
     await w.press('Change what I typed');
     await says(w, 'Discord token: saved, hidden');
-    await fill(w, 'value DISCORD_TOKEN', SECRET);
     await act(w, 'more');
     await fill(w, ownIds(w, 'value')[0], OTHER);
     await press(w, 'Add the bot');
     await says(w, DONE);
-    expect(sent(manager)).toEqual([first, { ...first, form: sent(manager)[0].form, vars: { ...VARS, MY_PIN: OTHER }, secrets: ['DISCORD_TOKEN', 'MY_PIN'] }]);
+    const [, second] = sent(manager);
+    expect({ ...second, keep: [...second.keep!].sort() }).toEqual({ ...first, form: sent(manager)[0].form, vars: { MY_PIN: OTHER }, keep: Object.keys(VARS).sort(), secrets: ['MY_PIN'] });
+    expect(sent(manager)).toHaveLength(2);
     for (const secret of [SECRET, MINE, OTHER]) neverShown(w, secret);
   });
 
@@ -449,8 +452,32 @@ describe('nm239t the add form: a request without an answer', () => {
     await press(w, 'Look again');
     await pollUntil(() => controlOf(w, 'value LANGUAGE') && !flat(w).includes('could not be read'));
     const form = await sendOnce(w, manager);
-    expect({ ...form, secrets: [...form.secrets ?? []].sort() }).toEqual({ ...sent(manager)[0], vars: { ...VARS, COLOUR: MINE, MY_PIN: OTHER, LATER }, secrets: ['COLOUR', 'DISCORD_TOKEN', 'LATER', 'MY_PIN'] });
+    expect({ ...form, secrets: [...form.secrets ?? []].sort() }).toEqual({ ...sent(manager)[0], vars: { DISCORD_TOKEN: SECRET, LANGUAGE: 'English', COLOUR: MINE, MY_PIN: OTHER, LATER }, keep: ['GUILD_ID', 'CLIENT_ID'], secrets: ['COLOUR', 'DISCORD_TOKEN', 'LATER', 'MY_PIN'] });
     for (const secret of [SECRET, MINE, OTHER, LATER]) neverShown(w, secret);
+  });
+
+  it('what another window added holds F5 also in a form whose code could not be read, once its bot was found', async () => {
+    const manager = held();
+    manager.failNext('GET /api/sources/poll/envs', { error: 'busy' });
+    const w = await start(manager);
+    await w.press('Add a bot');
+    await w.see('Address of its code');
+    await enter(w, POLL);
+    await w.key('enter');
+    await says(w, 'what the bot needs could not be read: busy.');
+    await values(w);
+    await lose(w, manager);
+    await fill(w, 'value GUILD_ID', '555');
+    await arrives(w, manager, sent(manager)[0]);
+    await says(w, 'What you changed since then is not in it.');
+    const bot = manager.bots.at(-1)!;
+    (bot.list.adding as { vars: string[] }).vars.push('MY_NEW');
+    void w.program.session.refresh();
+    await says(w, 'MY_NEW was added in another window since this form was filled. Look again (F9) brings it in; what you typed stays.');
+    const count = sent(manager).length;
+    await send(w, '\x1b[15~');
+    await tick(200);
+    expect(sent(manager)).toHaveLength(count);
   });
 });
 

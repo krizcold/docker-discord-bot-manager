@@ -181,6 +181,9 @@ function notAdded(bot: Bot, failed: string | null): string | null {
   return !trouble ? `its adding is not done: ${why}.` : trouble.kind === 'add' ? `${troubleText(trouble)}${bot.adding.mixed ? `, and ${why}` : ''}.` : `${troubleText(trouble)}, and its adding is not done.`;
 }
 
+/** The work that a request with this mark began, open or ended, as the list tells. */
+export const begunBy = ({ chain, lastWork }: Bot, request: string | undefined) => (request === undefined ? undefined : [chain, lastWork].find((work) => work?.request === request));
+
 const DOING: Record<string, string | undefined> = {
   start: 'Starting', stop: 'Stopping', 'stop-database': 'Stopping the database of', restart: 'Restarting', build: 'Building', update: 'Updating', backup: 'Backing up', changes: 'Saving the settings of', add: 'Adding',
 };

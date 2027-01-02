@@ -11,7 +11,7 @@ import type { Session } from '../session';
 import type { Ui } from '../ui';
 import { pickable } from '../vaultpick';
 import type { Reading, Views } from './view';
-import { capital, findText, hasLostFile, isAdded, isOwn, lackingKeys, named, namesText, NO_REASON, Row, sentence, workNow } from './words';
+import { begunBy, capital, findText, hasLostFile, isAdded, isOwn, lackingKeys, named, namesText, NO_REASON, Row, sentence, workNow } from './words';
 import type { Works } from './work';
 
 export type SiteChoice = 'on' | 'off' | 'none';
@@ -152,8 +152,8 @@ export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' :
 export const NOT_HIDDEN = 'this setting is not hidden';
 /** The same of a setting of the person's own. */
 export const NOT_KEPT = 'this setting is not kept as a secret';
-/** What a form says of a secret that it took out, which was a saved one or of an earlier bot. */
-export const tookOutText = (of: 'saved' | 'earlier', name = '', why = NOT_HIDDEN) => `The ${of === 'saved' ? 'saved secret' : 'secret of the earlier bot'}${name && ` for ${name}`} was taken out, since ${why}.`;
+/** What a form says of a secret that it took out, which was a saved one, of an earlier bot or typed. */
+export const tookOutText = (of: 'saved' | 'earlier' | 'typed', name = '', why = NOT_HIDDEN) => `The ${{ saved: 'saved secret', earlier: 'secret of the earlier bot', typed: 'value that you typed' }[of]}${name && ` for ${name}`} was taken out, since ${why}.`;
 export const HIDDEN = 'The one saved now stays hidden. What you paste here takes its place.';
 const STAYS_SECRET = 'It stays a secret. To make it plain again, take it off, save that, and add it anew. One whose name says that it is a secret is always hidden.';
 export const PASTE_NAME = 'A name is typed here, not pasted. A secret belongs into the value.';
@@ -603,18 +603,13 @@ export class Settings {
     this.ask();
   }
 
-  /** The work that the request began, open or ended, as the list tells; null for none. */
-  private begunBy({ request }: Lost, { chain, lastWork }: Bot): string | null {
-    return [chain, lastWork].find((work) => work?.request === request)?.id ?? null;
-  }
-
   /** Ends the keeping of what a save without an answer sent, once the work that it began says that the changes are stored and nothing that the manager shows speaks against it. */
   private settleLost(): void {
     for (const [id, all] of this.lost) for (const sent of all) {
       const bot = this.session.bot(id)!;
       const { changes } = sent;
       if (sent.work === undefined && this.session.listSeq >= sent.seq) {
-        sent.work = this.begunBy(sent, bot);
+        sent.work = begunBy(bot, sent.request)?.id ?? null;
         // An older one that began a work may have been stored, and only that work tells.
         if (sent.work === null) this.unlose(id, [...changes.keys()], (other) => other !== sent && other.work === null);
       }

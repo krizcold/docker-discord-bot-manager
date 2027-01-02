@@ -5,7 +5,7 @@ import { TERMINAL_OPTIONS } from '../../src/manager/terminalOptions';
 import type { AddForm, BotChanges, ChangesCheck, ConfigOp, EnvHint, LastWorkView, NamedChanges, SourceEnvs } from '../../src/cli/tui/api';
 import { setAt } from '../../src/cli/tui/guided';
 import { APP_CAPABILITIES, findAppCapabilities, managerEnvKeys, recordEnvKeys } from '../../src/config/appCapabilities';
-import { type ModuleRepoEntry, readFirstRepos } from '../../src/config/moduleRepos';
+import { readFirstRepos, repoKey } from '../../src/config/moduleRepos';
 import { devSiteMissing } from '../../src/instance/devSite';
 import type { GoneWork, WorkOutcome, WorkStep } from '../../src/types';
 import { type Frame, listBody, ok, refused } from './m1-fake';
@@ -83,8 +83,6 @@ export const POLL = 'https://example.com/somebody/poll-bot';
 
 // What src/instance/addBot.ts refuses of a form, in its words.
 interface Problem { key: string; text: string }
-/** A form that is sent again can hold `keep` and `keepToken` too once M10-16C takes one. */
-type SentForm = Omit<AddForm, 'repositories'> & { keep?: string[]; repositories?: Array<ModuleRepoEntry & { keepToken?: true }> };
 const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const HALF = /\p{Surrogate}/u;
 const PARTS = {
@@ -92,34 +90,39 @@ const PARTS = {
 } as const;
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const isText = (value: unknown) => typeof value === 'string';
+/** isRequestMark */
+const isMark = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(value);
 
 /** Why the form can't be read; null when it can. */
-function unreadOf(form: Record<string, unknown>, again: boolean): string | null {
+function unreadOf(form: Record<string, unknown>): string | null {
   const isList = (value: unknown, item: (entry: unknown) => boolean) => value === undefined || (Array.isArray(value) && value.every(item));
   const lists = ['files', 'repositories'] as const;
-  const { sourceId, name, vars, secrets } = form;
+  const { sourceId, name, vars, secrets, keep, request } = form;
   const inParts = (fieldsOf: (entry: Record<string, unknown>, types: Record<string, string>, part: string) => string[]) =>
     lists.flatMap((part) => ((form[part] ?? []) as Array<Record<string, unknown>>).flatMap((entry) => fieldsOf(entry, PARTS[part], part).map((field) => `${part}.${field}`)))[0];
-  const shape = !isText(sourceId) ? 'sourceId' : !isText(name) ? 'name' : !isObject(vars) || !Object.values(vars).every(isText) ? 'vars' : !isList(secrets, isText) ? 'secrets' : lists.find((part) => !isList(form[part], isObject));
-  const wrong = shape ?? inParts((entry, types) => Object.keys(types).filter((field) => (entry[field] !== undefined || field === 'path' || field === 'body') && typeof entry[field] !== types[field]));
+  const shape = !isText(sourceId) ? 'sourceId' : !isText(name) ? 'name' : !isObject(vars) || !Object.values(vars).every(isText) ? 'vars' : !isList(secrets, isText) ? 'secrets'
+    : lists.find((part) => !isList(form[part], isObject)) ?? (!isList(keep, isText) ? 'keep' : request !== undefined && !isMark(request) ? 'request' : undefined);
+  const wrong = shape ?? inParts((entry, types) => Object.keys(types).filter((field) => (entry[field] !== undefined || field === 'path' || field === 'body') && typeof entry[field] !== types[field]))
+    ?? inParts((entry, _types, part) => (part === 'repositories' && entry.keepToken !== undefined && entry.keepToken !== true ? ['keepToken'] : []));
   if (wrong) return `${wrong} has the wrong type`;
-  const unknown = Object.keys(form).find((field) => !['form', 'sourceId', 'name', 'vars', 'secrets', ...lists, ...(again ? ['keep'] : [])].includes(field))
-    ?? inParts((entry, types, part) => Object.keys(entry).filter((field) => !(field in types) && !(again && part === 'repositories' && field === 'keepToken')));
+  const unknown = Object.keys(form).find((field) => !['form', 'sourceId', 'name', 'vars', 'secrets', ...lists, 'keep', 'request'].includes(field))
+    ?? inParts((entry, types, part) => Object.keys(entry).filter((field) => !(field in types) && !(part === 'repositories' && field === 'keepToken')));
   if (unknown) return `the manager does not know its field ${unknown}`;
   return (secrets as string[] | undefined)?.some((key) => !(key in (vars as object))) ? 'secrets names a setting that is not in vars' : null;
 }
 
-function nameProblem(names: string[], offered: string[], url: string | null): string | null {
-  const faults = names.flatMap((name, i) => (offered.includes(name) ? [] : /^[0-9]+$/.test(name) ? ['A setting has a name of digits only. Give it a name that begins with a letter.']
+/** namesRefusal. `saved`: the stored values that read, since a form filled from them sends such a name back. */
+function nameProblem(vars: Record<string, string>, offered: string[], url: string | null, saved: Record<string, string> = {}): string | null {
+  const names = Object.keys(vars);
+  const faults = names.flatMap((name, i) => (offered.includes(name) || name === '' ? [] : /^[0-9]+$/.test(name) ? ['A setting has a name of digits only. Give it a name that begins with a letter.']
     : !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? [`The name of setting ${i + 1} has a character that is not a letter, a digit or "_", or begins with a digit.`]
       : name.length >= 20 && /[0-9]/.test(name) && !(/^[A-Z0-9_]+$/.test(name) && name.includes('_')) ? [`The name of setting ${i + 1} looks like a secret. Put the secret into the value and give the setting a short name.`] : []));
-  const own = names.find((name) => managerEnvKeys(url).has(name));
-  return faults[0] ?? (own ? `The setting ${own} can't be saved: only the manager writes it.` : null);
+  return faults[0] ?? names.filter((name) => saved[name] !== vars[name]).map((name) => nameFault(name, url)).find((text) => text !== null) ?? null;
 }
 
-/** The names of an add that can't be kept as secrets: secretProblems of src/instance/changes.ts, as addBot.ts asks it with the settings of the form alone. */
-function addedSecretProblems(secrets: string[], vars: Record<string, string>, url: string | null): Problem[] {
-  return [...new Set(secrets)].filter((key) => key in vars && recordEnvKeys(url).includes(key)).map((key) => ({ key, text: `${key} can't be kept as a secret: the manager itself has to read it.` }));
+/** The names of an add that can't be kept as secrets: secretProblems of src/instance/changes.ts, as addBot.ts asks it. */
+function addedSecretProblems(secrets: string[], vars: Record<string, string>, url: string | null, chosen: readonly string[] = []): Problem[] {
+  return [...new Set(secrets)].filter((key) => key in vars && !chosen.includes(key) && recordEnvKeys(url).includes(key)).map((key) => ({ key, text: `${key} can't be kept as a secret: the manager itself has to read it.` }));
 }
 
 function fileProblem(paths: string[]): string | null {
@@ -142,7 +145,11 @@ function nameFault(name: string, url: string | null): string | null {
   return why && `The setting ${name || 'without a name'} can't be saved: ${why}.`;
 }
 
-interface Work { bot: MadeUpBot; op: string; opId: string; log: LogCollector; failure: { error: string; atStep: string } | null; run: Run; startedAt: string; timer?: NodeJS.Timeout }
+/** chainWord */
+const wordOf = (kind: string) => (kind === 'add' ? 'adding' : kind === 'changes' ? 'use of the saved changes' : kind);
+
+/** `request`: the mark of the request that began an add. */
+interface Work { request?: string; bot: MadeUpBot; op: string; opId: string; log: LogCollector; failure: { error: string; atStep: string } | null; run: Run; startedAt: string; timer?: NodeJS.Timeout }
 /** An operation: it halts where the real one waits for something, and gives back the error it fails with. */
 type Run = Generator<void, string | undefined>;
 
@@ -342,6 +349,8 @@ export const madeUpBots = (): MadeUpBot[] => [
 ];
 
 interface LogLine { log: string; timestamp: string }
+/** The names that the form of a bot stored, as the list serves them. */
+interface Adding { vars: string[]; files: string[]; source: string; mixed: boolean }
 /** The fields that readChanges of src/instance/changes.ts knows. */
 const FIELDS = ['settings', 'removed', 'secrets', 'files', 'removedFiles', 'webAuth', 'devSite', 'source', 'accept', 'request'];
 const STREAM = /^\/api\/bots\/([^/]+)\/containers\/([^/]+)\/logs\/stream\?lines=(\d+)$/;
@@ -462,7 +471,10 @@ export class OneManager {
     if (failure === 'hangs') return new Promise(() => {});
     if (failure === 'unreadable') return ok('<html>');
     if (failure && failure !== 'lost' && 'store' in failure) return JSON.parse(JSON.stringify(this.saveChanges(this.bot(path.split('/')[3]), body as BotChanges, null, failure)));
-    if (failure && failure !== 'lost' && !('atStep' in failure)) return refused(failure.status ?? 500, { success: false, error: failure.error });
+    if (failure && failure !== 'lost' && !('atStep' in failure)) {
+      const known = path === '/api/bots/add' ? this.bots.find((b) => b.list.addForm && b.list.addForm === (body as AddForm | undefined)?.form) : this.bots.find((b) => path === `/api/bots/${b.id}/add/again`);
+      return refused(failure.status ?? 500, { success: false, error: failure.error, ...(known ? { id: known.id } : {}) });
+    }
     if (failure === 'lost') {
       void this.answer(method, path, body, null);
       throw new Error(SILENCE);
@@ -500,7 +512,7 @@ export class OneManager {
     if (own) return own;
     if (path === '/api/bots/add' && method === 'POST') return this.addBot(body, failure);
     const again = /^\/api\/bots\/([^/]+)\/add\/again$/.exec(path)?.[1];
-    if (again && method === 'POST') return this.addAgain(again, failure);
+    if (again && method === 'POST') return this.addAgain(again, body, failure);
     const [, id, what] = /^\/api\/bots\/([^/]+)\/([^/]+|changes\/check|dev-site\/try)$/.exec(path) ?? [];
     const bot = this.bots.find((b) => b.id === id);
     if (!what) return refused(404, { success: false, error: 'Not found' });
@@ -514,7 +526,7 @@ export class OneManager {
       const described = bot.vars.map((v) => (bot.chosen?.includes(v.key as string) ? { ...v, sensitive: true, value: '' } : v));
       return ok({ success: true, vars: [...described, ...own], tokenVarName: 'DISCORD_TOKEN', valid: !bot.missing.length, missing: bot.missing, undecryptable: [], storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.envAnswer });
     }
-    if (method === 'GET' && what === 'config') return ok({ success: true, files: bot.files, storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.filesAnswer });
+    if (method === 'GET' && what === 'config') return ok({ success: true, files: this.filesOf(bot), storeBroken: false, corruptCopies: [], secretKeyProblem: null, ...bot.filesAnswer });
     if (method === 'GET' && what === 'fleet-backups') return ok({ success: true, backups: bot.backups });
     if (method === 'GET' && what === 'containers') return ok({ success: true, containers: bot.containers, appName: id });
     if (what === 'validate-db' && method === 'POST') return ok({ success: true, ...this.database });
@@ -540,6 +552,17 @@ export class OneManager {
     if (what === 'stop' && method === 'POST') return this.stop(bot, (body ?? {}) as { database?: boolean; botStopped?: boolean }, failure);
     if (OPERATIONS[what] && method === 'POST') return this.begin(bot, what, failure);
     return refused(404, { success: false, error: 'Not found' });
+  }
+
+  /** The files of the bot's code in their order, each as it is stored or as the code has it, then the other stored ones: buildBotConfigList of src/env/envList.ts. */
+  private filesOf(bot: MadeUpBot): MadeUpBot['files'] {
+    const source = this.sources.find((s) => s.id === bot.list.sourceId);
+    const offered = (source?.sourceType !== 'docker-image' && source?.envs.configFiles) || [];
+    const ofCode: MadeUpBot['files'] = offered.map(({ inContainerPath: path, rawBody: body, defaultHash, format, manifest, parsed, repoReadOnly }) => {
+      const file: MadeUpBot['files'][number] = bot.files.find((f) => f.path === path) ?? { path, body, enabled: true, fromTemplate: true, defaultHash, format, manifest, parsed };
+      return { ...file, ...(repoReadOnly === undefined || file.readOnly !== undefined ? {} : { repoReadOnly }) };
+    });
+    return [...ofCode, ...bot.files.filter((f) => !ofCode.some(({ path }) => path === f.path))];
   }
 
   // The routes that the form of a new bot reads: src/webui/routes/sources.ts and the end of bots.ts.
@@ -602,76 +625,157 @@ export class OneManager {
    * and of docker are not here: a case orders their answers with failNext.
    */
   private addBot(given: unknown, failure: Work['failure']): CliResponse {
-    const no = (status: number, text: string, problems?: Problem[]) => refused(status, { success: false, error: text, ...(problems ? { problems } : {}) });
-    if (Buffer.byteLength(JSON.stringify(given)) > 2 * 1024 * 1024) return no(413, 'The form is too large: more than 2 MB. Nothing was added.');
+    const old = isObject(given) && UUID.test(String(given.form)) ? this.bots.find((b) => b.list.addForm === given.form) : undefined;
+    const no = (status: number, text: string, problems?: Problem[]) => refused(status, { success: false, ...(old ? { id: old.id } : {}), error: text, ...(problems ? { problems } : {}) });
+    if (Buffer.byteLength(JSON.stringify(given)) > 2 * 1024 * 1024) return refused(413, { success: false, error: 'The form is too large: more than 2 MB. Nothing was added.' });
     if (!isObject(given)) return no(400, 'The form could not be read: it is no JSON object. Nothing was added.');
     if (!UUID.test(String(given.form))) return no(400, 'The form could not be read: form has the wrong type. Nothing was added.');
-    const old = this.bots.find((b) => b.list.addForm === given.form);
     const none = old ? 'Nothing was changed.' : 'Nothing was added.';
     const taken = old && this.notAgain(old);
     if (taken) return taken;
-    const unread = unreadOf(given, !!old);
+    const unread = unreadOf(given);
     if (unread) return no(400, `The form could not be read: ${unread}. ${none}`);
-    const form = given as unknown as SentForm;
-    const source = this.sources.find((s) => s.id === form.sourceId);
+    const form = given as unknown as AddForm;
+    const before = old ? old.list.adding as Adding : null;
+    const ownSource = old && ((old.list.sourceId as string | undefined) ?? before!.source);
+    if (old && form.sourceId !== '' && form.sourceId !== ownSource) return no(409, `This form belongs to ${old.displayName}, whose code comes from another address. Open a new form for the other address. ${none}`);
+    const source = this.sources.find((s) => s.id === (ownSource ?? form.sourceId));
     if (!source) return no(409, `The address of the code is not in the manager's list any more. ${none}`);
-    if (!source.isCloned) return no(409, `The code is not on this machine yet; get it first. ${none}`);
-    if (!/[a-z0-9]/i.test(form.name) || form.name.toLowerCase().replace(/[^a-z0-9]/g, '') === 'unnamed') return no(400, `Give the bot a name with at least one letter or digit. ${none}`);
+    const isImage = source.sourceType === 'docker-image';
+    if (!isImage && !source.isCloned) return no(409, `The code is not on this machine yet; get it first. ${none}`);
+    if (!old && (!/[a-z0-9]/i.test(form.name) || form.name.toLowerCase().replace(/[^a-z0-9]/g, '') === 'unnamed')) return no(400, `Give the bot a name with at least one letter or digit. ${none}`);
+    const url = isImage ? null : source.url ?? null;
     const hints = source.envs.vars ?? [];
-    const badName = nameProblem(Object.keys(form.vars), hints.map((v) => v.key), source.url ?? null);
+    const { saved, lost, hidden } = this.storedOf(old);
+    const offered = [...hints.map((v) => v.key), ...Object.keys(saved), ...lost];
+    const badName = nameProblem(form.vars, offered, url, saved);
     if (badName) return no(400, `${badName} ${none}`);
-    const secret = (key: string) => hints.find((v) => v.key === key)?.sensitive || !!form.secrets?.includes(key) || /TOKEN|SECRET|PASSWORD|API_KEY/i.test(key) || !!old?.vars.find((v) => v.key === key)?.sensitive;
     // A blank secret and a blank of a setting that the compose file sets are left out.
-    const vars = Object.fromEntries(Object.entries(form.vars).filter(([key, value]) => value.trim() || !(secret(key) || source.sets?.includes(key))));
-    const keeps = (key: string) => !!form.keep?.includes(key) && !!old && !!this.valueOf(old, key);
-    const lost = form.keep?.find((key) => !keeps(key));
-    if (lost) return no(409, `The manager has no value for ${lost} any more; type it again. ${none}`);
+    const isBlank = (key: string) => hints.some((v) => v.key === key && v.sensitive) || !!form.secrets?.includes(key) || isSecret(key, null, old?.chosen) || hidden.includes(key) || !!source.sets?.includes(key);
+    const vars = Object.fromEntries(Object.entries(form.vars).filter(([key, value]) => value.trim() || !isBlank(key)));
+    const secrets = (form.secrets ?? []).filter((key) => key in vars);
+    const database = findAppCapabilities(url)?.companionDb?.env;
+    const settled = old && database && (old.list.fleetDb || old.list.fleetJoin) ? [database.url, ...(database.mode ? [database.mode.key] : [])] : [];
+    const keep = (form.keep ?? []).filter((key) => !(key in vars));
+
+    // keepRefusal and databaseRefusal
+    for (const key of keep) {
+      if (key in saved) continue;
+      if (lost.includes(key)) return no(409, `The stored value of ${key} can't be read any more; ${settled[0] === key ? `enter it in the settings of ${old!.displayName}` : 'type it again'}. ${none}`);
+      if (old && key === database?.url && !before!.vars.includes(key)) continue;
+      return nameProblem({ [key]: '' }, offered, url) ? no(400, `The form could not be read: keep names a setting that the bot does not have. ${none}`) : no(409, `The manager has no value for ${key} any more; type it again. ${none}`);
+    }
+    const moved = settled.find((key) => key in vars && vars[key].trim() !== (saved[key] ?? '').trim());
+    if (moved) return no(409, `${old!.displayName} has its database by now, so ${moved === settled[0] ? 'the address of its database' : 'where it keeps its data'} can't be changed in this form. ${none}`);
+
+    // changeOf
+    const names = before?.vars ?? [];
+    const settings = Object.fromEntries(Object.entries(vars).filter(([key]) => !settled.includes(key)));
+    const filled = Object.fromEntries([...keep, ...settled].filter((key) => key in saved).map((key) => [key, saved[key]]));
+    const mode = database?.mode;
+    if (mode && !(mode.key in vars) && !(mode.key in filled)) {
+      const elsewhere = mode.key in saved && !names.includes(mode.key);
+      filled[mode.key] = elsewhere ? saved[mode.key] : mode.value;
+      if (!elsewhere && !settled.includes(mode.key)) settings[mode.key] = mode.value;
+    }
+    const all: Record<string, string> = { ...filled, ...vars };
+    const notShown = hints.filter((v) => v.showWhen && ![v.showWhen.equals].flat().includes((all[v.showWhen.key] ?? '').trim())).map((v) => v.key);
+    const stays = names.filter((key) => settled.includes(key) || (!(key in vars) && (keep.includes(key) || notShown.includes(key))));
+    const removed = names.filter((key) => !(key in settings) && !stays.includes(key));
+
     const refusedFor = (problems: Problem[]) => (problems.length ? no(400, `${problems.map((p) => p.text).join(' ')} ${none}`, problems) : null);
     const files = (form.files ?? []).map((file) => ({ ...file, path: file.path.trim() }));
     const badFile = fileProblem(files.map((file) => file.path));
-    const wrong = refusedFor(addedSecretProblems(form.secrets ?? [], vars, source.url ?? null)) ?? refusedFor(this.valueProblems(hints, vars, source, keeps)) ?? (badFile ? no(400, `${badFile} ${none}`) : null)
+    const wrong = refusedFor(addedSecretProblems(secrets, vars, url, old?.chosen)) ?? refusedFor(this.valueProblems(hints, vars, all)) ?? (badFile ? no(400, `${badFile} ${none}`) : null)
       ?? refusedFor(files.filter((file) => HALF.test(file.body)).map(({ path }) => ({ key: path, text: `The text of the settings file ${path} has half of a character in it.` })));
     if (wrong) return wrong;
-    const repos = form.repositories?.length ? readFirstRepos(form.repositories, source.envs.moduleRepos === true, form.name.trim()) : null;
-    if (repos && 'error' in repos) return no(repos.status, `${repos.error} ${none}`);
+    const theirs = files.find(({ path, body }) => before && !before.files.includes(path) && old!.files.some((f) => f.path === path && (f.body !== body || f.bodyUndecryptable)));
+    if (theirs) return no(409, `The settings file ${theirs.path} was stored outside this form. Change it in the settings of ${old!.displayName}. ${none}`);
+    const empty = refusedFor(files.filter(({ path, body }) => body === '' && old?.files.some((f) => f.path === path && f.bodyUndecryptable))
+      .map(({ path }) => ({ key: path, text: `The stored text of the settings file ${path} cannot be read, so an empty text does not replace it. Send its text again, or remove the file.` })));
+    if (empty) return empty;
+    const repos = form.repositories?.length ? readFirstRepos(form.repositories, source.envs.moduleRepos === true, old?.displayName ?? form.name.trim()) : { repos: [] };
+    if ('error' in repos) return no(repos.status, `${repos.error} ${none}`);
+    const waiting = (old?.list.firstRepos ?? []) as Array<{ url: string; branch: string; hasToken: boolean }>;
+    const firstRepos = repos.repos.map(({ githubToken, ...repo }, i) => {
+      const keeps = !githubToken && !!form.repositories![i].keepToken;
+      return { id: `r${i}`, ...repo, hasToken: !!githubToken || (keeps && waiting.some((x) => repoKey(x) === repoKey(repo) && x.hasToken)), keeps };
+    });
+    const bare = firstRepos.find((repo) => repo.keeps && !repo.hasToken);
+    if (bare) return no(409, `The manager has no readable token for the module repository ${bare.name} any more; type it again. ${none}`);
+
+    const now = [...Object.keys(vars).filter((key) => key in settings), ...stays];
     if (old && this.keepsPart !== null) {
-      for (const v of old.vars) if (!v.sensitive && vars[v.key as string] !== undefined) Object.assign(v, { value: vars[v.key as string], isSet: true });
-      (old.list.adding as { mixed: boolean }).mixed = true;
-      return refused(500, { success: false, error: `Only a part of what you changed was saved (${this.keepsPart}). Send the form again.` });
+      // The settings took the form, and the files and the record did not.
+      this.storeForm(old, hints, settings, removed, secrets);
+      const has = this.storedOf(old);
+      old.list.adding = { ...before!, vars: [...new Set([...names, ...now])].filter((key) => key in has.saved || has.lost.includes(key)), mixed: true };
+      return no(500, `Only a part of what you changed was saved (${this.keepsPart}). Send the form again.`);
     }
     const bot = old ?? madeUp(randomUUID(), this.freeName(form.name), { status: 'stopped', needsBuild: true, env: {}, vars: [], files: [], backups: [] });
-    const name = bot.displayName;
-    for (const [key, value] of Object.entries(vars)) if (secret(key)) this.typed.set(`${bot.id} ${key}`, value);
-    const kept = (form.keep ?? []).filter((key) => !(key in vars));
-    const all = { ...vars, ...Object.fromEntries(kept.map((key) => [key, this.valueOf(bot, key)!])) };
-    const rows = [...hints.map((v) => v.key), ...Object.keys(all).filter((key) => !hints.some((v) => v.key === key))];
-    bot.vars = rows.map((key) => {
-      const v = hints.find((x) => x.key === key) ?? { key, displayLabel: '', description: '', required: false };
-      return { ...v, sensitive: secret(key), isSet: key in all, value: secret(key) ? '' : all[key] ?? (v as EnvHint).defaultValue ?? '' };
-    });
-    bot.files = files.map((file) => ({ format: 'json', manifest: null, parsed: null, ...file }));
-    const waiting = (bot.list.firstRepos ?? []) as Array<{ url: string; branch: string; hasToken: boolean }>;
+    this.storeForm(bot, hints, settings, removed, secrets);
+    const others = bot.files.filter((f) => !before?.files.includes(f.path as string) && !files.some((x) => x.path === f.path));
+    bot.files = [...files.map((file) => ({ format: 'json', manifest: null, parsed: null, ...file })), ...others];
+    // The record of a bot from an image names no source.
     Object.assign(bot.list, {
-      addForm: form.form, adding: { vars: Object.keys(vars), files: files.map((f) => f.path), source: source.id }, sourceId: source.id, sourceUrl: source.url ?? null, sourceType: source.sourceType ?? 'git',
-      firstRepos: (form.repositories ?? []).map(({ githubToken, keepToken, ...repo }, i) => ({ id: `r${i}`, ...repo, hasToken: !!githubToken || (!!keepToken && waiting.some((x) => x.url === repo.url && x.branch === repo.branch && x.hasToken)) })),
+      addForm: form.form, adding: { vars: now, files: files.map((f) => f.path), source: source.id, mixed: false }, sourceId: isImage ? undefined : source.id, sourceUrl: source.url ?? null, sourceType: source.sourceType ?? 'git',
+      ...(old && !form.repositories ? {} : { firstRepos: firstRepos.map(({ keeps: _keeps, ...repo }) => repo) }),
     });
     bot.needsBuild = true;
-    if (!old) {
+    if (old) bot.pendingApply = true;
+    else {
       Object.assign(bot.list, { lastBuiltCommit: undefined, hasBeenStarted: false, publicUrl: undefined, webUiReady: undefined, fleetDb: null, fleetBackup: null, devSite: undefined, databaseUp: null });
       this.bots.push(bot);
     }
-    return this.goOn(bot, failure, !!old, name);
+    return this.goOn(bot, failure, !!old, form.request);
   }
 
-  /** As unfitValues of src/instance/changes.ts, and formProblems of src/env/envList.ts after it. */
-  private valueProblems(hints: EnvHint[], vars: Record<string, string>, source: MadeUpSource, keeps: (key: string) => boolean): Problem[] {
-    const mode = findAppCapabilities(source.url)?.companionDb?.env.mode;
-    const all: Record<string, string> = { ...(mode ? { [mode.key]: mode.value } : {}), ...vars };
+  /** What a bot has stored: the values that read, the names of those that do not, and the names that are hidden. */
+  private storedOf(bot: MadeUpBot | undefined): { saved: Record<string, string>; lost: string[]; hidden: string[] } {
+    const rows = bot?.vars.filter((v) => v.isSet) ?? [];
+    const lost = rows.filter((v) => v.undecryptable).map((v) => v.key as string);
+    const keys = [...rows.map((v) => v.key as string), ...Object.keys(bot?.env ?? {})];
+    return {
+      lost, saved: Object.fromEntries(keys.filter((key) => !lost.includes(key)).map((key) => [key, this.valueOf(bot!, key)!])),
+      hidden: keys.filter((key) => rows.some((v) => v.key === key && v.sensitive) || isSecret(key, bot!.env[key] ?? null, bot!.chosen)),
+    };
+  }
+
+  /** Stores the settings of a form, and leaves every other stored one as it is, whoever stored it. */
+  private storeForm(bot: MadeUpBot, hints: EnvHint[], settings: Record<string, string>, removed: string[], secrets: string[]): void {
+    const chosen = bot.chosen = [...(bot.chosen ?? []), ...this.newlyChosen(bot, { secrets })].filter((key) => !removed.includes(key));
+    const stands = (key: string): Record<string, unknown> | undefined => {
+      if (removed.includes(key)) return undefined;
+      const v = bot.vars.find((x) => x.key === key && x.isSet);
+      const value = bot.env[key];
+      return v ? { sensitive: v.sensitive, value: v.value, isSet: true, ...(v.undecryptable ? { undecryptable: true } : {}) } : value === undefined ? undefined : { sensitive: isSecret(key, value, chosen), value, isSet: true };
+    };
+    const rowFor = (key: string, hint?: EnvHint) => {
+      const typed = settings[key];
+      const value = typed ?? hint?.defaultValue ?? '';
+      const sensitive = !!hint?.sensitive || isSecret(key, value, chosen);
+      return { ...(hint ?? { key, displayLabel: '', description: '', required: false }), ...((typed === undefined && stands(key)) || { sensitive, isSet: typed !== undefined, value: sensitive ? '' : value }) };
+    };
+    const isHint = (key: string) => hints.some((v) => v.key === key);
+    const others = [...new Set([...Object.keys(settings), ...bot.vars.filter((v) => v.isSet && !removed.includes(v.key as string)).map((v) => v.key as string)])].filter((key) => !isHint(key));
+    const rows = [...hints.map((v) => rowFor(v.key, v)), ...others.map((key) => rowFor(key))];
+    for (const key of removed) this.typed.delete(`${bot.id} ${key}`);
+    for (const [key, value] of Object.entries(settings)) {
+      if (rows.find((v) => v.key === key)!.sensitive) this.typed.set(`${bot.id} ${key}`, value);
+      else this.typed.delete(`${bot.id} ${key}`);
+    }
+    bot.vars = rows;
+    bot.env = Object.fromEntries(Object.entries(bot.env).filter(([key]) => !removed.includes(key) && !rows.some((v) => v.key === key)));
+    bot.added = bot.added?.filter((key) => key in bot.env);
+  }
+
+  /** As unfitValues of src/instance/changes.ts, and formProblems of src/env/envList.ts after it. `all`: the typed values and those that stand without being typed. */
+  private valueProblems(hints: EnvHint[], vars: Record<string, string>, all: Record<string, string>): Problem[] {
     const valueIn = (key: string) => (all[key] ?? '').trim();
     const holds = (when: EnvHint['showWhen']) => !when || [when.equals].flat().includes(valueIn(when.key));
     const unfit = Object.entries(vars).flatMap(([key, value]) => (value.includes('\0') ? [{ key, text: `${key} has a NUL character in its value.` }] : HALF.test(value) ? [{ key, text: `${key} has half of a character in its value.` }] : []));
-    const missing = hints.filter((v) => !v.autoWired && !v.inactive && holds(v.showWhen) && (v.requiredWhen ? holds(v.requiredWhen) : v.required) && !valueIn(v.key) && !keeps(v.key));
-    const wrong = Object.keys(all).flatMap((key) => {
+    const missing = hints.filter((v) => !v.autoWired && !v.inactive && holds(v.showWhen) && (v.requiredWhen ? holds(v.requiredWhen) : v.required) && !valueIn(v.key));
+    const wrong = Object.keys(vars).flatMap((key) => {
       const row = hints.find((v) => v.key === key);
       const takes = row && valueIn(key) ? this.takes(row, valueIn(key)) : null;
       return takes ? [{ key, text: `${row!.displayLabel || key} takes ${takes}.` }] : [];
@@ -696,25 +800,33 @@ export class OneManager {
   /** Why the stores keep only a part of a form that is sent again; null while they keep all of it. */
   keepsPart: string | null = null;
 
-  private notAgain(bot: MadeUpBot): CliResponse | null {
-    const { id, displayName: name } = bot;
+  /** againRefusal. Loading chain.ts loads the container manager, so chainOpenText stands here again. */
+  private notAgain(bot: MadeUpBot, again = false): CliResponse | null {
+    const { id, displayName: name, list } = bot;
+    const no = (error: string) => refused(409, { success: false, error, id });
+    if (!list.adding) return no(`${name} was added already. Change it in its settings.`);
     const running = this.work.get(id);
-    if (running) return refused(409, { success: false, error: `${name} is being worked on (${running.op === 'add' ? 'adding' : running.op}). Nothing was changed.`, id });
-    return bot.list.adding ? null : refused(409, { success: false, error: `${name} was added already. Change it in its settings.`, id });
+    if (running) return no(`${name} is being worked on (${wordOf(running.op)}). Nothing was changed.`);
+    const chain = list.chain as { kind: string } | null;
+    if (chain) return no(`Its ${wordOf(chain.kind)} has not ended. Wait for it; once nothing works on this bot or on its database, the manager goes on with it or ends it by itself within a minute, unless its disk refuses to save; nothing was changed`);
+    const state = (list.maintenance as { state?: string } | null)?.state ?? 'running';
+    if (state !== 'running') return no(`${name} is set to ${state === 'off' ? 'Off' : 'Maintenance'}. Press Start first; what is still missing of the add can be tried again after that. Nothing was changed.`);
+    return again && (list.adding as Adding).mixed ? no("Can't confirm that all of the changed form was saved. Send the form again.") : null;
   }
 
-  private addAgain(id: string, failure: Work['failure']): CliResponse {
+  private addAgain(id: string, given: unknown, failure: Work['failure']): CliResponse {
     const bot = this.bots.find((b) => b.id === id);
     if (!bot) return refused(404, { success: false, error: 'Bot not found' });
-    const no = this.notAgain(bot);
+    const no = this.notAgain(bot, true);
     if (no) return no;
-    if ((bot.list.adding as { mixed: boolean }).mixed) return refused(409, { success: false, error: "Can't confirm that all of the changed form was saved. Send the form again.", id });
-    return this.goOn(bot, failure, true, bot.displayName);
+    const request = isObject(given) ? given.request : undefined;
+    if (request !== undefined && !isMark(request)) return refused(400, { success: false, id, error: 'The request could not be read: request has the wrong type. Nothing was changed.' });
+    return this.goOn(bot, failure, true, request as string | undefined);
   }
 
-  private goOn(bot: MadeUpBot, failure: Work['failure'], again: boolean, name: string): CliResponse {
-    const { opId } = this.begin(bot, 'add', failure).body as { opId: string };
-    return ok({ success: true, id: bot.id, name, opId, again });
+  private goOn(bot: MadeUpBot, failure: Work['failure'], again: boolean, request?: string): CliResponse {
+    const { opId } = this.begin(bot, 'add', failure, request).body as { opId: string };
+    return ok({ success: true, id: bot.id, name: bot.displayName, opId, again });
   }
 
   /** The route that removes a bot, on a manager in docker mode: a kept data folder is named. */
@@ -746,7 +858,7 @@ export class OneManager {
 
   private valueOf(bot: MadeUpBot, key: string): string | undefined {
     const v = bot.vars.find((x) => x.key === key);
-    return v ? (v.isSet ? (this.typed.get(`${bot.id} ${key}`) ?? (v.value as string)) || 'a stored secret' : undefined) : bot.env[key];
+    return v?.isSet ? (this.typed.get(`${bot.id} ${key}`) ?? (v.value as string)) || (v.sensitive || bot.chosen?.includes(key) ? 'a stored secret' : '') : bot.env[key];
   }
 
   /** The secrets that a save stored, which no answer gives. */
@@ -931,7 +1043,7 @@ export class OneManager {
     });
   }
 
-  private begin(bot: MadeUpBot, op: string, failure: Work['failure']): CliResponse {
+  private begin(bot: MadeUpBot, op: string, failure: Work['failure'], request?: string): CliResponse {
     const running = this.work.get(bot.id);
     if (running) return refused(409, { success: false, error: `Operation '${running.op}' already in progress` });
     if (failure) checkFailure(bot, op, failure);
@@ -939,9 +1051,9 @@ export class OneManager {
     const log = this.log(bot.id);
     const opId = randomUUID();
     log.beginOp(op, opId);
-    const w = newWork(bot, op, opId, log, failure);
+    const w = Object.assign(newWork(bot, op, opId, log, failure), request ? { request } : {});
     this.work.set(bot.id, w);
-    if (op === 'add') bot.list.chain = { id: opId, kind: op, step: 'build', startedAt: w.startedAt, before: { state: 'running', ran: bot.status === 'running' } };
+    if (op === 'add') bot.list.chain = { id: opId, kind: op, step: 'build', startedAt: w.startedAt, before: { state: 'running', ran: bot.status === 'running' }, ...(request ? { request } : {}) };
     if (op === 'changes') this.openChain(w);
     this.advance(bot.id);
     return ok({ success: true, message: `The ${op} began`, opId });
@@ -967,7 +1079,8 @@ export class OneManager {
     const work: LastWorkView = { id: randomUUID(), kind, by: 'person', outcome, text, startedAt: at, endedAt: at, seen: false, steps: [], log: true, ...over };
     list.lastWork = work;
     if (outcome === 'bad') list.failedWork = { id: work.id, kind, endedAt: work.endedAt };
-    if (outcome === 'good' && ['add', 'start', 'restart', 'update'].includes(kind)) list.adding = null;
+    // endsAdd
+    if (outcome === 'good' && !work.waits && work.steps.some((s) => (s.id === 'start' || s.id === 'ready') && s.state === 'done') && !this.bot(id).pendingApply && !(list.adding as Adding | null)?.mixed) list.adding = null;
     this.workLogs.set(work.id, lines.map(kept));
     return work;
   }
@@ -1095,12 +1208,12 @@ export class OneManager {
     for (const tell of [...this.windows]) tell(op === 'changes' || op === 'add' ? { type: done, data: shown(bot) } : error === undefined ? { type: done, data: { ...shown(bot), opId } } : { type: failed, data: { id: bot.id, opId, error } });
   }
 
-  private store({ bot, op, opId, log, startedAt }: Work, error?: string): void {
+  private store({ bot, op, opId, log, startedAt, request }: Work, error?: string): void {
     const name = bot.displayName;
     const steps = log.getSteps();
     const lines = log.getLogs().map((l) => l.message);
     if (op === 'changes') return this.storeChanges(bot, { id: opId, startedAt, steps, ...this.markOf(bot) }, lines, error);
-    if (op === 'add') return this.storeAdd(bot, { id: opId, startedAt, steps }, lines, error);
+    if (op === 'add') return this.storeAdd(bot, { id: opId, startedAt, steps, ...(request ? { request } : {}) }, lines, error);
     if (op === 'update') {
       const text = error === undefined ? (bot.status === 'running' ? UPDATED : BUILT) : `The update to 9f8e7d6 failed: ${error} Push a fix, then press Update.`;
       const back = steps.some((s) => s.id === 'back' && s.state === 'done');
@@ -1122,7 +1235,7 @@ export class OneManager {
   }
 
   /** The outcomes of sheets/M10-16.md, section 8. */
-  private storeAdd(bot: MadeUpBot, work: Pick<LastWorkView, 'id' | 'startedAt' | 'steps'>, lines: string[], error?: string): void {
+  private storeAdd(bot: MadeUpBot, work: Pick<LastWorkView, 'id' | 'startedAt' | 'steps' | 'request'>, lines: string[], error?: string): void {
     const name = bot.displayName;
     if (error === undefined) return this.waitForOnline(bot, 'add', `${name} was added and started.`, work, lines);
     bot.list.status = 'error';

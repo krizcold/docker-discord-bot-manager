@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { offersDatabaseStop, offersStop } from '../app';
 import { ActionResult, addAgain, backUpNow, Bot, BotChanges, botName, markWorkSeen } from '../api';
 import { box, question, QuestionOptions, Step, steps } from '../boxes';
@@ -8,7 +9,7 @@ import type { Session } from '../session';
 import type { Ui } from '../ui';
 import { BotView, stepsOf, Views } from './view';
 import {
-  ACTIONS, againKind, canAddAgain, canChangeTyped, doingText, End, endTexts, itsDatabase, lineText, namesText, NO_REASON, nowText, Said, sentence, stopDatabaseText, stopText, unsavedText, untold, untoldMove, updateQuestion, waitsForOnline, workNow,
+  ACTIONS, againKind, begunBy, canAddAgain, canChangeTyped, doingText, End, endTexts, itsDatabase, lineText, namesText, NO_REASON, nowText, Said, sentence, stopDatabaseText, stopText, unsavedText, untold, untoldMove, updateQuestion, waitsForOnline, workNow,
 } from './words';
 
 /** Puts a line on the screen; `onShown` is called when the window shows it, with whether that is its whole text. */
@@ -35,6 +36,8 @@ interface Asked {
   kind: Kind;
   /** The last work that stood in the list when it was sent. */
   before: string | null;
+  /** The mark of a Try again of an add, which its work has too. */
+  request?: string;
   over?: { result: ActionResult; seq: number };
 }
 
@@ -83,7 +86,7 @@ export function para(ui: Ui, x: number, y: number, w: number, text: string, styl
 export class Works {
   private readonly asked = new Map<string, Asked>();
   /** The ends of requests of which the manager holds no outcome. */
-  private readonly local = new Map<string, End & { before: string | null }>();
+  private readonly local = new Map<string, End & Pick<Asked, 'before' | 'request'>>();
   /** The outcomes that were seen here; the list says so only once the manager has noted it. */
   private readonly closed = new Set<string>();
   /** The outcomes whose results the window has shown. */
@@ -197,8 +200,9 @@ export class Works {
     for (const [id, asked] of this.asked) if (asked.over) this.settle(id, asked, asked.over);
     if (list.readAt === null || list.error) return;
     for (const [id, end] of this.local) {
-      const last = this.session.bot(id)?.lastWork;
-      if (!this.session.bot(id) || (last && last.id !== end.before && last.kind === workOf(end.kind as Kind))) this.local.delete(id);
+      const bot = this.session.bot(id);
+      const last = bot?.lastWork;
+      if (!bot || begunBy(bot, end.request) || (last && last.id !== end.before && last.kind === workOf(end.kind as Kind))) this.local.delete(id);
     }
     if (this.asking?.botId && !this.session.bot(this.asking.botId)) this.asking = null;
     const now = new Map(list.bots.map((bot) => [bot.id, this.end(bot)] as const));
@@ -246,10 +250,10 @@ export class Works {
     if (!bot) return;
     const kind = workOf(asked.kind);
     const last = bot.lastWork;
-    const told = !list.error && ((last && last.id !== asked.before && last.kind === kind) || (result.ok !== false && (bot.activeOp === kind || (kind === 'backup' && !!bot.backupRunning))));
+    const told = !list.error && (!!begunBy(bot, asked.request) || (last && last.id !== asked.before && last.kind === kind) || (result.ok !== false && (bot.activeOp === kind || (kind === 'backup' && !!bot.backupRunning))));
     if (told) return;
     const text = result.ok ? `Can't confirm how ${requestOf(asked.kind, botName(bot))} ended: the manager took the request and holds no outcome of it.` : result.text;
-    this.local.set(id, { id: `${id} ${seq}`, kind: asked.kind, outcome: result.ok === false ? 'bad' : 'unsure', text, steps: [], local: true, before: asked.before });
+    this.local.set(id, { id: `${id} ${seq}`, kind: asked.kind, outcome: result.ok === false ? 'bad' : 'unsure', text, steps: [], local: true, before: asked.before, request: asked.request });
   }
 
   /** Ends the telling of an outcome that the window has shown, here and in every other window. */
@@ -396,9 +400,9 @@ export class Works {
   private begin(bot: Bot, kind: Exclude<Kind, 'changes'>, withDatabase = false): void {
     const end = this.end(bot);
     if (end) this.close(bot, end);
-    const asked: Asked = { kind, before: bot.lastWork?.id ?? null };
+    const asked: Asked = { kind, before: bot.lastWork?.id ?? null, ...(kind === 'add' ? { request: randomUUID() } : {}) };
     this.asked.set(bot.id, asked);
-    void (kind === 'backup' ? this.backUp(bot) : kind === 'add' ? this.addAgain(bot) : this.session.act(bot, kind, withDatabase, true)).then((result) => {
+    void (kind === 'backup' ? this.backUp(bot) : kind === 'add' ? this.addAgain(bot, asked.request!) : this.session.act(bot, kind, withDatabase, true)).then((result) => {
       if (this.session.isStopped) return;
       asked.over = { result: result ?? { ok: false, text: `The manager works on ${botName(bot)} already, so nothing was sent.` }, seq: this.session.reread() };
       this.changed();
@@ -420,8 +424,8 @@ export class Works {
     };
   }
 
-  private async addAgain(bot: Bot): Promise<ActionResult> {
-    const r = await addAgain(this.session.client, bot.id);
+  private async addAgain(bot: Bot, request: string): Promise<ActionResult> {
+    const r = await addAgain(this.session.client, bot.id, request);
     if (r.ok === null) return { ok: null, text: `Can't confirm whether the adding of ${botName(bot)} goes on: the manager did not answer (${r.text}).` };
     return { ok: r.ok, text: r.ok ? '' : sentence(r.text) };
   }

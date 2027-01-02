@@ -30,6 +30,9 @@ export interface ConfigFile {
   first: string;
 }
 
+/** The path and the text that it came with. */
+const came = (cf: ConfigFile) => JSON.parse(cf.first) as [path: string, body: string];
+
 /** What a person can change of a file; one that starts off over a kept folder is not changed by that, and turning it on is a change. */
 const holds = (cf: ConfigFile) => JSON.stringify([cf.path.text.trim(), cf.body, cf.turned, cf.writableTouched]);
 
@@ -206,16 +209,39 @@ export class ConfigFileList {
     return holds(cf) !== cf.first || !!cf.guided && (cf.guided.pending.length > 0 || Object.keys(cf.guided.drafts).length > 0);
   }
 
+  private isTextChanged(cf: ConfigFile): boolean {
+    return cf.body !== came(cf)[1] || !!cf.guided && (cf.guided.pending.length > 0 || Object.keys(cf.guided.drafts).length > 0);
+  }
+
+  /** Whether `now`, the same file as it is stored by now, differs in something that nobody changed here. */
+  isBehind(cf: ConfigFile, now: FileSource): boolean {
+    if (came(cf)[0] !== now.path || cf.path.text.trim() !== now.path) return false;
+    const { body, undecryptable, loadedReadOnly, enabled } = this.make(now);
+    return (!this.isTextChanged(cf) && (body !== cf.body || undecryptable !== cf.undecryptable)) || (!cf.writableTouched && loadedReadOnly !== cf.loadedReadOnly) || (cf.turned === null && enabled !== cf.enabled);
+  }
+
+  /** The changed file with all that nobody changed here as it is stored by now. */
+  renew(cf: ConfigFile, now: FileSource): ConfigFile {
+    if (!this.isBehind(cf, now)) return cf;
+    const next = this.make(now);
+    if (this.isTextChanged(cf)) {
+      const { loadedReadOnly, writable, enabled, cameOn } = next;
+      return Object.assign(cf, cf.writableTouched ? {} : { loadedReadOnly, writable }, cf.turned === null ? { enabled, cameOn } : {});
+    }
+    next.guided?.validateAll();
+    return Object.assign(next, cf.writableTouched ? { writable: cf.writable, writableTouched: true } : {}, cf.turned === null ? {} : { enabled: cf.enabled, turned: cf.turned });
+  }
+
   /** What a person did to the files, a text for each file, in an order that does not follow the list. */
   entered(): string[] {
     return this.files.filter((cf) => this.isChanged(cf)).map((cf) => JSON.stringify([holds(cf), cf.writableTouched && cf.writable, cf.guided?.pending, cf.guided?.drafts])).sort();
   }
 
-  /** Why collect() would leave a file out that a person added, emptied or has to enter again; null when it leaves out none. */
-  unfinished(): string | null {
+  /** Why collect() would leave a file out that a person added, emptied or has to enter again; null when it leaves out none. `ofBot`: the files are stored, and one that is left out is removed. */
+  unfinished(ofBot = false): string | null {
     for (const cf of this.files) {
       const path = cf.path.text.trim();
-      if (!this.isChanged(cf) && !cf.undecryptable) continue;
+      if (!this.isChanged(cf) && !cf.undecryptable && !(ofBot && path && !cf.template)) continue;
       if (!path) return 'A settings file has no path.';
       if (cf.body.trim() || (!cf.enabled && !cf.undecryptable)) continue;
       return cf.undecryptable ? `The saved text of the settings file ${path} can't be read any more. Enter it again, or remove the file.` : `The settings file ${path} has no text.`;

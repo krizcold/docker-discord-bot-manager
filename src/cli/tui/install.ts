@@ -2,14 +2,14 @@ import { randomBytes } from 'crypto';
 import { Client } from '../client';
 import {
   addSource, ConfigFileBody, defaultBotName, EnvHint, fetchSource, installBot, InstallStep, isImageSource, listSources, NameCheck,
-  newInstall, readSourceEnvs, recoverEnvs, Source, SourceEnvs, sourceName, validateName,
+  newInstall, readSourceEnvs, recoverEnvs, Source, SourceEnvs, sourceName, validateName, WaitingRepo,
 } from './api';
 import { ConfigFileList, FileLine, FileSource } from './configfiles';
 import { EditRequest } from './editbody';
 import { editField, Field, field, FieldKey, showField } from './field';
 import { GuidedBlock } from './guided';
 import { VaultPicker } from './vaultpick';
-import { ModuleRepoEntry, moduleReposRefusal } from '../../config/moduleRepos';
+import { ModuleRepoEntry, moduleReposRefusal, repoKey } from '../../config/moduleRepos';
 
 export type InstallScreen = 'sources' | 'addsource' | 'details' | 'detecterror' | 'form' | 'installing';
 
@@ -243,6 +243,8 @@ export const offeredFiles = (envs: SourceEnvs): FileSource[] => (Array.isArray(e
   defaultHash: cf.defaultHash, ...(cf.repoReadOnly !== undefined ? { repoReadOnly: cf.repoReadOnly } : {}),
 }));
 
+const LOST_TOKEN = 'The saved token was for the address and branch before. Enter it again for a private one.';
+
 /** The module repositories of a form, each with four fields; `repo:<part>:<id>` and `addrepo` are its stops. */
 export class RepoList {
   rows: RepoRow[] = [];
@@ -253,6 +255,25 @@ export class RepoList {
     const row: RepoRow = { id: this.next++, name: field(name), url: field(url), branch: field(branch), token: field(), ...(saved ? { saved: { name, url, branch, ...saved } } : {}) };
     this.rows.push(row);
     return `repo:name:${row.id}`;
+  }
+
+  private rowOf(repo: { url: string; branch: string }): RepoRow | undefined {
+    return this.rows.find((r) => r.saved && repoKey(r.saved) === repoKey(repo)) ?? this.rows.find((r) => keyOf(r) === repoKey(repo));
+  }
+
+  /** Takes over a collection that the manager holds. What was typed for it stays, and one that the form had before (`isKnown`) and has no more was taken off. */
+  take({ name, url, branch, hasToken }: WaitingRepo, isKnown: boolean): void {
+    const saved = { name, url, branch, token: !!hasToken };
+    const row = this.rowOf(saved);
+    if (row && this.isBehind(saved)) row.name = field(name);
+    if (row) row.saved = saved;
+    else if (!isKnown) this.add(saved, saved);
+  }
+
+  /** Whether the manager has another name for this collection by now, while nobody changed the name here. */
+  isBehind(repo: { name: string; url: string; branch: string }): boolean {
+    const row = this.rowOf(repo);
+    return !!row?.saved && row.saved.name !== repo.name && row.name.text.trim() === row.saved.name;
   }
 
   entries(): Array<ModuleRepoEntry & { keepToken?: true }> {
@@ -268,7 +289,7 @@ export class RepoList {
 
   /** Whether the token that the manager holds for this address and branch stays in use. */
   private keeps(r: RepoRow): boolean {
-    return !!r.saved?.token && !r.token.text && r.saved.url === r.url.text.trim() && r.saved.branch === (r.branch.text.trim() || 'main');
+    return !!r.saved?.token && !r.token.text && repoKey(r.saved) === keyOf(r);
   }
 
   stops(): string[] {
@@ -311,7 +332,8 @@ export class RepoList {
           const shown = showField(r[part], width, part === 'token');
           return { text: `  ${label.padEnd(labelWidth)}${shown.text}`, focus: `repo:${part}:${r.id}`, col: 2 + labelWidth + shown.col };
         }),
-        { text: this.keeps(r) ? '    A token is saved and stays hidden. What you type takes its place.' : '    The token is for a private repository; leave it empty for a public one.' },
+        ...(this.keeps(r) ? ['    A token is saved and stays hidden. What you type takes its place.'] : r.saved?.token && !r.token.text ? wrap(LOST_TOKEN, inner, '    ')
+          : ['    The token is for a private repository; leave it empty for a public one.']).map((text) => ({ text })),
       ]),
       { text: add, focus: 'addrepo' },
     ];
@@ -326,6 +348,8 @@ function shownLines(all: Line[], focus: string, room: number): Pick<WizardView, 
   const line = at - first;
   return { body: all.slice(first, first + room).map((l) => l.text), ...(col !== undefined ? { cursor: { line, col } } : { highlight: line }) };
 }
+
+const keyOf = ({ url, branch }: RepoRow) => repoKey({ url: url.text, branch: branch.text.trim() || 'main' });
 
 export type AddPart = 'files' | 'collections';
 

@@ -1160,6 +1160,12 @@ describe('the made-up manager of the one screen, test/unit/one-manager.ts', () =
     ['a token that is no text', 400, form({}, { repositories: [{ ...REPO, githubToken: 5 }] })],
     ['a field that it does not know', 400, form({}, { bogus: 'x' })],
     ['a field of a collection that it does not know', 400, form({}, { repositories: [{ ...REPO, token: 'x' }] })],
+    ['a name in keep that is not stored', 409, form({}, { keep: ['PIN'] })],
+    ['a name in keep that no setting can have', 400, form({}, { keep: ['my-key'] })],
+    ['keep that is no list', 400, form({}, { keep: 'PIN' })],
+    ['a token that is kept and not stored', 409, form({}, { repositories: [{ name: REPO.name, url: REPO.url, branch: 'main', keepToken: true }] })],
+    ['keepToken that is false', 400, form({}, { repositories: [{ ...REPO, keepToken: false }] })],
+    ['a mark of 7 letters', 400, form({}, { request: 'abcdefg' })],
     ['a name in secrets that is not in vars', 400, form({}, { secrets: ['PIN'] })],
     ['a secret that the manager reads itself', 400, form({ WEBUI_PORT: '8080' }, { secrets: ['WEBUI_PORT'] })],
     ['a source that is not in the list', 409, form({}, { sourceId: 'gone' })],
@@ -1220,8 +1226,7 @@ describe('the made-up manager of the one screen, test/unit/one-manager.ts', () =
     const addingOf = (list: unknown) => (list as { bots: Array<{ adding: unknown }> }).bots[0].adding;
     const adding = addingOf((await request('GET', '/api/bots')).body);
     expect(adding).toEqual({ vars: [...Object.keys(VARS), ...Object.keys(NEEDS), 'NOTE'], files: [P], source: 'src1', mixed: false });
-    // The made-up manager leaves `mixed` out for a bot that is whole.
-    expect({ mixed: false, ...addingOf((await manager.client.request('GET', '/api/bots')).body) as object }).toEqual(adding);
+    expect(addingOf((await manager.client.request('GET', '/api/bots')).body)).toEqual(adding);
     await online(real.id);
     manager.online(made.id);
     expect(await same()).toBe(`${NAME} was added already. Change it in its settings.`);
